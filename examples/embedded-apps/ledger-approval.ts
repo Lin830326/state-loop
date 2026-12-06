@@ -24,7 +24,7 @@ export interface LedgerProjectState {
 }
 
 const SPEC_PATH = resolve(
-  fileURLToPath(new URL('./specs/ledger_rules.al', import.meta.url)),
+  fileURLToPath(new URL('./specs/ledger_rules.alang', import.meta.url)),
 );
 
 export const DEFAULT_LEDGER_STATE: LedgerProjectState = {

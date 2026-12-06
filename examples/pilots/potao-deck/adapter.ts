@@ -58,7 +58,7 @@ export interface PotaoDeckKernelOptions {
 }
 
 const DEFAULT_SPEC_PATH = resolve(
-  fileURLToPath(new URL('./specs/potao_deck_rules.al', import.meta.url)),
+  fileURLToPath(new URL('./specs/potao_deck_rules.alang', import.meta.url)),
 );
 
 export const DEFAULT_POTAO_REPO_DIR = resolve(

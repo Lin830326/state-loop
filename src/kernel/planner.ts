@@ -23,9 +23,9 @@ export interface OpenAICompatiblePlannerOptions {
 function buildUserPrompt<TState>(ctx: PlannerAttemptContext<TState>): string {
   const rulesText =
     ctx.kernelContext.rulesSource.length === 0
-      ? '（無額外 .al 規則）'
+      ? '（無額外 .alang 規則）'
       : ctx.kernelContext.rulesSource
-          .map((r) => `--- ${r.name}.al ---\n${r.source}`)
+          .map((r) => `--- ${r.name}.alang ---\n${r.source}`)
           .join('\n\n');
 
   const actionsText =

@@ -1,5 +1,5 @@
 // 由 alang 自動產生，請勿手動修改。
-// 來源：run_lifecycle.al（module state_loop_lifecycle）
+// 來源：run_lifecycle.alang（module state_loop_lifecycle）
 // 此檔已通過 alang 靜態檢查與形式化驗證；零外部依賴。
 
 const codePoints = (s: string): number => Array.from(s).length;
@@ -8,6 +8,10 @@ function isIsoDate(value: unknown): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const d = new Date(value + 'T00:00:00Z');
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+
+function dateDiff(a: string, b: string): number {
+  return Math.round((Date.parse(a + 'T00:00:00Z') - Date.parse(b + 'T00:00:00Z')) / 86_400_000);
 }
 
 export type RuleResult = { ok: true } | { ok: false; errors: string[] };
@@ -97,23 +101,27 @@ interface RunLifecycleEdge {
   to: RunLifecycleState;
   action: string;
   passes: string[];
+  clearsGates: string[];
+  clearsRules: string[];
   effects: string[];
   requiresRules: string[];
+  usesBudgets: string[];
   maxLoops: number | null;
 }
 
 const RUN_LIFECYCLE_EDGES: RunLifecycleEdge[] = [
-  {"action":"start","effects":[],"from":"queued","maxLoops":null,"passes":[],"requiresRules":[],"to":"running"},
-  {"action":"retry_verify","effects":[],"from":"running","maxLoops":5,"passes":[],"requiresRules":[],"to":"running"},
-  {"action":"verify_pass","effects":[],"from":"running","maxLoops":null,"passes":["deterministic_validate"],"requiresRules":["verify_gate_rule"],"to":"validated"},
-  {"action":"fail_run","effects":[],"from":"running","maxLoops":null,"passes":[],"requiresRules":[],"to":"failed"},
-  {"action":"stage_draft","effects":["stage_draft"],"from":"validated","maxLoops":null,"passes":["draft_staged"],"requiresRules":[],"to":"staged_draft"},
-  {"action":"revise_draft","effects":[],"from":"staged_draft","maxLoops":3,"passes":[],"requiresRules":[],"to":"running"},
-  {"action":"reject_draft","effects":[],"from":"staged_draft","maxLoops":null,"passes":[],"requiresRules":[],"to":"rejected"},
-  {"action":"commit","effects":["commit_state"],"from":"staged_draft","maxLoops":null,"passes":["approval_gate"],"requiresRules":["commit_policy_rule"],"to":"committed"},
-  {"action":"rollback","effects":["rollback_state"],"from":"committed","maxLoops":null,"passes":[],"requiresRules":["rollback_policy_rule"],"to":"rolled_back"},
+  {"action":"start","clearsGates":[],"clearsRules":[],"effects":[],"from":"queued","maxLoops":null,"passes":[],"requiresRules":[],"to":"running","usesBudgets":[]},
+  {"action":"retry_verify","clearsGates":[],"clearsRules":[],"effects":[],"from":"running","maxLoops":5,"passes":[],"requiresRules":[],"to":"running","usesBudgets":[]},
+  {"action":"verify_pass","clearsGates":[],"clearsRules":[],"effects":[],"from":"running","maxLoops":null,"passes":["deterministic_validate"],"requiresRules":["verify_gate_rule"],"to":"validated","usesBudgets":[]},
+  {"action":"fail_run","clearsGates":[],"clearsRules":[],"effects":[],"from":"running","maxLoops":null,"passes":[],"requiresRules":[],"to":"failed","usesBudgets":[]},
+  {"action":"stage_draft","clearsGates":[],"clearsRules":[],"effects":["stage_draft"],"from":"validated","maxLoops":null,"passes":["draft_staged"],"requiresRules":[],"to":"staged_draft","usesBudgets":[]},
+  {"action":"revise_draft","clearsGates":["deterministic_validate","draft_staged"],"clearsRules":["verify_gate_rule"],"effects":[],"from":"staged_draft","maxLoops":3,"passes":[],"requiresRules":[],"to":"running","usesBudgets":[]},
+  {"action":"reject_draft","clearsGates":[],"clearsRules":[],"effects":[],"from":"staged_draft","maxLoops":null,"passes":[],"requiresRules":[],"to":"rejected","usesBudgets":[]},
+  {"action":"commit","clearsGates":[],"clearsRules":[],"effects":["commit_state"],"from":"staged_draft","maxLoops":null,"passes":["approval_gate"],"requiresRules":["commit_policy_rule"],"to":"committed","usesBudgets":[]},
+  {"action":"rollback","clearsGates":[],"clearsRules":[],"effects":["rollback_state"],"from":"committed","maxLoops":null,"passes":[],"requiresRules":["rollback_policy_rule"],"to":"rolled_back","usesBudgets":[]},
 ];
 
+const RUN_LIFECYCLE_BUDGETS: Record<string, number> = {};
 const RUN_LIFECYCLE_EFFECT_GATES: Record<string, string[]> = {"commit_state":["deterministic_validate","draft_staged","approval_gate"],"rollback_state":["draft_staged"],"stage_draft":["deterministic_validate"]};
 const RUN_LIFECYCLE_EFFECT_RULES: Record<string, string[]> = {"commit_state":["verify_gate_rule","commit_policy_rule"],"rollback_state":["rollback_policy_rule"],"stage_draft":["verify_gate_rule"]};
 const RUN_LIFECYCLE_RULE_CHECKERS: Record<string, (input: never) => { ok: boolean; errors?: string[] }> = {
@@ -134,6 +142,9 @@ export function step_run_lifecycle(ctx: RunLifecycleContext, action: string, rul
   const key = edge.from + '->' + edge.to + ':' + edge.action;
   const used = ctx.loopCounts[key] ?? 0;
   if (edge.maxLoops !== null && used >= edge.maxLoops) return { ok: false, error: 'loop_limit_exceeded' };
+  for (const b of edge.usesBudgets) {
+    if ((ctx.loopCounts['budget:' + b] ?? 0) >= (RUN_LIFECYCLE_BUDGETS[b] ?? 0)) return { ok: false, error: 'loop_limit_exceeded' };
+  }
   for (const rn of edge.requiresRules) {
     const fn = RUN_LIFECYCLE_RULE_CHECKERS[rn];
     const raw = ruleInputs?.[rn];
@@ -141,8 +152,10 @@ export function step_run_lifecycle(ctx: RunLifecycleContext, action: string, rul
     const res = fn(raw as never);
     if (!res.ok) return { ok: false, error: 'rule_failed:' + rn, ruleErrors: res.errors ?? [] };
   }
-  const gates = Array.from(new Set([...ctx.passedGates, ...edge.passes]));
-  const rules = Array.from(new Set([...ctx.passedRules, ...edge.requiresRules]));
+  const clearedGates = new Set(edge.clearsGates);
+  const clearedRules = new Set(edge.clearsRules);
+  const gates = Array.from(new Set([...ctx.passedGates.filter((g) => !clearedGates.has(g)), ...edge.passes]));
+  const rules = Array.from(new Set([...ctx.passedRules.filter((r) => !clearedRules.has(r)), ...edge.requiresRules]));
   for (const effect of edge.effects) {
     for (const gate of RUN_LIFECYCLE_EFFECT_GATES[effect] ?? []) {
       if (!gates.includes(gate)) return { ok: false, error: 'gate_missing:' + gate };
@@ -151,13 +164,15 @@ export function step_run_lifecycle(ctx: RunLifecycleContext, action: string, rul
       if (!rules.includes(rn)) return { ok: false, error: 'rule_missing:' + rn };
     }
   }
+  const nextLoops: Record<string, number> = { ...ctx.loopCounts, [key]: used + 1 };
+  for (const b of edge.usesBudgets) nextLoops['budget:' + b] = (ctx.loopCounts['budget:' + b] ?? 0) + 1;
   return {
     ok: true,
     ctx: {
       state: edge.to,
       passedGates: gates,
       passedRules: rules,
-      loopCounts: { ...ctx.loopCounts, [key]: used + 1 },
+      loopCounts: nextLoops,
       history: [...ctx.history, { from: edge.from, to: edge.to, action: edge.action, effects: edge.effects }],
     },
     effects: edge.effects,

@@ -68,7 +68,7 @@
   (edge running      validated    (action "verify_pass")  (passes deterministic_validate) (requires_rule verify_gate_rule))
   (edge running      failed       (action "fail_run"))
   (edge validated    staged_draft (action "stage_draft")  (passes draft_staged) (effects stage_draft))
-  (edge staged_draft running      (action "revise_draft") (max_loops 3))
+  (edge staged_draft running      (action "revise_draft") (clears_gates deterministic_validate draft_staged) (clears_rules verify_gate_rule) (max_loops 3))
   (edge staged_draft rejected     (action "reject_draft"))
   (edge staged_draft committed    (action "commit")       (passes approval_gate) (requires_rule commit_policy_rule) (effects commit_state))
   (edge committed    rolled_back  (action "rollback")     (requires_rule rollback_policy_rule) (effects rollback_state)))

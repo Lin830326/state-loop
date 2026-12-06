@@ -26,7 +26,7 @@ export interface TimelineState {
 }
 
 const SPEC_PATH = resolve(
-  fileURLToPath(new URL('./specs/timeline_rules.al', import.meta.url)),
+  fileURLToPath(new URL('./specs/timeline_rules.alang', import.meta.url)),
 );
 
 export const DEFAULT_TIMELINE_STATE: TimelineState = {

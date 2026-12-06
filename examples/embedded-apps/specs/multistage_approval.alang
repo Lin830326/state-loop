@@ -1,7 +1,7 @@
 ; 軟體 B 進階版：三關卡聯合審批狀態機（工地主任 -> 專案經理 -> 財務放行）
 ; Z3 靜態保證：
 ;   1. 任何情況下都無法繞過 site_ok / pm_ok / finance_ok 三道閘門觸發 commit_state 或 notify_erp
-;   2. 退回重審皆有 max_loops 2 上限，不存在無窮迴圈或死胡同
+;   2. PM 退回時強制清除舊 site_ok 憑證 (clears_gates)，且與工地退回共用 3 次重工總預算 (rework_budget)
 (module "multistage_approval")
 
 (flow three_stage_approval
@@ -10,6 +10,7 @@
   (ends committed rejected)
   (effects commit_state notify_erp)
   (gates site_ok pm_ok finance_ok)
+  (budget rework_budget 3)
 
   (require_gate commit_state site_ok)
   (require_gate commit_state pm_ok)
@@ -18,10 +19,10 @@
 
   (edge draft           site_pending    (action "submit"))
   (edge site_pending    pm_pending      (action "site_approve")    (passes site_ok))
-  (edge site_pending    draft           (action "site_back")       (max_loops 2))
+  (edge site_pending    draft           (action "site_back")       (uses_budget rework_budget) (max_loops 2))
   (edge site_pending    rejected        (action "site_reject"))
   (edge pm_pending      finance_pending (action "pm_approve")      (passes pm_ok))
-  (edge pm_pending      site_pending    (action "pm_back")         (max_loops 2))
+  (edge pm_pending      site_pending    (action "pm_back")         (clears_gates site_ok) (uses_budget rework_budget) (max_loops 2))
   (edge pm_pending      rejected        (action "pm_reject"))
   (edge finance_pending committed       (action "finance_release") (passes finance_ok) (effects commit_state notify_erp))
   (edge finance_pending rejected        (action "finance_reject")))

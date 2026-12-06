@@ -57,6 +57,8 @@ export class AlangRulePack {
   readonly source: string;
   readonly proofs: unknown[];
   readonly compiledPath: string;
+  private readonly specPath: string;
+  private readonly alangBinary: string;
   private readonly mod: Record<string, unknown>;
   private readonly tempDirToClean?: string;
 
@@ -65,6 +67,8 @@ export class AlangRulePack {
     source: string;
     proofs: unknown[];
     compiledPath: string;
+    specPath: string;
+    alangBinary: string;
     mod: Record<string, unknown>;
     tempDirToClean?: string;
   }) {
@@ -72,22 +76,24 @@ export class AlangRulePack {
     this.source = params.source;
     this.proofs = params.proofs;
     this.compiledPath = params.compiledPath;
+    this.specPath = params.specPath;
+    this.alangBinary = params.alangBinary;
     this.mod = params.mod;
     this.tempDirToClean = params.tempDirToClean;
   }
 
-  /** 從磁碟 `.al` 規格檔案驗證、編譯並載入 */
+  /** 從磁碟 `.alang` / `.al` 規格檔案驗證、編譯並載入 */
   static async compileFromFile(
     alFilePath: string,
     options?: CompileAlangOptions,
   ): Promise<AlangRulePack> {
     const absPath = resolve(alFilePath);
     const source = await readFile(absPath, 'utf8');
-    const name = basename(absPath, '.al');
+    const name = basename(absPath).replace(/\.(alang|al)$/, '');
     return AlangRulePack.compileInternal(name, absPath, source, options, false);
   }
 
-  /** 從純文字 `.al` 規格字串驗證、編譯並載入 */
+  /** 從純文字 `.alang` 規格字串驗證、編譯並載入 */
   static async compileFromSource(
     name: string,
     source: string,
@@ -95,7 +101,7 @@ export class AlangRulePack {
   ): Promise<AlangRulePack> {
     const workDir = await mkdtemp(join(tmpdir(), 'state-loop-alang-'));
     const safeName = name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec';
-    const specPath = join(workDir, `${safeName}.al`);
+    const specPath = join(workDir, `${safeName}.alang`);
     await writeFile(specPath, source, 'utf8');
     return AlangRulePack.compileInternal(name, specPath, source, { ...options, outDir: workDir }, true);
   }
@@ -162,9 +168,65 @@ export class AlangRulePack {
       source,
       proofs: parsed.proofs ?? [],
       compiledPath: outPath,
+      specPath,
+      alangBinary: alangBin,
       mod,
       tempDirToClean: shouldCleanDir ? workDir : undefined,
     });
+  }
+
+  /** 產出人類可讀的繁體中文 Markdown 規格驗收說明書（含 Z3 實例對照表與 Mermaid 流程圖） */
+  async explain(options?: { z3?: boolean; strict?: boolean }): Promise<string> {
+    const useZ3 = options?.z3 ?? true;
+    const useStrict = options?.strict ?? true;
+    const args = ['explain', this.specPath];
+    if (useZ3) args.push('--z3');
+    if (useStrict) args.push('--strict');
+
+    let tempDir: string | undefined;
+    try {
+      try {
+        await readFile(this.specPath, 'utf8');
+      } catch {
+        tempDir = await mkdtemp(join(tmpdir(), 'state-loop-explain-'));
+        const tmpSpec = join(tempDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec'}.alang`);
+        await writeFile(tmpSpec, this.source, 'utf8');
+        args[1] = tmpSpec;
+      }
+
+      const res = await new Promise<{ exitCode: number; stdout: string; stderr: string }>(
+        (resolvePromise, rejectPromise) => {
+          execFile(this.alangBinary, args, { maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+            if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+              rejectPromise(error);
+              return;
+            }
+            const exitCode =
+              error && typeof (error as { code?: unknown }).code === 'number'
+                ? (error as { code: number }).code
+                : error
+                  ? 1
+                  : 0;
+            resolvePromise({ exitCode, stdout, stderr });
+          });
+        },
+      );
+      if (res.exitCode !== 0) {
+        let diags: AlangDiagnostic[] = [];
+        try {
+          const parsed = JSON.parse(res.stdout) as { diagnostics?: AlangDiagnostic[] };
+          diags = parsed.diagnostics ?? [];
+        } catch {
+          // ignore parse error
+        }
+        throw new AlangVerificationError(this.name, diags, res.stderr || res.stdout);
+      }
+      return res.stdout;
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    }
   }
 
   /** 呼叫指定 `(rule ...)` 的驗證函式 */
