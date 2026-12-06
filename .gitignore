@@ -1,0 +1,3 @@
+.state-loop-tmp/
+node_modules/
+*.log

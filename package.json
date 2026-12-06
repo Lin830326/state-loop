@@ -1,0 +1,21 @@
+{
+  "name": "state-loop",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "內嵌於未來軟體的 State over Action + 雙循環（Dual-Loop）Agent Harness 框架",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "scripts": {
+    "spec:check": "alang check specs/run_lifecycle.al --z3 --strict",
+    "spec:build": "alang build specs/run_lifecycle.al --out generated/run_lifecycle.ts --target ts --z3 --strict --emit-tests generated/run_lifecycle.test.ts",
+    "test": "node --test generated/run_lifecycle.test.ts tests/lifecycle.test.ts tests/sandbox.test.ts tests/dual_loop.test.ts tests/adapters_e2e.test.ts tests/architecture.test.ts tests/store_persistence.test.ts tests/executors.test.ts tests/console_http.test.ts tests/kernel_security.test.ts tests/kernel_evolution.test.ts tests/kernel_maturation.test.ts tests/kernel_production.test.ts tests/pilot_potao_deck.test.ts",
+    "demo": "node src/demo.ts",
+    "demo:kernel": "node examples/embedded-apps/demo-kernel.ts",
+    "pilot:potao": "node examples/pilots/potao-deck/demo.ts",
+    "console": "node examples/devtools/console-demo.ts"
+  }
+}

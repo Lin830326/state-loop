@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { SqliteRunStore } from '../src/core/store.ts';
+import { SqliteKernelStore } from '../src/kernel/store.ts';
+
+const ROOT_DIR = resolve(import.meta.dirname, '..');
+
+const FORBIDDEN_DOMAIN_TERMS = [
+  'adapters/',
+  'examples/',
+  'NarrativeReport',
+  'Reconciliation',
+  'bankEntries',
+  'ledgerEntries',
+  'KPI-',
+  'reconciliation.json',
+  'report.html',
+  'TimelineState',
+  'TimelineClip',
+  'LedgerProjectState',
+  'potao',
+  'PotaoStory',
+];
+
+async function collectTsFiles(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...(await collectTsFiles(full)));
+    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+test('架構純淨度：核心保持純 Headless（無 src/server）且零領域殘留', async () => {
+  assert.equal(existsSync(join(ROOT_DIR, 'src', 'server')), false);
+
+  const coreFiles = await collectTsFiles(join(ROOT_DIR, 'src', 'core'));
+  const kernelFiles = await collectTsFiles(join(ROOT_DIR, 'src', 'kernel'));
+  const targetFiles = [...coreFiles, ...kernelFiles];
+
+  assert.ok(targetFiles.length >= 12);
+
+  for (const filePath of targetFiles) {
+    const content = await readFile(filePath, 'utf8');
+    for (const term of FORBIDDEN_DOMAIN_TERMS) {
+      assert.equal(
+        content.includes(term),
+        false,
+        `${filePath} 不應包含領域詞彙或引用 "${term}"`,
+      );
+    }
+  }
+});
+
+test('零外掛依賴：package.json 不得引入任何外部 npm 套件', async () => {
+  const pkgRaw = await readFile(join(ROOT_DIR, 'package.json'), 'utf8');
+  const pkg = JSON.parse(pkgRaw) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  assert.deepEqual(pkg.dependencies ?? {}, {});
+  assert.deepEqual(pkg.devDependencies ?? {}, {});
+});
+
+test('SQLite Schema 純淨度：runs 與 audit_events 資料表僅包含通用治理欄位', () => {
+  const store = new SqliteRunStore(':memory:');
+  try {
+    const runCols = store.getTableColumns('runs');
+    assert.deepEqual(runCols, [
+      'run_id',
+      'domain',
+      'tenant_id',
+      'actor_user_id',
+      'state',
+      'mode',
+      'recipe_id',
+      'tokens_used',
+      'created_at',
+      'updated_at',
+      'payload_json',
+    ]);
+
+    const auditCols = store.getTableColumns('audit_events');
+    assert.deepEqual(auditCols, [
+      'seq',
+      'event_id',
+      'run_id',
+      'domain',
+      'tenant_id',
+      'actor_user_id',
+      'action',
+      'from_state',
+      'to_state',
+      'detail_json',
+      'occurred_at',
+    ]);
+  } finally {
+    store.close();
+  }
+});
+
+test('Kernel SQLite Schema 純淨度：5 張治理表僅包含領域無關欄位', () => {
+  const store = new SqliteKernelStore(':memory:');
+  try {
+    assert.deepEqual(store.getTableColumns('kernel_versions'), [
+      'domain',
+      'version',
+      'state_json',
+      'saved_at',
+    ]);
+    assert.deepEqual(store.getTableColumns('kernel_transactions'), [
+      'tx_id',
+      'domain',
+      'tenant_id',
+      'status',
+      'mode',
+      'created_at',
+      'updated_at',
+      'payload_json',
+    ]);
+    assert.deepEqual(store.getTableColumns('kernel_observations'), [
+      'observation_id',
+      'domain',
+      'tenant_id',
+      'diff_signature',
+      'committed_at',
+      'payload_json',
+    ]);
+    assert.deepEqual(store.getTableColumns('kernel_candidates'), [
+      'candidate_id',
+      'domain',
+      'tenant_id',
+      'status',
+      'detected_at',
+      'payload_json',
+    ]);
+    assert.deepEqual(store.getTableColumns('kernel_actions'), [
+      'action_id',
+      'domain',
+      'tenant_id',
+      'name',
+      'status',
+      'code_digest',
+      'promoted_at',
+      'payload_json',
+    ]);
+    assert.deepEqual(store.getTableColumns('kernel_outbox'), [
+      'effect_id',
+      'idempotency_key',
+      'tx_id',
+      'domain',
+      'tenant_id',
+      'version',
+      'effect_name',
+      'is_compensation',
+      'status',
+      'attempts',
+      'max_attempts',
+      'last_error',
+      'created_at',
+      'updated_at',
+      'payload_json',
+    ]);
+  } finally {
+    store.close();
+  }
+});
