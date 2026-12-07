@@ -1,0 +1,36 @@
+# State-Loop Stateless Transform Runner (sl-runner)
+# 無狀態、零外部相依、非 root、唯讀相容的隔離執行容器。
+# 執行時建議搭配：
+#   --read-only --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 64
+#   以及內部隔離網路（internal: true）或 --network none + Unix Domain Socket。
+
+FROM node:24-slim
+
+WORKDIR /app
+
+# 只複製執行 sl-runner 所需的最小檔案（零外部套件、不需 npm install）
+COPY --chown=node:node package.json ./
+COPY --chown=node:node src/core/types.ts ./src/core/types.ts
+COPY --chown=node:node src/kernel/types.ts ./src/kernel/types.ts
+COPY --chown=node:node src/kernel/runtime.ts ./src/kernel/runtime.ts
+COPY --chown=node:node src/kernel/store.ts ./src/kernel/store.ts
+COPY --chown=node:node src/kernel/observer.ts ./src/kernel/observer.ts
+COPY --chown=node:node src/runner/ ./src/runner/
+
+ENV NODE_ENV=production \
+    SL_RUNNER_HOST=0.0.0.0 \
+    SL_RUNNER_PORT=8787 \
+    SL_RUNNER_MAX_BODY_BYTES=12582912 \
+    SL_RUNNER_MAX_CONCURRENCY=4 \
+    SL_RUNNER_MAX_TIMEOUT_MS=5000 \
+    SL_RUNNER_MAX_MEMORY_MB=128 \
+    SL_RUNNER_MAX_OUTPUT_BYTES=10485760
+
+USER node
+
+EXPOSE 8787
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+  CMD node -e "const http=require('node:http');const sock=process.env.SL_RUNNER_SOCKET_PATH;const opts=sock?{socketPath:sock,path:'/health'}:{host:'127.0.0.1',port:Number(process.env.SL_RUNNER_PORT||8787),path:'/health'};const req=http.get(opts,(res)=>{process.exit(res.statusCode===200?0:1)});req.on('error',()=>process.exit(1));req.setTimeout(3000,()=>{req.destroy();process.exit(1);});"
+
+CMD ["node", "src/runner/cli.ts"]

@@ -166,7 +166,7 @@ test('Kernel 持久記憶：SQLite 跨重啟恢復版本鏈、觀察紀錄與 0-
       await app3.dispose();
     }
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -217,7 +217,7 @@ test('Kernel 防竄改驗簽：外部偷改 SQLite kernel_actions 程式碼必�
       ActionIntegrityError,
     );
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -485,6 +485,6 @@ test('規則升級自動健檢：.al 收緊限制後 revalidateActions 自動淘
       await app2.dispose();
     }
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

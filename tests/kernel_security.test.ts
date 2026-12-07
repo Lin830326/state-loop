@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   RuntimeSecurityError,
   executeIsolatedTransform,
+  probeRuntimePermissionModel,
 } from '../src/kernel/runtime.ts';
 
 test('ZeroCapabilityRuntime：正常純轉換可以執行並回傳純 JSON 新狀態', async () => {
@@ -108,4 +109,115 @@ test('ZeroCapabilityRuntime 防線 5：無窮迴圈 DoS 必須在 timeoutMs 內�
   );
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 3000, `終止耗時過長 (${elapsed}ms)`);
+});
+
+test('ZeroCapabilityRuntime 防線 6：Worker --permission 權限模型確實生效且零 fs/child/worker 權限', async () => {
+  const probe = await probeRuntimePermissionModel();
+  assert.deepEqual(probe, {
+    enforced: true,
+    fsRead: false,
+    fsWrite: false,
+    child: false,
+    worker: false,
+  });
+});
+
+test('ZeroCapabilityRuntime 防線 7：輸出大小超過 maxOutputBytes 必須被攔截（含 UTF-8 位元組計量）', async () => {
+  const okRes = await executeIsolatedTransform<{ text: string }>({
+    sourceCode: `(state) => ({ text: 'ok' })`,
+    state: {},
+    params: {},
+    limits: { maxOutputBytes: 64 },
+  });
+  assert.equal(okRes.nextState.text, 'ok');
+  assert.ok(okRes.outputBytes > 0 && okRes.outputBytes <= 64);
+
+  await assert.rejects(
+    executeIsolatedTransform({
+      sourceCode: `(state) => ({ blob: 'x'.repeat(2048) })`,
+      state: {},
+      params: {},
+      limits: { maxOutputBytes: 512 },
+    }),
+    (err: unknown) =>
+      err instanceof RuntimeSecurityError && err.code === 'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
+  );
+
+  // 中文 UTF-8 每字 3 bytes，確保以 byte 而非字元數計量
+  await assert.rejects(
+    executeIsolatedTransform({
+      sourceCode: `(state) => ({ text: '永'.repeat(20) })`,
+      state: {},
+      params: {},
+      limits: { maxOutputBytes: 50 },
+    }),
+    (err: unknown) =>
+      err instanceof RuntimeSecurityError && err.code === 'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
+  );
+});
+
+test('ZeroCapabilityRuntime 防線 8：記憶體上限 maxMemoryMb 觸發 OOM 時隔離終止且不拖垮主程序', async () => {
+  await assert.rejects(
+    executeIsolatedTransform({
+      sourceCode: `(state) => {
+        const chunks = [];
+        for (let i = 0; i < 100000; i += 1) {
+          const row = new Array(1024);
+          for (let j = 0; j < 1024; j += 1) {
+            row[j] = i + j * 0.5;
+          }
+          chunks.push(row);
+        }
+        return { count: chunks.length };
+      }`,
+      state: {},
+      params: {},
+      limits: { maxMemoryMb: 16, timeoutMs: 5000 },
+    }),
+    (err: unknown) =>
+      err instanceof RuntimeSecurityError &&
+      err.code === 'RUNTIME_MEMORY_LIMIT_EXCEEDED',
+  );
+
+  // 驗證主程序仍健康，後續合法轉換可正常完成
+  const followUp = await executeIsolatedTransform<{ alive: boolean }>({
+    sourceCode: `(state) => ({ alive: true })`,
+    state: {},
+    params: {},
+  });
+  assert.deepEqual(followUp.nextState, { alive: true });
+});
+
+test('ZeroCapabilityRuntime 防線 9：禁止非確定性 API（Math.random、Date.now、new Date、Date()），確保重跑與回歸 100% 確定', async () => {
+  const nonDetCalls = [
+    `(state) => ({ ...state, r: Math.random() })`,
+    `(state) => ({ ...state, t: Date.now() })`,
+    `(state) => ({ ...state, d: new Date().toISOString() })`,
+    `(state) => ({ ...state, s: Date() })`,
+  ];
+
+  for (const sourceCode of nonDetCalls) {
+    await assert.rejects(
+      executeIsolatedTransform({
+        sourceCode,
+        state: { a: 1 },
+        params: {},
+      }),
+      (err: unknown) =>
+        err instanceof RuntimeSecurityError && err.code === 'RUNTIME_NONDETERMINISTIC_API',
+    );
+  }
+
+  const deterministicCode = `(state, params) => ({ ...state, val: state.a + params.delta })`;
+  const run1 = await executeIsolatedTransform({
+    sourceCode: deterministicCode,
+    state: { a: 10 },
+    params: { delta: 5 },
+  });
+  const run2 = await executeIsolatedTransform({
+    sourceCode: deterministicCode,
+    state: { a: 10 },
+    params: { delta: 5 },
+  });
+  assert.deepEqual(run1.nextState, run2.nextState);
 });

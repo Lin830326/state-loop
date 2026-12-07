@@ -144,6 +144,8 @@ export type StateValidator<TState = unknown> = (ctx: {
 export interface RuntimeLimits {
   timeoutMs?: number;
   maxMemoryMb?: number;
+  /** 轉換結果 JSON 字串的 UTF-8 位元組上限（預設 10 MiB） */
+  maxOutputBytes?: number;
 }
 
 /** 觀察到重複模式並通過歷史回歸後，固化而成的 0-Token 原生 Action */

@@ -22,9 +22,22 @@ export interface IsolatedTransformRequest<TState = unknown> {
   limits?: RuntimeLimits;
 }
 
+export const DEFAULT_TIMEOUT_MS = 1000;
+export const DEFAULT_MAX_MEMORY_MB = 64;
+export const DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024; // 10 MiB
+
 export interface IsolatedTransformResult<TState = unknown> {
   nextState: TState;
   durationMs: number;
+  outputBytes: number;
+}
+
+export interface RuntimePermissionProbe {
+  enforced: boolean;
+  fsRead: boolean;
+  fsWrite: boolean;
+  child: boolean;
+  worker: boolean;
 }
 
 /**
@@ -39,7 +52,19 @@ const { parentPort, workerData } = require('node:worker_threads');
 const vm = require('node:vm');
 
 function run() {
-  const { sourceCode, stateJson, paramsJson, actionSources, timeoutMs } = workerData;
+  if (
+    !process.permission ||
+    process.permission.has('fs.read') ||
+    process.permission.has('fs.write') ||
+    process.permission.has('child') ||
+    process.permission.has('worker')
+  ) {
+    const err = new Error('Worker permission model 未正確啟用或具備非法權限');
+    err.code = 'RUNTIME_PERMISSION_NOT_ENFORCED';
+    throw err;
+  }
+
+  const { sourceCode, stateJson, paramsJson, actionSources, timeoutMs, maxOutputBytes } = workerData;
   const started = Date.now();
 
   const sandbox = Object.create(null);
@@ -49,6 +74,28 @@ function run() {
   const ctx = vm.createContext(sandbox, {
     codeGeneration: { strings: false, wasm: false },
   });
+
+  // 封鎖非確定性內建 API（Math.random / Date），確保純轉換可重跑與回歸驗證
+  vm.runInContext(
+    '(function() {' +
+    '  function deny(api) {' +
+    '    const e = new Error("禁止在確定性純轉換中使用 " + api + "，請改以確定性規則或透過 params 傳入");' +
+    '    e.name = "DeterministicViolationError";' +
+    '    e.code = "RUNTIME_NONDETERMINISTIC_API";' +
+    '    throw e;' +
+    '  }' +
+    '  Object.defineProperty(Math, "random", { value: function() { deny("Math.random()"); }, writable: false, configurable: false });' +
+    '  function BlockedDate() { deny("Date / new Date()"); }' +
+    '  BlockedDate.now = function() { deny("Date.now()"); };' +
+    '  BlockedDate.parse = function() { deny("Date.parse()"); };' +
+    '  BlockedDate.UTC = function() { deny("Date.UTC()"); };' +
+    '  Object.freeze(BlockedDate);' +
+    '  Object.defineProperty(globalThis, "Date", { value: BlockedDate, writable: false, configurable: false });' +
+    '  Object.freeze(Math);' +
+    '})();',
+    ctx,
+    { timeout: timeoutMs },
+  );
 
   // 在鎖死 realm 內重新反序列化資料，確保連 state.constructor.constructor 都在鎖死 realm 裡
   vm.runInContext(
@@ -75,9 +122,23 @@ function run() {
     '})())';
 
   const resultJson = vm.runInContext(invokeExpr, ctx, { timeout: timeoutMs });
+  if (typeof resultJson !== 'string') {
+    const err = new Error('轉換函式未能序列化為有效 JSON 字串');
+    err.code = 'RUNTIME_INVALID_OUTPUT';
+    throw err;
+  }
+  const outputBytes = Buffer.byteLength(resultJson, 'utf8');
+  if (outputBytes > maxOutputBytes) {
+    const err = new Error(
+      '轉換結果大小 (' + outputBytes + ' bytes) 超過上限 (' + maxOutputBytes + ' bytes)',
+    );
+    err.code = 'RUNTIME_OUTPUT_LIMIT_EXCEEDED';
+    throw err;
+  }
   parentPort.postMessage({
     ok: true,
     resultJson,
+    outputBytes,
     durationMs: Date.now() - started,
   });
 }
@@ -97,10 +158,47 @@ try {
 interface WorkerResponsePayload {
   ok: boolean;
   resultJson?: string;
+  outputBytes?: number;
   durationMs?: number;
   errorName?: string;
   errorCode?: string;
   errorMessage?: string;
+}
+
+const PERMISSION_PROBE_SCRIPT = `
+'use strict';
+const { parentPort } = require('node:worker_threads');
+const perm = process.permission;
+parentPort.postMessage({
+  enforced: Boolean(perm),
+  fsRead: perm ? perm.has('fs.read') : true,
+  fsWrite: perm ? perm.has('fs.write') : true,
+  child: perm ? perm.has('child') : true,
+  worker: perm ? perm.has('worker') : true,
+});
+`;
+
+/**
+ * 探測隔離 Worker 是否確實啟用 Node Permission Model（--permission）且零權限。
+ */
+export async function probeRuntimePermissionModel(): Promise<RuntimePermissionProbe> {
+  const worker = new Worker(PERMISSION_PROBE_SCRIPT, {
+    eval: true,
+    execArgv: ['--permission'],
+  });
+  try {
+    return await new Promise<RuntimePermissionProbe>((resolvePromise, rejectPromise) => {
+      worker.once('message', (msg: RuntimePermissionProbe) => resolvePromise(msg));
+      worker.once('error', (err: Error) => rejectPromise(err));
+      worker.once('exit', (code: number) => {
+        if (code !== 0) {
+          rejectPromise(new Error(`權限探測執行緒異常結束（exitCode=${code}）`));
+        }
+      });
+    });
+  } finally {
+    await worker.terminate();
+  }
 }
 
 /**
@@ -110,8 +208,19 @@ interface WorkerResponsePayload {
 export async function executeIsolatedTransform<TState = unknown>(
   request: IsolatedTransformRequest<TState>,
 ): Promise<IsolatedTransformResult<TState>> {
-  const timeoutMs = request.limits?.timeoutMs ?? 1000;
-  const maxMemoryMb = request.limits?.maxMemoryMb ?? 64;
+  const timeoutMs = request.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxMemoryMb = request.limits?.maxMemoryMb ?? DEFAULT_MAX_MEMORY_MB;
+  const maxOutputBytes = request.limits?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'timeoutMs 必須為正數');
+  }
+  if (!Number.isFinite(maxMemoryMb) || maxMemoryMb <= 0) {
+    throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxMemoryMb 必須為正數');
+  }
+  if (!Number.isFinite(maxOutputBytes) || maxOutputBytes <= 0) {
+    throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes 必須為正數');
+  }
 
   const stateJson = JSON.stringify(request.state);
   const paramsJson = JSON.stringify(request.params ?? {});
@@ -125,6 +234,7 @@ export async function executeIsolatedTransform<TState = unknown>(
       paramsJson,
       actionSources: request.availableActions ?? {},
       timeoutMs,
+      maxOutputBytes,
     },
     resourceLimits: {
       maxOldGenerationSizeMb: maxMemoryMb,
@@ -154,13 +264,18 @@ export async function executeIsolatedTransform<TState = unknown>(
         resolvePromise(msg);
       });
 
-      worker.once('error', (err: Error) => {
+      worker.once('error', (err: Error & { code?: string }) => {
         if (settled) return;
         settled = true;
+        const isOom =
+          err.code === 'ERR_WORKER_OUT_OF_MEMORY' ||
+          /out of memory|heap limit/i.test(err.message);
         rejectPromise(
           new RuntimeSecurityError(
-            'RUNTIME_WORKER_ERROR',
-            `隔離執行緒錯誤：${err.message}`,
+            isOom ? 'RUNTIME_MEMORY_LIMIT_EXCEEDED' : 'RUNTIME_WORKER_ERROR',
+            isOom
+              ? `隔離執行超出記憶體上限（${maxMemoryMb}MB）：${err.message}`
+              : `隔離執行緒錯誤：${err.message}`,
           ),
         );
       });
@@ -188,10 +303,20 @@ export async function executeIsolatedTransform<TState = unknown>(
       );
     }
 
-    const nextState = JSON.parse(payload.resultJson ?? 'null') as TState;
+    const rawResult = payload.resultJson ?? 'null';
+    const outputBytes = payload.outputBytes ?? Buffer.byteLength(rawResult, 'utf8');
+    if (outputBytes > maxOutputBytes) {
+      throw new RuntimeSecurityError(
+        'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
+        `轉換結果大小 (${outputBytes} bytes) 超過上限 (${maxOutputBytes} bytes)`,
+      );
+    }
+
+    const nextState = JSON.parse(rawResult) as TState;
     return {
       nextState,
       durationMs: payload.durationMs ?? 0,
+      outputBytes,
     };
   } finally {
     if (timer) clearTimeout(timer);

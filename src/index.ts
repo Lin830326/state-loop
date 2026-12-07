@@ -14,5 +14,6 @@ export * from './kernel/store.ts';
 export * from './kernel/observer.ts';
 export * from './kernel/planner.ts';
 export * from './kernel/kernel.ts';
+export * from './runner/server.ts';
 export * from './adapters/narrative-report.ts';
 export * from './adapters/reconciliation-json.ts';

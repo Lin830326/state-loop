@@ -1,0 +1,63 @@
+import {
+  DEFAULT_RUNNER_MAX_BODY_BYTES,
+  DEFAULT_RUNNER_MAX_CONCURRENCY,
+  DEFAULT_RUNNER_MAX_MEMORY_MB,
+  DEFAULT_RUNNER_MAX_REGRESSION_CASES,
+  DEFAULT_RUNNER_MAX_TIMEOUT_MS,
+  createTransformRunnerServer,
+} from './server.ts';
+import { DEFAULT_MAX_OUTPUT_BYTES } from '../kernel/runtime.ts';
+
+function readIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw || !raw.trim()) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`環境變數 ${name} 必須為正整數，目前為 "${raw}"`);
+  }
+  return parsed;
+}
+
+const socketPath = process.env.SL_RUNNER_SOCKET_PATH?.trim() || undefined;
+const host = process.env.SL_RUNNER_HOST?.trim() || '127.0.0.1';
+const port = readIntEnv('SL_RUNNER_PORT', 8787);
+
+const runner = createTransformRunnerServer({
+  host,
+  port,
+  socketPath,
+  maxBodyBytes: readIntEnv('SL_RUNNER_MAX_BODY_BYTES', DEFAULT_RUNNER_MAX_BODY_BYTES),
+  maxConcurrency: readIntEnv('SL_RUNNER_MAX_CONCURRENCY', DEFAULT_RUNNER_MAX_CONCURRENCY),
+  maxTimeoutMs: readIntEnv('SL_RUNNER_MAX_TIMEOUT_MS', DEFAULT_RUNNER_MAX_TIMEOUT_MS),
+  maxMemoryMb: readIntEnv('SL_RUNNER_MAX_MEMORY_MB', DEFAULT_RUNNER_MAX_MEMORY_MB),
+  maxOutputBytes: readIntEnv('SL_RUNNER_MAX_OUTPUT_BYTES', DEFAULT_MAX_OUTPUT_BYTES),
+  maxRegressionCases: readIntEnv(
+    'SL_RUNNER_MAX_REGRESSION_CASES',
+    DEFAULT_RUNNER_MAX_REGRESSION_CASES,
+  ),
+});
+
+await runner.start();
+console.log(
+  JSON.stringify({
+    event: 'sl_runner_started',
+    address: runner.address,
+    nodeVersion: process.version,
+  }),
+);
+
+let shuttingDown = false;
+const shutdown = async (signal: string): Promise<void> => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(JSON.stringify({ event: 'sl_runner_stopping', signal }));
+  await runner.stop();
+  process.exit(0);
+};
+
+process.once('SIGINT', () => {
+  void shutdown('SIGINT');
+});
+process.once('SIGTERM', () => {
+  void shutdown('SIGTERM');
+});

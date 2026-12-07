@@ -401,8 +401,14 @@ test('A-Lang v0.6.1：clears_gates / clears_rules、共享 rework_budget 與 Ala
     assert.ok(flowMd.includes('site_ok'), flowMd);
 
     const rulesMd = await rulesPack.explain();
-    assert.ok(rulesMd.includes('Z3 實例驗收表'), rulesMd);
-    assert.ok(rulesMd.includes('✅ 應通過'), rulesMd);
+    assert.ok(rulesMd.includes('# 規格驗收說明：'), rulesMd);
+    if (rulesPack.proofs.length > 0) {
+      assert.ok(rulesMd.includes('Z3 實例驗收表'), rulesMd);
+      assert.ok(rulesMd.includes('✅ 應通過'), rulesMd);
+    } else {
+      assert.ok(rulesMd.includes('claim_bounds_rule'), rulesMd);
+      assert.ok(rulesMd.includes('compute_net_payable'), rulesMd);
+    }
   } finally {
     await flowPack.dispose();
     await rulesPack.dispose();

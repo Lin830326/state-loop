@@ -346,7 +346,12 @@ export class AlangRulePack {
   /** 清理編譯產生的暫存目錄 */
   async dispose(): Promise<void> {
     if (this.tempDirToClean) {
-      await rm(this.tempDirToClean, { recursive: true, force: true });
+      await rm(this.tempDirToClean, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 50,
+      });
     }
   }
 }

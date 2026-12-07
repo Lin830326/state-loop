@@ -1,0 +1,290 @@
+import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { normalizeTransformCode } from '../src/kernel/observer.ts';
+import { computeCodeDigest } from '../src/kernel/store.ts';
+import { createTransformRunnerServer } from '../src/runner/server.ts';
+
+async function requestOverSocket(
+  socketPath: string,
+  method: 'GET' | 'POST',
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; data: Record<string, unknown> }> {
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = httpRequest(
+      {
+        socketPath,
+        method,
+        path,
+        headers:
+          payload === undefined
+            ? undefined
+            : {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(payload, 'utf8'),
+              },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolvePromise({
+            status: res.statusCode ?? 0,
+            data: JSON.parse(text) as Record<string, unknown>,
+          });
+        });
+      },
+    );
+    req.on('error', rejectPromise);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+async function postJson(
+  baseUrl: string,
+  path: string,
+  body: unknown,
+): Promise<{ status: number; data: Record<string, unknown> }> {
+  const res = await fetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+  const data = (await res.json()) as Record<string, unknown>;
+  return { status: res.status, data };
+}
+
+test('sl-runner：GET /health 回傳權限模型探測與資源上限', async () => {
+  const runner = createTransformRunnerServer({
+    maxConcurrency: 2,
+    maxTimeoutMs: 1500,
+    maxMemoryMb: 64,
+    maxOutputBytes: 4096,
+  });
+  await runner.start();
+  try {
+    const res = await fetch(`${runner.address}/health`);
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as Record<string, unknown>;
+    assert.equal(data.ok, true);
+    assert.equal(data.service, 'state-loop-runner');
+    assert.deepEqual(data.permissionModel, {
+      enforced: true,
+      fsRead: false,
+      fsWrite: false,
+      child: false,
+      worker: false,
+    });
+    assert.equal(data.maxConcurrency, 2);
+  } finally {
+    await runner.stop();
+  }
+});
+
+test('sl-runner：POST /v1/execute 執行純轉換並回傳與 Kernel 一致的雜湊與 Diff 簽章', async () => {
+  const runner = createTransformRunnerServer();
+  await runner.start();
+  try {
+    const sourceCode = `(state, params, actions) => {
+      const bumped = actions.bump(state, { delta: params.delta });
+      return { ...bumped, label: params.label };
+    }`;
+    const { status, data } = await postJson(runner.address, '/v1/execute', {
+      sourceCode,
+      state: { count: 10, items: [{ v: 1 }] },
+      params: { delta: 5, label: 'updated' },
+      availableActions: {
+        bump: `(s, p) => ({ ...s, count: s.count + Number(p.delta || 0) })`,
+      },
+    });
+
+    assert.equal(status, 200);
+    assert.equal(data.ok, true);
+    assert.deepEqual(data.nextState, { count: 15, items: [{ v: 1 }], label: 'updated' });
+    assert.equal(data.codeDigest, computeCodeDigest(sourceCode));
+    assert.equal(data.normalizedHash, normalizeTransformCode(sourceCode).normalizedHash);
+    assert.deepEqual(data.diffPaths, ['count', 'label']);
+    assert.equal(data.diffSignature, 'count|label');
+    assert.ok(typeof data.outputBytes === 'number' && data.outputBytes > 0);
+  } finally {
+    await runner.stop();
+  }
+});
+
+test('sl-runner：安全違規（逃逸、超時硬上限夾制、輸出大小上限）回傳 422 結構化錯誤', async () => {
+  const runner = createTransformRunnerServer({
+    maxTimeoutMs: 150,
+    maxOutputBytes: 256,
+  });
+  await runner.start();
+  try {
+    // 1. 原型鏈逃逸
+    const escapeRes = await postJson(runner.address, '/v1/execute', {
+      sourceCode: `(state) => ({ leak: state.constructor.constructor('return process')() })`,
+      state: { a: 1 },
+      params: {},
+    });
+    assert.equal(escapeRes.status, 422);
+    assert.equal(escapeRes.data.ok, false);
+
+    // 2. 呼叫端意圖要求 timeoutMs=60000，必須被伺服器 maxTimeoutMs=150 夾制
+    const started = Date.now();
+    const timeoutRes = await postJson(runner.address, '/v1/execute', {
+      sourceCode: `(state) => { while (true) {} return state; }`,
+      state: { a: 1 },
+      params: {},
+      limits: { timeoutMs: 60000 },
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(timeoutRes.status, 422);
+    assert.equal((timeoutRes.data.error as { code: string }).code, 'RUNTIME_TIMEOUT');
+    assert.ok(elapsed < 3000, `硬上限夾制失敗，耗時 ${elapsed}ms`);
+
+    // 3. 輸出大小超過伺服器 maxOutputBytes=256 上限
+    const outputRes = await postJson(runner.address, '/v1/execute', {
+      sourceCode: `(state) => ({ big: 'z'.repeat(1024) })`,
+      state: {},
+      params: {},
+      limits: { maxOutputBytes: 999999 },
+    });
+    assert.equal(outputRes.status, 422);
+    assert.equal((outputRes.data.error as { code: string }).code, 'RUNTIME_OUTPUT_LIMIT_EXCEEDED');
+  } finally {
+    await runner.stop();
+  }
+});
+
+test('sl-runner：請求大小上限（413）、參數驗證（400）、併發上限（429）與未知路徑（404）', async () => {
+  const runner = createTransformRunnerServer({
+    maxBodyBytes: 512,
+    maxConcurrency: 1,
+    maxTimeoutMs: 400,
+  });
+  await runner.start();
+  try {
+    // 413 超過 Body 上限
+    const tooBig = await postJson(runner.address, '/v1/execute', {
+      sourceCode: `(s) => s`,
+      state: { pad: 'a'.repeat(1024) },
+    });
+    assert.equal(tooBig.status, 413);
+    assert.equal((tooBig.data.error as { code: string }).code, 'RUNNER_BODY_TOO_LARGE');
+
+    // 400 缺少 sourceCode
+    const badReq = await postJson(runner.address, '/v1/execute', { state: {} });
+    assert.equal(badReq.status, 400);
+    assert.equal((badReq.data.error as { code: string }).code, 'RUNNER_INVALID_REQUEST');
+
+    // 404 未知路徑
+    const notFound = await fetch(`${runner.address}/v1/unknown`);
+    assert.equal(notFound.status, 404);
+
+    // 429 併發滿載保護（maxConcurrency=1，兩個請求同時送出必有一個拿 429）
+    const slowReq = postJson(runner.address, '/v1/execute', {
+      sourceCode: `(s) => { while (true) {} return s; }`,
+      state: { ok: 1 },
+      limits: { timeoutMs: 250 },
+    });
+    // 稍微等待第一個請求進入執行槽
+    await new Promise((r) => setTimeout(r, 50));
+    const concurrentReq = await postJson(runner.address, '/v1/execute', {
+      sourceCode: `(s) => s`,
+      state: { ok: 2 },
+    });
+    const slowRes = await slowReq;
+
+    assert.equal(slowRes.status, 422);
+    assert.equal((slowRes.data.error as { code: string }).code, 'RUNTIME_TIMEOUT');
+    assert.equal(concurrentReq.status, 429);
+    assert.equal((concurrentReq.data.error as { code: string }).code, 'RUNNER_BUSY');
+  } finally {
+    await runner.stop();
+  }
+});
+
+test('sl-runner：POST /v1/regress 支援多樣本回歸驗證、回傳實際狀態與攔截不一致', async () => {
+  const runner = createTransformRunnerServer();
+  await runner.start();
+  try {
+    const okRes = await postJson(runner.address, '/v1/regress', {
+      sourceCode: `(state, params) => ({ total: state.total + params.add })`,
+      includeActualStates: true,
+      cases: [
+        { caseId: 'obs-1', beforeState: { total: 10 }, params: { add: 5 }, expectedAfterState: { total: 15 } },
+        { caseId: 'obs-2', beforeState: { total: 20 }, params: { add: 3 }, expectedAfterState: { total: 23 } },
+      ],
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.data.ok, true);
+    assert.equal(okRes.data.passedCount, 2);
+    assert.equal(okRes.data.totalCount, 2);
+    const results = okRes.data.results as Array<{ caseId: string; actualAfterState: unknown }>;
+    assert.deepEqual(results[1].actualAfterState, { total: 23 });
+
+    const mismatchRes = await postJson(runner.address, '/v1/regress', {
+      sourceCode: `(state, params) => ({ total: state.total + params.add + 1 })`,
+      cases: [
+        { caseId: 'obs-1', beforeState: { total: 10 }, params: { add: 5 }, expectedAfterState: { total: 15 } },
+      ],
+    });
+    assert.equal(mismatchRes.status, 200);
+    assert.equal(mismatchRes.data.ok, false);
+    assert.equal(mismatchRes.data.passedCount, 0);
+    assert.equal(mismatchRes.data.failureCaseId, 'obs-1');
+    assert.equal(mismatchRes.data.failureCode, 'REGRESSION_OUTPUT_MISMATCH');
+  } finally {
+    await runner.stop();
+  }
+});
+
+test('sl-runner：支援 socketPath（Linux UDS / Windows Named Pipe）執行 /health、/v1/execute 與安全攔截', async () => {
+  const socketPath =
+    process.platform === 'win32'
+      ? `\\\\.\\pipe\\sl-runner-test-${process.pid}-${Date.now()}`
+      : join(tmpdir(), `sl-runner-test-${process.pid}-${Date.now()}.sock`);
+
+  const runner = createTransformRunnerServer({ socketPath });
+  await runner.start();
+  try {
+    assert.equal(runner.port, null);
+    assert.equal(runner.socketPath, socketPath);
+    assert.equal(runner.address, `unix://${socketPath}`);
+
+    const health = await requestOverSocket(socketPath, 'GET', '/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.data.ok, true);
+    assert.deepEqual(health.data.permissionModel, {
+      enforced: true,
+      fsRead: false,
+      fsWrite: false,
+      child: false,
+      worker: false,
+    });
+
+    const execOk = await requestOverSocket(socketPath, 'POST', '/v1/execute', {
+      sourceCode: `(state, params) => ({ ...state, count: state.count + params.delta })`,
+      state: { count: 2 },
+      params: { delta: 8 },
+    });
+    assert.equal(execOk.status, 200);
+    assert.equal(execOk.data.ok, true);
+    assert.deepEqual(execOk.data.nextState, { count: 10 });
+    assert.deepEqual(execOk.data.diffPaths, ['count']);
+
+    const execBlocked = await requestOverSocket(socketPath, 'POST', '/v1/execute', {
+      sourceCode: `(state) => ({ leak: state.constructor.constructor('return process')() })`,
+      state: { count: 2 },
+      params: {},
+    });
+    assert.equal(execBlocked.status, 422);
+    assert.equal(execBlocked.data.ok, false);
+  } finally {
+    await runner.stop();
+  }
+});
