@@ -99,7 +99,7 @@
 |---|---|---|
 | `400` | `RUNNER_INVALID_REQUEST` / `RUNNER_INVALID_JSON` | 請求格式或型別錯誤 |
 | `413` | `RUNNER_BODY_TOO_LARGE` | 請求本體超過 `SL_RUNNER_MAX_BODY_BYTES` |
-| `422` | `RUNTIME_TIMEOUT` / `RUNTIME_MEMORY_LIMIT_EXCEEDED` / `RUNTIME_OUTPUT_LIMIT_EXCEEDED` / `RUNTIME_EXECUTION_ERROR` | `ZeroCapabilityRuntime` 攔截到超時、OOM、超量輸出或非法存取；**宿主應記錄稽核並視需要發出安全警示** |
+| `422` | `RUNTIME_TIMEOUT` / `RUNTIME_MEMORY_LIMIT_EXCEEDED` / `RUNTIME_OUTPUT_LIMIT_EXCEEDED` / `RUNTIME_NONDETERMINISTIC_API` / `RUNTIME_EXECUTION_ERROR` | `ZeroCapabilityRuntime` 攔截到超時、OOM、超量輸出、非確定性 API（`Math.random`/`Date`）或非法存取；**宿主應記錄稽核並視需要發出安全警示** |
 | `429` | `RUNNER_BUSY` | 併發執行數已達 `SL_RUNNER_MAX_CONCURRENCY` |
 
 ---
@@ -108,7 +108,7 @@
 
 ### 建置映像檔
 ```bash
-docker build -f Dockerfile.runner -t state-loop-runner:0.1.0 .
+docker build -f Dockerfile.runner -t state-loop-runner:v0.3.0-runner .
 ```
 
 ### 模式 A：內部斷網橋接（`internal: true`，最易與既有 Compose 整合）
@@ -120,7 +120,7 @@ services:
       SL_RUNNER_URL: http://sl-runner:8787
 
   sl-runner:
-    image: state-loop-runner:0.1.0
+    image: state-loop-runner:v0.3.0-runner
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -146,7 +146,7 @@ services:
       SL_RUNNER_SOCKET_PATH: /run/sl-runner/runner.sock
 
   sl-runner:
-    image: state-loop-runner:0.1.0
+    image: state-loop-runner:v0.3.0-runner
     network_mode: none
     read_only: true
     cap_drop: [ALL]
@@ -180,3 +180,19 @@ volumes:
 | `SL_RUNNER_MAX_MEMORY_MB` | `128` | 單次 Worker 記憶體硬上限（MB） |
 | `SL_RUNNER_MAX_OUTPUT_BYTES` | `10485760` (10 MiB) | 單次轉換輸出 JSON 大小上限（bytes） |
 | `SL_RUNNER_MAX_REGRESSION_CASES` | `50` | `/v1/regress` 單次樣本上限 |
+
+---
+
+## 4. 沙盒內建工具與公式確定性規則
+
+- **確定性禁止**：沙盒內禁用 `Math.random()` 與 `Date`（含 `Date.now()` / `new Date()` / `Date()`），呼叫會立即拋出 `RUNTIME_NONDETERMINISTIC_API`（HTTP 422）。
+- **安全深拷貝（v0.3.0+）**：沙盒 `globalThis.structuredClone` 為鎖死 realm 內實作並凍結（支援循環參照、`Array`、`Map`、`Set`、`RegExp`、`ArrayBuffer` 與純資料物件），可直接在純轉換中使用 `structuredClone(state)`，且無法透過 `.constructor.constructor` 逃逸。
+
+---
+
+## 5. 官方 Python SDK
+
+非 Node.js 宿主可使用 [`sdks/python/`](../sdks/python/README.md) 的 `state-loop-runner` 套件：
+- 同步用戶端：`SLRunnerClient`（支援 `with SLRunnerClient(...) as client:` 與 Unix Domain Socket）
+- 非同步用戶端：`AsyncSLRunnerClient`（支援 `async with AsyncSLRunnerClient(...) as client:` 與 Unix Domain Socket）
+- 摘要工具：`compute_code_digest()`、`verify_code_digest()`

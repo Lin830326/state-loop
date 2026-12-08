@@ -97,6 +97,79 @@ function run() {
     { timeout: timeoutMs },
   );
 
+  // 在鎖死 realm 內注入安全且可處理循環參照的 structuredClone，確保 AI 產出的標準 JS 可用且 constructor 留在沙盒內
+  vm.runInContext(
+    '(function() {' +
+    '  function cloneValue(val, seen) {' +
+    '    if (val === null || typeof val !== "object") {' +
+    '      if (typeof val === "function" || typeof val === "symbol") {' +
+    '        const e = new Error("DataCloneError: function/symbol cannot be cloned");' +
+    '        e.name = "DataCloneError";' +
+    '        throw e;' +
+    '      }' +
+    '      return val;' +
+    '    }' +
+    '    if (seen.has(val)) return seen.get(val);' +
+    '    if (Array.isArray(val)) {' +
+    '      const arr = [];' +
+    '      seen.set(val, arr);' +
+    '      for (let i = 0; i < val.length; i++) {' +
+    '        if (i in val) arr[i] = cloneValue(val[i], seen);' +
+    '      }' +
+    '      return arr;' +
+    '    }' +
+    '    if (val instanceof RegExp) {' +
+    '      const re = new RegExp(val.source, val.flags);' +
+    '      seen.set(val, re);' +
+    '      return re;' +
+    '    }' +
+    '    if (val instanceof Map) {' +
+    '      const m = new Map();' +
+    '      seen.set(val, m);' +
+    '      val.forEach(function(v, k) { m.set(cloneValue(k, seen), cloneValue(v, seen)); });' +
+    '      return m;' +
+    '    }' +
+    '    if (val instanceof Set) {' +
+    '      const s = new Set();' +
+    '      seen.set(val, s);' +
+    '      val.forEach(function(v) { s.add(cloneValue(v, seen)); });' +
+    '      return s;' +
+    '    }' +
+    '    if (typeof ArrayBuffer !== "undefined" && val instanceof ArrayBuffer) {' +
+    '      const copy = val.slice(0);' +
+    '      seen.set(val, copy);' +
+    '      return copy;' +
+    '    }' +
+    '    if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(val)) {' +
+    '      if (typeof DataView !== "undefined" && val instanceof DataView) {' +
+    '        const dv = new DataView(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));' +
+    '        seen.set(val, dv);' +
+    '        return dv;' +
+    '      }' +
+    '      const TypedCtor = val.constructor;' +
+    '      const ta = new TypedCtor(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));' +
+    '      seen.set(val, ta);' +
+    '      return ta;' +
+    '    }' +
+    '    const out = {};' +
+    '    seen.set(val, out);' +
+    '    const keys = Object.keys(val);' +
+    '    for (let i = 0; i < keys.length; i++) {' +
+    '      const k = keys[i];' +
+    '      out[k] = cloneValue(val[k], seen);' +
+    '    }' +
+    '    return out;' +
+    '  }' +
+    '  function safeStructuredClone(value) {' +
+    '    return cloneValue(value, new WeakMap());' +
+    '  }' +
+    '  Object.freeze(safeStructuredClone);' +
+    '  Object.defineProperty(globalThis, "structuredClone", { value: safeStructuredClone, writable: false, configurable: false });' +
+    '})();',
+    ctx,
+    { timeout: timeoutMs },
+  );
+
   // 在鎖死 realm 內重新反序列化資料，確保連 state.constructor.constructor 都在鎖死 realm 裡
   vm.runInContext(
     'var __state = JSON.parse(__stateJson); var __params = JSON.parse(__paramsJson); delete __stateJson; delete __paramsJson;',

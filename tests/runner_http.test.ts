@@ -288,3 +288,48 @@ test('sl-runner：支援 socketPath（Linux UDS / Windows Named Pipe）執行 /h
     await runner.stop();
   }
 });
+
+test('sl-runner：/v1/execute 與 /v1/regress 原生支援沙盒內 structuredClone(state)', async () => {
+  const runner = createTransformRunnerServer({ host: '127.0.0.1', port: 0 });
+  await runner.start();
+  try {
+    const scaleCode = `(state, params) => {
+      const next = structuredClone(state);
+      next.nodes[0].capacity = next.nodes[0].capacity * params.factor;
+      return next;
+    }`;
+
+    const execRes = await postJson(runner.address, '/v1/execute', {
+      sourceCode: scaleCode,
+      state: { nodes: [{ id: 'n1', capacity: 100 }] },
+      params: { factor: 1.5 },
+    });
+    assert.equal(execRes.status, 200);
+    assert.equal(execRes.data.ok, true);
+    assert.deepEqual(execRes.data.nextState, { nodes: [{ id: 'n1', capacity: 150 }] });
+
+    const regRes = await postJson(runner.address, '/v1/regress', {
+      sourceCode: scaleCode,
+      cases: [
+        {
+          caseId: 'clone-1',
+          beforeState: { nodes: [{ id: 'n1', capacity: 100 }] },
+          params: { factor: 1.5 },
+          expectedAfterState: { nodes: [{ id: 'n1', capacity: 150 }] },
+        },
+        {
+          caseId: 'clone-2',
+          beforeState: { nodes: [{ id: 'n1', capacity: 200 }] },
+          params: { factor: 2 },
+          expectedAfterState: { nodes: [{ id: 'n1', capacity: 400 }] },
+        },
+      ],
+    });
+    assert.equal(regRes.status, 200);
+    assert.equal(regRes.data.ok, true);
+    assert.equal(regRes.data.passedCount, 2);
+    assert.equal(regRes.data.totalCount, 2);
+  } finally {
+    await runner.stop();
+  }
+});

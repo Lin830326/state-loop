@@ -1,3 +1,9 @@
 .state-loop-tmp/
 node_modules/
 *.log
+sdks/python/.venv/
+sdks/python/dist/
+sdks/python/build/
+*.egg-info/
+__pycache__/
+.pytest_cache/

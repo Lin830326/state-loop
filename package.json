@@ -1,6 +1,6 @@
 {
   "name": "state-loop",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "type": "module",
   "private": true,
   "description": "內嵌於未來軟體的 State over Action + 雙循環（Dual-Loop）Agent Harness 框架",

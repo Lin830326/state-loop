@@ -129,11 +129,12 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 |---|---|
 | `npm run spec:check` | Verify [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) with `alang check --z3 --strict` |
 | `npm run spec:build` | Compile [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) to [`generated/run_lifecycle.ts`](generated/run_lifecycle.ts) + [`generated/run_lifecycle.test.ts`](generated/run_lifecycle.test.ts) |
-| `npm test` | Run all 14 `node:test` suites across lifecycle, security, persistence, dual-loop & pilots |
+| `npm test` | Run all `node:test` suites across lifecycle, security, runner HTTP/UDS, persistence, dual-loop & pilots |
 | `npm run demo:kernel` | Run the Timeline Editor + Ledger Approval embedded `StateKernel` demo |
 | `npm run pilot:potao` | Run the Potao Deck external pilot demo |
 | `npm run demo` | Run the optional external sandbox bridge demo |
 | `npm run console` | Start the optional local DevTools HTTP console |
 
+- **Runner HTTP/UDS Service & Python SDK**: See [`docs/runner-api.md`](docs/runner-api.md) and [`sdks/python/README.md`](sdks/python/README.md) (`state-loop-runner` v0.3.0, sync `SLRunnerClient` & async `AsyncSLRunnerClient`, safe inside-realm `structuredClone`, and hardened `Dockerfile.runner`).
 - Agent Skill guidance: [`skills/SKILL.md`](skills/SKILL.md)
 - Languages: [English](README.md) | [繁體中文](docs/translations/README.zh-TW.md)

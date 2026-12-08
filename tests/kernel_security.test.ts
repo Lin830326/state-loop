@@ -221,3 +221,40 @@ test('ZeroCapabilityRuntime 防線 9：禁止非確定性 API（Math.random、Da
   });
   assert.deepEqual(run1.nextState, run2.nextState);
 });
+
+test('ZeroCapabilityRuntime 防線 10：內建確定性 structuredClone 可用，且不可透過其 constructor.constructor 逃逸', async () => {
+  const okRes = await executeIsolatedTransform<{
+    items: Array<{ id: string; v: number }>;
+    orig: number;
+    hasCircularCopy: boolean;
+  }>({
+    sourceCode: `(state, params) => {
+      const cloned = structuredClone(state);
+      cloned.items[0].v += params.add;
+      const a = { n: 1 };
+      a.self = a;
+      const b = structuredClone(a);
+      return {
+        items: cloned.items,
+        orig: state.items[0].v,
+        hasCircularCopy: b !== a && b.self === b && b.n === 1,
+      };
+    }`,
+    state: { items: [{ id: 'x', v: 10 }] },
+    params: { add: 5 },
+  });
+  assert.deepEqual(okRes.nextState, {
+    items: [{ id: 'x', v: 15 }],
+    orig: 10,
+    hasCircularCopy: true,
+  });
+
+  await assert.rejects(
+    executeIsolatedTransform({
+      sourceCode: `(state) => ({ leak: structuredClone.constructor.constructor('return process')() })`,
+      state: {},
+      params: {},
+    }),
+    (err: unknown) => err instanceof RuntimeSecurityError,
+  );
+});
