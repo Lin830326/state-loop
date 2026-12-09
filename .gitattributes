@@ -1,0 +1,3 @@
+# 確保所有 .alang 規格與 .alang-cas 檔案跨 Windows/macOS/Linux 維持一致 LF 換行，避免 SHA-256 import 雜湊因 CRLF 變動
+*.alang text eol=lf
+.alang-cas/** -text

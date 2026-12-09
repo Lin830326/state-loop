@@ -9,7 +9,7 @@
   (start draft)
   (ends committed rejected)
   (effects commit_state notify_erp)
-  (gates site_ok pm_ok finance_ok)
+  (gates (site_ok human) (pm_ok human) (finance_ok verifier))
   (budget rework_budget 3)
 
   (require_gate commit_state site_ok)

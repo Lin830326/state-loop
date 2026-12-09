@@ -1,7 +1,18 @@
 import { createHash } from 'node:crypto';
 import { assertPermission, hasPermission } from '../core/adapter.ts';
 import type { ActorContext, ValidationIssue, ValidationReport } from '../core/types.ts';
-import type { AlangRulePack } from './alang-pack.ts';
+import { AlangCASClient } from './alang-pack.ts';
+import type { AlangMemoryEvolutionReport, AlangRulePack } from './alang-pack.ts';
+import {
+  CapabilityRevocationRegistry,
+  CapabilitySecurityError,
+  MonotonicFencingSequencer,
+  signDetachedEd25519,
+  verifyCapabilityToken,
+} from './capability.ts';
+import type { CapabilityToken } from './capability.ts';
+import { EpistemicSecurityError, promoteQuorum } from './epistemic.ts';
+import type { EpistemicLevel } from './epistemic.ts';
 import {
   ActionRegistry,
   PatternObserver,
@@ -9,8 +20,8 @@ import {
   normalizeTransformCode,
   verifyRegressionSuite,
 } from './observer.ts';
-import { executeIsolatedTransform } from './runtime.ts';
-import { InMemoryKernelStore, SqliteKernelStore } from './store.ts';
+import { WasmReflexPool, executeIsolatedTransform } from './runtime.ts';
+import { InMemoryKernelStore, SqliteKernelStore, computeCodeDigest } from './store.ts';
 import type { KernelStore } from './store.ts';
 import type {
   AgentKernelContext,
@@ -22,8 +33,11 @@ import type {
   EffectDispatchReport,
   EffectExtractor,
   EffectHandler,
+  EpistemicInputEnvelope,
+  EvolveRulePacksReport,
   ExecutionObservation,
   FulfillResult,
+  KernelEpistemicPolicy,
   KernelGovernanceMode,
   KernelPlanner,
   KernelTransaction,
@@ -34,6 +48,7 @@ import type {
   RuntimeLimits,
   StateDriver,
   StateValidator,
+  WasmReflexRegistrationOptions,
 } from './types.ts';
 
 /** 併發事務衝突：草稿所基於的基底版本已過期，必須先執行 Rebase */
@@ -80,10 +95,14 @@ export interface StateKernelOptions<TState = unknown> {
   store?: KernelStore;
   /** 若未提供 store 而指定 dbPath，將自動建立 SqliteKernelStore 實現跨重啟持久記憶 */
   dbPath?: string;
-  /** governanceMode === 'alang_flow' 時必傳，定義自訂 .al 流程與權限映射 */
+  /** governanceMode === 'alang_flow' 時必傳，定義自訂 .alang 流程與權限映射 */
   flowPolicy?: AlangFlowPolicy<TState>;
   /** 萃取正式 Commit 後應寫入 Transactional Outbox 的外部副作用 */
   effectExtractor?: EffectExtractor<TState>;
+  /** 五階認知安全格策略（預設嚴格阻斷未晉升之 untrusted / claim 輸入） */
+  epistemicPolicy?: KernelEpistemicPolicy;
+  /** 選配四腦區持久化 CAS 儲存目錄（供 evolveRulePacks 寫入 RFC-6962 透明稽核樹） */
+  casStoreDir?: string;
 }
 
 export interface EvolveStateOptions {
@@ -93,6 +112,10 @@ export interface EvolveStateOptions {
   transformCode: string;
   params?: Record<string, unknown>;
   tokensUsed?: number;
+  /** 選配外部輸入之認知安全等級與主觀邏輯意見（未晉升污點將被阻斷） */
+  epistemicInput?: EpistemicInputEnvelope;
+  /** 選配呼叫方明確攜帶之單調圍欄權杖（若 <= 當前水位將拋出 E_STALE_FENCING_TOKEN） */
+  fencingToken?: number;
 }
 
 export interface InvokeActionOptions {
@@ -100,6 +123,7 @@ export interface InvokeActionOptions {
   actor: ActorContext;
   params?: Record<string, unknown>;
   goal?: string;
+  fencingToken?: number;
 }
 
 export interface FulfillOptions<TState = unknown> {
@@ -118,6 +142,37 @@ export interface FulfillOptions<TState = unknown> {
   planner?: KernelPlanner<TState>;
   /** 撞牆自癒最大嘗試次數（預設 3 次） */
   maxAttempts?: number;
+  /** 選配外部輸入之認知安全等級與主觀邏輯意見 */
+  epistemicInput?: EpistemicInputEnvelope;
+  /** 選配單調圍欄權杖 */
+  fencingToken?: number;
+}
+
+function setValueAtDotPath(root: unknown, dotPath: string, value: unknown): void {
+  if (!root || typeof root !== 'object') {
+    throw new Error('Tier-0 WASM 輸出寫回目標狀態必須為物件');
+  }
+  const parts = dotPath.split('.').filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error('Tier-0 WASM statePath 不可為空');
+  }
+  let cursor = root as Record<string, unknown>;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const key = parts[i];
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new Error(`禁止存取危險屬性路徑：${key}`);
+    }
+    const next = cursor[key];
+    if (!next || typeof next !== 'object') {
+      cursor[key] = {};
+    }
+    cursor = cursor[key] as Record<string, unknown>;
+  }
+  const leaf = parts[parts.length - 1];
+  if (leaf === '__proto__' || leaf === 'constructor' || leaf === 'prototype') {
+    throw new Error(`禁止寫入危險屬性路徑：${leaf}`);
+  }
+  cursor[leaf] = value;
 }
 
 function computeRulePacksDigest(rulePacks: AlangRulePack[]): string {
@@ -144,6 +199,11 @@ export class StateKernel<TState = unknown> {
   readonly store: KernelStore;
   readonly flowPolicy?: AlangFlowPolicy<TState>;
   readonly effectExtractor?: EffectExtractor<TState>;
+  readonly epistemicPolicy?: KernelEpistemicPolicy;
+  readonly casStoreDir?: string;
+  readonly fencingSequencer = new MonotonicFencingSequencer();
+  readonly revocationRegistry = new CapabilityRevocationRegistry();
+  readonly wasmPool = new WasmReflexPool();
 
   private rulePacksData: AlangRulePack[];
   private validatorsData: StateValidator<TState>[];
@@ -151,6 +211,7 @@ export class StateKernel<TState = unknown> {
   private readonly effectHandlers = new Map<string, EffectHandler>();
   private txSeq = 0;
   private effectSeq = 0;
+  private lastCasMerkleRoot = '';
 
   constructor(options: StateKernelOptions<TState>) {
     if (options.governanceMode === 'alang_flow' && !options.flowPolicy) {
@@ -160,6 +221,8 @@ export class StateKernel<TState = unknown> {
     this.governanceMode = options.governanceMode;
     this.flowPolicy = options.flowPolicy;
     this.effectExtractor = options.effectExtractor;
+    this.epistemicPolicy = options.epistemicPolicy;
+    this.casStoreDir = options.casStoreDir;
     this.rulePacksData = options.rulePacks ? [...options.rulePacks] : [];
     this.validatorsData = options.validators ? [...options.validators] : [];
     this.observer = new PatternObserver({
@@ -217,6 +280,17 @@ export class StateKernel<TState = unknown> {
 
     const savedOutbox = this.store.loadOutboxEffects(domain);
     this.effectSeq = savedOutbox.length;
+
+    const savedWatermarks = this.store.loadWatermarks?.(domain) ?? [];
+    for (const wm of savedWatermarks) {
+      this.fencingSequencer.hydrateWatermark(
+        `${wm.domain}::${wm.tenantId}`,
+        wm.lastFencingToken,
+      );
+      if (wm.casMerkleRoot) {
+        this.lastCasMerkleRoot = wm.casMerkleRoot;
+      }
+    }
   }
 
   /** 取得活在軟體裡的 Agent 上下文（授權 State + .al 規格原文 + 可組合 Action） */
@@ -312,6 +386,7 @@ export class StateKernel<TState = unknown> {
           actor: options.actor,
           params,
           goal: options.goal,
+          fencingToken: options.fencingToken,
         });
         if (tx.status === 'committed' || tx.status === 'staged') {
           return {
@@ -361,6 +436,15 @@ export class StateKernel<TState = unknown> {
       const tokensThisAttempt = plan.tokensUsed ?? 0;
       totalTokensUsed += tokensThisAttempt;
 
+      const planWithMeta = plan as {
+        transformCode: string;
+        tokensUsed?: number;
+        epistemicLevel?: EpistemicLevel;
+      };
+      const effectiveEpistemic =
+        options.epistemicInput ??
+        (planWithMeta.epistemicLevel ? { level: planWithMeta.epistemicLevel } : undefined);
+
       try {
         const tx = await this.evolveState({
           actor: options.actor,
@@ -368,6 +452,8 @@ export class StateKernel<TState = unknown> {
           transformCode: plan.transformCode,
           params,
           tokensUsed: tokensThisAttempt,
+          epistemicInput: effectiveEpistemic,
+          fencingToken: options.fencingToken,
         });
         lastTx = tx;
 
@@ -423,8 +509,10 @@ export class StateKernel<TState = unknown> {
 
   /**
    * 讓 Agent 在軟體安全邊界內直接寫程式演化狀態（湧現能力主路徑）。
+   * 支援五階認知安全格把關（epistemicInput）與單調圍欄權杖防重放（fencingToken）。
    */
   async evolveState(options: EvolveStateOptions): Promise<KernelTransaction<TState>> {
+    const epistemicLevel = this.enforceEpistemicInput(options.epistemicInput);
     return this.executeStateMutation({
       actor: options.actor,
       goal: options.goal,
@@ -432,11 +520,77 @@ export class StateKernel<TState = unknown> {
       sourceCode: options.transformCode,
       params: options.params ?? {},
       tokensUsed: options.tokensUsed ?? 0,
+      epistemicLevel,
+      incomingFencingToken: options.fencingToken,
     });
   }
 
   /**
-   * 以 0-Token 直接呼叫已結晶固化成型的原生 Action，同樣受完整 4+1 安全邊界保護。
+   * 註冊 Tier-0 零能力 W3C WebAssembly 結晶反射 Action：
+   *   - 將經 Z3 證明之 `.alang` transform 編譯為 `.wasm` ＋ `.albc` ＋ Farkas 證明憑證
+   *   - 以 SHA-256（及選配 Ed25519 私鑰分離簽章）鎖定二進位產物並寫入持久化儲存
+   */
+  async registerWasmReflexAction(
+    options: WasmReflexRegistrationOptions,
+  ): Promise<CrystallizedAction> {
+    assertPermission(options.actor, 'recipe:promote');
+
+    const [wasmBytes, albcResult, farkasCerts] = await Promise.all([
+      options.pack.compileWasm(),
+      options.pack.compileALBC(),
+      options.pack.issueCertificates(options.signPrivKeyHex),
+    ]);
+
+    const wasmSha256 = createHash('sha256').update(wasmBytes).digest('hex');
+    const albcSha256 = createHash('sha256').update(albcResult.albcBytes).digest('hex');
+    const wasmBase64 = Buffer.from(wasmBytes).toString('base64');
+    const albcBase64 = Buffer.from(albcResult.albcBytes).toString('base64');
+    const sourceCode = `/* tier0_wasm:${options.pack.name}:${options.transformName}:${albcResult.canonicalHash} */`;
+    const codeDigest = computeCodeDigest(sourceCode);
+
+    let ed25519SigHex: string | undefined;
+    let signerPubKeyHex: string | undefined;
+    if (options.signPrivKeyHex) {
+      const signed = signDetachedEd25519(
+        `${codeDigest}:${wasmSha256}:${albcSha256}`,
+        options.signPrivKeyHex,
+      );
+      ed25519SigHex = signed.sigHex;
+      signerPubKeyHex = signed.pubKeyHex;
+    }
+
+    const action = this.actionRegistry.register({
+      name: options.name,
+      description: options.description,
+      domain: this.driver.domain,
+      tenantId: options.actor.tenantId,
+      sourceCode,
+      normalizedHash: wasmSha256,
+      diffSignature: options.outputSchema.map((o) => o.statePath).sort().join('|'),
+      paramKeys: options.inputSchema.map((i) => i.paramKey),
+      validatedRuleDigest: computeRulePacksDigest(this.rulePacksData),
+      promotedBy: options.actor.userId,
+      autoCrystallized: false,
+      regressionCount: farkasCerts.length,
+      tier: 'tier0_wasm',
+      wasmBase64,
+      wasmSha256,
+      albcBase64,
+      albcSha256,
+      wasmTransformName: options.transformName,
+      wasmInputSchema: options.inputSchema,
+      wasmOutputSchema: options.outputSchema,
+      farkasCerts,
+      boundSpecHash: albcResult.canonicalHash,
+      ed25519SigHex,
+      signerPubKeyHex,
+    });
+    this.store.saveAction(action);
+    return action;
+  }
+
+  /**
+   * 以 0-Token 直接呼叫已結晶固化成型的原生 Action（支援 Tier-0 WASM 反射與 Tier-1 Isolate 沙盒）。
    */
   async invokeAction(options: InvokeActionOptions): Promise<KernelTransaction<TState>> {
     const action = this.actionRegistry.get(
@@ -455,15 +609,20 @@ export class StateKernel<TState = unknown> {
       );
     }
 
-    const tx = await this.executeStateMutation({
-      actor: options.actor,
-      goal: options.goal ?? `執行已結晶 Action：${action.name}`,
-      mode: 'crystallized_action',
-      actionName: action.name,
-      sourceCode: action.sourceCode,
-      params: options.params ?? {},
-      tokensUsed: 0,
-    });
+    const tx =
+      action.tier === 'tier0_wasm'
+        ? await this.executeWasmReflexAction(action, options)
+        : await this.executeStateMutation({
+            actor: options.actor,
+            goal: options.goal ?? `執行已結晶 Action：${action.name}`,
+            mode: 'crystallized_action',
+            actionName: action.name,
+            sourceCode: action.sourceCode,
+            params: options.params ?? {},
+            tokensUsed: 0,
+            epistemicLevel: 'verified',
+            incomingFencingToken: options.fencingToken,
+          });
 
     if (tx.status === 'committed' || tx.status === 'staged') {
       const updated = this.actionRegistry.recordUsage(
@@ -557,6 +716,7 @@ export class StateKernel<TState = unknown> {
   /**
    * 推進自訂 A-Lang 多關卡流程（僅於 governanceMode === 'alang_flow' 使用）：
    *   - 依 actionPermissions 檢查 RBAC
+   *   - 若啟用主體不可自簽模式或傳入 capabilityToken，強制核驗 Ed25519 簽章、動態撤銷表、主體類別與單調圍欄
    *   - 由 alang 轉譯出的 stepFlow 強制驗證閘門與迴圈上限
    *   - 唯有觸發 commitEffect 時，才核對樂觀版本鎖並正式寫入主狀態與 Outbox
    */
@@ -565,6 +725,7 @@ export class StateKernel<TState = unknown> {
     action: string,
     actor: ActorContext,
     extraRuleInputs?: Record<string, unknown>,
+    capabilityToken?: CapabilityToken,
   ): Promise<KernelTransaction<TState>> {
     if (this.governanceMode !== 'alang_flow' || !this.flowPolicy) {
       throw new Error('只有 governanceMode 為 "alang_flow" 時才能呼叫 advanceTransaction()');
@@ -580,6 +741,52 @@ export class StateKernel<TState = unknown> {
       assertPermission(actor, requiredPerm);
     } else if (!hasPermission(actor, 'state:approve') && !hasPermission(actor, 'state:commit')) {
       assertPermission(actor, 'state:approve');
+    }
+
+    // 主體不可自簽密碼學閘門驗證（human / verifier 閘門嚴禁 agent 自簽或使用已撤銷金鑰）
+    const gatePrincipals = this.flowPolicy.pack.getFlowGatePrincipals(this.flowPolicy.flowName);
+    const passedGates = this.flowPolicy.pack.getFlowEdgePassedGates(
+      this.flowPolicy.flowName,
+      tx.flowContext.state,
+      action,
+    );
+    const restrictedGates = passedGates.filter(
+      (g) => gatePrincipals[g] === 'human' || gatePrincipals[g] === 'verifier',
+    );
+    if (
+      restrictedGates.length > 0 &&
+      (this.flowPolicy.enforceCapabilityTokens || capabilityToken !== undefined)
+    ) {
+      if (!capabilityToken) {
+        throw new CapabilitySecurityError(
+          'E_PRINCIPAL_UNAUTHORIZED',
+          `動作 "${action}" 跨越主體保護閘門 [${restrictedGates.join(', ')}]，必須提供 Ed25519 CapabilityToken`,
+        );
+      }
+      this.revocationRegistry.assertNotRevoked(capabilityToken);
+      const expectedSpecHash = capabilityToken.spec_hash
+        ? await this.flowPolicy.pack.getModuleHash()
+        : undefined;
+      for (const gate of restrictedGates) {
+        const reqPrincipal = gatePrincipals[gate];
+        if (this.flowPolicy.trustedPublicKeys) {
+          const boundKind = this.flowPolicy.trustedPublicKeys[capabilityToken.pub_key];
+          if (boundKind !== reqPrincipal) {
+            throw new CapabilitySecurityError(
+              'E_PRINCIPAL_UNAUTHORIZED',
+              `公鑰未授權為主體 "${reqPrincipal}"（無法通過閘門 "${gate}"）`,
+            );
+          }
+        }
+        verifyCapabilityToken(capabilityToken, {
+          requiredPrincipal: reqPrincipal,
+          requiredGate: gate,
+          expectedSpecHash,
+        });
+      }
+      const flowFenceScope = `${this.driver.domain}::${actor.tenantId}::flow::${tx.txId}`;
+      this.fencingSequencer.validateAndAdvance(flowFenceScope, capabilityToken.fencing_token);
+      tx.capabilityToken = capabilityToken;
     }
 
     const currentVersion = this.driver.getCurrentVersion();
@@ -610,7 +817,7 @@ export class StateKernel<TState = unknown> {
       }
       tx.flowContext = step.ctx;
       tx.approval = {
-        approvedBy: actor.userId,
+        approvedBy: capabilityToken ? capabilityToken.principal_id : actor.userId,
         approvedAt: new Date().toISOString(),
         note: `alang_flow:${action}`,
       };
@@ -628,13 +835,98 @@ export class StateKernel<TState = unknown> {
     return tx;
   }
 
-  /** 動態熱更新軟體掛載的 .al 規則與校驗器（更新後建議接著呼叫 revalidateActions） */
+  /** 動態熱更新軟體掛載的 .alang 規則與校驗器（更新後建議接著呼叫 revalidateActions） */
   updateRules(
     rulePacks: AlangRulePack[],
     validators: StateValidator<TState>[],
   ): void {
     this.rulePacksData = [...rulePacks];
     this.validatorsData = [...validators];
+  }
+
+  /**
+   * 四腦區受控記憶演化熱升級（evolveRulePacks）：
+   *   1. 對所有既有與新版同名且含 (memory ...) 之規格執行 Z3 4 態演化證明
+   *      （未授權放寬紅線 E_MEMORY_ILLEGAL_RELAXATION 或 SELF_UNSAT 立即阻斷上線）
+   *   2. 若設定 casStoreDir，原子提交至 .alang-cas RFC-6962 透明稽核樹並錨定 Merkle Root
+   *   3. 切換規則包並觸發 revalidateActions 自動淘汰不合規之舊世代 Action
+   */
+  async evolveRulePacks(
+    nextPacks: AlangRulePack[],
+    nextValidators: StateValidator<TState>[],
+    actor: ActorContext,
+    options?: { humanAuthorized?: boolean; casStoreDir?: string; author?: string },
+  ): Promise<EvolveRulePacksReport> {
+    assertPermission(actor, 'state:approve');
+
+    const evolutionReports: AlangMemoryEvolutionReport[] = [];
+    for (const nextPack of nextPacks) {
+      if (nextPack.catalog.memories.length === 0) continue;
+      const oldPack = this.rulePacksData.find((p) => p.name === nextPack.name);
+      if (!oldPack || oldPack.catalog.memories.length === 0) continue;
+
+      for (const memName of nextPack.catalog.memories) {
+        if (!oldPack.catalog.memories.includes(memName)) continue;
+        const rep = await oldPack.evolveMemory(nextPack, {
+          unit: memName,
+          humanAuthorized: options?.humanAuthorized,
+        });
+        evolutionReports.push(rep);
+        if (!rep.ok) {
+          const code =
+            rep.error_code ??
+            (rep.classification === 'CONTROLLED_RELAXATION'
+              ? 'E_MEMORY_ILLEGAL_RELAXATION'
+              : 'E_MEMORY_EVOLUTION_DENIED');
+          throw new Error(
+            `${code}: 結晶記憶 "${memName}" 演化檢核未通過（${rep.message ?? rep.classification ?? 'rejected'}）`,
+          );
+        }
+      }
+    }
+
+    const targetCasDir = options?.casStoreDir ?? this.casStoreDir;
+    let casMerkleRoot: string | undefined;
+    if (targetCasDir) {
+      const cas = new AlangCASClient(targetCasDir);
+      for (const pack of nextPacks) {
+        const receipt = await cas.commit(pack, {
+          author: options?.author ?? actor.userId,
+          humanAuthorized: options?.humanAuthorized,
+        });
+        if (!receipt.ok) {
+          throw new Error(
+            `${receipt.error_code ?? 'E_CAS_COMMIT_FAILED'}: CAS 提交失敗（${receipt.message ?? pack.name}）`,
+          );
+        }
+        if (receipt.merkle_root) {
+          casMerkleRoot = receipt.merkle_root;
+          this.lastCasMerkleRoot = receipt.merkle_root;
+        }
+      }
+    }
+
+    this.updateRules(nextPacks, nextValidators);
+    const revalidation = await this.revalidateActions(actor);
+
+    const activeSpecHash = revalidation.rulePackDigest;
+    const scope = `${this.driver.domain}::${actor.tenantId}`;
+    this.store.saveWatermark?.({
+      domain: this.driver.domain,
+      tenantId: actor.tenantId,
+      currentVersion: this.driver.getCurrentVersion(),
+      lastFencingToken: this.fencingSequencer.current(scope),
+      activeSpecHash,
+      casMerkleRoot: this.lastCasMerkleRoot,
+      updatedAt: new Date().toISOString(),
+    });
+
+    return {
+      evolutionReports,
+      casMerkleRoot,
+      activeSpecHash,
+      revalidation,
+    };
   }
 
   /**
@@ -657,6 +949,18 @@ export class StateKernel<TState = unknown> {
     const invalidatedActions: Array<{ actionId: string; name: string; reason: string }> = [];
 
     for (const action of activeActions) {
+      if (action.tier === 'tier0_wasm') {
+        const updated = this.actionRegistry.updateValidatedDigest(
+          this.driver.domain,
+          actor.tenantId,
+          action.name,
+          rulePackDigest,
+        );
+        if (updated) this.store.saveAction(updated);
+        keptActions.push(action.name);
+        continue;
+      }
+
       let observations = action.observationIds
         .map((id) => this.observer.getObservation(id) as ExecutionObservation<TState> | undefined)
         .filter((o): o is ExecutionObservation<TState> => Boolean(o));
@@ -864,24 +1168,64 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 回滾至指定歷史版本：
-   *   - 裁剪版本鏈與標記 rolled_back 事務
-   *   - 對曾已成功派發且有註冊 compensate 的副作用，自動於 Outbox 排入補償事件
+   * 回滾至指定歷史版本（含 Fenced Saga Outbox Barrier）：
+   *   - 若傳入 incomingFencingToken，強制驗證嚴格遞增（防殭屍回滾）
+   *   - 裁剪版本鏈、推進單調圍欄水位並標記 rolled_back 事務
+   *   - 自動作廢所有尚未派發（pending / failed_retryable）之遲到正向 Outbox，避免回滾後誤觸發
+   *   - 對已成功派發且有註冊 compensate 的副作用，自動排入攜帶新 fencingToken 的補償事件
    */
   async rollbackTo(
     targetVersion: number,
     actor: ActorContext,
     reason = '版本回滾',
+    incomingFencingToken?: number,
   ): Promise<TState> {
     assertPermission(actor, 'state:rollback');
+    const scope = `${this.driver.domain}::${actor.tenantId}`;
+    if (incomingFencingToken !== undefined) {
+      this.fencingSequencer.assertFresh(scope, incomingFencingToken);
+    }
+
     const restored = await this.driver.rollbackState(targetVersion, actor, reason);
+    const rollbackFencing =
+      incomingFencingToken !== undefined
+        ? this.fencingSequencer.validateAndAdvance(scope, incomingFencingToken)
+        : this.fencingSequencer.issueNext(scope);
+
     this.store.pruneVersionsAfter(this.driver.domain, targetVersion);
+    this.store.saveWatermark?.({
+      domain: this.driver.domain,
+      tenantId: actor.tenantId,
+      currentVersion: targetVersion,
+      lastFencingToken: rollbackFencing,
+      activeSpecHash: computeRulePacksDigest(this.rulePacksData),
+      casMerkleRoot: this.lastCasMerkleRoot,
+      updatedAt: new Date().toISOString(),
+    });
 
     for (const tx of this.transactions.values()) {
       if (tx.tenantId === actor.tenantId && tx.status === 'committed' && tx.nextVersion > targetVersion) {
         tx.status = 'rolled_back';
         tx.updatedAt = new Date().toISOString();
         this.store.saveTransaction(tx);
+      }
+    }
+
+    // Fenced Saga Barrier：立即取消所有尚未送出之過期正向 Outbox 事件
+    const allTenantEffects = this.store.loadOutboxEffects(this.driver.domain, {
+      tenantId: actor.tenantId,
+    });
+    const nowCancel = new Date().toISOString();
+    for (const eff of allTenantEffects) {
+      if (
+        !eff.isCompensation &&
+        eff.version > targetVersion &&
+        (eff.status === 'pending' || eff.status === 'failed_retryable')
+      ) {
+        eff.status = 'dead_letter';
+        eff.lastError = 'CANCELLED_BY_FENCED_ROLLBACK';
+        eff.updatedAt = nowCancel;
+        this.store.saveOutboxEffect(eff);
       }
     }
 
@@ -898,16 +1242,18 @@ export class StateKernel<TState = unknown> {
       const now = new Date().toISOString();
       const compensation: OutboxEffectRecord = {
         effectId: `eff-${Date.now()}-${this.effectSeq}`,
-        idempotencyKey: `compensate:${eff.idempotencyKey}:v${targetVersion}`,
+        idempotencyKey: `compensate:${eff.idempotencyKey}:v${targetVersion}:f${rollbackFencing}`,
         txId: eff.txId,
         domain: eff.domain,
         tenantId: eff.tenantId,
         version: eff.version,
+        fencingToken: rollbackFencing,
         effectName: eff.effectName,
         isCompensation: true,
         payload: {
           ...structuredClone(eff.payload),
           rollbackToVersion: targetVersion,
+          rollbackFencingToken: rollbackFencing,
           rollbackReason: reason,
           rolledBackBy: actor.userId,
         },
@@ -953,6 +1299,181 @@ export class StateKernel<TState = unknown> {
     this.store.close();
   }
 
+  private enforceEpistemicInput(envelope?: EpistemicInputEnvelope): EpistemicLevel {
+    if (!envelope) return 'verified';
+    const rejectUnpromoted = this.epistemicPolicy?.rejectUnpromotedTaint ?? true;
+    if (!rejectUnpromoted) return envelope.level;
+
+    if (
+      envelope.level === 'axiom' ||
+      envelope.level === 'verified' ||
+      envelope.level === 'grounded'
+    ) {
+      return envelope.level;
+    }
+
+    if (envelope.level === 'untrusted') {
+      throw new EpistemicSecurityError(
+        'E_EPISTEMIC_TAINT_VIOLATION',
+        '拒絕將未經確定性驗證晉升的 untrusted 污點輸入直接演化至核心狀態',
+      );
+    }
+
+    if (!envelope.opinion) {
+      throw new EpistemicSecurityError(
+        'E_EPISTEMIC_TAINT_VIOLATION',
+        'claim 等級輸入必須提供主觀邏輯共識意見並通過 promote_quorum 晉升後方可寫入',
+      );
+    }
+
+    const minBelief = this.epistemicPolicy?.minBeliefPpm ?? 800_000;
+    const maxUncertainty = this.epistemicPolicy?.maxUncertaintyPpm ?? 150_000;
+    const promoted = promoteQuorum(
+      true,
+      envelope.level,
+      envelope.opinion,
+      minBelief,
+      maxUncertainty,
+    );
+    return promoted.level;
+  }
+
+  private async executeWasmReflexAction(
+    action: CrystallizedAction,
+    options: InvokeActionOptions,
+  ): Promise<KernelTransaction<TState>> {
+    assertPermission(options.actor, 'snapshot:read');
+    if (
+      !hasPermission(options.actor, 'state:commit') &&
+      !hasPermission(options.actor, 'state:propose')
+    ) {
+      assertPermission(options.actor, 'state:commit');
+    }
+
+    if (
+      !action.wasmBase64 ||
+      !action.wasmSha256 ||
+      !action.wasmTransformName ||
+      !action.wasmInputSchema ||
+      !action.wasmOutputSchema
+    ) {
+      throw new Error(`Tier-0 WASM Action "${action.name}" 缺少必要二進位或 ABI 定義`);
+    }
+
+    const scope = `${this.driver.domain}::${options.actor.tenantId}`;
+    if (options.fencingToken !== undefined) {
+      this.fencingSequencer.assertFresh(scope, options.fencingToken);
+    }
+
+    this.txSeq += 1;
+    const txId = `tx-${Date.now()}-${this.txSeq}`;
+    const now = new Date().toISOString();
+    const baseVersion = this.driver.getCurrentVersion();
+    const beforeState = await this.driver.readState(options.actor);
+    const draftState = this.driver.cloneState(beforeState);
+    const params = options.params ?? {};
+
+    const tx: KernelTransaction<TState> = {
+      txId,
+      domain: this.driver.domain,
+      tenantId: options.actor.tenantId,
+      actorUserId: options.actor.userId,
+      mode: 'crystallized_action',
+      actionName: action.name,
+      goal: options.goal ?? `執行 Tier-0 WASM 反射 Action：${action.name}`,
+      sourceCode: action.sourceCode,
+      params: structuredClone(params),
+      baseVersion,
+      nextVersion: baseVersion + 1,
+      status: 'failed',
+      requiresApproval: this.governanceMode !== 'direct_tx',
+      epistemicLevel: 'verified',
+      validation: { ok: false, issues: [] },
+      beforeState,
+      diffPaths: [],
+      tokensUsed: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    try {
+      const wasmBytes = new Uint8Array(Buffer.from(action.wasmBase64, 'base64'));
+      const res = this.wasmPool.runTransform({
+        wasmBytes,
+        expectedSha256: action.wasmSha256,
+        transformName: action.wasmTransformName,
+        inputSchema: action.wasmInputSchema,
+        outputSchema: action.wasmOutputSchema,
+        inputParams: params,
+      });
+
+      if (!res.ok) {
+        tx.status = 'failed';
+        tx.error = `WASM_TRANSFORM_REJECTED: ${action.wasmTransformName} 輸入未通過形式化前置或後置條件`;
+        tx.validation = {
+          ok: false,
+          issues: [
+            {
+              code: `WASM:${action.wasmTransformName}:REJECTED`,
+              message: tx.error,
+              severity: 'error',
+            },
+          ],
+        };
+        tx.updatedAt = new Date().toISOString();
+        this.persistTx(tx);
+        return tx;
+      }
+
+      for (const outSpec of action.wasmOutputSchema) {
+        setValueAtDotPath(draftState, outSpec.statePath, res.outputs[outSpec.name]);
+      }
+
+      tx.afterState = draftState;
+      tx.diffPaths = computeStateDiffPaths(beforeState, draftState);
+
+      const combinedReport = await this.validateStateWithValidators(
+        beforeState,
+        draftState,
+        params,
+        options.actor,
+        tx.requiresApproval,
+      );
+      tx.validation = combinedReport;
+      tx.requiresApproval = Boolean(combinedReport.requiresHumanApproval);
+
+      if (!combinedReport.ok) {
+        tx.status = 'failed';
+        tx.error = combinedReport.issues.map((i) => `${i.code}: ${i.message}`).join('; ');
+        tx.updatedAt = new Date().toISOString();
+        this.persistTx(tx);
+        return tx;
+      }
+
+      if (this.governanceMode === 'direct_tx' && !tx.requiresApproval) {
+        assertPermission(options.actor, 'state:commit');
+        return await this.commitVerifiedTransaction(tx, options.actor, [], options.fencingToken);
+      }
+
+      if (this.governanceMode === 'alang_flow' && this.flowPolicy) {
+        tx.flowContext = this.flowPolicy.pack.createFlow<AlangFlowContextShape>(
+          this.flowPolicy.flowName,
+        );
+      }
+
+      tx.status = 'staged';
+      tx.updatedAt = new Date().toISOString();
+      this.persistTx(tx);
+      return tx;
+    } catch (err) {
+      tx.status = 'failed';
+      tx.error = err instanceof Error ? err.message : String(err);
+      tx.updatedAt = new Date().toISOString();
+      this.persistTx(tx);
+      throw err;
+    }
+  }
+
   private async executeStateMutation(input: {
     actor: ActorContext;
     goal: string;
@@ -961,6 +1482,8 @@ export class StateKernel<TState = unknown> {
     sourceCode: string;
     params: Record<string, unknown>;
     tokensUsed: number;
+    epistemicLevel?: EpistemicLevel;
+    incomingFencingToken?: number;
   }): Promise<KernelTransaction<TState>> {
     assertPermission(input.actor, 'snapshot:read');
     if (
@@ -968,6 +1491,11 @@ export class StateKernel<TState = unknown> {
       !hasPermission(input.actor, 'state:propose')
     ) {
       assertPermission(input.actor, 'state:commit');
+    }
+
+    const scope = `${this.driver.domain}::${input.actor.tenantId}`;
+    if (input.incomingFencingToken !== undefined) {
+      this.fencingSequencer.assertFresh(scope, input.incomingFencingToken);
     }
 
     this.txSeq += 1;
@@ -995,6 +1523,7 @@ export class StateKernel<TState = unknown> {
       nextVersion: baseVersion + 1,
       status: 'failed',
       requiresApproval: this.governanceMode !== 'direct_tx',
+      epistemicLevel: input.epistemicLevel ?? 'verified',
       validation: { ok: false, issues: [] },
       beforeState,
       diffPaths: [],
@@ -1036,7 +1565,12 @@ export class StateKernel<TState = unknown> {
 
       if (this.governanceMode === 'direct_tx' && !tx.requiresApproval) {
         assertPermission(input.actor, 'state:commit');
-        return await this.commitVerifiedTransaction(tx, input.actor, []);
+        return await this.commitVerifiedTransaction(
+          tx,
+          input.actor,
+          [],
+          input.incomingFencingToken,
+        );
       }
 
       if (this.governanceMode === 'alang_flow' && this.flowPolicy) {
@@ -1092,15 +1626,26 @@ export class StateKernel<TState = unknown> {
     tx: KernelTransaction<TState>,
     actor: ActorContext,
     flowEffects: string[],
+    incomingFencingToken?: number,
   ): Promise<KernelTransaction<TState>> {
     if (tx.afterState === undefined) {
       throw new Error(`事務 ${tx.txId} 缺少 afterState，無法提交`);
+    }
+
+    const scope = `${this.driver.domain}::${actor.tenantId}`;
+    if (incomingFencingToken !== undefined) {
+      this.fencingSequencer.assertFresh(scope, incomingFencingToken);
     }
 
     const currentVersion = this.driver.getCurrentVersion();
     if (tx.baseVersion !== currentVersion) {
       throw new StaleTransactionError(tx.txId, tx.baseVersion, currentVersion);
     }
+
+    const effectiveFencing =
+      incomingFencingToken !== undefined
+        ? this.fencingSequencer.validateAndAdvance(scope, incomingFencingToken)
+        : this.fencingSequencer.issueNext(scope);
 
     const targetVersion = currentVersion + 1;
     await this.driver.commitState(tx.afterState, {
@@ -1115,11 +1660,26 @@ export class StateKernel<TState = unknown> {
       this.store.saveVersion(this.driver.domain, targetVersion, committedFull);
     }
 
+    const now = new Date().toISOString();
     tx.baseVersion = currentVersion;
     tx.nextVersion = targetVersion;
+    tx.fencingToken = effectiveFencing;
+    if (this.lastCasMerkleRoot) {
+      tx.casMerkleRoot = this.lastCasMerkleRoot;
+    }
     tx.status = 'committed';
-    tx.updatedAt = new Date().toISOString();
+    tx.updatedAt = now;
     this.persistTx(tx);
+
+    this.store.saveWatermark?.({
+      domain: this.driver.domain,
+      tenantId: actor.tenantId,
+      currentVersion: targetVersion,
+      lastFencingToken: effectiveFencing,
+      activeSpecHash: computeRulePacksDigest(this.rulePacksData),
+      casMerkleRoot: this.lastCasMerkleRoot,
+      updatedAt: now,
+    });
 
     this.enqueueCommitEffects(tx, actor, flowEffects);
 
@@ -1176,6 +1736,15 @@ export class StateKernel<TState = unknown> {
         domain: tx.domain,
         tenantId: tx.tenantId,
         version: tx.nextVersion,
+        fencingToken: tx.fencingToken,
+        al2aSessionId:
+          typeof item.payload.al2aSessionId === 'string'
+            ? item.payload.al2aSessionId
+            : undefined,
+        transcriptMerkleRoot:
+          typeof item.payload.transcriptMerkleRoot === 'string'
+            ? item.payload.transcriptMerkleRoot
+            : undefined,
         effectName: item.effectName,
         isCompensation: false,
         payload: structuredClone(item.payload),

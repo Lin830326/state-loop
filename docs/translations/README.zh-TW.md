@@ -16,11 +16,11 @@
   <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="../../src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
-  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%2B%20Z3-118d4f" alt="Specs: A-Lang + Z3"/></a>
+  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.0-118d4f" alt="Specs: A-Lang Omega v2.2.0"/></a>
 </p>
 
-<p><b>不靠外掛脆弱腳本，讓軟體內部具備可證明的確定性 AI 狀態演化核心。</b><br/>
-採 Node 24 + TypeScript 零第三方依賴實作，直接嵌入任意軟體 State——整合 RBAC 權限、Draft 事務隔離、<code>alang</code> + Z3 規則與多關卡流程、零權限 Worker/VM 沙盒、事務型 Outbox 與版本化一鍵回滾。</p>
+<p><b>不靠外掛脆弱腳本，讓軟體內部具備可證明的確定性 AI 狀態演化核心——全面對齊 A-Lang Ω v2.2.0。</b><br/>
+採 Node 24 + TypeScript 零第三方依賴實作，直接嵌入任意軟體 State——整合 Ed25519 主體能力憑證與單調圍欄、五階認知防回音室共識、Tier-0 W3C WASM 反射池與預熱零權限 Worker/VM 沙盒、RFC-6962 CAS 結晶記憶帳本、零 Z3 Farkas 容災憑證、Fenced Saga Outbox 與免 Server AL2A MPST 聯邦匯流排。</p>
 
 </div>
 
@@ -42,11 +42,12 @@
 需求環境：**Node >= 24**（執行 `spec:check` / `spec:build` 時需已安裝 `alang`）。
 
 ```bash
-# 1. 檢查 A-Lang 規格（含 Z3 形式化證明）
+# 1. 檢查 A-Lang Ω v2.2.0 核心與向量／定點規格（含 Z3 證明與 .alang-cas 帳本喚醒）
 alang check specs/run_lifecycle.alang --z3 --strict
-alang check examples/pilots/potao-deck/specs/potao_deck_rules.alang --z3 --strict
+alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
+alang cas status --store .alang-cas
 
-# 2. 執行全部 14 支測試套件（生命週期、沙盒、雙循環、併發 Rebase、多關卡 Flow、Outbox 補償、持久記憶驗簽與 Potao Pilot）
+# 2. 執行全部 16 支測試套件（含 Omega v2.2.0 六大混沌劇本、Runner HTTP/UDS、併發 Rebase、多關卡 Flow、Outbox 補償與 Potao Pilot）
 npm test
 
 # 3. 執行雙異質內嵌軟體 StateKernel 示範與 Potao Deck 真實專案 Pilot
@@ -92,12 +93,14 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 
 | 層級 | 核心模組 | 職責說明 |
 | --- | --- | --- |
-| **內嵌核心（In-Process Harness）** | [`StateKernel`](../../src/kernel/kernel.ts) / [`StateDriver`](../../src/kernel/types.ts) | 直接嵌入任意型態軟體 State（無固定 UI、無強制檔案橋），支援 `direct_tx`、`approval_gate` 與自訂多關卡 `alang_flow` |
-| **邏輯安全 4 柱** | 權限 · 事務隔離 · 規則校驗 · 版本撤銷 | RBAC/RLS 權限隨人、Draft 事務隔離與樂觀鎖＋`rebaseTransaction()`、確定性校驗、版本化 `undo()` / `rollbackTo()` |
-| **執行安全第 5 圍欄** | [`ZeroCapabilityRuntime`](../../src/kernel/runtime.ts) | `Worker --permission`（零 fs／零子行程）＋ `vm.createContext`（停用 `codeGeneration`、無 `process`/`fetch`）＋ 記憶體／超時強停，純 JSON 進出 |
-| **一等公民規則與多關卡流** | [`AlangRulePack`](../../src/kernel/alang-pack.ts) / `AlangFlowPolicy` | 開發者以 `.alang` 宣告各自軟體的規則、公式或審批流，經 `alang + Z3` 嚴格證明；規格升級時 `revalidateActions()` 自動淘汰過期 Action |
-| **持久記憶與安全出站** | [`SqliteKernelStore`](../../src/kernel/store.ts) / Outbox | 基於 `node:sqlite` 落盤版本鏈、觀察樣本、SHA-256 驗簽之 Action 與 `kernel_outbox`（冪等派發、失敗重試、死信隔離、Rollback 自動補償） |
-| **Action-First 自癒雙循環** | `fulfill()` · [`PatternObserver`](../../src/kernel/observer.ts) · [`planner.ts`](../../src/kernel/planner.ts) | 優先走 0-Token Action；未命中或撞到規則邊界時，自動退回 Planner 自癒修正，並觀察重複模式回歸驗證後固化成新 Action |
+| **內嵌核心（In-Process Harness）** | [`StateKernel`](../../src/kernel/kernel.ts) / [`StateDriver`](../../src/kernel/types.ts) | 直接嵌入任意型態軟體 State（無固定 UI、無強制檔案橋），支援 `direct_tx`、`approval_gate` 與主體綁定多關卡 `alang_flow` |
+| **零信任主體憑證與單調圍欄** | [`capability.ts`](../../src/kernel/capability.ts) / `kernel_fencing_watermarks` | Ed25519 `CapabilityToken`（`human`/`verifier`/`agent` 不可自簽）、毫秒級 CRL 公鑰撤銷與嚴格單調 `FencingToken` 水位鎖（防 ABA 與殭屍重放） |
+| **五階認知防火牆與多模型共識** | [`epistemic.ts`](../../src/kernel/epistemic.ts) | `axiom < verified < grounded < claim < untrusted` 污點防線、Jøsang 主觀邏輯 `consensus` ＋ 64-bit `AncestryMask` 反女巫回音室與 `createMultiModelConsensusPlanner()` |
+| **雙層執行安全圍欄** | [`WasmReflexPool` / `ZeroCapabilityWorkerPool`](../../src/kernel/runtime.ts) | Tier-0 零 I/O W3C WebAssembly 反射池（微秒級、SHA-256 防 1-bit 翻轉）＋ Tier-1 常駐預熱 `Worker --permission` 與鎖死 `vm.createContext` 池 |
+| **A-Lang Ω v2.2.0 與 CAS 記憶帳本** | [`AlangRulePack` / `AlangCASClient`](../../src/kernel/alang-pack.ts) | `(memory ...)` 4 態 Z3 演化（`evolveRulePacks()`）、SHA-256 釘選 `(import ...)`、有界向量量詞、128-bit `scale_mul`、RFC-6962 `.alang-cas` 透明稽核、GBNF 受約束文法與零 Z3 Farkas 容災降級 |
+| **跨核心 AL2A MPST 聯邦匯流排** | [`AlangBusBridge`](../../src/kernel/bus-bridge.ts) | 免 Server 本地（`.alang-cas`）與遠端雙模 128-byte `"AL2A"` Ed25519 簽章會話、0-Token 符號殘差求解（`partial-eval`/`solve`）與 `transcript_merkle_root` Outbox 錨定 |
+| **持久記憶與圍欄補償出站** | [`SqliteKernelStore`](../../src/kernel/store.ts) / Outbox | 基於 `node:sqlite` 落盤版本鏈、SHA-256 + Ed25519 驗簽 Action（Tier-0/Tier-1）、`kernel_fencing_watermarks` 與 Fenced Saga `kernel_outbox`（回滾自動取消未送出正向事件＋圍欄補償） |
+| **Action-First 自癒雙循環** | `fulfill()` · [`PatternObserver`](../../src/kernel/observer.ts) · [`planner.ts`](../../src/kernel/planner.ts) | 優先走 Tier-0 WASM 或 Tier-1 0-Token Action；撞到規則邊界退回多模型共識自癒並固化沉澱 |
 | **選配橋接與檢視工具** | [`StateLoopEngine`](../../src/core/engine.ts) · [`examples/devtools`](../../examples/devtools/console.ts) | 供外部既有系統透過唯讀 `/input`、`/context` 與 `verify-output` 沙盒橋接，及選配本機 DevTools 控制台 |
 
 ---
@@ -129,11 +132,13 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | --- | --- |
 | `npm run spec:check` | 檢查 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang)（含 Z3 證明） |
 | `npm run spec:build` | 編譯 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang) 為 [`generated/run_lifecycle.ts`](../../generated/run_lifecycle.ts) 與測試 |
-| `npm test` | 執行全部 14 支 `node:test` 測試套件 |
+| `npm test` | 執行全部 16 支 `node:test` 測試套件（含 Runner HTTP/UDS 與 Omega v2.2.0 六大混沌劇本） |
+| `npm run runner` | 啟動無狀態 `sl-runner` HTTP/UDS 容器隔離執行服務 |
 | `npm run demo:kernel` | 執行時間軸剪輯器與工程請款內嵌示範 |
 | `npm run pilot:potao` | 執行 Potao Deck 外部專案 Pilot 示範 |
 | `npm run demo` | 執行選配外部沙盒橋接示範 |
 | `npm run console` | 啟動選配本機 DevTools HTTP 控制台 |
 
+- **Runner HTTP/UDS 服務與 Python SDK**：詳見 [`docs/runner-api.md`](../../docs/runner-api.md) 與 [`sdks/python/README.md`](../../sdks/python/README.md)（`state-loop-runner` 同步 `SLRunnerClient` 與非同步 `AsyncSLRunnerClient`、沙盒內安全 `structuredClone` 與強化 `Dockerfile.runner`）
 - Agent Skill 規範：[`skills/SKILL.md`](../../skills/SKILL.md)
 - Languages: [English](../../README.md) | [繁體中文](README.zh-TW.md)

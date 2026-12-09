@@ -4,7 +4,10 @@ import type {
   ValidationIssue,
   ValidationReport,
 } from '../core/types.ts';
-import type { AlangRulePack } from './alang-pack.ts';
+import type { AlangMemoryEvolutionReport, AlangProofCertificate, AlangRulePack } from './alang-pack.ts';
+import type { CapabilityToken, PrincipalKind } from './capability.ts';
+import type { EpistemicLevel, SubjectiveOpinion } from './epistemic.ts';
+import type { WasmInputBindingSpec, WasmOutputBindingSpec } from './runtime.ts';
 
 /** 內嵌軟體的治理模式：direct_tx 即時提交；approval_gate 單關人工核准；alang_flow 由自訂 .al 狀態機驅動 */
 export type KernelGovernanceMode = 'direct_tx' | 'approval_gate' | 'alang_flow';
@@ -172,6 +175,67 @@ export interface CrystallizedAction {
   autoCrystallized: boolean;
   usageCount: number;
   regressionCount: number;
+  /** 結晶層級：tier0_wasm 走預熱 W3C WASM 反射；tier1_isolate 走零能力 Isolate 池（預設） */
+  tier?: 'tier0_wasm' | 'tier1_isolate';
+  wasmBase64?: string;
+  wasmSha256?: string;
+  albcBase64?: string;
+  albcSha256?: string;
+  wasmTransformName?: string;
+  wasmInputSchema?: WasmInputBindingSpec[];
+  wasmOutputSchema?: WasmOutputBindingSpec[];
+  farkasCerts?: AlangProofCertificate[];
+  boundSpecHash?: string;
+  ed25519SigHex?: string;
+  signerPubKeyHex?: string;
+}
+
+/** 租戶級單調圍欄水位與規格／CAS 錨定紀錄 */
+export interface FencingWatermarkRecord {
+  domain: string;
+  tenantId: string;
+  currentVersion: number;
+  lastFencingToken: number;
+  activeSpecHash: string;
+  casMerkleRoot: string;
+  updatedAt: string;
+}
+
+/** 內嵌核心五階認知安全格策略 */
+export interface KernelEpistemicPolicy {
+  /** 是否嚴格阻斷未經晉升的 untrusted / claim 輸入（預設 true） */
+  rejectUnpromotedTaint?: boolean;
+  /** claim 晉升所需的最低主觀信度（ppm，預設 800,000） */
+  minBeliefPpm?: number;
+  /** claim 晉升允許的最高不確定度（ppm，預設 150,000） */
+  maxUncertaintyPpm?: number;
+}
+
+/** 外部輸入附帶的認知等級與主觀邏輯意見 */
+export interface EpistemicInputEnvelope {
+  level: EpistemicLevel;
+  opinion?: SubjectiveOpinion;
+}
+
+/** 註冊 Tier-0 WASM 結晶反射 Action 的設定 */
+export interface WasmReflexRegistrationOptions {
+  name: string;
+  description: string;
+  actor: ActorContext;
+  pack: AlangRulePack;
+  transformName: string;
+  inputSchema: WasmInputBindingSpec[];
+  outputSchema: WasmOutputBindingSpec[];
+  /** 若提供 128-hex Ed25519 私鑰，同時對二進位產物執行分離簽章保護 */
+  signPrivKeyHex?: string;
+}
+
+/** 四腦區規則演化熱升級報告 */
+export interface EvolveRulePacksReport {
+  evolutionReports: AlangMemoryEvolutionReport[];
+  casMerkleRoot?: string;
+  activeSpecHash: string;
+  revalidation: RevalidationReport;
 }
 
 /** 每次成功提交的轉換觀察紀錄 */
@@ -234,6 +298,14 @@ export interface KernelTransaction<TState = unknown> {
   createdAt: string;
   updatedAt: string;
   error?: string;
+  /** 嚴格單調遞增之圍欄序號（防殭屍延遲覆寫與 ABA 重放） */
+  fencingToken?: number;
+  /** 本事務之認知安全等級 */
+  epistemicLevel?: EpistemicLevel;
+  /** 跨越 human / verifier 閘門時驗證通過之 Ed25519 能力憑證 */
+  capabilityToken?: CapabilityToken;
+  /** 錨定至 .alang-cas RFC-6962 透明稽核樹之 Merkle Root */
+  casMerkleRoot?: string;
 }
 
 /** 提供給活在軟體裡的 Agent 的上下文視圖 */
@@ -326,6 +398,10 @@ export interface AlangFlowPolicy<TState = unknown> {
   }) => Record<string, unknown>;
   /** 視為駁回終態的 state 名稱列表（預設 ['rejected']） */
   rejectedStates?: string[];
+  /** 是否強制對宣告為 human / verifier 的閘門執行 Ed25519 CapabilityToken 密碼學驗簽 */
+  enforceCapabilityTokens?: boolean;
+  /** 受信任公鑰與主體類別映射表（選配白名單：pubKeyHex -> PrincipalKind） */
+  trustedPublicKeys?: Record<string, PrincipalKind>;
 }
 
 export type OutboxStatus = 'pending' | 'delivered' | 'failed_retryable' | 'dead_letter';
@@ -347,6 +423,11 @@ export interface OutboxEffectRecord {
   lastError?: string;
   createdAt: string;
   updatedAt: string;
+  /** 綁定之單調圍欄序號（供下游執行序號屏障補償） */
+  fencingToken?: number;
+  /** 若為跨系統聯邦協商觸發之副作用，記錄 AL2A 會話 ID 與 Merkle 稽核根 */
+  al2aSessionId?: string;
+  transcriptMerkleRoot?: string;
 }
 
 /** 查詢 Outbox 事件的過濾條件 */

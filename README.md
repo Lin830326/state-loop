@@ -16,11 +16,11 @@
   <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
-  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%2B%20Z3-118d4f" alt="Specs: A-Lang + Z3"/></a>
+  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.0-118d4f" alt="Specs: A-Lang Omega v2.2.0"/></a>
 </p>
 
-<p><b>Deterministic AI state evolution without external glue scripts.</b><br/>
-Embed a pure Node 24 TypeScript kernel directly into any software state — protected by RBAC, draft transactions, A-Lang + Z3 formal rules, zero-capability Worker/VM sandboxes, transactional outboxes, and one-click versioned rollback.</p>
+<p><b>Deterministic AI state evolution without external glue scripts — now powered by A-Lang Ω v2.2.0.</b><br/>
+Embed a pure Node 24 TypeScript kernel directly into any software state — protected by principal-bound Ed25519 capability tokens, monotonic fencing watermarks, 5-tier epistemic consensus, Tier-0 W3C WASM reflex pools, pre-warmed zero-capability Worker/VM sandboxes, RFC-6962 CAS Merkle ledgers, Farkas zero-Z3 fallback proofs, transactional outboxes, and serverless AL2A MPST federation.</p>
 
 </div>
 
@@ -42,11 +42,12 @@ Instead of bolting fragile prompt-driven tool loops onto the outside of your app
 Needs **Node >= 24** (plus `alang` on `PATH` for `spec:check` / `spec:build`).
 
 ```bash
-# 1. Verify formal A-Lang lifecycle invariants (with Z3)
+# 1. Verify formal A-Lang Ω v2.2.0 lifecycle & vector/decimal specs (with Z3)
 alang check specs/run_lifecycle.alang --z3 --strict
-alang check examples/pilots/potao-deck/specs/potao_deck_rules.alang --z3 --strict
+alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
+alang cas status --store .alang-cas
 
-# 2. Run all 14 test suites (lifecycle, sandbox, dual-loop, concurrency, security, SQLite & Potao pilot)
+# 2. Run all 16 test suites (lifecycle, sandbox, dual-loop, concurrency, security, runner HTTP/UDS, SQLite, Omega v2.2.0 chaos & Potao pilot)
 npm test
 
 # 3. Run the two embedded apps + Potao Deck real-project pilot demos
@@ -92,12 +93,14 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 
 | Layer | Key Modules | Responsibility |
 |---|---|---|
-| **In-Process Harness** | [`StateKernel`](src/kernel/kernel.ts) / [`StateDriver`](src/kernel/types.ts) | Embeds directly into any application state (no fixed UI, no required file bridge); supports `direct_tx`, `approval_gate`, and custom multi-stage `alang_flow` |
-| **4 Logical Pillars** | RBAC · Draft Tx · Validation · Rollback | Role/scope permissions, isolated Draft transactions with optimistic locking + `rebaseTransaction()`, deterministic checks, versioned `undo()` / `rollbackTo()` |
-| **5th Execution Fence** | [`ZeroCapabilityRuntime`](src/kernel/runtime.ts) | `Worker --permission` (zero fs / zero spawn) + `vm.createContext` (`codeGeneration` disabled, no `process`/`fetch`) + memory/timeout termination, JSON-only I/O |
-| **First-Class Specs & Flows** | [`AlangRulePack`](src/kernel/alang-pack.ts) / `AlangFlowPolicy` | Declare domain rules, formulas, and multi-stage approval flows in `.alang` proved by `alang + Z3`; `revalidateActions()` retires stale actions on spec upgrades |
-| **Persistence & Safe Outbox** | [`SqliteKernelStore`](src/kernel/store.ts) / Outbox | `node:sqlite`-backed version chain, observation samples, SHA-256 signed actions, and `kernel_outbox` (idempotent dispatch, retries, dead-letter isolation, rollback compensation) |
-| **Action-First Dual-Loop** | `fulfill()` · [`PatternObserver`](src/kernel/observer.ts) · [`planner.ts`](src/kernel/planner.ts) | Runs 0-token actions first; self-heals via Planner on misses/rule errors and promotes regression-tested patterns into new actions |
+| **In-Process Harness** | [`StateKernel`](src/kernel/kernel.ts) / [`StateDriver`](src/kernel/types.ts) | Embeds directly into any application state (no fixed UI, no required file bridge); supports `direct_tx`, `approval_gate`, and principal-bound multi-stage `alang_flow` |
+| **Zero-Trust Principal & Fencing** | [`capability.ts`](src/kernel/capability.ts) / `kernel_fencing_watermarks` | Ed25519 `CapabilityToken` (`human`/`verifier`/`agent` non-self-signing), millisecond CRL key revocation, and strict monotonic `FencingToken` watermarks preventing ABA & zombie replays |
+| **5-Tier Epistemic Firewall** | [`epistemic.ts`](src/kernel/epistemic.ts) | `axiom < verified < grounded < claim < untrusted` taint guard, Jøsang subjective logic `consensus` with 64-bit `AncestryMask` anti-Sybil echo-chamber protection, and `createMultiModelConsensusPlanner()` |
+| **Dual-Tier Execution Fence** | [`WasmReflexPool` / `ZeroCapabilityWorkerPool`](src/kernel/runtime.ts) | Tier-0 zero-I/O W3C WebAssembly reflex pool (sub-ms, SHA-256 bit-flip guarded) + Tier-1 pre-warmed `Worker --permission` & locked `vm.createContext` pool |
+| **A-Lang Ω v2.2.0 & CAS Ledger** | [`AlangRulePack` / `AlangCASClient`](src/kernel/alang-pack.ts) | `(memory ...)` 4-state Z3 evolution (`evolveRulePacks()`), SHA-256 pinned `(import ...)`, bounded `vec` quantifiers, 128-bit `scale_mul`, RFC-6962 `.alang-cas` Merkle audit, GBNF constrained grammars, and zero-Z3 Farkas certificate fallback |
+| **Federated AL2A MPST Bus** | [`AlangBusBridge`](src/kernel/bus-bridge.ts) | Serverless local (`.alang-cas`) & remote 128-byte `"AL2A"` Ed25519-signed MPST sessions, 0-token symbolic residual solving (`partial-eval` / `solve`), and `transcript_merkle_root` outbox anchoring |
+| **Persistence & Fenced Outbox** | [`SqliteKernelStore`](src/kernel/store.ts) / Outbox | `node:sqlite`-backed versions, SHA-256 + Ed25519 signed actions (Tier-0/Tier-1), `kernel_fencing_watermarks`, and Fenced Saga `kernel_outbox` (auto-cancels pending forward effects on rollback + fenced compensation) |
+| **Action-First Dual-Loop** | `fulfill()` · [`PatternObserver`](src/kernel/observer.ts) · [`planner.ts`](src/kernel/planner.ts) | Runs Tier-0 WASM or Tier-1 0-token actions first; falls back to constrained multi-model consensus self-healing and crystallizes verified patterns |
 | **Optional Bridge & DevTools** | [`StateLoopEngine`](src/core/engine.ts) · [`examples/devtools`](examples/devtools/console.ts) | Read-only `/input`, `/context` & `verify-output` sandbox bridge for existing apps, plus optional local DevTools console |
 
 ---
@@ -129,7 +132,8 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 |---|---|
 | `npm run spec:check` | Verify [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) with `alang check --z3 --strict` |
 | `npm run spec:build` | Compile [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) to [`generated/run_lifecycle.ts`](generated/run_lifecycle.ts) + [`generated/run_lifecycle.test.ts`](generated/run_lifecycle.test.ts) |
-| `npm test` | Run all `node:test` suites across lifecycle, security, runner HTTP/UDS, persistence, dual-loop & pilots |
+| `npm test` | Run all 16 `node:test` suites across lifecycle, security, runner HTTP/UDS, persistence, dual-loop, Omega v2.2.0 chaos & pilots |
+| `npm run runner` | Start the stateless `sl-runner` HTTP/UDS execution server |
 | `npm run demo:kernel` | Run the Timeline Editor + Ledger Approval embedded `StateKernel` demo |
 | `npm run pilot:potao` | Run the Potao Deck external pilot demo |
 | `npm run demo` | Run the optional external sandbox bridge demo |

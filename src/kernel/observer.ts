@@ -390,6 +390,7 @@ export class ActionRegistry {
   getSourceMap(domain: string, tenantId: string): Record<string, string> {
     const map: Record<string, string> = {};
     for (const action of this.list(domain, tenantId, false)) {
+      if (action.tier === 'tier0_wasm') continue;
       map[action.name] = action.sourceCode;
     }
     return map;

@@ -169,6 +169,15 @@ test('Kernel SQLite Schema 純淨度：5 張治理表僅包含領域無關欄位
       'updated_at',
       'payload_json',
     ]);
+    assert.deepEqual(store.getTableColumns('kernel_fencing_watermarks'), [
+      'domain',
+      'tenant_id',
+      'current_version',
+      'last_fencing_token',
+      'active_spec_hash',
+      'cas_merkle_root',
+      'updated_at',
+    ]);
   } finally {
     store.close();
   }

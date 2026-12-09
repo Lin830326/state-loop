@@ -1,0 +1,10 @@
+; 跨檔共用會計型別庫（供 SHA-256 釘選 import 使用）
+(module "shared_accounting_types")
+
+(type Money (decimal 0.00 100000000.00 2))
+(type RetentionBps (int 0 2000))
+(type ClaimLine
+  (record
+    (amount Money)
+    (approved Money)
+    (retention_bps RetentionBps)))

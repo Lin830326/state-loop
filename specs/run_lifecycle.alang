@@ -1,14 +1,46 @@
-; State-Loop 通用治理生命週期規格
+; State-Loop Ω 通用治理生命週期規格（對齊 A-Lang Ω v2.2.0）
 ; 核心不變量：
 ;   1. 所有寫入永遠先進 Draft（staged_draft），無法繞過確定性驗證（deterministic_validate）
-;   2. Commit 必經 verify_gate_rule、draft_staged 閘門、approval_gate 閘門與 commit_policy_rule（RBAC + 條件式人工核准 + 單調版本號）
-;   3. 驗證重試（retry_verify）與草稿修訂（revise_draft）皆有嚴格上限，杜絕無窮迴圈
-;   4. Commit 後支援經 rollback_policy_rule 驗證的一鍵回滾（rolled_back）
+;   2. 主體強綁定閘門：verifier 與 human 閘門不可由 agent 自簽
+;   3. 結晶記憶帳本（kernel_governance_invariants）以 Z3 4 態演化防非法放寬
+;   4. 單調圍欄（FencingNo）杜絕過期重放與腦裂提交
+;   5. 多模型認知晉升（epistemic_quorum_promotion）與跨核心聯邦協定（kernel_federated_handoff）
 (module "state_loop_lifecycle")
 
 (type AttemptCount (int 1 10))
 (type ErrorCount (int 0 1000))
 (type VersionNo (int 0 1000000))
+(type FencingNo (int 0 1000000000))
+(type ProbPPM (int 0 1000000))
+(type QuotaAmount (decimal 0.00 100000000.00 2))
+(type HandoffOffer
+  (record
+    (tx_ref (str 1 64))
+    (proposed_amount QuotaAmount)
+    (fencing FencingNo)))
+
+; 四腦區結晶治理記憶：所有後續演化僅允許收緊或維持等價（未獲人類授權禁止放寬）
+(memory kernel_governance_invariants
+  (epoch 1)
+  (parent_hash "genesis")
+  (evolution tighten)
+  (inputs
+    (max_verify_retries AttemptCount)
+    (max_rework_budget AttemptCount)
+    (min_quorum_belief_ppm ProbPPM)
+    (max_quorum_uncertainty_ppm ProbPPM))
+  (invariant (<= max_verify_retries 5) "verify_retry_hard_cap_5"
+    (note "單次事務自癒重試硬上限為 5 次，防止推理雪崩")
+    (author "principal:human:chief_architect"))
+  (invariant (<= max_rework_budget 3) "rework_budget_hard_cap_3"
+    (note "跨關卡退回重工共享總預算上限為 3 次")
+    (author "principal:human:chief_architect"))
+  (invariant (>= min_quorum_belief_ppm 800000) "epistemic_belief_floor_80pct"
+    (note "多模型共識晉升最低信度門檻 0.80")
+    (author "principal:human:chief_architect"))
+  (invariant (<= max_quorum_uncertainty_ppm 150000) "epistemic_uncertainty_cap_15pct"
+    (note "多模型共識晉升最高不確定度上限 0.15")
+    (author "principal:human:chief_architect")))
 
 ; 確定性驗證閘門規則：必須通過驗證、零錯誤、且在重試預算內
 (rule verify_gate_rule
@@ -21,7 +53,7 @@
   (require (= error_count 0) "validation_errors_present")
   (require (<= attempt max_attempts) "verify_retry_budget_exceeded"))
 
-; Commit 治理規則：RBAC 寫入權限 + 若需人工核准則必已核准 + 樂觀版本鎖（避免覆蓋較新版本）
+; Commit 治理規則（向下相容既有無圍欄版本）：RBAC + 條件式人工核准 + 樂觀版本鎖
 (rule commit_policy_rule
   (inputs
     (has_write_permission bool)
@@ -33,7 +65,7 @@
   (require (implies requires_human_approval human_approved) "human_approval_required")
   (require (> draft_version base_version) "stale_draft_version"))
 
-; Rollback 治理規則：RBAC 回滾權限 + 目標版本必須嚴格小於目前版本
+; Rollback 治理規則（向下相容既有無圍欄版本）：RBAC + 目標版本嚴格小於目前版本
 (rule rollback_policy_rule
   (inputs
     (has_write_permission bool)
@@ -42,14 +74,58 @@
   (require (= has_write_permission true) "rbac_rollback_denied")
   (require (< target_version current_version) "rollback_target_not_older"))
 
+; Omega 單調圍欄 Commit 規則：強制順序版本增量與嚴格遞增 Fencing Token
+(rule fenced_commit_policy_rule
+  (inputs
+    (has_write_permission bool)
+    (requires_human_approval bool)
+    (human_approved bool)
+    (base_version VersionNo)
+    (draft_version VersionNo)
+    (last_fencing FencingNo)
+    (incoming_fencing FencingNo))
+  (require (= has_write_permission true) "rbac_write_denied")
+  (require (implies requires_human_approval human_approved) "human_approval_required")
+  (require (= draft_version (+ base_version 1)) "non_sequential_draft_version")
+  (require (> incoming_fencing last_fencing) "stale_fencing_token"))
+
+; Omega 單調圍欄 Rollback 規則
+(rule fenced_rollback_policy_rule
+  (inputs
+    (has_write_permission bool)
+    (current_version VersionNo)
+    (target_version VersionNo)
+    (last_fencing FencingNo)
+    (incoming_fencing FencingNo))
+  (require (= has_write_permission true) "rbac_rollback_denied")
+  (require (< target_version current_version) "rollback_target_not_older")
+  (require (> incoming_fencing last_fencing) "stale_fencing_token"))
+
+; 多模型主觀邏輯共識晉升與 128-bit 精準定點縮放轉換
+(transform epistemic_quorum_promotion
+  (inputs
+    (raw_estimate QuotaAmount (epistemic claim))
+    (consensus_opinion opinion))
+  (outputs
+    (promoted_amount QuotaAmount)
+    (net_after_reserve QuotaAmount))
+  (require (> raw_estimate 0.00) "estimate_must_be_positive")
+  (require (and (>= (belief consensus_opinion) 800000) (<= (uncertainty consensus_opinion) 150000)) "quorum_not_met")
+  (emit promoted_amount (promote_quorum raw_estimate consensus_opinion 800000 150000))
+  (emit net_after_reserve (scale_mul (promote_quorum raw_estimate consensus_opinion 800000 150000) 9500 10000 round_half_even))
+  (ensures (<= net_after_reserve promoted_amount) "reserve_non_expanding"))
+
+; 標準生命週期（保留向後相容狀態與動作，升級主體強綁定閘門）
 (flow run_lifecycle
   (states queued running validated staged_draft committed rolled_back failed rejected)
   (start queued)
   (ends committed rolled_back failed rejected)
   (effects stage_draft commit_state rollback_state)
-  (gates deterministic_validate draft_staged approval_gate)
+  (gates
+    (deterministic_validate verifier)
+    (draft_staged agent)
+    (approval_gate human))
 
-  ; 副作用強制前置條件（alang 會靜態證明無任何繞過路徑）
   (require_gate stage_draft deterministic_validate)
   (require_rule stage_draft verify_gate_rule)
 
@@ -62,7 +138,6 @@
   (require_gate rollback_state draft_staged)
   (require_rule rollback_state rollback_policy_rule)
 
-  ; 狀態轉移邊
   (edge queued       running      (action "start"))
   (edge running      running      (action "retry_verify") (max_loops 5))
   (edge running      validated    (action "verify_pass")  (passes deterministic_validate) (requires_rule verify_gate_rule))
@@ -72,3 +147,55 @@
   (edge staged_draft rejected     (action "reject_draft"))
   (edge staged_draft committed    (action "commit")       (passes approval_gate) (requires_rule commit_policy_rule) (effects commit_state))
   (edge committed    rolled_back  (action "rollback")     (requires_rule rollback_policy_rule) (effects rollback_state)))
+
+; Omega 終極乘積自動機：綁定結晶記憶帳本、主體強閘門、共享重工預算與單調圍欄規則
+(flow run_lifecycle_omega
+  (states queued running validated staged_draft committed rolled_back failed rejected)
+  (start queued)
+  (ends committed rolled_back failed rejected)
+  (effects stage_draft commit_state rollback_state)
+  (gates
+    (deterministic_validate verifier)
+    (draft_staged agent)
+    (approval_gate human))
+  (budget rework_pool 3)
+
+  (require_gate stage_draft deterministic_validate)
+  (require_rule stage_draft verify_gate_rule)
+  (require_memory stage_draft kernel_governance_invariants)
+
+  (require_gate commit_state deterministic_validate)
+  (require_gate commit_state draft_staged)
+  (require_gate commit_state approval_gate)
+  (require_rule commit_state verify_gate_rule)
+  (require_rule commit_state fenced_commit_policy_rule)
+  (require_memory commit_state kernel_governance_invariants)
+
+  (require_gate rollback_state draft_staged)
+  (require_rule rollback_state fenced_rollback_policy_rule)
+
+  (edge queued       running      (action "start"))
+  (edge running      running      (action "retry_verify") (max_loops 5))
+  (edge running      validated    (action "verify_pass")  (passes deterministic_validate) (requires_rule verify_gate_rule) (requires_memory kernel_governance_invariants))
+  (edge running      failed       (action "fail_run"))
+  (edge validated    staged_draft (action "stage_draft")  (passes draft_staged) (effects stage_draft))
+  (edge staged_draft running      (action "revise_draft") (clears_gates deterministic_validate draft_staged) (clears_rules verify_gate_rule) (clears_memories kernel_governance_invariants) (uses_budget rework_pool))
+  (edge staged_draft rejected     (action "reject_draft"))
+  (edge staged_draft committed    (action "commit")       (passes approval_gate) (requires_rule fenced_commit_policy_rule) (effects commit_state))
+  (edge committed    rolled_back  (action "rollback")     (requires_rule fenced_rollback_policy_rule) (effects rollback_state)))
+
+; 跨核心零信任聯邦協商協定（MPST）
+(protocol kernel_federated_handoff
+  (roles initiator_kernel peer_kernel audit_verifier)
+  (budget max_rounds 4)
+  (deadline_ms 5000)
+  (step p1_propose (from initiator_kernel) (to peer_kernel) (msg offer HandoffOffer))
+  (choice (at peer_kernel)
+    (branch accept
+      (step p2_verify (from peer_kernel) (to audit_verifier) (msg locked_offer HandoffOffer) (requires_memory kernel_governance_invariants))
+      (step p3_receipt (from audit_verifier) (to initiator_kernel) (msg settled_amount QuotaAmount)))
+    (branch counter
+      (step p2_counter (from peer_kernel) (to initiator_kernel) (msg counter_amount QuotaAmount))
+      (loop_to p1_propose (uses_budget max_rounds)))
+    (branch reject
+      (step p2_reject (from peer_kernel) (to initiator_kernel) (msg reject_reason (str 1 120))))))

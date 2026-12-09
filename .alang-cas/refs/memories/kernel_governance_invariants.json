@@ -1,0 +1,8 @@
+{
+  "unit": "kernel_governance_invariants",
+  "module": "state_loop_lifecycle",
+  "epoch": 1,
+  "head_hash": "309ab82d56aefcf2b746b558068dad6ea1c2c696b9c3a457f4f0b985024a14d8",
+  "parent_hash": "genesis",
+  "updated_at_unix_micro": 1796787250215737
+}

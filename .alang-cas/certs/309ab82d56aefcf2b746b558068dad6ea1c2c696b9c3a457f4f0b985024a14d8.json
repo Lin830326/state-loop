@@ -1,0 +1,524 @@
+[
+  {
+    "version": "1.0",
+    "module_hash": "e2cd5d7bb27758aa80a0917babad41a216338f6acb28f89082221abc86a3dba8",
+    "unit": "verify_gate_rule",
+    "kind": "rule",
+    "rlimit": 500000,
+    "proven_properties": [
+      "all_requires_satisfiable",
+      "no_dead_requires"
+    ],
+    "witness": {
+      "attempt": 1,
+      "error_count": 0,
+      "max_attempts": 1,
+      "verify_passed": true
+    },
+    "counterexamples": {
+      "validation_errors_present": {
+        "attempt": 1,
+        "error_count": 1,
+        "max_attempts": 1,
+        "verify_passed": true
+      },
+      "verify_not_passed": {
+        "attempt": 1,
+        "error_count": 0,
+        "max_attempts": 1,
+        "verify_passed": false
+      },
+      "verify_retry_budget_exceeded": {
+        "attempt": 2,
+        "error_count": 0,
+        "max_attempts": 1,
+        "verify_passed": true
+      }
+    },
+    "digest": "60c68c54f885bb86a98b4adea17196c9716a238ed3240c9708a1cf4eaf123ea0"
+  },
+  {
+    "version": "1.0",
+    "module_hash": "e2cd5d7bb27758aa80a0917babad41a216338f6acb28f89082221abc86a3dba8",
+    "unit": "commit_policy_rule",
+    "kind": "rule",
+    "rlimit": 500000,
+    "proven_properties": [
+      "all_requires_satisfiable",
+      "no_dead_requires"
+    ],
+    "witness": {
+      "base_version": 0,
+      "draft_version": 1,
+      "has_write_permission": true,
+      "human_approved": false,
+      "requires_human_approval": false
+    },
+    "counterexamples": {
+      "human_approval_required": {
+        "base_version": 0,
+        "draft_version": 1,
+        "has_write_permission": true,
+        "human_approved": false,
+        "requires_human_approval": true
+      },
+      "rbac_write_denied": {
+        "base_version": 0,
+        "draft_version": 1,
+        "has_write_permission": false,
+        "human_approved": false,
+        "requires_human_approval": false
+      },
+      "stale_draft_version": {
+        "base_version": 0,
+        "draft_version": 0,
+        "has_write_permission": true,
+        "human_approved": true,
+        "requires_human_approval": false
+      }
+    },
+    "digest": "48c6d8a9f77dbc3583a2b99ea14863c677a45126c1568eac27f83bc3ebf71a69"
+  },
+  {
+    "version": "1.0",
+    "module_hash": "e2cd5d7bb27758aa80a0917babad41a216338f6acb28f89082221abc86a3dba8",
+    "unit": "rollback_policy_rule",
+    "kind": "rule",
+    "rlimit": 500000,
+    "proven_properties": [
+      "all_requires_satisfiable",
+      "no_dead_requires"
+    ],
+    "witness": {
+      "current_version": 1,
+      "has_write_permission": true,
+      "target_version": 0
+    },
+    "counterexamples": {
+      "rbac_rollback_denied": {
+        "current_version": 1,
+        "has_write_permission": false,
+        "target_version": 0
+      },
+      "rollback_target_not_older": {
+        "current_version": 0,
+        "has_write_permission": true,
+        "target_version": 0
+      }
+    },
+    "digest": "0f25e4d06163233523adc58e79f6fada4d23867d6967049c448b24af8d7a7d80"
+  },
+  {
+    "version": "1.0",
+    "module_hash": "e2cd5d7bb27758aa80a0917babad41a216338f6acb28f89082221abc86a3dba8",
+    "unit": "fenced_commit_policy_rule",
+    "kind": "rule",
+    "rlimit": 500000,
+    "proven_properties": [
+      "all_requires_satisfiable",
+      "no_dead_requires"
+    ],
+    "witness": {
+      "base_version": 0,
+      "draft_version": 1,
+      "has_write_permission": true,
+      "human_approved": false,
+      "incoming_fencing": 1,
+      "last_fencing": 0,
+      "requires_human_approval": false
+    },
+    "counterexamples": {
+      "human_approval_required": {
+        "base_version": 0,
+        "draft_version": 1,
+        "has_write_permission": true,
+        "human_approved": false,
+        "incoming_fencing": 1,
+        "last_fencing": 0,
+        "requires_human_approval": true
+      },
+      "non_sequential_draft_version": {
+        "base_version": 0,
+        "draft_version": 0,
+        "has_write_permission": true,
+        "human_approved": true,
+        "incoming_fencing": 1,
+        "last_fencing": 0,
+        "requires_human_approval": false
+      },
+      "rbac_write_denied": {
+        "base_version": 0,
+        "draft_version": 1,
+        "has_write_permission": false,
+        "human_approved": false,
+        "incoming_fencing": 1,
+        "last_fencing": 0,
+        "requires_human_approval": false
+      },
+      "stale_fencing_token": {
+        "base_version": 0,
+        "draft_version": 1,
+        "has_write_permission": true,
+        "human_approved": true,
+        "incoming_fencing": 0,
+        "last_fencing": 0,
+        "requires_human_approval": false
+      }
+    },
+    "digest": "3a436b69b9f6568cce35115481f7487ab25b2636a006dd2e964ea99d00a2b97f"
+  },
+  {
+    "version": "1.0",
+    "module_hash": "e2cd5d7bb27758aa80a0917babad41a216338f6acb28f89082221abc86a3dba8",
+    "unit": "fenced_rollback_policy_rule",
+    "kind": "rule",
+    "rlimit": 500000,
+    "proven_properties": [
+      "all_requires_satisfiable",
+      "no_dead_requires"
+    ],
+    "witness": {
+      "current_version": 1,
+      "has_write_permission": true,
+      "incoming_fencing": 1,
+      "last_fencing": 0,
+      "target_version": 0
+    },
+    "counterexamples": {
+      "rbac_rollback_denied": {
+        "current_version": 1,
+        "has_write_permission": false,
+        "incoming_fencing": 1,
+        "last_fencing": 0,
+        "target_version": 0
+      },
+      "rollback_target_not_older": {
+        "current_version": 0,
+        "has_write_permission": true,
+        "incoming_fencing": 1,
+        "last_fencing": 0,
+        "target_version": 0
+      },
+      "stale_fencing_token": {
+        "current_version": 1,
+        "has_write_permission": true,
+        "incoming_fencing": 0,
+        "last_fencing": 0,
+        "target_version": 0
+      }
+    },
+    "digest": "ea5db7057ac7b6b62ff0010d21a58497004915a9cd68f93e2730d3f78979e293"
+  },
+  {
+    "version": "1.0",
+    "module_hash": "e2cd5d7bb27758aa80a0917babad41a216338f6acb28f89082221abc86a3dba8",
+    "unit": "epistemic_quorum_promotion",
+    "kind": "transform",
+    "rlimit": 500000,
+    "proven_properties": [
+      "all_requires_satisfiable",
+      "no_dead_requires",
+      "output_within_bounds:promoted_amount",
+      "output_within_bounds:net_after_reserve",
+      "postcondition_proven:reserve_non_expanding",
+      "epistemic_promotion_proven:quorum",
+      "epistemic_promotion_proven:quorum"
+    ],
+    "witness": {
+      "consensus_opinion": {
+        "a": 0,
+        "b": 1000000,
+        "d": 0,
+        "u": 0
+      },
+      "raw_estimate": 0.4
+    },
+    "counterexamples": {
+      "estimate_must_be_positive": {
+        "consensus_opinion": {
+          "a": 0,
+          "b": 1000000,
+          "d": 0,
+          "u": 0
+        },
+        "raw_estimate": 0
+      },
+      "quorum_not_met": {
+        "consensus_opinion": {
+          "a": 0,
+          "b": 849999,
+          "d": 0,
+          "u": 150001
+        },
+        "raw_estimate": 0.4
+      }
+    },
+    "farkas_proofs": [
+      {
+        "theorem": "output_within_bounds:promoted_amount:lower",
+        "variables": [
+          "raw_estimate"
+        ],
+        "constraints": [
+          {
+            "label": "require \"estimate_must_be_positive\"",
+            "coeffs": {
+              "raw_estimate": -1
+            },
+            "rhs": -1
+          },
+          {
+            "label": "negated_goal: promoted_amount \u003c 0",
+            "coeffs": {
+              "raw_estimate": 1
+            },
+            "rhs": -1
+          }
+        ],
+        "multipliers": [
+          "1",
+          "1"
+        ],
+        "contradiction_rhs": "-2"
+      },
+      {
+        "theorem": "output_within_bounds:promoted_amount:upper",
+        "variables": [
+          "raw_estimate"
+        ],
+        "constraints": [
+          {
+            "label": "domain raw_estimate \u003c= 10000000000",
+            "coeffs": {
+              "raw_estimate": 1
+            },
+            "rhs": 10000000000
+          },
+          {
+            "label": "negated_goal: promoted_amount \u003e 10000000000",
+            "coeffs": {
+              "raw_estimate": -1
+            },
+            "rhs": -10000000001
+          }
+        ],
+        "multipliers": [
+          "1",
+          "1"
+        ],
+        "contradiction_rhs": "-1"
+      },
+      {
+        "theorem": "output_within_bounds:net_after_reserve:lower",
+        "variables": [
+          "__sm_0",
+          "raw_estimate"
+        ],
+        "constraints": [
+          {
+            "label": "require \"estimate_must_be_positive\"",
+            "coeffs": {
+              "raw_estimate": -1
+            },
+            "rhs": -1
+          },
+          {
+            "label": "scale_mul:half_even_lb",
+            "coeffs": {
+              "__sm_0": -10000,
+              "raw_estimate": 9500
+            },
+            "rhs": 5000
+          },
+          {
+            "label": "negated_goal: net_after_reserve \u003c 0",
+            "coeffs": {
+              "__sm_0": 1
+            },
+            "rhs": -1
+          }
+        ],
+        "multipliers": [
+          "9500",
+          "1",
+          "10000"
+        ],
+        "contradiction_rhs": "-14500"
+      },
+      {
+        "theorem": "output_within_bounds:net_after_reserve:upper",
+        "variables": [
+          "__sm_0",
+          "raw_estimate"
+        ],
+        "constraints": [
+          {
+            "label": "domain raw_estimate \u003c= 10000000000",
+            "coeffs": {
+              "raw_estimate": 1
+            },
+            "rhs": 10000000000
+          },
+          {
+            "label": "scale_mul:half_even_ub",
+            "coeffs": {
+              "__sm_0": 10000,
+              "raw_estimate": -9500
+            },
+            "rhs": 5000
+          },
+          {
+            "label": "negated_goal: net_after_reserve \u003e 10000000000",
+            "coeffs": {
+              "__sm_0": -1
+            },
+            "rhs": -10000000001
+          }
+        ],
+        "multipliers": [
+          "9500",
+          "1",
+          "10000"
+        ],
+        "contradiction_rhs": "-5000000005000"
+      },
+      {
+        "theorem": "postcondition_proven:reserve_non_expanding",
+        "variables": [
+          "__sm_0",
+          "raw_estimate"
+        ],
+        "constraints": [
+          {
+            "label": "require \"estimate_must_be_positive\"",
+            "coeffs": {
+              "raw_estimate": -1
+            },
+            "rhs": -1
+          },
+          {
+            "label": "scale_mul:half_even_ub",
+            "coeffs": {
+              "__sm_0": 10000,
+              "raw_estimate": -9500
+            },
+            "rhs": 5000
+          },
+          {
+            "label": "negated_ensures \"reserve_non_expanding\"",
+            "coeffs": {
+              "__sm_0": -1,
+              "raw_estimate": 1
+            },
+            "rhs": -1
+          }
+        ],
+        "multipliers": [
+          "500",
+          "1",
+          "10000"
+        ],
+        "contradiction_rhs": "-5500"
+      },
+      {
+        "theorem": "epistemic_promotion_proven:quorum:belief",
+        "variables": [
+          "consensus_opinion__b"
+        ],
+        "constraints": [
+          {
+            "label": "require \"quorum_not_met\"",
+            "coeffs": {
+              "consensus_opinion__b": -1
+            },
+            "rhs": -800000
+          },
+          {
+            "label": "negated_goal: belief \u003c 800000",
+            "coeffs": {
+              "consensus_opinion__b": 1
+            },
+            "rhs": 799999
+          }
+        ],
+        "multipliers": [
+          "1",
+          "1"
+        ],
+        "contradiction_rhs": "-1"
+      },
+      {
+        "theorem": "epistemic_promotion_proven:quorum:uncertainty",
+        "variables": [
+          "consensus_opinion__u"
+        ],
+        "constraints": [
+          {
+            "label": "require \"quorum_not_met\"",
+            "coeffs": {
+              "consensus_opinion__u": 1
+            },
+            "rhs": 150000
+          },
+          {
+            "label": "negated_goal: uncertainty \u003e 150000",
+            "coeffs": {
+              "consensus_opinion__u": -1
+            },
+            "rhs": -150001
+          }
+        ],
+        "multipliers": [
+          "1",
+          "1"
+        ],
+        "contradiction_rhs": "-1"
+      }
+    ],
+    "digest": "0090c05740cb0dc6e400925a2177779734a25bbb760ee680d9da43a0e8254265"
+  },
+  {
+    "version": "1.0",
+    "module_hash": "e2cd5d7bb27758aa80a0917babad41a216338f6acb28f89082221abc86a3dba8",
+    "unit": "kernel_governance_invariants",
+    "kind": "memory",
+    "rlimit": 500000,
+    "proven_properties": [
+      "all_requires_satisfiable",
+      "no_dead_requires"
+    ],
+    "witness": {
+      "max_quorum_uncertainty_ppm": 0,
+      "max_rework_budget": 1,
+      "max_verify_retries": 1,
+      "min_quorum_belief_ppm": 800000
+    },
+    "counterexamples": {
+      "epistemic_belief_floor_80pct": {
+        "max_quorum_uncertainty_ppm": 0,
+        "max_rework_budget": 3,
+        "max_verify_retries": 5,
+        "min_quorum_belief_ppm": 799999
+      },
+      "epistemic_uncertainty_cap_15pct": {
+        "max_quorum_uncertainty_ppm": 150001,
+        "max_rework_budget": 3,
+        "max_verify_retries": 5,
+        "min_quorum_belief_ppm": 800000
+      },
+      "rework_budget_hard_cap_3": {
+        "max_quorum_uncertainty_ppm": 0,
+        "max_rework_budget": 4,
+        "max_verify_retries": 5,
+        "min_quorum_belief_ppm": 800000
+      },
+      "verify_retry_hard_cap_5": {
+        "max_quorum_uncertainty_ppm": 0,
+        "max_rework_budget": 1,
+        "max_verify_retries": 6,
+        "min_quorum_belief_ppm": 800000
+      }
+    },
+    "digest": "2a19e2a109be827f15c1b178c795fc2cd21902964de3c5efa376c76d595d3e25"
+  }
+]

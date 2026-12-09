@@ -14,6 +14,54 @@ function dateDiff(a: string, b: string): number {
   return Math.round((Date.parse(a + 'T00:00:00Z') - Date.parse(b + 'T00:00:00Z')) / 86_400_000);
 }
 
+function toDecimal(value: unknown, scale: number): { ok: true; scaled: number } | { ok: false; reason: 'not_number' | 'bad_precision' } {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return { ok: false, reason: 'not_number' };
+  const raw = value * 10 ** scale;
+  const rounded = Math.round(raw);
+  if (!Number.isFinite(raw) || Math.abs(raw - rounded) > 1e-4) return { ok: false, reason: 'bad_precision' };
+  return { ok: true, scaled: rounded };
+}
+
+const fromDecimal = (scaled: number, scale: number): number => Math.round(scaled) / 10 ** scale;
+
+function scaleMul(val: number, num: number, denom: number, mode: string): number {
+  if (denom <= 0) return 0;
+  const p = BigInt(Math.trunc(val)) * BigInt(Math.trunc(num));
+  const d = BigInt(Math.trunc(denom));
+  const r = ((p % d) + d) % d;
+  let q = (p - r) / d;
+  if (mode === 'round_ceil') {
+    if (r !== 0n) q += 1n;
+  } else if (mode === 'round_half_even') {
+    const twoR = r * 2n;
+    if (twoR > d) q += 1n;
+    else if (twoR === d && (q & 1n) !== 0n) q += 1n;
+  }
+  return Number(q);
+}
+
+export interface AlangOpinion {
+  b: number;
+  d: number;
+  u: number;
+  a: number;
+  ancestry?: number;
+}
+
+function isValidOpinion(v: unknown): v is AlangOpinion {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  const okInt = (x: unknown): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= 1_000_000;
+  if (!okInt(o.b) || !okInt(o.d) || !okInt(o.u) || !okInt(o.a)) return false;
+  return o.b + o.d + o.u === 1_000_000;
+}
+
+export interface HandoffOffer {
+  tx_ref: string;
+  proposed_amount: number;
+  fencing: number;
+}
+
 export type RuleResult = { ok: true } | { ok: false; errors: string[] };
 
 // ---------- rule verify_gate_rule ----------
@@ -83,6 +131,130 @@ export function check_rollback_policy_rule(input: RollbackPolicyRuleInput): Rule
   if (!(input.has_write_permission === true)) errors.push("rbac_rollback_denied");
   if (!(input.target_version < input.current_version)) errors.push("rollback_target_not_older");
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
+// ---------- rule fenced_commit_policy_rule ----------
+export interface FencedCommitPolicyRuleInput {
+  has_write_permission: boolean;
+  requires_human_approval: boolean;
+  human_approved: boolean;
+  base_version: number;
+  draft_version: number;
+  last_fencing: number;
+  incoming_fencing: number;
+}
+
+export function check_fenced_commit_policy_rule(input: FencedCommitPolicyRuleInput): RuleResult {
+  const errors: string[] = [];
+  if (typeof input.has_write_permission !== 'boolean') errors.push("has_write_permission:not_boolean");
+  if (typeof input.requires_human_approval !== 'boolean') errors.push("requires_human_approval:not_boolean");
+  if (typeof input.human_approved !== 'boolean') errors.push("human_approved:not_boolean");
+  if (typeof input.base_version !== 'number' || !Number.isInteger(input.base_version)) errors.push("base_version:not_integer");
+  else if (input.base_version < 0 || input.base_version > 1000000) errors.push("base_version:out_of_range");
+  if (typeof input.draft_version !== 'number' || !Number.isInteger(input.draft_version)) errors.push("draft_version:not_integer");
+  else if (input.draft_version < 0 || input.draft_version > 1000000) errors.push("draft_version:out_of_range");
+  if (typeof input.last_fencing !== 'number' || !Number.isInteger(input.last_fencing)) errors.push("last_fencing:not_integer");
+  else if (input.last_fencing < 0 || input.last_fencing > 1000000000) errors.push("last_fencing:out_of_range");
+  if (typeof input.incoming_fencing !== 'number' || !Number.isInteger(input.incoming_fencing)) errors.push("incoming_fencing:not_integer");
+  else if (input.incoming_fencing < 0 || input.incoming_fencing > 1000000000) errors.push("incoming_fencing:out_of_range");
+  if (errors.length > 0) return { ok: false, errors };
+  if (!(input.has_write_permission === true)) errors.push("rbac_write_denied");
+  if (!(!input.requires_human_approval || input.human_approved)) errors.push("human_approval_required");
+  if (!(input.draft_version === (input.base_version + 1))) errors.push("non_sequential_draft_version");
+  if (!(input.incoming_fencing > input.last_fencing)) errors.push("stale_fencing_token");
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
+// ---------- rule fenced_rollback_policy_rule ----------
+export interface FencedRollbackPolicyRuleInput {
+  has_write_permission: boolean;
+  current_version: number;
+  target_version: number;
+  last_fencing: number;
+  incoming_fencing: number;
+}
+
+export function check_fenced_rollback_policy_rule(input: FencedRollbackPolicyRuleInput): RuleResult {
+  const errors: string[] = [];
+  if (typeof input.has_write_permission !== 'boolean') errors.push("has_write_permission:not_boolean");
+  if (typeof input.current_version !== 'number' || !Number.isInteger(input.current_version)) errors.push("current_version:not_integer");
+  else if (input.current_version < 0 || input.current_version > 1000000) errors.push("current_version:out_of_range");
+  if (typeof input.target_version !== 'number' || !Number.isInteger(input.target_version)) errors.push("target_version:not_integer");
+  else if (input.target_version < 0 || input.target_version > 1000000) errors.push("target_version:out_of_range");
+  if (typeof input.last_fencing !== 'number' || !Number.isInteger(input.last_fencing)) errors.push("last_fencing:not_integer");
+  else if (input.last_fencing < 0 || input.last_fencing > 1000000000) errors.push("last_fencing:out_of_range");
+  if (typeof input.incoming_fencing !== 'number' || !Number.isInteger(input.incoming_fencing)) errors.push("incoming_fencing:not_integer");
+  else if (input.incoming_fencing < 0 || input.incoming_fencing > 1000000000) errors.push("incoming_fencing:out_of_range");
+  if (errors.length > 0) return { ok: false, errors };
+  if (!(input.has_write_permission === true)) errors.push("rbac_rollback_denied");
+  if (!(input.target_version < input.current_version)) errors.push("rollback_target_not_older");
+  if (!(input.incoming_fencing > input.last_fencing)) errors.push("stale_fencing_token");
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
+// ---------- memory kernel_governance_invariants ----------
+export interface KernelGovernanceInvariantsInput {
+  max_verify_retries: number;
+  max_rework_budget: number;
+  min_quorum_belief_ppm: number;
+  max_quorum_uncertainty_ppm: number;
+}
+
+export function check_kernel_governance_invariants(input: KernelGovernanceInvariantsInput): RuleResult {
+  const errors: string[] = [];
+  if (typeof input.max_verify_retries !== 'number' || !Number.isInteger(input.max_verify_retries)) errors.push("max_verify_retries:not_integer");
+  else if (input.max_verify_retries < 1 || input.max_verify_retries > 10) errors.push("max_verify_retries:out_of_range");
+  if (typeof input.max_rework_budget !== 'number' || !Number.isInteger(input.max_rework_budget)) errors.push("max_rework_budget:not_integer");
+  else if (input.max_rework_budget < 1 || input.max_rework_budget > 10) errors.push("max_rework_budget:out_of_range");
+  if (typeof input.min_quorum_belief_ppm !== 'number' || !Number.isInteger(input.min_quorum_belief_ppm)) errors.push("min_quorum_belief_ppm:not_integer");
+  else if (input.min_quorum_belief_ppm < 0 || input.min_quorum_belief_ppm > 1000000) errors.push("min_quorum_belief_ppm:out_of_range");
+  if (typeof input.max_quorum_uncertainty_ppm !== 'number' || !Number.isInteger(input.max_quorum_uncertainty_ppm)) errors.push("max_quorum_uncertainty_ppm:not_integer");
+  else if (input.max_quorum_uncertainty_ppm < 0 || input.max_quorum_uncertainty_ppm > 1000000) errors.push("max_quorum_uncertainty_ppm:out_of_range");
+  if (errors.length > 0) return { ok: false, errors };
+  if (!(input.max_verify_retries <= 5)) errors.push("verify_retry_hard_cap_5");
+  if (!(input.max_rework_budget <= 3)) errors.push("rework_budget_hard_cap_3");
+  if (!(input.min_quorum_belief_ppm >= 800000)) errors.push("epistemic_belief_floor_80pct");
+  if (!(input.max_quorum_uncertainty_ppm <= 150000)) errors.push("epistemic_uncertainty_cap_15pct");
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
+// ---------- transform epistemic_quorum_promotion ----------
+export interface EpistemicQuorumPromotionInput {
+  raw_estimate: number;
+  consensus_opinion: AlangOpinion;
+}
+
+export interface EpistemicQuorumPromotionOutput {
+  promoted_amount: number;
+  net_after_reserve: number;
+}
+
+export type EpistemicQuorumPromotionResult = { ok: true; value: EpistemicQuorumPromotionOutput } | { ok: false; errors: string[] };
+
+export function transform_epistemic_quorum_promotion(input: EpistemicQuorumPromotionInput): EpistemicQuorumPromotionResult {
+  const errors: string[] = [];
+  let _dec_raw_estimate = 0;
+  const _r_raw_estimate = toDecimal(input.raw_estimate, 2);
+  if (!_r_raw_estimate.ok) errors.push("raw_estimate:" + _r_raw_estimate.reason);
+  else if (_r_raw_estimate.scaled < 0 || _r_raw_estimate.scaled > 10000000000) errors.push("raw_estimate:out_of_range");
+  else _dec_raw_estimate = _r_raw_estimate.scaled;
+  if (typeof input.consensus_opinion !== 'object' || input.consensus_opinion === null || Array.isArray(input.consensus_opinion)) errors.push("consensus_opinion:not_opinion");
+  else if (!isValidOpinion(input.consensus_opinion)) errors.push("consensus_opinion:bad_opinion");
+  if (errors.length > 0) return { ok: false, errors };
+  if (!(_dec_raw_estimate > 0)) errors.push("estimate_must_be_positive");
+  if (!(((input.consensus_opinion.b) >= 800000) && ((input.consensus_opinion.u) <= 150000))) errors.push("quorum_not_met");
+  if (errors.length > 0) return { ok: false, errors };
+  const value: EpistemicQuorumPromotionOutput = {
+    promoted_amount: fromDecimal(_dec_raw_estimate, 2),
+    net_after_reserve: fromDecimal(scaleMul(_dec_raw_estimate, 9500, 10000, "round_half_even"), 2),
+  };
+  const _r_out_promoted_amount = toDecimal(value.promoted_amount, 2);
+  if (!_r_out_promoted_amount.ok) errors.push("output:promoted_amount:" + _r_out_promoted_amount.reason);
+  else if (_r_out_promoted_amount.scaled < 0 || _r_out_promoted_amount.scaled > 10000000000) errors.push("output:promoted_amount:out_of_range");
+  const _r_out_net_after_reserve = toDecimal(value.net_after_reserve, 2);
+  if (!_r_out_net_after_reserve.ok) errors.push("output:net_after_reserve:" + _r_out_net_after_reserve.reason);
+  else if (_r_out_net_after_reserve.scaled < 0 || _r_out_net_after_reserve.scaled > 10000000000) errors.push("output:net_after_reserve:out_of_range");
+  return errors.length === 0 ? { ok: true, value } : { ok: false, errors };
 }
 
 // ---------- flow run_lifecycle ----------
@@ -161,6 +333,101 @@ export function step_run_lifecycle(ctx: RunLifecycleContext, action: string, rul
       if (!gates.includes(gate)) return { ok: false, error: 'gate_missing:' + gate };
     }
     for (const rn of RUN_LIFECYCLE_EFFECT_RULES[effect] ?? []) {
+      if (!rules.includes(rn)) return { ok: false, error: 'rule_missing:' + rn };
+    }
+  }
+  const nextLoops: Record<string, number> = { ...ctx.loopCounts, [key]: used + 1 };
+  for (const b of edge.usesBudgets) nextLoops['budget:' + b] = (ctx.loopCounts['budget:' + b] ?? 0) + 1;
+  return {
+    ok: true,
+    ctx: {
+      state: edge.to,
+      passedGates: gates,
+      passedRules: rules,
+      loopCounts: nextLoops,
+      history: [...ctx.history, { from: edge.from, to: edge.to, action: edge.action, effects: edge.effects }],
+    },
+    effects: edge.effects,
+  };
+}
+
+// ---------- flow run_lifecycle_omega ----------
+export type RunLifecycleOmegaState = "queued" | "running" | "validated" | "staged_draft" | "committed" | "rolled_back" | "failed" | "rejected";
+
+export interface RunLifecycleOmegaContext {
+  state: RunLifecycleOmegaState;
+  passedGates: string[];
+  passedRules: string[];
+  loopCounts: Record<string, number>;
+  history: { from: RunLifecycleOmegaState; to: RunLifecycleOmegaState; action: string; effects: string[] }[];
+}
+
+interface RunLifecycleOmegaEdge {
+  from: RunLifecycleOmegaState;
+  to: RunLifecycleOmegaState;
+  action: string;
+  passes: string[];
+  clearsGates: string[];
+  clearsRules: string[];
+  effects: string[];
+  requiresRules: string[];
+  usesBudgets: string[];
+  maxLoops: number | null;
+}
+
+const RUN_LIFECYCLE_OMEGA_EDGES: RunLifecycleOmegaEdge[] = [
+  {"action":"start","clearsGates":[],"clearsRules":[],"effects":[],"from":"queued","maxLoops":null,"passes":[],"requiresRules":[],"to":"running","usesBudgets":[]},
+  {"action":"retry_verify","clearsGates":[],"clearsRules":[],"effects":[],"from":"running","maxLoops":5,"passes":[],"requiresRules":[],"to":"running","usesBudgets":[]},
+  {"action":"verify_pass","clearsGates":[],"clearsRules":[],"effects":[],"from":"running","maxLoops":null,"passes":["deterministic_validate"],"requiresRules":["verify_gate_rule","kernel_governance_invariants"],"to":"validated","usesBudgets":[]},
+  {"action":"fail_run","clearsGates":[],"clearsRules":[],"effects":[],"from":"running","maxLoops":null,"passes":[],"requiresRules":[],"to":"failed","usesBudgets":[]},
+  {"action":"stage_draft","clearsGates":[],"clearsRules":[],"effects":["stage_draft"],"from":"validated","maxLoops":null,"passes":["draft_staged"],"requiresRules":[],"to":"staged_draft","usesBudgets":[]},
+  {"action":"revise_draft","clearsGates":["deterministic_validate","draft_staged"],"clearsRules":["verify_gate_rule","kernel_governance_invariants"],"effects":[],"from":"staged_draft","maxLoops":null,"passes":[],"requiresRules":[],"to":"running","usesBudgets":["rework_pool"]},
+  {"action":"reject_draft","clearsGates":[],"clearsRules":[],"effects":[],"from":"staged_draft","maxLoops":null,"passes":[],"requiresRules":[],"to":"rejected","usesBudgets":[]},
+  {"action":"commit","clearsGates":[],"clearsRules":[],"effects":["commit_state"],"from":"staged_draft","maxLoops":null,"passes":["approval_gate"],"requiresRules":["fenced_commit_policy_rule"],"to":"committed","usesBudgets":[]},
+  {"action":"rollback","clearsGates":[],"clearsRules":[],"effects":["rollback_state"],"from":"committed","maxLoops":null,"passes":[],"requiresRules":["fenced_rollback_policy_rule"],"to":"rolled_back","usesBudgets":[]},
+];
+
+const RUN_LIFECYCLE_OMEGA_BUDGETS: Record<string, number> = {"rework_pool":3};
+const RUN_LIFECYCLE_OMEGA_EFFECT_GATES: Record<string, string[]> = {"commit_state":["deterministic_validate","draft_staged","approval_gate"],"rollback_state":["draft_staged"],"stage_draft":["deterministic_validate"]};
+const RUN_LIFECYCLE_OMEGA_EFFECT_RULES: Record<string, string[]> = {"commit_state":["verify_gate_rule","fenced_commit_policy_rule","kernel_governance_invariants"],"rollback_state":["fenced_rollback_policy_rule"],"stage_draft":["verify_gate_rule","kernel_governance_invariants"]};
+const RUN_LIFECYCLE_OMEGA_RULE_CHECKERS: Record<string, (input: never) => { ok: boolean; errors?: string[] }> = {
+  "verify_gate_rule": check_verify_gate_rule as (input: never) => { ok: boolean; errors?: string[] },
+  "kernel_governance_invariants": check_kernel_governance_invariants as (input: never) => { ok: boolean; errors?: string[] },
+  "fenced_commit_policy_rule": check_fenced_commit_policy_rule as (input: never) => { ok: boolean; errors?: string[] },
+  "fenced_rollback_policy_rule": check_fenced_rollback_policy_rule as (input: never) => { ok: boolean; errors?: string[] },
+};
+
+export type RunLifecycleOmegaStep = { ok: true; ctx: RunLifecycleOmegaContext; effects: string[] } | { ok: false; error: string; ruleErrors?: string[] };
+
+export function create_run_lifecycle_omega(): RunLifecycleOmegaContext {
+  return { state: "queued", passedGates: [], passedRules: [], loopCounts: {}, history: [] };
+}
+
+export function step_run_lifecycle_omega(ctx: RunLifecycleOmegaContext, action: string, ruleInputs?: Record<string, unknown>): RunLifecycleOmegaStep {
+  const edge = RUN_LIFECYCLE_OMEGA_EDGES.find((e) => e.from === ctx.state && e.action === action);
+  if (!edge) return { ok: false, error: 'illegal_transition' };
+  const key = edge.from + '->' + edge.to + ':' + edge.action;
+  const used = ctx.loopCounts[key] ?? 0;
+  if (edge.maxLoops !== null && used >= edge.maxLoops) return { ok: false, error: 'loop_limit_exceeded' };
+  for (const b of edge.usesBudgets) {
+    if ((ctx.loopCounts['budget:' + b] ?? 0) >= (RUN_LIFECYCLE_OMEGA_BUDGETS[b] ?? 0)) return { ok: false, error: 'loop_limit_exceeded' };
+  }
+  for (const rn of edge.requiresRules) {
+    const fn = RUN_LIFECYCLE_OMEGA_RULE_CHECKERS[rn];
+    const raw = ruleInputs?.[rn];
+    if (!fn || raw === null || typeof raw !== 'object') return { ok: false, error: 'rule_failed:' + rn, ruleErrors: ['missing_rule_input'] };
+    const res = fn(raw as never);
+    if (!res.ok) return { ok: false, error: 'rule_failed:' + rn, ruleErrors: res.errors ?? [] };
+  }
+  const clearedGates = new Set(edge.clearsGates);
+  const clearedRules = new Set(edge.clearsRules);
+  const gates = Array.from(new Set([...ctx.passedGates.filter((g) => !clearedGates.has(g)), ...edge.passes]));
+  const rules = Array.from(new Set([...ctx.passedRules.filter((r) => !clearedRules.has(r)), ...edge.requiresRules]));
+  for (const effect of edge.effects) {
+    for (const gate of RUN_LIFECYCLE_OMEGA_EFFECT_GATES[effect] ?? []) {
+      if (!gates.includes(gate)) return { ok: false, error: 'gate_missing:' + gate };
+    }
+    for (const rn of RUN_LIFECYCLE_OMEGA_EFFECT_RULES[effect] ?? []) {
       if (!rules.includes(rn)) return { ok: false, error: 'rule_missing:' + rn };
     }
   }

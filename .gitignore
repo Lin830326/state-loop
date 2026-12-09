@@ -1,4 +1,5 @@
 .state-loop-tmp/
+.alang-cas/bus/
 node_modules/
 *.log
 sdks/python/.venv/

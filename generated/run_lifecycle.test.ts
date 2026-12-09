@@ -118,6 +118,142 @@ test("rollback_policy_rule：型別邊界攔截 target_version:out_of_range", ()
   assert.ok(res.errors.includes("target_version:out_of_range"), JSON.stringify(res));
 });
 
+// ---------- fenced_commit_policy_rule ----------
+test("fenced_commit_policy_rule：Z3 見證輸入通過驗證", () => {
+  const res = mod.check_fenced_commit_policy_rule({"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false});
+  assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+test("fenced_commit_policy_rule：Z3 反例觸發錯誤碼 human_approval_required", () => {
+  const res = mod.check_fenced_commit_policy_rule({"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("human_approval_required"), JSON.stringify(res));
+});
+
+test("fenced_commit_policy_rule：Z3 反例觸發錯誤碼 non_sequential_draft_version", () => {
+  const res = mod.check_fenced_commit_policy_rule({"base_version":0,"draft_version":0,"has_write_permission":true,"human_approved":true,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("non_sequential_draft_version"), JSON.stringify(res));
+});
+
+test("fenced_commit_policy_rule：Z3 反例觸發錯誤碼 rbac_write_denied", () => {
+  const res = mod.check_fenced_commit_policy_rule({"base_version":0,"draft_version":1,"has_write_permission":false,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("rbac_write_denied"), JSON.stringify(res));
+});
+
+test("fenced_commit_policy_rule：Z3 反例觸發錯誤碼 stale_fencing_token", () => {
+  const res = mod.check_fenced_commit_policy_rule({"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":true,"incoming_fencing":0,"last_fencing":0,"requires_human_approval":false});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("stale_fencing_token"), JSON.stringify(res));
+});
+
+test("fenced_commit_policy_rule：型別邊界攔截 base_version:out_of_range", () => {
+  const bad = { ...{"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false}, base_version: 1000001 };
+  const res = mod.check_fenced_commit_policy_rule(bad);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("base_version:out_of_range"), JSON.stringify(res));
+});
+
+test("fenced_commit_policy_rule：型別邊界攔截 draft_version:out_of_range", () => {
+  const bad = { ...{"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false}, draft_version: 1000001 };
+  const res = mod.check_fenced_commit_policy_rule(bad);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("draft_version:out_of_range"), JSON.stringify(res));
+});
+
+test("fenced_commit_policy_rule：型別邊界攔截 last_fencing:out_of_range", () => {
+  const bad = { ...{"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false}, last_fencing: 1000000001 };
+  const res = mod.check_fenced_commit_policy_rule(bad);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("last_fencing:out_of_range"), JSON.stringify(res));
+});
+
+test("fenced_commit_policy_rule：型別邊界攔截 incoming_fencing:out_of_range", () => {
+  const bad = { ...{"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false}, incoming_fencing: 1000000001 };
+  const res = mod.check_fenced_commit_policy_rule(bad);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("incoming_fencing:out_of_range"), JSON.stringify(res));
+});
+
+// ---------- fenced_rollback_policy_rule ----------
+test("fenced_rollback_policy_rule：Z3 見證輸入通過驗證", () => {
+  const res = mod.check_fenced_rollback_policy_rule({"current_version":1,"has_write_permission":true,"incoming_fencing":1,"last_fencing":0,"target_version":0});
+  assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+test("fenced_rollback_policy_rule：Z3 反例觸發錯誤碼 rbac_rollback_denied", () => {
+  const res = mod.check_fenced_rollback_policy_rule({"current_version":1,"has_write_permission":false,"incoming_fencing":1,"last_fencing":0,"target_version":0});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("rbac_rollback_denied"), JSON.stringify(res));
+});
+
+test("fenced_rollback_policy_rule：Z3 反例觸發錯誤碼 rollback_target_not_older", () => {
+  const res = mod.check_fenced_rollback_policy_rule({"current_version":0,"has_write_permission":true,"incoming_fencing":1,"last_fencing":0,"target_version":0});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("rollback_target_not_older"), JSON.stringify(res));
+});
+
+test("fenced_rollback_policy_rule：Z3 反例觸發錯誤碼 stale_fencing_token", () => {
+  const res = mod.check_fenced_rollback_policy_rule({"current_version":1,"has_write_permission":true,"incoming_fencing":0,"last_fencing":0,"target_version":0});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("stale_fencing_token"), JSON.stringify(res));
+});
+
+test("fenced_rollback_policy_rule：型別邊界攔截 current_version:out_of_range", () => {
+  const bad = { ...{"current_version":1,"has_write_permission":true,"incoming_fencing":1,"last_fencing":0,"target_version":0}, current_version: 1000001 };
+  const res = mod.check_fenced_rollback_policy_rule(bad);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("current_version:out_of_range"), JSON.stringify(res));
+});
+
+test("fenced_rollback_policy_rule：型別邊界攔截 target_version:out_of_range", () => {
+  const bad = { ...{"current_version":1,"has_write_permission":true,"incoming_fencing":1,"last_fencing":0,"target_version":0}, target_version: 1000001 };
+  const res = mod.check_fenced_rollback_policy_rule(bad);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("target_version:out_of_range"), JSON.stringify(res));
+});
+
+test("fenced_rollback_policy_rule：型別邊界攔截 last_fencing:out_of_range", () => {
+  const bad = { ...{"current_version":1,"has_write_permission":true,"incoming_fencing":1,"last_fencing":0,"target_version":0}, last_fencing: 1000000001 };
+  const res = mod.check_fenced_rollback_policy_rule(bad);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("last_fencing:out_of_range"), JSON.stringify(res));
+});
+
+test("fenced_rollback_policy_rule：型別邊界攔截 incoming_fencing:out_of_range", () => {
+  const bad = { ...{"current_version":1,"has_write_permission":true,"incoming_fencing":1,"last_fencing":0,"target_version":0}, incoming_fencing: 1000000001 };
+  const res = mod.check_fenced_rollback_policy_rule(bad);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("incoming_fencing:out_of_range"), JSON.stringify(res));
+});
+
+// ---------- epistemic_quorum_promotion ----------
+test("epistemic_quorum_promotion：Z3 見證輸入通過驗證", () => {
+  const res = mod.transform_epistemic_quorum_promotion({"consensus_opinion":{"a":0,"b":1000000,"d":0,"u":0},"raw_estimate":0.4});
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(typeof res.value, 'object');
+});
+
+test("epistemic_quorum_promotion：Z3 反例觸發錯誤碼 estimate_must_be_positive", () => {
+  const res = mod.transform_epistemic_quorum_promotion({"consensus_opinion":{"a":0,"b":1000000,"d":0,"u":0},"raw_estimate":0});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("estimate_must_be_positive"), JSON.stringify(res));
+});
+
+test("epistemic_quorum_promotion：Z3 反例觸發錯誤碼 quorum_not_met", () => {
+  const res = mod.transform_epistemic_quorum_promotion({"consensus_opinion":{"a":0,"b":849999,"d":0,"u":150001},"raw_estimate":0.4});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("quorum_not_met"), JSON.stringify(res));
+});
+
+test("epistemic_quorum_promotion：型別邊界攔截 raw_estimate:out_of_range", () => {
+  const bad = { ...{"consensus_opinion":{"a":0,"b":1000000,"d":0,"u":0},"raw_estimate":0.4}, raw_estimate: 100000000.01 };
+  const res = mod.transform_epistemic_quorum_promotion(bad);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("raw_estimate:out_of_range"), JSON.stringify(res));
+});
+
 // ---------- flow run_lifecycle ----------
 test("run_lifecycle：合法路徑從 queued 走到終點", () => {
   let ctx = mod.create_run_lifecycle();
@@ -180,4 +316,82 @@ test("run_lifecycle：未過規則 verify_gate_rule 不得觸發 commit_state", 
   const r = mod.step_run_lifecycle(forged, "commit", {"commit_policy_rule":{"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"requires_human_approval":false}});
   assert.equal(r.ok, false);
   assert.equal(r.error, "rule_missing:verify_gate_rule");
+});
+
+// ---------- flow run_lifecycle_omega ----------
+test("run_lifecycle_omega：合法路徑從 queued 走到終點", () => {
+  let ctx = mod.create_run_lifecycle_omega();
+  {
+    const r = mod.step_run_lifecycle_omega(ctx, "start");
+    assert.equal(r.ok, true, JSON.stringify(r));
+    ctx = r.ctx;
+  }
+  {
+    const r = mod.step_run_lifecycle_omega(ctx, "fail_run");
+    assert.equal(r.ok, true, JSON.stringify(r));
+    ctx = r.ctx;
+  }
+  assert.equal(ctx.state, "failed");
+});
+
+test("run_lifecycle_omega：非法動作被拒", () => {
+  const ctx = mod.create_run_lifecycle_omega();
+  const r = mod.step_run_lifecycle_omega(ctx, '__illegal_action__');
+  assert.deepEqual(r, { ok: false, error: 'illegal_transition' });
+});
+
+test("run_lifecycle_omega：未過閘門 deterministic_validate 不得觸發 stage_draft", () => {
+  const forged = { ...mod.create_run_lifecycle_omega(), state: "validated", passedGates: [] };
+  const r = mod.step_run_lifecycle_omega(forged, "stage_draft");
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "gate_missing:deterministic_validate");
+});
+
+test("run_lifecycle_omega：未過閘門 deterministic_validate 不得觸發 commit_state", () => {
+  const forged = { ...mod.create_run_lifecycle_omega(), state: "staged_draft", passedGates: ["draft_staged","approval_gate"] };
+  const r = mod.step_run_lifecycle_omega(forged, "commit", {"fenced_commit_policy_rule":{"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false}});
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "gate_missing:deterministic_validate");
+});
+
+test("run_lifecycle_omega：未過閘門 draft_staged 不得觸發 commit_state", () => {
+  const forged = { ...mod.create_run_lifecycle_omega(), state: "staged_draft", passedGates: ["deterministic_validate","approval_gate"] };
+  const r = mod.step_run_lifecycle_omega(forged, "commit", {"fenced_commit_policy_rule":{"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false}});
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "gate_missing:draft_staged");
+});
+
+test("run_lifecycle_omega：未過閘門 draft_staged 不得觸發 rollback_state", () => {
+  const forged = { ...mod.create_run_lifecycle_omega(), state: "committed", passedGates: [] };
+  const r = mod.step_run_lifecycle_omega(forged, "rollback", {"fenced_rollback_policy_rule":{"current_version":1,"has_write_permission":true,"incoming_fencing":1,"last_fencing":0,"target_version":0}});
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "gate_missing:draft_staged");
+});
+
+test("run_lifecycle_omega：未過規則 verify_gate_rule 不得觸發 stage_draft", () => {
+  const forged = { ...mod.create_run_lifecycle_omega(), state: "validated", passedGates: ["deterministic_validate"], passedRules: ["kernel_governance_invariants"] };
+  const r = mod.step_run_lifecycle_omega(forged, "stage_draft");
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "rule_missing:verify_gate_rule");
+});
+
+test("run_lifecycle_omega：未過規則 kernel_governance_invariants 不得觸發 stage_draft", () => {
+  const forged = { ...mod.create_run_lifecycle_omega(), state: "validated", passedGates: ["deterministic_validate"], passedRules: ["verify_gate_rule"] };
+  const r = mod.step_run_lifecycle_omega(forged, "stage_draft");
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "rule_missing:kernel_governance_invariants");
+});
+
+test("run_lifecycle_omega：未過規則 verify_gate_rule 不得觸發 commit_state", () => {
+  const forged = { ...mod.create_run_lifecycle_omega(), state: "staged_draft", passedGates: ["deterministic_validate","draft_staged","approval_gate"], passedRules: ["fenced_commit_policy_rule","kernel_governance_invariants"] };
+  const r = mod.step_run_lifecycle_omega(forged, "commit", {"fenced_commit_policy_rule":{"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false}});
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "rule_missing:verify_gate_rule");
+});
+
+test("run_lifecycle_omega：未過規則 kernel_governance_invariants 不得觸發 commit_state", () => {
+  const forged = { ...mod.create_run_lifecycle_omega(), state: "staged_draft", passedGates: ["deterministic_validate","draft_staged","approval_gate"], passedRules: ["verify_gate_rule","fenced_commit_policy_rule"] };
+  const r = mod.step_run_lifecycle_omega(forged, "commit", {"fenced_commit_policy_rule":{"base_version":0,"draft_version":1,"has_write_permission":true,"human_approved":false,"incoming_fencing":1,"last_fencing":0,"requires_human_approval":false}});
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "rule_missing:kernel_governance_invariants");
 });

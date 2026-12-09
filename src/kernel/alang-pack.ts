@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ActorContext, ValidationIssue, ValidationReport } from '../core/types.ts';
+import type { CapabilityToken, PrincipalKind } from './capability.ts';
 import type { StateValidator } from './types.ts';
 
 export type AlangRuleChecker = (input: Record<string, unknown>) =>
@@ -22,7 +24,7 @@ export interface AlangDiagnostic {
   counterexample?: unknown;
 }
 
-/** A-Lang 規格未通過 Z3 驗證時拋出的結構化錯誤 */
+/** A-Lang 規格未通過 Z3 或 Farkas 證明驗證時拋出的結構化錯誤 */
 export class AlangVerificationError extends Error {
   readonly code = 'ALANG_VERIFICATION_FAILED';
   readonly diagnostics: AlangDiagnostic[];
@@ -43,24 +45,278 @@ export interface CompileAlangOptions {
   alangBinary?: string;
   /** 指定產出檔案目錄（若省略則自動使用系統暫存目錄） */
   outDir?: string;
+  /** 供 compileFromSource 解析相對路徑 (import "...") 的基準目錄 */
+  baseDir?: string;
+  /** 模擬或強制測試 Z3 不可用情境（供 loadWithFarkasFallback 容災驗證） */
+  simulateZ3Unavailable?: boolean;
+}
+
+/** 可攜式零 Z3 信任證明憑證（對齊 A-Lang Ω proof_cert.go） */
+export interface AlangProofCertificate {
+  version: string;
+  module_hash: string;
+  unit: string;
+  kind: string;
+  rlimit: number;
+  proven_properties?: string[];
+  witness?: Record<string, unknown>;
+  counterexamples?: Record<string, Record<string, unknown>>;
+  farkas_proofs?: Array<Record<string, unknown>>;
+  digest: string;
+  pub_key?: string;
+  signature?: string;
+}
+
+export interface AlangCertVerifyResult {
+  ok: boolean;
+  file?: string;
+  verified: number;
+  results: Array<{
+    unit: string;
+    kind: string;
+    farkas_proofs: number;
+    ok: boolean;
+    error?: string;
+  }>;
+}
+
+export interface AlangMemoryEvolutionReport {
+  ok: boolean;
+  unit?: string;
+  classification?: string;
+  error_code?: string;
+  message?: string;
+  warnings?: Array<{ code?: string; message?: string }>;
+  diagnostics?: AlangDiagnostic[];
+  [key: string]: unknown;
+}
+
+export interface AlangFlowEdgeSpec {
+  from: string;
+  to: string;
+  action: string;
+  passes: string[];
+}
+
+export interface AlangUnitCatalog {
+  rules: string[];
+  memories: string[];
+  transforms: string[];
+  flows: string[];
+  protocols: string[];
+}
+
+export type AlangVerificationMode = 'z3_strict' | 'farkas_zero_z3';
+
+interface CliExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+function execAlangCli(alangBin: string, args: string[]): Promise<CliExecResult> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(alangBin, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+        rejectPromise(error);
+        return;
+      }
+      const exitCode =
+        error && typeof (error as { code?: unknown }).code === 'number'
+          ? (error as { code: number }).code
+          : error
+            ? 1
+            : 0;
+      resolvePromise({ exitCode, stdout, stderr });
+    });
+  });
+}
+
+// ---------- 輕量 S-Expression 解析器（萃取頂層單元與 Flow 閘門主體映射） ----------
+
+type SExprNode = string | SExprNode[];
+
+function parseSExpressions(source: string): SExprNode[] {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === ';') {
+      while (i < source.length && source[i] !== '\n') i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      tokens.push(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      let str = '"';
+      i += 1;
+      while (i < source.length) {
+        const c = source[i];
+        str += c;
+        i += 1;
+        if (c === '\\' && i < source.length) {
+          str += source[i];
+          i += 1;
+        } else if (c === '"') {
+          break;
+        }
+      }
+      tokens.push(str);
+      continue;
+    }
+    let atom = '';
+    while (i < source.length && !/[\s();]/.test(source[i])) {
+      atom += source[i];
+      i += 1;
+    }
+    tokens.push(atom);
+  }
+
+  let idx = 0;
+  function readNode(): SExprNode | undefined {
+    if (idx >= tokens.length) return undefined;
+    const tok = tokens[idx];
+    idx += 1;
+    if (tok === '(') {
+      const list: SExprNode[] = [];
+      while (idx < tokens.length && tokens[idx] !== ')') {
+        const child = readNode();
+        if (child !== undefined) list.push(child);
+      }
+      if (idx < tokens.length && tokens[idx] === ')') idx += 1;
+      return list;
+    }
+    if (tok === ')') return undefined;
+    return tok;
+  }
+
+  const forms: SExprNode[] = [];
+  while (idx < tokens.length) {
+    const node = readNode();
+    if (node !== undefined) forms.push(node);
+  }
+  return forms;
+}
+
+function unquoteAtom(atom: SExprNode | undefined): string {
+  if (typeof atom !== 'string') return '';
+  if (atom.startsWith('"') && atom.endsWith('"')) {
+    try {
+      return JSON.parse(atom) as string;
+    } catch {
+      return atom.slice(1, -1);
+    }
+  }
+  return atom;
+}
+
+function extractSpecMetadata(source: string): {
+  catalog: AlangUnitCatalog;
+  flowGatePrincipals: Map<string, Record<string, PrincipalKind>>;
+  flowEdges: Map<string, AlangFlowEdgeSpec[]>;
+} {
+  const catalog: AlangUnitCatalog = {
+    rules: [],
+    memories: [],
+    transforms: [],
+    flows: [],
+    protocols: [],
+  };
+  const flowGatePrincipals = new Map<string, Record<string, PrincipalKind>>();
+  const flowEdges = new Map<string, AlangFlowEdgeSpec[]>();
+
+  const forms = parseSExpressions(source);
+  for (const form of forms) {
+    if (!Array.isArray(form) || form.length < 2 || typeof form[0] !== 'string') continue;
+    const head = form[0];
+    const unitName = unquoteAtom(form[1]);
+    if (!unitName) continue;
+
+    if (head === 'rule') catalog.rules.push(unitName);
+    else if (head === 'memory') catalog.memories.push(unitName);
+    else if (head === 'transform') catalog.transforms.push(unitName);
+    else if (head === 'protocol') catalog.protocols.push(unitName);
+    else if (head === 'flow') {
+      catalog.flows.push(unitName);
+      const gates: Record<string, PrincipalKind> = {};
+      const edges: AlangFlowEdgeSpec[] = [];
+
+      for (let i = 2; i < form.length; i += 1) {
+        const clause = form[i];
+        if (!Array.isArray(clause) || clause.length < 2 || typeof clause[0] !== 'string') continue;
+        if (clause[0] === 'gates') {
+          for (let g = 1; g < clause.length; g += 1) {
+            const entry = clause[g];
+            if (typeof entry === 'string') {
+              gates[entry] = 'any';
+            } else if (Array.isArray(entry) && entry.length >= 2) {
+              const gName = unquoteAtom(entry[0]);
+              const pKind = unquoteAtom(entry[1]) as PrincipalKind;
+              if (gName) {
+                gates[gName] =
+                  pKind === 'human' || pKind === 'verifier' || pKind === 'agent' ? pKind : 'any';
+              }
+            }
+          }
+        } else if (clause[0] === 'edge' && clause.length >= 4) {
+          const from = unquoteAtom(clause[1]);
+          const to = unquoteAtom(clause[2]);
+          let action = '';
+          const passes: string[] = [];
+          for (let k = 3; k < clause.length; k += 1) {
+            const sub = clause[k];
+            if (!Array.isArray(sub) || sub.length < 2 || typeof sub[0] !== 'string') continue;
+            if (sub[0] === 'action') {
+              action = unquoteAtom(sub[1]);
+            } else if (sub[0] === 'passes') {
+              for (let p = 1; p < sub.length; p += 1) {
+                const gn = unquoteAtom(sub[p]);
+                if (gn) passes.push(gn);
+              }
+            }
+          }
+          if (from && to && action) {
+            edges.push({ from, to, action, passes });
+          }
+        }
+      }
+      flowGatePrincipals.set(unitName, gates);
+      flowEdges.set(unitName, edges);
+    }
+  }
+
+  return { catalog, flowGatePrincipals, flowEdges };
 }
 
 /**
- * A-Lang 一等公民規則掛載器（AlangRulePack）。
- * 讓每個內嵌軟體用各自專屬的 `.al` 規格定義業務規則、資料轉換或審批流：
- *   1. 載入時即透過 `alang build --z3 --strict` 完成形式化驗證（有矛盾/死規則/繞過就當場拒絕）
- *   2. 轉譯成零依賴 TypeScript 並直接掛入 StateKernel 的安全校驗邊界
- *   3. 同時把 `.al` 原始規格攤開給活在軟體裡的 Agent 閱讀，不需靠猜測 API
+ * A-Lang Ω v2.2.0 一等公民規則與認知記憶掛載器（AlangRulePack）。
+ * 完整支援：
+ *   - `rule` / `memory` / `transform` / `flow` / `protocol` 與跨檔 SHA-256 釘選 `(import ...)`
+ *   - Z3 `--strict` 證明與 Level-2 零 Z3 信任 Farkas 證明憑證容災降級載入
+ *   - 4 態結晶記憶演化（`evolveMemory`）、半格合併（`mergeMemory`）、E-Graph 壓縮合成（`synthesizeMemory`）
+ *   - Tier-0 二進位編譯（`.wasm` / `.albc`）、受約束解碼文法匯出（GBNF / Lark / JSON Schema）與原生 VM 執行
  */
 export class AlangRulePack {
   readonly name: string;
   readonly source: string;
   readonly proofs: unknown[];
   readonly compiledPath: string;
+  readonly verificationMode: AlangVerificationMode;
+  readonly catalog: AlangUnitCatalog;
   private readonly specPath: string;
   private readonly alangBinary: string;
   private readonly mod: Record<string, unknown>;
   private readonly tempDirToClean?: string;
+  private readonly flowGatePrincipals: Map<string, Record<string, PrincipalKind>>;
+  private readonly flowEdges: Map<string, AlangFlowEdgeSpec[]>;
+  private cachedModuleHash?: string;
 
   private constructor(params: {
     name: string;
@@ -70,6 +326,7 @@ export class AlangRulePack {
     specPath: string;
     alangBinary: string;
     mod: Record<string, unknown>;
+    verificationMode: AlangVerificationMode;
     tempDirToClean?: string;
   }) {
     this.name = params.name;
@@ -79,31 +336,156 @@ export class AlangRulePack {
     this.specPath = params.specPath;
     this.alangBinary = params.alangBinary;
     this.mod = params.mod;
+    this.verificationMode = params.verificationMode;
     this.tempDirToClean = params.tempDirToClean;
+
+    const meta = extractSpecMetadata(params.source);
+    this.catalog = meta.catalog;
+    this.flowGatePrincipals = meta.flowGatePrincipals;
+    this.flowEdges = meta.flowEdges;
   }
 
-  /** 從磁碟 `.alang` / `.al` 規格檔案驗證、編譯並載入 */
+  /** 從磁碟 `.alang` / `.al` / `.alir` / `.albc` 規格檔案驗證、編譯並載入 */
   static async compileFromFile(
     alFilePath: string,
     options?: CompileAlangOptions,
   ): Promise<AlangRulePack> {
     const absPath = resolve(alFilePath);
     const source = await readFile(absPath, 'utf8');
-    const name = basename(absPath).replace(/\.(alang|al)$/, '');
-    return AlangRulePack.compileInternal(name, absPath, source, options, false);
+    const name = basename(absPath).replace(/\.(alang|al|alir|albc)$/, '');
+    return AlangRulePack.compileInternal(name, absPath, source, options, false, true);
   }
 
-  /** 從純文字 `.alang` 規格字串驗證、編譯並載入 */
+  /** 從純文字 `.alang` 規格字串驗證、編譯並載入（支援透過 options.baseDir 解析相對 import） */
   static async compileFromSource(
     name: string,
     source: string,
     options?: CompileAlangOptions,
   ): Promise<AlangRulePack> {
-    const workDir = await mkdtemp(join(tmpdir(), 'state-loop-alang-'));
     const safeName = name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec';
+    if (options?.baseDir) {
+      const absBase = resolve(options.baseDir);
+      const token = randomBytes(6).toString('hex');
+      const inlineSpecPath = join(absBase, `.state-loop-inline-${safeName}-${token}.alang`);
+      const outDir = options.outDir ?? (await mkdtemp(join(tmpdir(), 'state-loop-alang-')));
+      await writeFile(inlineSpecPath, source, 'utf8');
+      try {
+        return await AlangRulePack.compileInternal(
+          name,
+          inlineSpecPath,
+          source,
+          { ...options, outDir },
+          !options.outDir,
+          true,
+        );
+      } finally {
+        await rm(inlineSpecPath, { force: true });
+      }
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), 'state-loop-alang-'));
     const specPath = join(workDir, `${safeName}.alang`);
     await writeFile(specPath, source, 'utf8');
-    return AlangRulePack.compileInternal(name, specPath, source, { ...options, outDir: workDir }, true);
+    return AlangRulePack.compileInternal(
+      name,
+      specPath,
+      source,
+      { ...options, outDir: workDir },
+      true,
+      true,
+    );
+  }
+
+  /**
+   * Level-2 零 Z3 信任容災降級載入器（Farkas Proof-Carrying Code Fallback）：
+   *   1. 優先嘗試標準 `alang build --z3 --strict`
+   *   2. 若 Z3 不可用（或 `simulateZ3Unavailable: true`），立刻切換至零 Z3 Farkas 對偶證明驗簽（`alang cert verify`）
+   *   3. 偽造或過期憑證將當場拋出含 `E_INVALID_FARKAS_PROOF` 之 AlangVerificationError；驗簽通過後零停機載入
+   */
+  static async loadWithFarkasFallback(
+    alFilePath: string,
+    certificates: AlangProofCertificate[],
+    options?: CompileAlangOptions,
+  ): Promise<AlangRulePack> {
+    const absPath = resolve(alFilePath);
+    const source = await readFile(absPath, 'utf8');
+    const name = basename(absPath).replace(/\.(alang|al|alir|albc)$/, '');
+    const alangBin = options?.alangBinary ?? 'alang';
+
+    if (!options?.simulateZ3Unavailable) {
+      try {
+        return await AlangRulePack.compileInternal(name, absPath, source, options, false, true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const looksLikeZ3Outage =
+          msg.toLowerCase().includes('z3') || msg.includes('ENOENT') || msg.includes('timeout');
+        if (!looksLikeZ3Outage) {
+          throw err;
+        }
+      }
+    }
+
+    // 零 Z3 容災路徑：先獨立驗證 Farkas 證明憑證（alang cert verify 完全不啟動 Z3）
+    const certVerify = await AlangRulePack.verifyCertificatesForFile(absPath, certificates, alangBin);
+    if (!certVerify.ok) {
+      const diags: AlangDiagnostic[] = certVerify.results
+        .filter((r) => !r.ok)
+        .map((r) => ({
+          code:
+            r.error && r.error.includes('E_INVALID_FARKAS_PROOF')
+              ? 'E_INVALID_FARKAS_PROOF'
+              : 'E_INVALID_PROOF_CERTIFICATE',
+          unit: r.unit,
+          message: r.error ?? 'Farkas 證明憑證驗證失敗',
+        }));
+      throw new AlangVerificationError(
+        name,
+        diags.length > 0
+          ? diags
+          : [{ code: 'E_INVALID_PROOF_CERTIFICATE', message: '零 Z3 Farkas 憑證驗證未通過' }],
+      );
+    }
+
+    // 憑證數學驗簽通過後，以不帶 --z3 的確定性轉譯完成零停機熱載入
+    return AlangRulePack.compileInternal(name, absPath, source, options, false, false);
+  }
+
+  private static async verifyCertificatesForFile(
+    specPath: string,
+    certificates: AlangProofCertificate[],
+    alangBin: string,
+  ): Promise<AlangCertVerifyResult> {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-cert-'));
+    try {
+      const certPath = join(tmpDir, 'certs.json');
+      await writeFile(certPath, JSON.stringify(certificates, null, 2), 'utf8');
+      const res = await execAlangCli(alangBin, ['cert', 'verify', specPath, '--cert', certPath]);
+      try {
+        const parsed = JSON.parse(res.stdout) as AlangCertVerifyResult;
+        return {
+          ok: Boolean(parsed.ok) && res.exitCode === 0,
+          file: parsed.file,
+          verified: parsed.verified ?? 0,
+          results: parsed.results ?? [],
+        };
+      } catch {
+        return {
+          ok: false,
+          verified: 0,
+          results: [
+            {
+              unit: '*',
+              kind: 'certificate',
+              farkas_proofs: 0,
+              ok: false,
+              error: res.stderr || res.stdout || 'cert verify 執行失敗',
+            },
+          ],
+        };
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   }
 
   private static async compileInternal(
@@ -112,34 +494,19 @@ export class AlangRulePack {
     source: string,
     options: CompileAlangOptions | undefined,
     ownsTempDir: boolean,
+    useZ3Strict: boolean,
   ): Promise<AlangRulePack> {
     const alangBin = options?.alangBinary ?? 'alang';
     const workDir = options?.outDir ?? (await mkdtemp(join(tmpdir(), 'state-loop-alang-')));
     const shouldCleanDir = ownsTempDir || !options?.outDir;
     const outPath = join(workDir, `${name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec'}.ts`);
 
-    const buildRes = await new Promise<{ exitCode: number; stdout: string; stderr: string }>(
-      (resolvePromise, rejectPromise) => {
-        execFile(
-          alangBin,
-          ['build', specPath, '--out', outPath, '--target', 'ts', '--z3', '--strict'],
-          { maxBuffer: 4 * 1024 * 1024 },
-          (error, stdout, stderr) => {
-            if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
-              rejectPromise(error);
-              return;
-            }
-            const exitCode =
-              error && typeof (error as { code?: unknown }).code === 'number'
-                ? (error as { code: number }).code
-                : error
-                  ? 1
-                  : 0;
-            resolvePromise({ exitCode, stdout, stderr });
-          },
-        );
-      },
-    );
+    const buildArgs = ['build', specPath, '--out', outPath, '--target', 'ts'];
+    if (useZ3Strict) {
+      buildArgs.push('--z3', '--strict');
+    }
+
+    const buildRes = await execAlangCli(alangBin, buildArgs);
 
     let parsed: { ok?: boolean; diagnostics?: AlangDiagnostic[]; proofs?: unknown[] } = {};
     try {
@@ -171,7 +538,318 @@ export class AlangRulePack {
       specPath,
       alangBinary: alangBin,
       mod,
+      verificationMode: useZ3Strict ? 'z3_strict' : 'farkas_zero_z3',
       tempDirToClean: shouldCleanDir ? workDir : undefined,
+    });
+  }
+
+  /** 確保本規格在磁碟上有可讀路徑（供子指令呼叫），並在使用完畢後自動清理暫存檔 */
+  private async withReadableSpecPath<T>(fn: (resolvedSpecPath: string) => Promise<T>): Promise<T> {
+    try {
+      await readFile(this.specPath, 'utf8');
+      return await fn(this.specPath);
+    } catch {
+      const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-spec-'));
+      try {
+        const tmpSpec = join(tempDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec'}.alang`);
+        await writeFile(tmpSpec, this.source, 'utf8');
+        return await fn(tmpSpec);
+      } finally {
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  /** 取得指定 flow 宣告的閘門主體綁定表（human / verifier / agent / any） */
+  getFlowGatePrincipals(flowName: string): Record<string, PrincipalKind> {
+    return { ...(this.flowGatePrincipals.get(flowName) ?? {}) };
+  }
+
+  /** 取得指定 flow 在特定 (fromState, action) 轉移邊上所跨越的閘門清單 */
+  getFlowEdgePassedGates(flowName: string, fromState: string, action: string): string[] {
+    const edges = this.flowEdges.get(flowName) ?? [];
+    const matched = edges.find((e) => e.from === fromState && e.action === action);
+    return matched ? [...matched.passes] : [];
+  }
+
+  /** 取得底層規格檔案路徑（若原本由檔案載入） */
+  getSpecPath(): string {
+    return this.specPath;
+  }
+
+  /** 取得正規化 ALIR 模組雜湊（64-hex，與 CapabilityToken.spec_hash 對應） */
+  async getModuleHash(): Promise<string> {
+    if (this.cachedModuleHash) return this.cachedModuleHash;
+    const { canonicalHash } = await this.compileALBC();
+    this.cachedModuleHash = canonicalHash;
+    return canonicalHash;
+  }
+
+  /** 編譯為三態同構 ALBC（44-byte header + SHA-256 + 16-byte SSA 節點二進位） */
+  async compileALBC(): Promise<{
+    canonicalHash: string;
+    albcHash: string;
+    albcBytes: Uint8Array;
+    stats: Record<string, unknown>;
+  }> {
+    return this.withReadableSpecPath(async (specPath) => {
+      const res = await execAlangCli(this.alangBinary, ['ir', specPath, '--to', 'albc', '--stats']);
+      if (res.exitCode !== 0) {
+        throw new AlangVerificationError(this.name, [], res.stderr || res.stdout);
+      }
+      const parsed = JSON.parse(res.stdout) as {
+        ok: boolean;
+        canonical_hash: string;
+        albc_hash: string;
+        albc_base64: string;
+        stats?: Record<string, unknown>;
+      };
+      this.cachedModuleHash = parsed.canonical_hash;
+      return {
+        canonicalHash: parsed.canonical_hash,
+        albcHash: parsed.albc_hash,
+        albcBytes: new Uint8Array(Buffer.from(parsed.albc_base64, 'base64')),
+        stats: parsed.stats ?? {},
+      };
+    });
+  }
+
+  /** 編譯純數值／定點單元為零依賴 W3C WebAssembly MVP（.wasm）二進位 */
+  async compileWasm(): Promise<Uint8Array> {
+    return this.withReadableSpecPath(async (specPath) => {
+      const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-wasm-'));
+      try {
+        const outWasm = join(tmpDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec'}.wasm`);
+        const res = await execAlangCli(this.alangBinary, [
+          'build',
+          specPath,
+          '--out',
+          outWasm,
+          '--target',
+          'wasm',
+          '--z3',
+          '--strict',
+        ]);
+        if (res.exitCode !== 0) {
+          let diags: AlangDiagnostic[] = [];
+          try {
+            const p = JSON.parse(res.stdout) as { diagnostics?: AlangDiagnostic[] };
+            diags = p.diagnostics ?? [];
+          } catch {
+            // ignore
+          }
+          throw new AlangVerificationError(this.name, diags, res.stderr || res.stdout);
+        }
+        const buf = await readFile(outWasm);
+        return new Uint8Array(buf);
+      } finally {
+        await rm(tmpDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  /** 簽發攜帶 Farkas 引理代數 UNSAT 對偶證明與 Ed25519 簽章之零 Z3 信任憑證 */
+  async issueCertificates(privKeyHex?: string): Promise<AlangProofCertificate[]> {
+    return this.withReadableSpecPath(async (specPath) => {
+      const args = ['cert', 'issue', specPath];
+      if (privKeyHex) {
+        args.push('--priv', privKeyHex);
+      }
+      const res = await execAlangCli(this.alangBinary, args);
+      if (res.exitCode !== 0) {
+        throw new AlangVerificationError(this.name, [], res.stderr || res.stdout);
+      }
+      const parsed = JSON.parse(res.stdout) as {
+        ok: boolean;
+        certificates?: AlangProofCertificate[];
+      };
+      if (!parsed.ok || !Array.isArray(parsed.certificates)) {
+        throw new AlangVerificationError(this.name, [], res.stdout);
+      }
+      return parsed.certificates;
+    });
+  }
+
+  /** 零 Z3 獨立重驗 ProofCertificate（含 Farkas 對偶乘子與 Ed25519 簽章） */
+  async verifyCertificates(certs: AlangProofCertificate[]): Promise<AlangCertVerifyResult> {
+    return this.withReadableSpecPath(async (specPath) =>
+      AlangRulePack.verifyCertificatesForFile(specPath, certs, this.alangBinary),
+    );
+  }
+
+  /** 執行 Z3 4 態結晶記憶演化檢核（SELF_UNSAT / EQUIVALENT / STRICT_TIGHTENING / CONTROLLED_RELAXATION） */
+  async evolveMemory(
+    nextPackOrSource: AlangRulePack | string,
+    options?: { unit?: string; humanAuthorized?: boolean },
+  ): Promise<AlangMemoryEvolutionReport> {
+    return this.withReadableSpecPath(async (oldSpecPath) => {
+      let tempDir: string | undefined;
+      try {
+        let newSpecPath: string;
+        if (nextPackOrSource instanceof AlangRulePack) {
+          try {
+            await readFile(nextPackOrSource.specPath, 'utf8');
+            newSpecPath = nextPackOrSource.specPath;
+          } catch {
+            tempDir = await mkdtemp(join(tmpdir(), 'state-loop-evolve-'));
+            newSpecPath = join(tempDir, 'next.alang');
+            await writeFile(newSpecPath, nextPackOrSource.source, 'utf8');
+          }
+        } else {
+          tempDir = await mkdtemp(join(tmpdir(), 'state-loop-evolve-'));
+          newSpecPath = join(tempDir, 'next.alang');
+          await writeFile(newSpecPath, nextPackOrSource, 'utf8');
+        }
+
+        const args = ['memory', 'evolve', '--old', oldSpecPath, '--new', newSpecPath];
+        if (options?.unit) args.push('--unit', options.unit);
+        if (options?.humanAuthorized) args.push('--human-authorized');
+
+        const res = await execAlangCli(this.alangBinary, args);
+        try {
+          return JSON.parse(res.stdout) as AlangMemoryEvolutionReport;
+        } catch {
+          return {
+            ok: false,
+            error_code: 'E_EVOLVE_PARSE_FAILED',
+            message: res.stderr || res.stdout,
+          };
+        }
+      } finally {
+        if (tempDir) {
+          await rm(tempDir, { recursive: true, force: true });
+        }
+      }
+    });
+  }
+
+  /** 執行交集半格合併（Meet-Semilattice Merge）與冗餘不變量消去 */
+  async mergeMemory(
+    otherPackOrSource: AlangRulePack | string,
+    options?: { unit?: string },
+  ): Promise<Record<string, unknown>> {
+    return this.withReadableSpecPath(async (specPathA) => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-merge-'));
+      try {
+        const specPathB = join(tempDir, 'other.alang');
+        const contentB =
+          otherPackOrSource instanceof AlangRulePack ? otherPackOrSource.source : otherPackOrSource;
+        await writeFile(specPathB, contentB, 'utf8');
+        const args = ['memory', 'merge', '--a', specPathA, '--b', specPathB];
+        if (options?.unit) args.push('--unit', options.unit);
+        const res = await execAlangCli(this.alangBinary, args);
+        return JSON.parse(res.stdout) as Record<string, unknown>;
+      } finally {
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  /** 依觀測條件 O(1) 查詢適用之結晶記憶單元 */
+  async queryMemory(observation: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.withReadableSpecPath(async (specPath) => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-mquery-'));
+      try {
+        const obsPath = join(tempDir, 'obs.json');
+        await writeFile(obsPath, JSON.stringify(observation), 'utf8');
+        const res = await execAlangCli(this.alangBinary, [
+          'memory',
+          'query',
+          specPath,
+          '--obs',
+          obsPath,
+        ]);
+        return JSON.parse(res.stdout) as Record<string, unknown>;
+      } finally {
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  /** 執行有界 E-Graph 同餘閉包壓縮與 MDL 跨單元原語合成 */
+  async synthesizeMemory(): Promise<Record<string, unknown>> {
+    return this.withReadableSpecPath(async (specPath) => {
+      const res = await execAlangCli(this.alangBinary, ['memory', 'synthesize', specPath]);
+      return JSON.parse(res.stdout) as Record<string, unknown>;
+    });
+  }
+
+  /** 匯出依本規格特化之受約束解碼文法（GBNF / Lark CFG / JSON Schema） */
+  async exportConstrainedGrammar(
+    format: 'gbnf' | 'lark' | 'json_schema' = 'gbnf',
+  ): Promise<string> {
+    return this.withReadableSpecPath(async (specPath) => {
+      const res = await execAlangCli(this.alangBinary, [
+        'grammar',
+        '--format',
+        format,
+        '--spec',
+        specPath,
+      ]);
+      if (res.exitCode !== 0) {
+        throw new AlangVerificationError(this.name, [], res.stderr || res.stdout);
+      }
+      return res.stdout;
+    });
+  }
+
+  /** 呼叫 .alir 型別堆疊前綴自動機，取得部分前綴之合法性與嚴格型別過濾的 allowed_tokens */
+  static async completeAlirPrefix(
+    prefix: string,
+    alangBinary = 'alang',
+  ): Promise<Record<string, unknown>> {
+    const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-complete-'));
+    try {
+      const prefixPath = join(tempDir, 'partial.alir');
+      await writeFile(prefixPath, prefix, 'utf8');
+      const res = await execAlangCli(alangBinary, ['complete', '--prefix', `@${prefixPath}`]);
+      return JSON.parse(res.stdout) as Record<string, unknown>;
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  /** 直接呼叫原生 Go 暫存器 VM 零 LLM 執行 rule / memory / transform / flow（支援 Ed25519 CapabilityToken） */
+  async runNativeVM(options: {
+    unit: string;
+    input?: Record<string, unknown>;
+    action?: string;
+    ctx?: unknown;
+    ruleInputs?: Record<string, unknown>;
+    capabilityToken?: CapabilityToken;
+  }): Promise<Record<string, unknown>> {
+    return this.withReadableSpecPath(async (specPath) => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-vm-'));
+      try {
+        const args = ['run', specPath, '--unit', options.unit];
+        if (options.input !== undefined) {
+          const p = join(tempDir, 'input.json');
+          await writeFile(p, JSON.stringify(options.input), 'utf8');
+          args.push('--input', p);
+        }
+        if (options.action !== undefined) {
+          args.push('--action', options.action);
+        }
+        if (options.ctx !== undefined) {
+          const p = join(tempDir, 'ctx.json');
+          await writeFile(p, JSON.stringify(options.ctx), 'utf8');
+          args.push('--ctx', p);
+        }
+        if (options.ruleInputs !== undefined) {
+          const p = join(tempDir, 'rule_inputs.json');
+          await writeFile(p, JSON.stringify(options.ruleInputs), 'utf8');
+          args.push('--rule-inputs', p);
+        }
+        if (options.capabilityToken !== undefined) {
+          const p = join(tempDir, 'cap_token.json');
+          await writeFile(p, JSON.stringify(options.capabilityToken), 'utf8');
+          args.push('--token', p);
+        }
+        const res = await execAlangCli(this.alangBinary, args);
+        return JSON.parse(res.stdout) as Record<string, unknown>;
+      } finally {
+        await rm(tempDir, { recursive: true, force: true });
+      }
     });
   }
 
@@ -179,54 +857,23 @@ export class AlangRulePack {
   async explain(options?: { z3?: boolean; strict?: boolean }): Promise<string> {
     const useZ3 = options?.z3 ?? true;
     const useStrict = options?.strict ?? true;
-    const args = ['explain', this.specPath];
-    if (useZ3) args.push('--z3');
-    if (useStrict) args.push('--strict');
-
-    let tempDir: string | undefined;
-    try {
-      try {
-        await readFile(this.specPath, 'utf8');
-      } catch {
-        tempDir = await mkdtemp(join(tmpdir(), 'state-loop-explain-'));
-        const tmpSpec = join(tempDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec'}.alang`);
-        await writeFile(tmpSpec, this.source, 'utf8');
-        args[1] = tmpSpec;
-      }
-
-      const res = await new Promise<{ exitCode: number; stdout: string; stderr: string }>(
-        (resolvePromise, rejectPromise) => {
-          execFile(this.alangBinary, args, { maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-            if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
-              rejectPromise(error);
-              return;
-            }
-            const exitCode =
-              error && typeof (error as { code?: unknown }).code === 'number'
-                ? (error as { code: number }).code
-                : error
-                  ? 1
-                  : 0;
-            resolvePromise({ exitCode, stdout, stderr });
-          });
-        },
-      );
+    return this.withReadableSpecPath(async (specPath) => {
+      const args = ['explain', specPath];
+      if (useZ3) args.push('--z3');
+      if (useStrict) args.push('--strict');
+      const res = await execAlangCli(this.alangBinary, args);
       if (res.exitCode !== 0) {
         let diags: AlangDiagnostic[] = [];
         try {
           const parsed = JSON.parse(res.stdout) as { diagnostics?: AlangDiagnostic[] };
           diags = parsed.diagnostics ?? [];
         } catch {
-          // ignore parse error
+          // ignore
         }
         throw new AlangVerificationError(this.name, diags, res.stderr || res.stdout);
       }
       return res.stdout;
-    } finally {
-      if (tempDir) {
-        await rm(tempDir, { recursive: true, force: true });
-      }
-    }
+    });
   }
 
   /** 呼叫指定 `(rule ...)` 的驗證函式 */
@@ -234,6 +881,16 @@ export class AlangRulePack {
     const fn = this.mod[`check_${ruleName}`] as AlangRuleChecker | undefined;
     if (typeof fn !== 'function') {
       throw new Error(`A-Lang 規格 "${this.name}" 中找不到 rule "${ruleName}"`);
+    }
+    const res = fn(input);
+    return res.ok ? { ok: true, errors: [] } : { ok: false, errors: res.errors };
+  }
+
+  /** 呼叫指定 `(memory ...)` 的結晶不變量驗證函式 */
+  checkMemory(memoryName: string, input: Record<string, unknown>): { ok: boolean; errors: string[] } {
+    const fn = this.mod[`check_${memoryName}`] as AlangRuleChecker | undefined;
+    if (typeof fn !== 'function') {
+      throw new Error(`A-Lang 規格 "${this.name}" 中找不到 memory "${memoryName}"`);
     }
     const res = fn(input);
     return res.ok ? { ok: true, errors: [] } : { ok: false, errors: res.errors };
@@ -268,11 +925,9 @@ export class AlangRulePack {
     ruleInputs?: Record<string, unknown>,
   ): { ok: true; ctx: TCtx; effects: string[] } | { ok: false; error: string; ruleErrors?: string[] } {
     const fn = this.mod[`step_${flowName}`] as
-      | ((c: TCtx, a: string, r?: Record<string, unknown>) => {
-          ok: true;
-          ctx: TCtx;
-          effects: string[];
-        } | { ok: false; error: string; ruleErrors?: string[] })
+      | ((c: TCtx, a: string, r?: Record<string, unknown>) =>
+          | { ok: true; ctx: TCtx; effects: string[] }
+          | { ok: false; error: string; ruleErrors?: string[] })
       | undefined;
     if (typeof fn !== 'function') {
       throw new Error(`A-Lang 規格 "${this.name}" 中找不到 flow "${flowName}"`);
@@ -280,9 +935,7 @@ export class AlangRulePack {
     return fn(ctx, action, ruleInputs);
   }
 
-  /**
-   * 將單一 `.al` rule 轉成 StateKernel 可直接掛載的確定性驗證器。
-   */
+  /** 將單一 `.alang` rule 轉成 StateKernel 可直接掛載的確定性驗證器 */
   createRuleValidator<TState>(
     ruleName: string,
     extractor: (ctx: {
@@ -306,9 +959,31 @@ export class AlangRulePack {
     };
   }
 
-  /**
-   * 將 `.al` rule 批次套用到狀態內的陣列集合（例如每筆軌道片段、每筆帳目列）。
-   */
+  /** 將單一 `.alang` memory 轉成 StateKernel 可直接掛載的結晶記憶不變量驗證器 */
+  createMemoryValidator<TState>(
+    memoryName: string,
+    extractor: (ctx: {
+      before: TState;
+      after: TState;
+      params: Record<string, unknown>;
+      actor: ActorContext;
+    }) => Record<string, unknown>,
+  ): StateValidator<TState> {
+    return (ctx): ValidationReport => {
+      const res = this.checkMemory(memoryName, extractor(ctx));
+      if (res.ok) {
+        return { ok: true, issues: [] };
+      }
+      const issues: ValidationIssue[] = res.errors.map((errCode) => ({
+        code: `ALANG_MEMORY:${memoryName}:${errCode}`,
+        message: `違反 A-Lang 結晶記憶 (${this.name}/${memoryName})：${errCode}`,
+        severity: 'error',
+      }));
+      return { ok: false, issues };
+    };
+  }
+
+  /** 將 `.alang` rule 批次套用到狀態內的陣列集合 */
   createListRuleValidator<TState, TItem>(
     ruleName: string,
     itemsExtractor: (ctx: {
@@ -353,5 +1028,107 @@ export class AlangRulePack {
         retryDelay: 50,
       });
     }
+  }
+}
+
+export interface CASCommitReceipt {
+  ok: boolean;
+  object_hash?: string;
+  module?: string;
+  audit_index?: number;
+  merkle_root?: string;
+  evolution_reports?: AlangMemoryEvolutionReport[];
+  error_code?: string;
+  message?: string;
+}
+
+export interface CASStatusReport {
+  store_dir?: string;
+  integrity_ok: boolean;
+  merkle_root: string;
+  tree_size: number;
+  memories?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+/**
+ * 持久化 CAS Merkle-DAG 與 RFC-6962 透明稽核儲存庫客戶端（四腦區小腦結晶帳本）：
+ * 支援毫秒級喚醒左腦記憶摘要（status）、受 Z3 4 態演化把關的原子落盤（commit）與獨立包含證明驗證（audit / verifyProof）。
+ */
+export class AlangCASClient {
+  readonly storeDir: string;
+  private readonly alangBinary: string;
+
+  constructor(storeDir = '.alang-cas', alangBinary = 'alang') {
+    this.storeDir = resolve(storeDir);
+    this.alangBinary = alangBinary;
+  }
+
+  async status(): Promise<CASStatusReport> {
+    const res = await execAlangCli(this.alangBinary, ['cas', 'status', '--store', this.storeDir]);
+    return JSON.parse(res.stdout) as CASStatusReport;
+  }
+
+  async commit(
+    specPathOrPack: string | AlangRulePack,
+    options?: { author?: string; humanAuthorized?: boolean; privKeyHex?: string },
+  ): Promise<CASCommitReceipt> {
+    let tempDir: string | undefined;
+    try {
+      let specPath: string;
+      if (specPathOrPack instanceof AlangRulePack) {
+        try {
+          await readFile(specPathOrPack.getSpecPath(), 'utf8');
+          specPath = specPathOrPack.getSpecPath();
+        } catch {
+          tempDir = await mkdtemp(join(tmpdir(), 'state-loop-cas-commit-'));
+          specPath = join(tempDir, `${specPathOrPack.name}.alang`);
+          await writeFile(specPath, specPathOrPack.source, 'utf8');
+        }
+      } else {
+        specPath = resolve(specPathOrPack);
+      }
+
+      const args = ['cas', 'commit', '--store', this.storeDir, '--file', specPath];
+      if (options?.author) args.push('--author', options.author);
+      if (options?.humanAuthorized) args.push('--human-authorized');
+      if (options?.privKeyHex) args.push('--priv', options.privKeyHex);
+
+      const res = await execAlangCli(this.alangBinary, args);
+      const parsed = JSON.parse(res.stdout) as CASCommitReceipt & { receipt?: CASCommitReceipt };
+      if (parsed.receipt && typeof parsed.receipt.ok === 'boolean') {
+        return parsed.receipt;
+      }
+      return parsed;
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  async audit(index?: number): Promise<Record<string, unknown>> {
+    const args = ['cas', 'audit', '--store', this.storeDir];
+    if (typeof index === 'number') {
+      args.push('--index', String(index));
+    }
+    const res = await execAlangCli(this.alangBinary, args);
+    return JSON.parse(res.stdout) as Record<string, unknown>;
+  }
+
+  async verifyProof(proof: unknown): Promise<{ ok: boolean; [key: string]: unknown }> {
+    const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-cas-proof-'));
+    try {
+      const proofPath = join(tempDir, 'proof.json');
+      await writeFile(proofPath, JSON.stringify(proof), 'utf8');
+      const res = await execAlangCli(this.alangBinary, ['cas', 'verify-proof', '--proof', proofPath]);
+      return JSON.parse(res.stdout) as { ok: boolean; [key: string]: unknown };
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  static resolveRelativeSpecDir(filePath: string): string {
+    return dirname(resolve(filePath));
   }
 }

@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { verifyDetachedEd25519 } from './capability.ts';
 import type {
   CrystallizationCandidate,
   CrystallizedAction,
   ExecutionObservation,
+  FencingWatermarkRecord,
   KernelTransaction,
   OutboxEffectRecord,
   OutboxFilter,
@@ -51,6 +53,8 @@ export interface KernelStore {
   loadActions(domain: string): CrystallizedAction[];
   saveOutboxEffect(effect: OutboxEffectRecord): void;
   loadOutboxEffects(domain: string, filter?: OutboxFilter): OutboxEffectRecord[];
+  saveWatermark?(record: FencingWatermarkRecord): void;
+  loadWatermarks?(domain: string): FencingWatermarkRecord[];
   close(): void;
 }
 
@@ -62,6 +66,7 @@ export class InMemoryKernelStore implements KernelStore {
   private readonly candidates = new Map<string, CrystallizationCandidate>();
   private readonly actions = new Map<string, CrystallizedAction>();
   private readonly outbox = new Map<string, OutboxEffectRecord>();
+  private readonly watermarks = new Map<string, FencingWatermarkRecord>();
 
   saveVersion<TState>(domain: string, version: number, state: TState): void {
     let domainMap = this.versions.get(domain);
@@ -145,6 +150,16 @@ export class InMemoryKernelStore implements KernelStore {
       .map((e) => structuredClone(e));
   }
 
+  saveWatermark(record: FencingWatermarkRecord): void {
+    this.watermarks.set(`${record.domain}::${record.tenantId}`, structuredClone(record));
+  }
+
+  loadWatermarks(domain: string): FencingWatermarkRecord[] {
+    return Array.from(this.watermarks.values())
+      .filter((w) => w.domain === domain)
+      .map((w) => structuredClone(w));
+  }
+
   close(): void {
     // 記憶體實作無需釋放外部資源
   }
@@ -156,7 +171,8 @@ export type KernelTableName =
   | 'kernel_observations'
   | 'kernel_candidates'
   | 'kernel_actions'
-  | 'kernel_outbox';
+  | 'kernel_outbox'
+  | 'kernel_fencing_watermarks';
 
 /**
  * 基於 Node 24 內建 `node:sqlite` 的 StateKernel 持久記憶儲存：
@@ -243,6 +259,17 @@ export class SqliteKernelStore implements KernelStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS kernel_fencing_watermarks (
+        domain TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        current_version INTEGER NOT NULL,
+        last_fencing_token INTEGER NOT NULL,
+        active_spec_hash TEXT NOT NULL,
+        cas_merkle_root TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (domain, tenant_id)
       );
     `);
   }
@@ -410,6 +437,41 @@ export class SqliteKernelStore implements KernelStore {
       if (actualDigest !== row.code_digest || actualDigest !== action.codeDigest) {
         throw new ActionIntegrityError(row.action_id, row.name);
       }
+      // Tier-0 二進位產物（.wasm / .albc）與 Ed25519 分離簽章完整性驗證（防 1-bit 翻轉注入）
+      if (action.wasmBase64) {
+        const wasmSha = createHash('sha256')
+          .update(Buffer.from(action.wasmBase64, 'base64'))
+          .digest('hex');
+        if (!action.wasmSha256 || wasmSha !== action.wasmSha256) {
+          throw new ActionIntegrityError(
+            row.action_id,
+            row.name,
+            `已結晶 Action "${row.name}" 的 WASM 二進位雜湊驗簽失敗（疑似 1-bit 翻轉竄改）`,
+          );
+        }
+      }
+      if (action.albcBase64) {
+        const albcSha = createHash('sha256')
+          .update(Buffer.from(action.albcBase64, 'base64'))
+          .digest('hex');
+        if (!action.albcSha256 || albcSha !== action.albcSha256) {
+          throw new ActionIntegrityError(
+            row.action_id,
+            row.name,
+            `已結晶 Action "${row.name}" 的 ALBC 位元組碼雜湊驗簽失敗（疑似竄改）`,
+          );
+        }
+      }
+      if (action.ed25519SigHex && action.signerPubKeyHex) {
+        const signMaterial = `${action.codeDigest}:${action.wasmSha256 ?? ''}:${action.albcSha256 ?? ''}`;
+        if (!verifyDetachedEd25519(signMaterial, action.ed25519SigHex, action.signerPubKeyHex)) {
+          throw new ActionIntegrityError(
+            row.action_id,
+            row.name,
+            `已結晶 Action "${row.name}" 的 Ed25519 數位簽章驗證失敗`,
+          );
+        }
+      }
       actions.push(action);
     }
     return actions;
@@ -470,6 +532,59 @@ export class SqliteKernelStore implements KernelStore {
       )
       .all(...params) as Array<{ payload_json: string }>;
     return rows.map((r) => JSON.parse(r.payload_json) as OutboxEffectRecord);
+  }
+
+  saveWatermark(record: FencingWatermarkRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO kernel_fencing_watermarks (
+           domain, tenant_id, current_version, last_fencing_token,
+           active_spec_hash, cas_merkle_root, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(domain, tenant_id) DO UPDATE SET
+           current_version = excluded.current_version,
+           last_fencing_token = excluded.last_fencing_token,
+           active_spec_hash = excluded.active_spec_hash,
+           cas_merkle_root = excluded.cas_merkle_root,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.domain,
+        record.tenantId,
+        record.currentVersion,
+        record.lastFencingToken,
+        record.activeSpecHash,
+        record.casMerkleRoot,
+        record.updatedAt,
+      );
+  }
+
+  loadWatermarks(domain: string): FencingWatermarkRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT domain, tenant_id, current_version, last_fencing_token,
+                active_spec_hash, cas_merkle_root, updated_at
+         FROM kernel_fencing_watermarks
+         WHERE domain = ?`,
+      )
+      .all(domain) as Array<{
+      domain: string;
+      tenant_id: string;
+      current_version: number;
+      last_fencing_token: number;
+      active_spec_hash: string;
+      cas_merkle_root: string;
+      updated_at: string;
+    }>;
+    return rows.map((r) => ({
+      domain: r.domain,
+      tenantId: r.tenant_id,
+      currentVersion: r.current_version,
+      lastFencingToken: r.last_fencing_token,
+      activeSpecHash: r.active_spec_hash,
+      casMerkleRoot: r.cas_merkle_root,
+      updatedAt: r.updated_at,
+    }));
   }
 
   /** 檢視資料表欄位清單（供架構純淨度測試檢查） */

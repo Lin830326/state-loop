@@ -1,0 +1,65 @@
+; 工程估驗請款 Omega 規格（展示 A-Lang Ω v2.2.0 全特性）
+;   - SHA-256 釘選跨檔 DAG import
+;   - 有界向量量詞 vec / forall_vec / exists_vec / vec_map_sum / at 越界證明
+;   - 128-bit scale_mul（銀行家捨入）＋ ensures 尾差精確守恆
+;   - 四腦區結晶記憶 ledger_policy_memory
+;   - 跨系統供應商核價聯邦協定 supplier_settlement_protocol
+(module "ledger_omega_rules")
+
+(import "./shared_accounting_types.alang" (sha256 "4609efa0c4b248e65e4f84663aa40647219e74d1123f3452ae73ea4bd98c2ef3"))
+
+; 整單估驗明細向量全域檢核（Z3 一次證明跨列加總與索引不越界）
+(rule batch_claims_vector_guard
+  (inputs
+    (lines (vec ClaimLine 1 8))
+    (focus_idx (int 0 7))
+    (contract_cap Money))
+  (require (< focus_idx (len lines)) "focus_idx_out_of_bounds")
+  (require (forall_vec ln lines (<= (get ln approved) (get ln amount))) "approved_exceeds_claimed")
+  (require (exists_vec ln lines (>= (get ln amount) 1000.00)) "major_claim_line_required")
+  (require (<= (vec_map_sum lines approved) contract_cap) "batch_exceeds_contract_cap")
+  (require (implies (< focus_idx (len lines)) (> (get (at lines focus_idx) approved) 0.00)) "focus_line_must_be_positive"))
+
+; 128-bit 精準保留款計算與尾差零漂移守恆證明（可編譯為 Tier-0 WASM 反射）
+(transform settle_claim_decimal
+  (inputs
+    (approved_amount Money))
+  (outputs
+    (retention_amount Money)
+    (net_payable Money))
+  (require (> approved_amount 0.00) "approved_must_be_positive")
+  (emit retention_amount (scale_mul approved_amount 1000 10000 round_half_even))
+  (emit net_payable (- approved_amount (scale_mul approved_amount 1000 10000 round_half_even)))
+  (ensures (= (+ net_payable retention_amount) approved_amount) "penny_conservation_exact")
+  (ensures (<= net_payable approved_amount) "net_le_approved"))
+
+; 結晶記憶帳本：鎖定合約上限與保留款底線
+(memory ledger_policy_memory
+  (epoch 1)
+  (parent_hash "genesis")
+  (evolution tighten)
+  (inputs
+    (line ClaimLine)
+    (contract_cap Money))
+  (invariant (<= (get line approved) contract_cap) "line_exceeds_contract_cap"
+    (note "單筆估驗核定額絕不可大於合約總上限")
+    (author "principal:human:finance_director"))
+  (invariant (>= (get line retention_bps) 500) "retention_floor_5pct"
+    (note "工程保留款比例不得低於 5%（500 bps）")
+    (author "principal:human:finance_director")))
+
+; 跨核心供應商請款核價聯邦協定（MPST）
+(protocol supplier_settlement_protocol
+  (roles buyer_kernel supplier_kernel audit_verifier)
+  (budget max_rounds 4)
+  (deadline_ms 5000)
+  (step s1_propose (from buyer_kernel) (to supplier_kernel) (msg proposed_line ClaimLine))
+  (choice (at supplier_kernel)
+    (branch accept
+      (step s2_lock (from supplier_kernel) (to audit_verifier) (msg locked_line ClaimLine) (requires_memory ledger_policy_memory))
+      (step s3_settle (from audit_verifier) (to buyer_kernel) (msg settled_total Money)))
+    (branch counter
+      (step s2_counter (from supplier_kernel) (to buyer_kernel) (msg counter_amount Money))
+      (loop_to s1_propose (uses_budget max_rounds)))
+    (branch reject
+      (step s2_reject (from supplier_kernel) (to buyer_kernel) (msg reject_reason (str 1 120))))))
