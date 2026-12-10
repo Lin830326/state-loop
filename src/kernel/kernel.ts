@@ -14,6 +14,12 @@ import type { CapabilityToken } from './capability.ts';
 import { EpistemicSecurityError, promoteQuorum } from './epistemic.ts';
 import type { EpistemicLevel } from './epistemic.ts';
 import {
+  LessonRegistry,
+  computeLessonFingerprint,
+  distillActionFallbackLesson,
+  distillSelfHealLesson,
+} from './lessons.ts';
+import {
   ActionRegistry,
   PatternObserver,
   computeStateDiffPaths,
@@ -44,10 +50,12 @@ import type {
   OutboxEffectRecord,
   OutboxStatus,
   PlannerFailureFeedback,
+  RecordLessonOptions,
   RevalidationReport,
   RuntimeLimits,
   StateDriver,
   StateValidator,
+  VeteranLesson,
   WasmReflexRegistrationOptions,
 } from './types.ts';
 
@@ -103,6 +111,10 @@ export interface StateKernelOptions<TState = unknown> {
   epistemicPolicy?: KernelEpistemicPolicy;
   /** 選配四腦區持久化 CAS 儲存目錄（供 evolveRulePacks 寫入 RFC-6962 透明稽核樹） */
   casStoreDir?: string;
+  /** 是否在 fulfill() 撞牆自癒或 Action 邊界退回成功後自動提煉老員工踩坑經驗（預設 true） */
+  autoDistillLessons?: boolean;
+  /** getAgentContext() 單次注入之老員工踩坑經驗上限（預設 5，設為 0 可停用注入） */
+  maxLessonsInContext?: number;
 }
 
 export interface EvolveStateOptions {
@@ -195,6 +207,9 @@ export class StateKernel<TState = unknown> {
   readonly governanceMode: KernelGovernanceMode;
   readonly observer: PatternObserver;
   readonly actionRegistry: ActionRegistry;
+  readonly lessonRegistry = new LessonRegistry();
+  readonly autoDistillLessons: boolean;
+  readonly maxLessonsInContext: number;
   readonly runtimeLimits?: RuntimeLimits;
   readonly store: KernelStore;
   readonly flowPolicy?: AlangFlowPolicy<TState>;
@@ -230,6 +245,8 @@ export class StateKernel<TState = unknown> {
       mode: options.crystallizationMode ?? 'suggest',
     });
     this.actionRegistry = new ActionRegistry();
+    this.autoDistillLessons = options.autoDistillLessons ?? true;
+    this.maxLessonsInContext = Math.max(0, options.maxLessonsInContext ?? 5);
     this.runtimeLimits = options.runtimeLimits;
     this.store =
       options.store ??
@@ -291,10 +308,16 @@ export class StateKernel<TState = unknown> {
         this.lastCasMerkleRoot = wm.casMerkleRoot;
       }
     }
+
+    const savedLessons = this.store.loadLessons?.(domain) ?? [];
+    this.lessonRegistry.hydrate(savedLessons);
   }
 
-  /** 取得活在軟體裡的 Agent 上下文（授權 State + .al 規格原文 + 可組合 Action） */
-  async getAgentContext(actor: ActorContext): Promise<AgentKernelContext<TState>> {
+  /** 取得活在軟體裡的 Agent 上下文（授權 State + .alang 規格原文 + 可組合 Action + 相關老員工踩坑記憶） */
+  async getAgentContext(
+    actor: ActorContext,
+    taskHint?: { goal?: string; params?: Record<string, unknown> },
+  ): Promise<AgentKernelContext<TState>> {
     assertPermission(actor, 'snapshot:read');
     const state = await this.driver.readState(actor);
     const rulesSource = this.rulePacksData.map((pack) => ({
@@ -308,6 +331,11 @@ export class StateKernel<TState = unknown> {
         description: a.description,
         paramKeys: a.paramKeys,
       }));
+    const veteranLessons = this.lessonRegistry.rankForTask(this.driver.domain, actor.tenantId, {
+      goal: taskHint?.goal,
+      params: taskHint?.params,
+      limit: this.maxLessonsInContext,
+    });
     const recentObservationsCount = this.observer.listObservations(
       this.driver.domain,
       actor.tenantId,
@@ -319,6 +347,7 @@ export class StateKernel<TState = unknown> {
       state,
       rulesSource,
       availableActions,
+      veteranLessons,
       recentObservationsCount,
     };
   }
@@ -344,6 +373,77 @@ export class StateKernel<TState = unknown> {
     return this.observer.listCandidates(this.driver.domain, tenantId, status);
   }
 
+  /** 手動寫入一條老員工經驗／主管口述避坑筆記（立即對該租戶生效並持久化） */
+  recordLesson(options: RecordLessonOptions): VeteranLesson {
+    if (
+      !hasPermission(options.actor, 'state:commit') &&
+      !hasPermission(options.actor, 'recipe:promote')
+    ) {
+      assertPermission(options.actor, 'state:commit');
+    }
+    const guidance = options.guidance.replace(/\s+/g, ' ').trim();
+    if (!guidance) {
+      throw new Error('老員工經驗指引（guidance）不可為空');
+    }
+    const triggerCodes =
+      options.triggerCodes && options.triggerCodes.length > 0
+        ? Array.from(new Set(options.triggerCodes.map((c) => c.trim()).filter(Boolean))).sort()
+        : ['MANUAL_NOTE'];
+    const paramKeys = Array.from(
+      new Set((options.paramKeys ?? []).map((k) => k.trim()).filter(Boolean)),
+    ).sort();
+    const fingerprint = computeLessonFingerprint({
+      domain: this.driver.domain,
+      tenantId: options.actor.tenantId,
+      kind: 'manual_note',
+      triggerCodes,
+      paramKeys,
+      manualGuidance: guidance,
+    });
+    const lesson = this.lessonRegistry.upsert({
+      domain: this.driver.domain,
+      tenantId: options.actor.tenantId,
+      fingerprint,
+      kind: 'manual_note',
+      triggerCodes,
+      goalPattern: (options.goalPattern ?? '').replace(/\s+/g, ' ').trim(),
+      paramKeys,
+      guidance,
+      resolvedDiffPaths: [],
+      status: 'active',
+      rulePackDigest: computeRulePacksDigest(this.rulePacksData),
+    });
+    this.store.saveLesson?.(lesson);
+    return lesson;
+  }
+
+  /** 列出指定租戶累積的老員工踩坑經驗（預設僅回傳現役 active 條目） */
+  listLessons(tenantId: string, includeArchived = false): VeteranLesson[] {
+    return this.lessonRegistry.list(this.driver.domain, tenantId, includeArchived);
+  }
+
+  /** 封存已過期的老員工經驗，使其不再注入 AgentKernelContext */
+  archiveLesson(lessonId: string, actor: ActorContext): VeteranLesson {
+    if (
+      !hasPermission(actor, 'state:commit') &&
+      !hasPermission(actor, 'state:approve') &&
+      !hasPermission(actor, 'recipe:promote')
+    ) {
+      assertPermission(actor, 'state:commit');
+    }
+    const archived = this.lessonRegistry.archive(this.driver.domain, actor.tenantId, lessonId);
+    if (!archived) {
+      throw new Error(`找不到屬於租戶 ${actor.tenantId} 的老員工經驗：${lessonId}`);
+    }
+    this.store.saveLesson?.(archived);
+    return archived;
+  }
+
+  /** 輸出極簡低 Token 老員工經驗摘要文字（可直接貼入自訂代理喚醒提示） */
+  exportLessonsCompact(tenantId: string, limit = 10): string {
+    return this.lessonRegistry.formatCompact(this.driver.domain, tenantId, limit);
+  }
+
   /** 註冊外部副作用的執行與回滾補償處理器（由宿主執行，Sandbox 內程式碼永遠不可直接觸及外界） */
   registerEffectHandler(effectName: string, handler: EffectHandler): void {
     this.effectHandlers.set(effectName, handler);
@@ -356,7 +456,7 @@ export class StateKernel<TState = unknown> {
   /**
    * 統一任務入口（Action-First ＋ 自癒閉環）：
    *   1. 優先比對並嘗試已結晶的 0-Token Action（優化路徑）
-   *   2. 未命中、或 Action 在邊界情境違規時，自動退回 Planner 進入「讀取 .al → 寫 f() → 撞牆回饋修正」自癒迴圈
+   *   2. 未命中、或 Action 在邊界情境違規時，自動退回 Planner 進入「讀取 .alang → 寫 f() → 撞牆回饋修正」自癒迴圈
    */
   async fulfill(options: FulfillOptions<TState>): Promise<FulfillResult<TState>> {
     const params = options.params ?? {};
@@ -423,7 +523,10 @@ export class StateKernel<TState = unknown> {
     let lastTx: KernelTransaction<TState> | undefined;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      const kernelContext = await this.getAgentContext(options.actor);
+      const kernelContext = await this.getAgentContext(options.actor, {
+        goal: options.goal,
+        params,
+      });
       const plan = await options.planner({
         attempt,
         maxAttempts,
@@ -458,6 +561,38 @@ export class StateKernel<TState = unknown> {
         lastTx = tx;
 
         if (tx.status === 'committed' || tx.status === 'staged') {
+          let distilledLesson: VeteranLesson | undefined;
+          if (this.autoDistillLessons) {
+            const paramKeys = Object.keys(params).sort();
+            const rulePackDigest = computeRulePacksDigest(this.rulePacksData);
+            if (previousErrors.length > 0) {
+              const draft = distillSelfHealLesson({
+                domain: this.driver.domain,
+                tenantId: options.actor.tenantId,
+                goal: options.goal,
+                paramKeys,
+                previousErrors,
+                resolvedDiffPaths: tx.diffPaths,
+                rulePackDigest,
+              });
+              distilledLesson = this.lessonRegistry.upsert(draft);
+              this.store.saveLesson?.(distilledLesson);
+            } else if (fallbackReason && matchedAction) {
+              const draft = distillActionFallbackLesson({
+                domain: this.driver.domain,
+                tenantId: options.actor.tenantId,
+                actionName: matchedAction.name,
+                goal: options.goal,
+                paramKeys,
+                fallbackReason,
+                failedActionIssues: lastFailedActionTx?.validation.issues,
+                resolvedDiffPaths: tx.diffPaths,
+                rulePackDigest,
+              });
+              distilledLesson = this.lessonRegistry.upsert(draft);
+              this.store.saveLesson?.(distilledLesson);
+            }
+          }
           return {
             tx,
             route: fallbackReason ? 'agent_fallback' : 'agent_emergent',
@@ -465,6 +600,7 @@ export class StateKernel<TState = unknown> {
             totalTokensUsed,
             fallbackReason,
             previousErrors,
+            ...(distilledLesson ? { distilledLesson } : {}),
           };
         }
 
@@ -931,10 +1067,13 @@ export class StateKernel<TState = unknown> {
 
   /**
    * 規則改版全面健檢：
-   * 當開發者更新了 `.al` 規格後，對所有現役 Action 以其歷史樣本重跑新 `.al` 規則；
+   * 當開發者更新了 `.alang` 規格後，對所有現役 Action 以其歷史樣本重跑新 `.alang` 規則；
    * 仍合規者保留並更新規格雜湊，不合規者自動標記 `invalidated` 並解除模式鎖定。
    */
-  async revalidateActions(actor: ActorContext): Promise<RevalidationReport> {
+  async revalidateActions(
+    actor: ActorContext,
+    options?: { archiveStaleLessons?: boolean },
+  ): Promise<RevalidationReport> {
     if (
       !hasPermission(actor, 'state:approve') &&
       !hasPermission(actor, 'recipe:promote') &&
@@ -1034,6 +1173,17 @@ export class StateKernel<TState = unknown> {
       }
     }
 
+    if (options?.archiveStaleLessons) {
+      const archivedLessons = this.lessonRegistry.archiveByStaleRuleDigest(
+        this.driver.domain,
+        actor.tenantId,
+        rulePackDigest,
+      );
+      for (const lesson of archivedLessons) {
+        this.store.saveLesson?.(lesson);
+      }
+    }
+
     return {
       rulePackDigest,
       checkedCount: activeActions.length,
@@ -1088,7 +1238,7 @@ export class StateKernel<TState = unknown> {
   ): Promise<KernelTransaction<TState>> {
     assertPermission(actor, 'state:commit');
     if (this.governanceMode === 'alang_flow') {
-      throw new Error('alang_flow 模式請使用 advanceTransaction() 依 .al 流程推進至 Commit');
+      throw new Error('alang_flow 模式請使用 advanceTransaction() 依 .alang 流程推進至 Commit');
     }
 
     const tx = this.requireTx(txId, actor.tenantId);

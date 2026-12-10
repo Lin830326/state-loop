@@ -39,7 +39,7 @@ const VIEWER: ActorContext = {
   rlsScope: {},
 };
 
-test('AlangRulePack：矛盾或不合法的 .al 規則在載入階段即被 Z3 攔截', async () => {
+test('AlangRulePack：矛盾或不合法的 .alang 規則在載入階段即被 Z3 攔截', async () => {
   await assert.rejects(
     AlangRulePack.compileFromSource(
       'contradiction',
@@ -54,15 +54,15 @@ test('AlangRulePack：矛盾或不合法的 .al 規則在載入階段即被 Z3 �
   );
 });
 
-test('軟體 A（內嵌非線性時間軸剪輯器）：.al 原文可見 + 規則把關 + 湧現能力 + 自動結晶 + 組合 Action + Undo', async () => {
+test('軟體 A（內嵌非線性時間軸剪輯器）：.alang 原文可見 + 規則把關 + 湧現能力 + 自動結晶 + 組合 Action + Undo', async () => {
   const app = await createTimelineEditorKernel();
   try {
-    // 1. Agent 上下文直接拿到 .al 規格原文（不需猜黑盒規則）
+    // 1. Agent 上下文直接拿到 .alang 規格原文（不需猜黑盒規則）
     const ctx = await app.kernel.getAgentContext(EDITOR);
     assert.equal(ctx.rulesSource.length, 1);
     assert.ok(ctx.rulesSource[0].source.includes('clip_bounds_rule'));
 
-    // 2. 違反 timeline_rules.al（例如音量 260% 或片段超出總長）必被攔截且主狀態保持 v0
+    // 2. 違反 timeline_rules.alang（例如音量 260% 或片段超出總長）必被攔截且主狀態保持 v0
     const badTx = await app.kernel.evolveState({
       actor: EDITOR,
       goal: '把音量調成爆音 260%',
@@ -200,7 +200,7 @@ test('軟體 A（內嵌非線性時間軸剪輯器）：.al 原文可見 + 規�
   }
 });
 
-test('軟體 B（內嵌工程估驗請款核銷）：同一 StateKernel 換掛 ledger_rules.al + approval_gate + suggest 結晶 + Rollback', async () => {
+test('軟體 B（內嵌工程估驗請款核銷）：同一 StateKernel 換掛 ledger_rules.alang + approval_gate + suggest 結晶 + Rollback', async () => {
   const app = await createLedgerApprovalKernel();
   try {
     // 1. Z3 證明的實付金額公式把關：故意算錯 netPayable 必被擋下

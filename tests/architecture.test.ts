@@ -107,7 +107,7 @@ test('SQLite Schema 純淨度：runs 與 audit_events 資料表僅包含通用�
   }
 });
 
-test('Kernel SQLite Schema 純淨度：5 張治理表僅包含領域無關欄位', () => {
+test('Kernel SQLite Schema 純淨度：8 張治理表僅包含領域無關欄位', () => {
   const store = new SqliteKernelStore(':memory:');
   try {
     assert.deepEqual(store.getTableColumns('kernel_versions'), [
@@ -177,6 +177,18 @@ test('Kernel SQLite Schema 純淨度：5 張治理表僅包含領域無關欄位
       'active_spec_hash',
       'cas_merkle_root',
       'updated_at',
+    ]);
+    assert.deepEqual(store.getTableColumns('kernel_lessons'), [
+      'lesson_id',
+      'domain',
+      'tenant_id',
+      'fingerprint',
+      'kind',
+      'status',
+      'hits',
+      'created_at',
+      'updated_at',
+      'payload_json',
     ]);
   } finally {
     store.close();

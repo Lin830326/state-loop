@@ -9,7 +9,7 @@ import type { CapabilityToken, PrincipalKind } from './capability.ts';
 import type { EpistemicLevel, SubjectiveOpinion } from './epistemic.ts';
 import type { WasmInputBindingSpec, WasmOutputBindingSpec } from './runtime.ts';
 
-/** 內嵌軟體的治理模式：direct_tx 即時提交；approval_gate 單關人工核准；alang_flow 由自訂 .al 狀態機驅動 */
+/** 內嵌軟體的治理模式：direct_tx 即時提交；approval_gate 單關人工核准；alang_flow 由自訂 .alang 狀態機驅動 */
 export type KernelGovernanceMode = 'direct_tx' | 'approval_gate' | 'alang_flow';
 
 /** 雙循環結晶模式：suggest 為產生候選等人工確認；auto 為回歸全過後自動固化為 0-Token Action */
@@ -164,7 +164,7 @@ export interface CrystallizedAction {
   normalizedHash: string;
   diffSignature: string;
   paramKeys: string[];
-  /** 結晶時依據的歷史觀察 ID，供日後 .al 規則升級時自動回歸健檢 */
+  /** 結晶時依據的歷史觀察 ID，供日後 .alang 規則升級時自動回歸健檢 */
   observationIds: string[];
   status: 'active' | 'invalidated';
   validatedRuleDigest?: string;
@@ -308,6 +308,44 @@ export interface KernelTransaction<TState = unknown> {
   casMerkleRoot?: string;
 }
 
+export type VeteranLessonKind = 'self_heal' | 'action_fallback' | 'manual_note';
+
+/** 老員工踩坑經驗紀錄（由撞牆自癒、結晶退回或人工口述筆記沉澱而成，全領域無關） */
+export interface VeteranLesson {
+  lessonId: string;
+  domain: string;
+  tenantId: string;
+  fingerprint: string;
+  kind: VeteranLessonKind;
+  triggerCodes: string[];
+  goalPattern: string;
+  paramKeys: string[];
+  guidance: string;
+  resolvedDiffPaths: string[];
+  hits: number;
+  status: 'active' | 'archived';
+  rulePackDigest: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 注入至 AgentKernelContext 的極簡經驗摘要項目 */
+export interface VeteranLessonContextItem {
+  lessonId: string;
+  kind: VeteranLessonKind;
+  triggerCodes: string[];
+  guidance: string;
+  hits: number;
+}
+
+export interface RecordLessonOptions {
+  actor: ActorContext;
+  guidance: string;
+  triggerCodes?: string[];
+  goalPattern?: string;
+  paramKeys?: string[];
+}
+
 /** 提供給活在軟體裡的 Agent 的上下文視圖 */
 export interface AgentKernelContext<TState = unknown> {
   domain: string;
@@ -317,6 +355,8 @@ export interface AgentKernelContext<TState = unknown> {
   rulesSource: Array<{ name: string; source: string }>;
   /** 目前軟體已沉澱出的 0-Token 原生 Action，可被新程式直接組合呼叫 */
   availableActions: Array<{ name: string; description: string; paramKeys: string[] }>;
+  /** 依當前任務排序的精簡老員工踩坑經驗（跨重啟持久化，防範重蹈覆轍） */
+  veteranLessons: VeteranLessonContextItem[];
   recentObservationsCount: number;
 }
 
@@ -353,9 +393,11 @@ export interface FulfillResult<TState = unknown> {
   totalTokensUsed: number;
   fallbackReason?: string;
   previousErrors: PlannerFailureFeedback[];
+  /** 若本次執行歷經撞牆自癒或 Action 退回而成功，附帶本次沉澱或強化之老員工經驗 */
+  distilledLesson?: VeteranLesson;
 }
 
-/** .al 規則升級後執行全面健檢的報告 */
+/** .alang 規則升級後執行全面健檢的報告 */
 export interface RevalidationReport {
   rulePackDigest: string;
   checkedCount: number;

@@ -91,6 +91,34 @@ export interface AlangMemoryEvolutionReport {
   [key: string]: unknown;
 }
 
+export interface AlangWorldEvolutionViolation {
+  code: string;
+  message: string;
+}
+
+export interface AlangWorldEvolutionReport {
+  ok: boolean;
+  world: string;
+  old_epoch: number;
+  new_epoch: number;
+  violations?: AlangWorldEvolutionViolation[];
+  changes?: string[];
+}
+
+export interface AlangWorldDocViolation {
+  code: string;
+  kind: 'forbid' | 'forbid_leak' | string;
+  matched: string;
+  message: string;
+}
+
+export interface AlangWorldDocAuditReport {
+  ok: boolean;
+  world: string;
+  epoch: number;
+  violations?: AlangWorldDocViolation[];
+}
+
 export interface AlangFlowEdgeSpec {
   from: string;
   to: string;
@@ -104,6 +132,7 @@ export interface AlangUnitCatalog {
   transforms: string[];
   flows: string[];
   protocols: string[];
+  worlds: string[];
 }
 
 export type AlangVerificationMode = 'z3_strict' | 'farkas_zero_z3';
@@ -228,6 +257,7 @@ function extractSpecMetadata(source: string): {
     transforms: [],
     flows: [],
     protocols: [],
+    worlds: [],
   };
   const flowGatePrincipals = new Map<string, Record<string, PrincipalKind>>();
   const flowEdges = new Map<string, AlangFlowEdgeSpec[]>();
@@ -243,6 +273,7 @@ function extractSpecMetadata(source: string): {
     else if (head === 'memory') catalog.memories.push(unitName);
     else if (head === 'transform') catalog.transforms.push(unitName);
     else if (head === 'protocol') catalog.protocols.push(unitName);
+    else if (head === 'world') catalog.worlds.push(unitName);
     else if (head === 'flow') {
       catalog.flows.push(unitName);
       const gates: Record<string, PrincipalKind> = {};
@@ -298,7 +329,7 @@ function extractSpecMetadata(source: string): {
 /**
  * A-Lang Ω v2.2.0 一等公民規則與認知記憶掛載器（AlangRulePack）。
  * 完整支援：
- *   - `rule` / `memory` / `transform` / `flow` / `protocol` 與跨檔 SHA-256 釘選 `(import ...)`
+ *   - `rule` / `memory` / `transform` / `flow` / `protocol` / `world` 與跨檔 SHA-256 釘選 `(import ...)`
  *   - Z3 `--strict` 證明與 Level-2 零 Z3 信任 Farkas 證明憑證容災降級載入
  *   - 4 態結晶記憶演化（`evolveMemory`）、半格合併（`mergeMemory`）、E-Graph 壓縮合成（`synthesizeMemory`）
  *   - Tier-0 二進位編譯（`.wasm` / `.albc`）、受約束解碼文法匯出（GBNF / Lark / JSON Schema）與原生 VM 執行
@@ -345,7 +376,7 @@ export class AlangRulePack {
     this.flowEdges = meta.flowEdges;
   }
 
-  /** 從磁碟 `.alang` / `.al` / `.alir` / `.albc` 規格檔案驗證、編譯並載入 */
+  /** 從磁碟 `.alang` / `.alir` / `.albc` 規格檔案驗證、編譯並載入 */
   static async compileFromFile(
     alFilePath: string,
     options?: CompileAlangOptions,
@@ -680,30 +711,48 @@ export class AlangRulePack {
   /** 執行 Z3 4 態結晶記憶演化檢核（SELF_UNSAT / EQUIVALENT / STRICT_TIGHTENING / CONTROLLED_RELAXATION） */
   async evolveMemory(
     nextPackOrSource: AlangRulePack | string,
-    options?: { unit?: string; humanAuthorized?: boolean },
+    options?: {
+      unit?: string;
+      humanAuthorized?: boolean;
+      capabilityToken?: CapabilityToken;
+      trustPubKeyHex?: string;
+    },
   ): Promise<AlangMemoryEvolutionReport> {
     return this.withReadableSpecPath(async (oldSpecPath) => {
       let tempDir: string | undefined;
       try {
+        const ensureTempDir = async (): Promise<string> => {
+          if (!tempDir) {
+            tempDir = await mkdtemp(join(tmpdir(), 'state-loop-evolve-'));
+          }
+          return tempDir;
+        };
         let newSpecPath: string;
         if (nextPackOrSource instanceof AlangRulePack) {
           try {
             await readFile(nextPackOrSource.specPath, 'utf8');
             newSpecPath = nextPackOrSource.specPath;
           } catch {
-            tempDir = await mkdtemp(join(tmpdir(), 'state-loop-evolve-'));
-            newSpecPath = join(tempDir, 'next.alang');
+            const dir = await ensureTempDir();
+            newSpecPath = join(dir, 'next.alang');
             await writeFile(newSpecPath, nextPackOrSource.source, 'utf8');
           }
         } else {
-          tempDir = await mkdtemp(join(tmpdir(), 'state-loop-evolve-'));
-          newSpecPath = join(tempDir, 'next.alang');
+          const dir = await ensureTempDir();
+          newSpecPath = join(dir, 'next.alang');
           await writeFile(newSpecPath, nextPackOrSource, 'utf8');
         }
 
         const args = ['memory', 'evolve', '--old', oldSpecPath, '--new', newSpecPath];
         if (options?.unit) args.push('--unit', options.unit);
         if (options?.humanAuthorized) args.push('--human-authorized');
+        if (options?.trustPubKeyHex) args.push('--trust-pub', options.trustPubKeyHex);
+        if (options?.capabilityToken) {
+          const dir = await ensureTempDir();
+          const capPath = join(dir, 'cap_token.json');
+          await writeFile(capPath, JSON.stringify(options.capabilityToken), 'utf8');
+          args.push('--cap-token', `@${capPath}`);
+        }
 
         const res = await execAlangCli(this.alangBinary, args);
         try {
@@ -721,6 +770,278 @@ export class AlangRulePack {
         }
       }
     });
+  }
+
+  /** 取得精簡的 A-Lang 語法說明與最小可通過範例（供內嵌 Planner 與盲測風洞即時查閱） */
+  static async guide(topic = 'all', alangBinary = 'alang'): Promise<string> {
+    const res = await execAlangCli(alangBinary, ['guide', topic]);
+    if (res.exitCode !== 0) {
+      throw new Error(`alang guide ${topic} 失敗：${res.stderr || res.stdout}`);
+    }
+    return res.stdout.trim();
+  }
+
+  /** 呼叫 A2A 多方協商求解器（支援 --known 代入私密參數與 --priority 字典序多目標） */
+  static async solveA2A(options: {
+    peerSpecPathOrSource: string;
+    unit?: string;
+    known?: Record<string, unknown>;
+    residual: Record<string, unknown> | string;
+    objective?: Record<string, 'minimize' | 'maximize'>;
+    priority?: string[];
+    alangBinary?: string;
+  }): Promise<Record<string, unknown>> {
+    const alangBin = options.alangBinary ?? 'alang';
+    const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-a2a-'));
+    try {
+      let peerPath = options.peerSpecPathOrSource;
+      if (peerPath.includes('\n') || peerPath.trimStart().startsWith('(')) {
+        peerPath = join(tempDir, 'peer.alang');
+        await writeFile(peerPath, options.peerSpecPathOrSource, 'utf8');
+      } else {
+        peerPath = resolve(peerPath);
+      }
+
+      let residualPath: string;
+      if (typeof options.residual === 'string') {
+        const trimmed = options.residual.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          residualPath = join(tempDir, 'residual.json');
+          await writeFile(residualPath, trimmed, 'utf8');
+        } else {
+          residualPath = resolve(trimmed);
+        }
+      } else {
+        residualPath = join(tempDir, 'residual.json');
+        await writeFile(residualPath, JSON.stringify(options.residual), 'utf8');
+      }
+
+      const args = ['a2a', 'solve', '--peer', peerPath, '--residual', residualPath];
+      if (options.unit) args.push('--unit', options.unit);
+      if (options.known) {
+        const knownPath = join(tempDir, 'known.json');
+        await writeFile(knownPath, JSON.stringify(options.known), 'utf8');
+        args.push('--known', knownPath);
+      }
+      if (options.objective) {
+        args.push('--objective', JSON.stringify(options.objective));
+      }
+      if (options.priority && options.priority.length > 0) {
+        args.push('--priority', options.priority.join(','));
+      }
+
+      const res = await execAlangCli(alangBin, args);
+      return JSON.parse(res.stdout) as Record<string, unknown>;
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  /** 輸出非數值 `(world ...)` 的極簡 AI 喚醒導航卡（視角盲區 / 伏筆期限 / 交接禁令） */
+  async getWorldLens(options?: {
+    world?: string;
+    actor?: string;
+    compact?: boolean;
+  }): Promise<string> {
+    return this.withReadableSpecPath(async (specPath) => {
+      const args = ['lens', specPath];
+      if (options?.world) args.push('--world', options.world);
+      if (options?.actor) args.push('--actor', options.actor);
+      if (options?.compact ?? true) args.push('--compact');
+      const res = await execAlangCli(this.alangBinary, args);
+      if (res.exitCode !== 0) {
+        throw new AlangVerificationError(this.name, [], res.stderr || res.stdout);
+      }
+      return res.stdout.trim();
+    });
+  }
+
+  /** 掃描 `.md` 草稿是否觸犯 `(world ...)` 的交接禁令（forbid）或視角穿幫（forbid_leak） */
+  async auditDocument(
+    docContent: string,
+    options?: { world?: string },
+  ): Promise<AlangWorldDocAuditReport> {
+    return this.withReadableSpecPath(async (specPath) => {
+      const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-doc-audit-'));
+      try {
+        const draftPath = join(tempDir, 'draft.md');
+        await writeFile(draftPath, docContent, 'utf8');
+        const args = ['lens', specPath];
+        if (options?.world) args.push('--world', options.world);
+        args.push('--audit-doc', draftPath);
+        const res = await execAlangCli(this.alangBinary, args);
+        return JSON.parse(res.stdout) as AlangWorldDocAuditReport;
+      } finally {
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  /** 檢查相鄰兩代 `(world ...)` 的語意連續性（防伏筆遺忘、屬性吃書、blind_to 洩漏） */
+  async evolveWorld(
+    nextPackOrSource: AlangRulePack | string,
+    options?: { world?: string; humanAuthorized?: boolean },
+  ): Promise<AlangWorldEvolutionReport> {
+    return this.withReadableSpecPath(async (oldSpecPath) => {
+      let tempDir: string | undefined;
+      try {
+        let newSpecPath: string;
+        if (nextPackOrSource instanceof AlangRulePack) {
+          try {
+            await readFile(nextPackOrSource.specPath, 'utf8');
+            newSpecPath = nextPackOrSource.specPath;
+          } catch {
+            tempDir = await mkdtemp(join(tmpdir(), 'state-loop-world-evo-'));
+            newSpecPath = join(tempDir, 'next.alang');
+            await writeFile(newSpecPath, nextPackOrSource.source, 'utf8');
+          }
+        } else {
+          tempDir = await mkdtemp(join(tmpdir(), 'state-loop-world-evo-'));
+          newSpecPath = join(tempDir, 'next.alang');
+          await writeFile(newSpecPath, nextPackOrSource, 'utf8');
+        }
+        const args = ['lens', newSpecPath];
+        if (options?.world) args.push('--world', options.world);
+        args.push('--evolve-from', oldSpecPath);
+        if (options?.humanAuthorized) args.push('--human-authorized');
+        const res = await execAlangCli(this.alangBinary, args);
+        return JSON.parse(res.stdout) as AlangWorldEvolutionReport;
+      } finally {
+        if (tempDir) {
+          await rm(tempDir, { recursive: true, force: true });
+        }
+      }
+    });
+  }
+
+  /**
+   * 建立 StateKernel 原生非數值世界與跨棒交接驗證器：
+   * 一次執行 `alang check --z3 --strict`（含伏筆期限與混合數值規則）、
+   * `alang lens --audit-doc`（掃描 `.md` 草稿防吃書與視角穿幫）與
+   * `alang lens --evolve-from`（檢查跨代世界狀態連續性）。
+   */
+  static createWorldValidator<TState>(
+    extractor: (ctx: {
+      before: TState;
+      after: TState;
+      params: Record<string, unknown>;
+      actor: ActorContext;
+    }) => {
+      prevWorldSource?: string;
+      nextWorldSource: string;
+      draftDoc?: string;
+      world?: string;
+      humanAuthorized?: boolean;
+    },
+    options?: { alangBinary?: string },
+  ): StateValidator<TState> {
+    const alangBin = options?.alangBinary ?? 'alang';
+    return async (ctx): Promise<ValidationReport> => {
+      const spec = extractor(ctx);
+      const issues: ValidationIssue[] = [];
+      const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-world-val-'));
+      try {
+        const nextPath = join(tempDir, 'next.alang');
+        const prevPath = join(tempDir, 'prev.alang');
+        const draftPath = join(tempDir, 'draft.md');
+        await writeFile(nextPath, spec.nextWorldSource ?? '', 'utf8');
+
+        const prevSrc = spec.prevWorldSource?.trim() ?? '';
+        const draftDoc = spec.draftDoc?.trim() ?? '';
+        if (prevSrc !== '') {
+          await writeFile(prevPath, spec.prevWorldSource as string, 'utf8');
+        }
+        if (draftDoc !== '') {
+          await writeFile(draftPath, spec.draftDoc as string, 'utf8');
+        }
+
+        // 1. 嚴格靜態＋Z3 檢查（同時覆蓋混合 memory/rule 與 world 語意約束）
+        let nextCompileFailed = false;
+        const chk = await execAlangCli(alangBin, ['check', nextPath, '--z3', '--strict']);
+        if (chk.exitCode !== 0) {
+          nextCompileFailed = true;
+          try {
+            const parsed = JSON.parse(chk.stdout) as { diagnostics?: AlangDiagnostic[] };
+            for (const d of parsed.diagnostics ?? []) {
+              issues.push({
+                code: d.code ?? 'E_ALANG_CHECK',
+                message: d.message ?? 'alang check failed',
+                severity: 'error',
+                path: 'alangSource',
+                hint: d.fix_hint,
+              });
+            }
+          } catch {
+            issues.push({
+              code: 'E_ALANG_CHECK',
+              message: chk.stdout || chk.stderr || 'alang check failed',
+              severity: 'error',
+              path: 'alangSource',
+            });
+          }
+        }
+
+        // 2. 檢查本棒 `.md` 草稿是否觸犯上一棒 `.alang` 交接禁令或視角穿幫
+        if (prevSrc !== '' && draftDoc !== '') {
+          const audArgs = ['lens', prevPath];
+          if (spec.world) audArgs.push('--world', spec.world);
+          audArgs.push('--audit-doc', draftPath);
+          const aud = await execAlangCli(alangBin, audArgs);
+          if (aud.exitCode !== 0) {
+            try {
+              const parsed = JSON.parse(aud.stdout) as AlangWorldDocAuditReport;
+              for (const v of parsed.violations ?? []) {
+                issues.push({
+                  code: v.code || 'E_DOC_AUDIT',
+                  message: v.message || 'draft violated handoff contract',
+                  severity: 'error',
+                  path: 'markdownDoc',
+                });
+              }
+            } catch {
+              issues.push({
+                code: 'E_DOC_AUDIT',
+                message: aud.stdout || aud.stderr || 'draft audit failed',
+                severity: 'error',
+                path: 'markdownDoc',
+              });
+            }
+          }
+        }
+
+        // 3. 跨章／跨班次世界狀態連續性檢查（防伏筆憑空消失、屬性吃書、blind_to 洩漏）
+        if (prevSrc !== '' && !nextCompileFailed) {
+          const evoArgs = ['lens', nextPath];
+          if (spec.world) evoArgs.push('--world', spec.world);
+          evoArgs.push('--evolve-from', prevPath);
+          if (spec.humanAuthorized) evoArgs.push('--human-authorized');
+          const evo = await execAlangCli(alangBin, evoArgs);
+          if (evo.exitCode !== 0) {
+            try {
+              const parsed = JSON.parse(evo.stdout) as AlangWorldEvolutionReport;
+              for (const v of parsed.violations ?? []) {
+                issues.push({
+                  code: v.code || 'E_WORLD_EVOLVE',
+                  message: v.message || 'world evolution rejected',
+                  severity: 'error',
+                  path: 'alangSource',
+                });
+              }
+            } catch {
+              issues.push({
+                code: 'E_WORLD_EVOLVE',
+                message: evo.stdout || evo.stderr || 'world evolution failed',
+                severity: 'error',
+                path: 'alangSource',
+              });
+            }
+          }
+        }
+      } finally {
+        await rm(tempDir, { recursive: true, force: true });
+      }
+      return { ok: issues.length === 0, issues };
+    };
   }
 
   /** 執行交集半格合併（Meet-Semilattice Merge）與冗餘不變量消去 */
@@ -817,11 +1138,15 @@ export class AlangRulePack {
     ctx?: unknown;
     ruleInputs?: Record<string, unknown>;
     capabilityToken?: CapabilityToken;
+    exitZero?: boolean;
   }): Promise<Record<string, unknown>> {
     return this.withReadableSpecPath(async (specPath) => {
       const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-vm-'));
       try {
         const args = ['run', specPath, '--unit', options.unit];
+        if (options.exitZero) {
+          args.push('--exit-zero');
+        }
         if (options.input !== undefined) {
           const p = join(tempDir, 'input.json');
           await writeFile(p, JSON.stringify(options.input), 'utf8');
@@ -1051,9 +1376,48 @@ export interface CASStatusReport {
   [key: string]: unknown;
 }
 
+export interface CASRejectedEvent {
+  timestamp_unix_micro: number;
+  module?: string;
+  unit?: string;
+  author?: string;
+  error_code: string;
+  classification?: string;
+  message: string;
+}
+
+export interface CASInvariantDiff {
+  code: string;
+  change: 'ADDED' | 'REMOVED' | 'TIGHTENED' | 'RELAXED' | 'MODIFIED' | string;
+  old_expr?: string;
+  new_expr?: string;
+  note?: string;
+}
+
+export interface CASHistoryEntry {
+  audit_index: number;
+  timestamp_unix_micro: number;
+  module: string;
+  unit: string;
+  epoch: number;
+  object_hash: string;
+  author: string;
+  evolution_status: string;
+  changes?: CASInvariantDiff[];
+}
+
+export interface CASHistoryReport {
+  ok: boolean;
+  store_dir: string;
+  unit_filter?: string;
+  entries: CASHistoryEntry[];
+  rejected_events?: CASRejectedEvent[];
+}
+
 /**
  * 持久化 CAS Merkle-DAG 與 RFC-6962 透明稽核儲存庫客戶端（四腦區小腦結晶帳本）：
- * 支援毫秒級喚醒左腦記憶摘要（status）、受 Z3 4 態演化把關的原子落盤（commit）與獨立包含證明驗證（audit / verifyProof）。
+ * 支援毫秒級精簡喚醒（compactStatus / status）、跨 Epoch 差異與被拒嘗試稽核（history）、
+ * 人類公鑰釘選（initHumanTrust）、受 Z3 與 World 演化把關的原子落盤（commit）與獨立包含證明驗證（audit / verifyProof）。
  */
 export class AlangCASClient {
   readonly storeDir: string;
@@ -1069,20 +1433,82 @@ export class AlangCASClient {
     return JSON.parse(res.stdout) as CASStatusReport;
   }
 
+  /** 極簡低 Token 喚醒輸出（含現役 @mem 與 @world 摘要，體積比 Markdown 表更小） */
+  async compactStatus(): Promise<string> {
+    const res = await execAlangCli(this.alangBinary, [
+      'cas',
+      'status',
+      '--store',
+      this.storeDir,
+      '--compact',
+    ]);
+    if (res.exitCode !== 0) {
+      throw new Error(`alang cas status --compact 失敗：${res.stderr || res.stdout}`);
+    }
+    return res.stdout.trim();
+  }
+
+  /** 查詢跨 Epoch 記憶變更差異與 audit/rejected.jsonl 完整被拒嘗試紀錄 */
+  async history(options?: { unit?: string }): Promise<CASHistoryReport> {
+    const args = ['cas', 'history', '--store', this.storeDir];
+    if (options?.unit) args.push('--unit', options.unit);
+    const res = await execAlangCli(this.alangBinary, args);
+    return JSON.parse(res.stdout) as CASHistoryReport;
+  }
+
+  /** 查詢精簡文字版跨 Epoch 差異與被拒嘗試摘要 */
+  async compactHistory(options?: { unit?: string }): Promise<string> {
+    const args = ['cas', 'history', '--store', this.storeDir, '--compact'];
+    if (options?.unit) args.push('--unit', options.unit);
+    const res = await execAlangCli(this.alangBinary, args);
+    if (res.exitCode !== 0) {
+      throw new Error(`alang cas history --compact 失敗：${res.stderr || res.stdout}`);
+    }
+    return res.stdout.trim();
+  }
+
+  /** 釘選人類授權 Ed25519 公鑰至 .alang-cas/trust/human.pub（啟用後放寬必驗 CapabilityToken） */
+  async initHumanTrust(pubKeyHex: string): Promise<{
+    ok: boolean;
+    store_dir: string;
+    pinned_human_pub: string;
+  }> {
+    const res = await execAlangCli(this.alangBinary, [
+      'cas',
+      'init-trust',
+      '--store',
+      this.storeDir,
+      '--pub',
+      pubKeyHex,
+    ]);
+    return JSON.parse(res.stdout) as { ok: boolean; store_dir: string; pinned_human_pub: string };
+  }
+
   async commit(
     specPathOrPack: string | AlangRulePack,
-    options?: { author?: string; humanAuthorized?: boolean; privKeyHex?: string },
+    options?: {
+      author?: string;
+      humanAuthorized?: boolean;
+      privKeyHex?: string;
+      capabilityToken?: CapabilityToken;
+    },
   ): Promise<CASCommitReceipt> {
     let tempDir: string | undefined;
     try {
+      const ensureTempDir = async (): Promise<string> => {
+        if (!tempDir) {
+          tempDir = await mkdtemp(join(tmpdir(), 'state-loop-cas-commit-'));
+        }
+        return tempDir;
+      };
       let specPath: string;
       if (specPathOrPack instanceof AlangRulePack) {
         try {
           await readFile(specPathOrPack.getSpecPath(), 'utf8');
           specPath = specPathOrPack.getSpecPath();
         } catch {
-          tempDir = await mkdtemp(join(tmpdir(), 'state-loop-cas-commit-'));
-          specPath = join(tempDir, `${specPathOrPack.name}.alang`);
+          const dir = await ensureTempDir();
+          specPath = join(dir, `${specPathOrPack.name}.alang`);
           await writeFile(specPath, specPathOrPack.source, 'utf8');
         }
       } else {
@@ -1093,6 +1519,12 @@ export class AlangCASClient {
       if (options?.author) args.push('--author', options.author);
       if (options?.humanAuthorized) args.push('--human-authorized');
       if (options?.privKeyHex) args.push('--priv', options.privKeyHex);
+      if (options?.capabilityToken) {
+        const dir = await ensureTempDir();
+        const capPath = join(dir, 'cap_token.json');
+        await writeFile(capPath, JSON.stringify(options.capabilityToken), 'utf8');
+        args.push('--cap-token', `@${capPath}`);
+      }
 
       const res = await execAlangCli(this.alangBinary, args);
       const parsed = JSON.parse(res.stdout) as CASCommitReceipt & { receipt?: CASCommitReceipt };

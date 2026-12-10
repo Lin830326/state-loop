@@ -231,7 +231,7 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
     const mockFetch: typeof fetch = async () => {
       fetchCalls += 1;
       if (fetchCalls === 1) {
-        // 第 1 次故意寫出音量 260% 違反 timeline_rules.al
+        // 第 1 次故意寫出音量 260% 違反 timeline_rules.alang
         return new Response(
           JSON.stringify({
             usage: { total_tokens: 180 },
@@ -302,7 +302,7 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
     assert.equal(res2.totalTokensUsed, 0);
     assert.equal(fetchCalls, prevFetchCalls);
 
-    // 3. 當舊 Action 在特殊邊界輸入 (targetVolume: 300) 撞到 .al 規則時，自動退回 Planner 補位
+    // 3. 當舊 Action 在特殊邊界輸入 (targetVolume: 300) 撞到 .alang 規則時，自動退回 Planner 補位
     const fallbackPlanner: KernelPlanner<TimelineState> = async ({ previousErrors }) => {
       assert.equal(previousErrors.length, 0);
       return {
@@ -333,7 +333,7 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
   }
 });
 
-test('規則升級自動健檢：.al 收緊限制後 revalidateActions 自動淘汰過期 Action 並改由新湧現接手', async () => {
+test('規則升級自動健檢：.alang 收緊限制後 revalidateActions 自動淘汰過期 Action 並改由新湧現接手', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-reval-'));
   const dbPath = join(tmpRoot, 'ledger.sqlite');
   const initialState = {
@@ -391,7 +391,7 @@ test('規則升級自動健檢：.al 收緊限制後 revalidateActions 自動淘
     }
 
     // 2. 老闆把規範從 retention_pct <= 20 收緊到 <= 15，以相同 dbPath 重開並執行 revalidateActions
-    const strictSpecPath = join(tmpRoot, 'ledger_rules_v2.al');
+    const strictSpecPath = join(tmpRoot, 'ledger_rules_v2.alang');
     await writeFile(
       strictSpecPath,
       `

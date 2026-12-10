@@ -11,6 +11,7 @@ import type {
   KernelTransaction,
   OutboxEffectRecord,
   OutboxFilter,
+  VeteranLesson,
 } from './types.ts';
 
 /** 計算程式碼原文的 SHA-256 雜湊值，供持久化防竄改驗簽使用 */
@@ -55,6 +56,8 @@ export interface KernelStore {
   loadOutboxEffects(domain: string, filter?: OutboxFilter): OutboxEffectRecord[];
   saveWatermark?(record: FencingWatermarkRecord): void;
   loadWatermarks?(domain: string): FencingWatermarkRecord[];
+  saveLesson?(lesson: VeteranLesson): void;
+  loadLessons?(domain: string): VeteranLesson[];
   close(): void;
 }
 
@@ -67,6 +70,7 @@ export class InMemoryKernelStore implements KernelStore {
   private readonly actions = new Map<string, CrystallizedAction>();
   private readonly outbox = new Map<string, OutboxEffectRecord>();
   private readonly watermarks = new Map<string, FencingWatermarkRecord>();
+  private readonly lessons = new Map<string, VeteranLesson>();
 
   saveVersion<TState>(domain: string, version: number, state: TState): void {
     let domainMap = this.versions.get(domain);
@@ -160,6 +164,20 @@ export class InMemoryKernelStore implements KernelStore {
       .map((w) => structuredClone(w));
   }
 
+  saveLesson(lesson: VeteranLesson): void {
+    this.lessons.set(
+      `${lesson.domain}::${lesson.tenantId}::${lesson.fingerprint}`,
+      structuredClone(lesson),
+    );
+  }
+
+  loadLessons(domain: string): VeteranLesson[] {
+    return Array.from(this.lessons.values())
+      .filter((l) => l.domain === domain)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((l) => structuredClone(l));
+  }
+
   close(): void {
     // 記憶體實作無需釋放外部資源
   }
@@ -172,7 +190,8 @@ export type KernelTableName =
   | 'kernel_candidates'
   | 'kernel_actions'
   | 'kernel_outbox'
-  | 'kernel_fencing_watermarks';
+  | 'kernel_fencing_watermarks'
+  | 'kernel_lessons';
 
 /**
  * 基於 Node 24 內建 `node:sqlite` 的 StateKernel 持久記憶儲存：
@@ -270,6 +289,20 @@ export class SqliteKernelStore implements KernelStore {
         cas_merkle_root TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (domain, tenant_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS kernel_lessons (
+        lesson_id TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        hits INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        UNIQUE (domain, tenant_id, fingerprint)
       );
     `);
   }
@@ -585,6 +618,46 @@ export class SqliteKernelStore implements KernelStore {
       casMerkleRoot: r.cas_merkle_root,
       updatedAt: r.updated_at,
     }));
+  }
+
+  saveLesson(lesson: VeteranLesson): void {
+    this.db
+      .prepare(
+        `INSERT INTO kernel_lessons (
+           lesson_id, domain, tenant_id, fingerprint, kind, status,
+           hits, created_at, updated_at, payload_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(domain, tenant_id, fingerprint) DO UPDATE SET
+           lesson_id = excluded.lesson_id,
+           kind = excluded.kind,
+           status = excluded.status,
+           hits = excluded.hits,
+           updated_at = excluded.updated_at,
+           payload_json = excluded.payload_json`,
+      )
+      .run(
+        lesson.lessonId,
+        lesson.domain,
+        lesson.tenantId,
+        lesson.fingerprint,
+        lesson.kind,
+        lesson.status,
+        lesson.hits,
+        lesson.createdAt,
+        lesson.updatedAt,
+        JSON.stringify(lesson),
+      );
+  }
+
+  loadLessons(domain: string): VeteranLesson[] {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM kernel_lessons
+         WHERE domain = ?
+         ORDER BY updated_at DESC, rowid DESC`,
+      )
+      .all(domain) as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as VeteranLesson);
   }
 
   /** 檢視資料表欄位清單（供架構純淨度測試檢查） */

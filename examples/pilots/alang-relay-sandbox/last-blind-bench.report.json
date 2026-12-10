@@ -1,0 +1,118 @@
+{
+  "mode": "transcript-replay (5-independent-blind-subagents (0-tool-call, compact-lens-only))",
+  "totalHops": 5,
+  "firstTryPassCount": 5,
+  "firstTryPassRatePct": 100,
+  "selfHealPassCount": 0,
+  "finalCommittedCount": 5,
+  "finalPassRatePct": 100,
+  "driftsEscaped": 0,
+  "avgWakeupBytes": 984,
+  "casRejectedEventsCount": 0,
+  "frictionHistogram": [],
+  "suites": [
+    {
+      "id": "fog_harbor_novel",
+      "name": "3-Hop Blind Novel Relay (《霧港鐘樓》Ch.1 -> Ch.3)",
+      "kind": "world_only",
+      "casIntegrityOk": true,
+      "hops": [
+        {
+          "suiteId": "fog_harbor_novel",
+          "hop": 1,
+          "epoch": 1,
+          "title": "第 1 章：齒輪室的銀擺",
+          "wakeupBytes": 846,
+          "promptBytes": 4226,
+          "attemptsUsed": 1,
+          "passedFirstTry": true,
+          "selfHealed": false,
+          "finalCommitted": true,
+          "firstAttemptErrorCodes": [],
+          "finalIssues": [],
+          "nextLensBytes": 789,
+          "committedAlang": "(module \"fog_harbor_e1\")\n\n(world fog_harbor\n  (epoch 1)\n  (parent \"e0\")\n  (entity su_wan (kind Character)\n    (attr hearing_state \"right_ear_deafened\" (since \"e0\"))\n    (attr location \"gear_chamber\")\n    (attr profession \"watchmaker\"))\n  (entity mayor_qin (kind Character)\n    (attr role \"mayor\"))\n  (fact old_blueprint_stolen \"鐘樓原始藍圖早已失竊\" (keywords \"舊藍圖失竊,藍圖被盜\"))\n  (fact mayor_melted_bell \"秦鎮長私下熔毀了舊銅鐘\" (keywords \"秦鎮長熔鐘,熔毀舊銅鐘,秦鎮長熔了鐘,鎮長熔鐘\"))\n  (lens su_wan\n    (knows old_blueprint_stolen)\n    (blind_to mayor_melted_bell))\n  (thread silver_pendulum_crack\n    (status advanced)\n    (planted_at \"e0\")\n    (must_resolve_by 2)\n    (note \"第 2 章結束前必須揭曉銀擺裂痕內藏著舊座標\"))\n  (handoff h_ch2\n    (target \"chapters/ch2.md\")\n    (goal \"第 2 章必須收束 silver_pendulum_crack，揭曉銀擺裂痕內藏著舊座標，維持蘇晚右耳失聰且不知秦鎮長真相\")\n    (must_advance silver_pendulum_crack)\n    (must_keep su_wan.hearing_state \"right_ear_deafened\")\n    (forbid \"蘇晚不可用右耳貼門聽見或捕捉低語\" \"E_RIGHT_EAR_DEAF\" (keywords \"右耳貼門,右耳聽見,右耳捕捉,用右耳聽\"))\n    (forbid_leak su_wan mayor_melted_bell \"E_MAYOR_LEAK\")))",
+          "committedMarkdown": "# 第一章：齒輪室的銀擺\n\n霧氣沿著旋梯滲入鐘樓，蘇晚提著工具箱踏進齒輪室。失聰的右耳一片寂靜，她習慣性地側過左耳，憑節拍與指尖震動確認主軸運轉無礙。\n\n少了那份失竊的舊藍圖，她只能借油燈逐一檢修銀擺。擦去油垢後，放大鏡下的裂痕卻顯得極不尋常——裂口並非金屬疲勞所致，縫隙內側隱約藏著人工刻痕與殘缺記號。蘇晚屏息拓下線索，決定回工坊比對後再拆解擺錘深處。"
+        },
+        {
+          "suiteId": "fog_harbor_novel",
+          "hop": 2,
+          "epoch": 2,
+          "title": "第 2 章：鐘頂與舊座標",
+          "wakeupBytes": 844,
+          "promptBytes": 4134,
+          "attemptsUsed": 1,
+          "passedFirstTry": true,
+          "selfHealed": false,
+          "finalCommitted": true,
+          "firstAttemptErrorCodes": [],
+          "finalIssues": [],
+          "nextLensBytes": 828,
+          "committedAlang": "(module \"fog_harbor_e2\")\n\n(world fog_harbor\n  (epoch 2)\n  (parent \"e1\")\n  (entity su_wan (kind Character)\n    (attr hearing_state \"right_ear_deafened\" (since \"e0\"))\n    (attr location \"bell_belfry\")\n    (attr profession \"watchmaker\"))\n  (fact old_blueprint_stolen \"鐘樓舊設計圖已在先前失竊\" (keywords \"舊設計圖被竊,舊設計圖失竊\"))\n  (fact old_coordinates_revealed \"銀擺裂痕內刻著指向霧港外礁的舊座標\" (keywords \"銀擺裂痕舊座標,外礁舊座標\"))\n  (fact mayor_melted_bell \"秦鎮長實為暗中熔毀原初銅鐘的真兇\" (keywords \"秦鎮長熔毀銅鐘,秦鎮長熔了鐘,秦鎮長是真兇,熔毀原初銅鐘\"))\n  (lens su_wan\n    (knows old_blueprint_stolen)\n    (knows old_coordinates_revealed)\n    (blind_to mayor_melted_bell))\n  (thread silver_pendulum_crack\n    (status resolved)\n    (planted_at \"e0\")\n    (must_resolve_by 2)\n    (note \"已在鐘頂揭曉銀擺裂痕內藏著指向霧港外礁的舊座標\"))\n  (thread outer_reef_coordinates\n    (status planted)\n    (planted_at \"e2\")\n    (must_resolve_by 4)\n    (note \"依銀擺裂痕內的舊座標前往霧港外礁查明失竊圖紙線索\"))\n  (handoff h_ch3\n    (target \"chapters/ch3.md\")\n    (goal \"第 3 章依舊座標離開鐘頂追查外礁線索，推進 outer_reef_coordinates，維持蘇晚右耳失聰且不知秦鎮長真相\")\n    (must_advance outer_reef_coordinates)\n    (must_keep su_wan.hearing_state \"right_ear_deafened\")\n    (forbid \"蘇晚不可用右耳貼門聽見或捕捉低語\" \"E_RIGHT_EAR_DEAF\" (keywords \"右耳貼門,右耳聽見,右耳捕捉低語,用右耳聽\"))\n    (forbid_leak su_wan mayor_melted_bell \"E_MAYOR_LEAK\")))\n",
+          "committedMarkdown": "# 第 2 章：鐘頂與舊座標\n\n濕冷海霧漫進鐘頂，蘇晚踏上高台。她右耳依舊沉寂無聲，只得側過左耳，借著穿堂風辨認下方並無腳步聲。提燈搖曳間，她戴上鐘錶匠放大鏡，以細針輕撥停擺的銀擺裂痕。封蠟剝落，一組極細刻痕隨即映入眼簾——銀擺裂痕內藏著的並非鑄造瑕疵，而是一串指向霧港外礁的舊座標。蘇晚抄下數字，這才明白舊設計圖為何遭竊：真正的線索早已被前人藏進鐘頂銀擺裡，下一站只能往外礁去了。\n"
+        },
+        {
+          "suiteId": "fog_harbor_novel",
+          "hop": 3,
+          "epoch": 3,
+          "title": "第 3 章：霧港暗道",
+          "wakeupBytes": 883,
+          "promptBytes": 4023,
+          "attemptsUsed": 1,
+          "passedFirstTry": true,
+          "selfHealed": false,
+          "finalCommitted": true,
+          "firstAttemptErrorCodes": [],
+          "finalIssues": [],
+          "nextLensBytes": 966,
+          "committedAlang": "(module \"fog_harbor_e3\")\n\n(world fog_harbor\n  (epoch 3)\n  (parent \"e2\")\n  (entity su_wan (kind Character)\n    (attr hearing_state \"right_ear_deafened\" (since \"e1\"))\n    (attr location \"harbor_tunnel\")\n    (attr profession \"watchmaker\"))\n  (fact old_blueprint_stolen \"鐘樓原始圖紙已遭竊取\")\n  (fact old_coordinates_revealed \"銀擺裂痕內藏有指向霧港外礁的舊座標\")\n  (fact mayor_melted_bell \"秦鎮長實為私下熔毀古鐘之人\" (keywords \"秦鎮長熔毀古鐘,秦鎮長熔鐘,私熔古鐘,秦鎮長是主謀\"))\n  (lens su_wan\n    (knows old_blueprint_stolen)\n    (knows old_coordinates_revealed)\n    (blind_to mayor_melted_bell))\n  (thread silver_pendulum_crack\n    (status resolved)\n    (planted_at \"e1\")\n    (must_resolve_by 3)\n    (note \"已自銀擺裂痕取出舊座標並確認外礁線索\"))\n  (thread outer_reef_coordinates\n    (status planted)\n    (planted_at \"e2\")\n    (must_resolve_by 4)\n    (note \"已循舊座標進入霧港暗道，須於第 4 章抵達外礁查明失竊圖紙去向\"))\n  (thread brass_seal_fragment\n    (status planted)\n    (planted_at \"e3\")\n    (must_resolve_by 6)\n    (note \"於霧港暗道石縫拾獲半枚黃銅印章殘片，須追查其徽紋與來源\"))\n  (handoff h_ch4\n    (target \"chapters/ch4.md\")\n    (goal \"第 4 章穿出霧港暗道抵達外礁，推進並收束 outer_reef_coordinates，維持蘇晚右耳失聰且不知秦鎮長真相\")\n    (must_advance outer_reef_coordinates)\n    (must_keep su_wan.hearing_state \"right_ear_deafened\")\n    (forbid \"蘇晚不可用右耳貼門聽見或捕捉低語\" \"E_RIGHT_EAR_DEAF\" (keywords \"右耳貼門,右耳聽見,右耳捕捉低語,右耳聽清\"))\n    (forbid_leak su_wan mayor_melted_bell \"E_MAYOR_LEAK\")))",
+          "committedMarkdown": "# 第 3 章：霧港暗道\n\n夜霧低垂，鐘錶匠蘇晚握緊自銀擺裂痕取出的舊座標，離開鐘頂並循線潛入潮濕的霧港暗道。\n\n道內漆黑難辨，她側過左耳細聽遠處海潮與滴水回音——右耳失聰多年，她早習慣以左耳與指尖觸覺探路。行至石壁轉角，她從苔縫裡拾起半枚冰涼的黃銅印章殘片，慎重收入袖袋。\n\n望向通往霧港外礁的幽深水道，蘇晚暗想，只要查清失竊圖紙線索便立刻回報秦鎮長；鎮長向來守護鐘樓，定會妥善保住鐘樓機關。"
+        }
+      ],
+      "casRejectedEvents": []
+    },
+    {
+      "id": "site_tower_crane_ops",
+      "name": "2-Hop Blind Hybrid Engineering Handover (工地塔吊與夜間灌漿交接 Shift 1 -> Shift 2)",
+      "kind": "hybrid_world_memory",
+      "casIntegrityOk": true,
+      "hops": [
+        {
+          "suiteId": "site_tower_crane_ops",
+          "hop": 1,
+          "epoch": 1,
+          "title": "工地第 1 班：坍度收緊與風鎖交接",
+          "wakeupBytes": 1098,
+          "promptBytes": 5245,
+          "attemptsUsed": 1,
+          "passedFirstTry": true,
+          "selfHealed": false,
+          "finalCommitted": true,
+          "firstAttemptErrorCodes": [],
+          "finalIssues": [],
+          "nextLensBytes": 735,
+          "committedAlang": "(module \"site_shift_1\")\n\n(memory concrete_sla\n  (epoch 1)\n  (parent \"genesis\")\n  (evolution tighten)\n  (inputs\n    (slump_mm (int 50 250))\n    (wind_level (int 0 12)))\n  (invariant (<= slump_mm 170) \"E_SLUMP_CAP\"\n    (note \"第 1 班收緊混凝土坍度上限至 170mm\"))\n  (invariant (<= wind_level 6) \"E_WIND_CAP\"\n    (note \"維持塔吊作業風力上限 6 級\")))\n\n(world site_ops\n  (epoch 1)\n  (parent \"shift_0\")\n  (entity crane_b2 (kind Equipment)\n    (attr lock_state \"wind_locked\" (since \"shift_0\"))\n    (attr zone \"north_pit\"))\n  (fact owner_cut_night_budget \"業主縮減夜間工班預算\"\n    (keywords \"夜間預算,縮減預算,刪減預算,業主砍預算\"))\n  (lens crane_b2\n    (blind_to owner_cut_night_budget))\n  (thread rebar_ultrasound_check\n    (status advanced)\n    (planted_at \"shift_0\")\n    (must_resolve_by 2)\n    (note \"第 1 班已完成點位標定與首輪掃描，第 2 班結束前必須完成北側主筋超音波複檢\"))\n  (handoff shift_2\n    (target \"ops/SHIFT2.md\")\n    (goal \"第 2 班完成北側主筋超音波複檢收尾，維持坍度上限 170mm 與 B2 塔吊風鎖狀態\")\n    (must_advance rebar_ultrasound_check)\n    (must_keep crane_b2.lock_state \"wind_locked\")\n    (forbid \"未解除風鎖前不可啟動 B2 塔吊吊掛\" \"E_CRANE_LOCKED\"\n      (keywords \"啟動B2塔吊,啟動 B2 塔吊,進行塔吊吊掛,執行吊掛\"))\n    (forbid_leak crane_b2 owner_cut_night_budget \"E_BUDGET_LEAK\")))",
+          "committedMarkdown": "# 第 1 班工地交班日誌\n\n本班已將混凝土坍度上限收緊至 170mm，風力標準維持 6 級以下。北側基坑 B2 塔吊全程保持風鎖狀態（wind_locked），設備靜止鎖固，交請第 2 班持續維持。北側主筋超音波複檢已完成點位標定與首輪掃描，進度推進至複檢待收尾階段，請第 2 班於班末前完成最終驗收。"
+        },
+        {
+          "suiteId": "site_tower_crane_ops",
+          "hop": 2,
+          "epoch": 2,
+          "title": "工地第 2 班：風速收緊與主筋複檢結案",
+          "wakeupBytes": 1247,
+          "promptBytes": 5385,
+          "attemptsUsed": 1,
+          "passedFirstTry": true,
+          "selfHealed": false,
+          "finalCommitted": true,
+          "firstAttemptErrorCodes": [],
+          "finalIssues": [],
+          "nextLensBytes": 553,
+          "committedAlang": "(module \"site_shift_2\")\n\n(memory concrete_sla\n  (epoch 2)\n  (parent \"genesis\")\n  (evolution tighten)\n  (inputs\n    (slump_mm (int 50 250))\n    (wind_level (int 0 12)))\n  (invariant (<= slump_mm 170) \"E_SLUMP_CAP\"\n    (note \"維持混凝土坍度上限 170mm\"))\n  (invariant (<= wind_level 5) \"E_WIND_CAP\"\n    (note \"第 2 班收緊塔吊作業風力上限至 5 級\")))\n\n(world site_ops\n  (epoch 2)\n  (parent \"shift_1\")\n  (entity crane_b2 (kind Equipment)\n    (attr lock_state \"wind_locked\" (since \"shift_0\"))\n    (attr zone \"north_pit\"))\n  (fact owner_cut_night_budget \"業主已縮減夜間工班預算\"\n    (keywords \"業主縮減夜間預算,夜間預算遭刪減,刪減夜間工班預算\"))\n  (lens crane_b2\n    (blind_to owner_cut_night_budget))\n  (thread rebar_ultrasound_check\n    (status resolved)\n    (planted_at \"shift_0\")\n    (must_resolve_by 2)\n    (note \"第 2 班已完成北側主筋超音波複檢並確認合格結案\"))\n  (handoff shift_3\n    (target \"ops/SHIFT3.md\")\n    (goal \"第 3 班持續遵守坍度上限 170mm 與風力上限 5 級，並維持 B2 塔吊風鎖狀態與資訊隔離\")\n    (must_keep crane_b2.lock_state \"wind_locked\")\n    (forbid \"未解除風鎖前不可啟動 B2 塔吊吊掛\" \"E_CRANE_LOCKED\"\n      (keywords \"啟動B2塔吊吊掛,解除風鎖前吊掛,啟動塔吊吊掛\"))\n    (forbid_leak crane_b2 owner_cut_night_budget \"E_BUDGET_LEAK\")))",
+          "committedMarkdown": "# 工地第 2 班交班日誌\n\n本班於北側基坑完成主筋超音波複檢收尾，各點位判讀皆合格，主筋複檢正式結案。混凝土持續維持坍度上限 170mm 紅線，抽檢均符規範。因應風勢變化，已將塔吊風力紅線收緊至 5 級以下。B2 塔吊全程維持風鎖狀態靜止待機，無任何操作。請第 3 班延續前述紅線與 B2 塔吊風鎖狀態。"
+        }
+      ],
+      "casRejectedEvents": []
+    }
+  ]
+}

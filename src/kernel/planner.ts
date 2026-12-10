@@ -38,6 +38,17 @@ function buildUserPrompt<TState>(ctx: PlannerAttemptContext<TState>): string {
           )
           .join('\n');
 
+  const lessonsText =
+    ctx.kernelContext.veteranLessons.length === 0
+      ? ''
+      : '老員工踩坑記憶（請在首次編寫時直接避開以下已知陷阱）：\n' +
+        ctx.kernelContext.veteranLessons
+          .map(
+            (l) =>
+              `- [${l.kind} | hits=${l.hits} | codes=${l.triggerCodes.join(',')}] ${l.guidance}`,
+          )
+          .join('\n');
+
   const errorText =
     ctx.previousErrors.length === 0
       ? ''
@@ -56,6 +67,7 @@ function buildUserPrompt<TState>(ctx: PlannerAttemptContext<TState>): string {
     `目前授權狀態 state：\n${JSON.stringify(ctx.kernelContext.state, null, 2)}`,
     `必須遵守的 A-Lang 規格原文：\n${rulesText}`,
     `可直接組合呼叫的已結晶 Action：\n${actionsText}`,
+    lessonsText,
     errorText,
     '請只回傳一個純 JavaScript 函式表達式 `(state, params, actions) => nextState`（不得使用 fs / fetch / process，不可直接突變原 state 建議回傳新物件）。',
   ]
@@ -65,7 +77,7 @@ function buildUserPrompt<TState>(ctx: PlannerAttemptContext<TState>): string {
 
 /**
  * 零外部依賴的 OpenAI-Compatible / Ollama Planner。
- * 搭配 `kernel.fulfill()` 即可組成完整「讀取 .al 規格 → 寫 f() → 沙盒執行 → 撞牆回饋修正」自癒閉環。
+ * 搭配 `kernel.fulfill()` 即可組成完整「讀取 .alang 規格 → 寫 f() → 沙盒執行 → 撞牆回饋修正」自癒閉環。
  */
 export function createOpenAICompatiblePlanner<TState = unknown>(
   options: OpenAICompatiblePlannerOptions,
