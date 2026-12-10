@@ -16,11 +16,11 @@
   <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
-  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.0-118d4f" alt="Specs: A-Lang Omega v2.2.0"/></a>
+  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.1-118d4f" alt="Specs: A-Lang Omega v2.2.1"/></a>
 </p>
 
-<p><b>Deterministic AI state evolution without external glue scripts — now powered by A-Lang Ω v2.2.0.</b><br/>
-Embed a pure Node 24 TypeScript kernel directly into any software state — protected by principal-bound Ed25519 capability tokens, monotonic fencing watermarks, 5-tier epistemic consensus, Tier-0 W3C WASM reflex pools, pre-warmed zero-capability Worker/VM sandboxes, RFC-6962 CAS Merkle ledgers, Farkas zero-Z3 fallback proofs, transactional outboxes, and serverless AL2A MPST federation.</p>
+<p><b>Deterministic AI state evolution without external glue scripts — now powered by A-Lang Ω v2.2.1 &amp; Veteran Pitfall Memory.</b><br/>
+Embed a pure Node 24 TypeScript kernel directly into any software state — protected by principal-bound Ed25519 capability tokens, monotonic fencing watermarks, 5-tier epistemic consensus, Tier-0 W3C WASM reflex pools, pre-warmed zero-capability Worker/VM sandboxes, SQLite-persisted veteran pitfall memory (<code>VeteranLesson</code>), non-numeric <code>world</code>/<code>lens</code> relay validation, RFC-6962 CAS Merkle ledgers, Farkas zero-Z3 fallback proofs, transactional outboxes, and serverless AL2A MPST federation.</p>
 
 </div>
 
@@ -30,7 +30,7 @@ Instead of bolting fragile prompt-driven tool loops onto the outside of your app
 
 - **In-process, UI-agnostic, zero npm dependencies.** Runs natively on **Node >= 24** (`node:sqlite`, `Worker --permission`, `vm.createContext`), with zero third-party `dependencies` or `devDependencies` ([package.json](package.json)).
 - **4 logical pillars + 5th execution fence.** Every mutation stages in an isolated Draft transaction with RBAC/RLS checks, optimistic concurrency + `rebaseTransaction()`, deterministic rule verification, `ZeroCapabilityRuntime` (no filesystem, no child processes, no `process`/`fetch`, memory/timeout enforced), and full `undo()` / `rollbackTo()`.
-- **First-class A-Lang + Z3 governance & Action-First self-healing.** Software rules and multi-stage approval flows live in `.alang` specs proved by `alang --z3 --strict`; `fulfill()` tries 0-token crystallized actions first, falls back to the Planner to self-heal when hitting new boundaries, and `PatternObserver` crystallizes verified recurring patterns — while automatically invalidating stale actions (`revalidateActions()`) whenever specs evolve.
+- **First-class A-Lang + Z3/World governance, Action-First self-healing & veteran pitfall memory.** Software rules, multi-stage flows, and non-numeric `world` handoff contracts live in `.alang` specs proved by `alang --z3 --strict`; `fulfill()` tries 0-token crystallized actions first, falls back to the Planner to self-heal when hitting new boundaries, distills 0-token `VeteranLesson` notes into SQLite (`kernel_lessons`) so agents avoid known traps on Attempt 1 across restarts, and `PatternObserver` crystallizes verified recurring patterns — while automatically invalidating stale actions (`revalidateActions()`) whenever specs evolve.
 
 > [!NOTE]
 > **Powered by [`A-Lang`](https://github.com/Lin830326/alang) formal specs:** Lifecycle invariants ([`specs/run_lifecycle.alang`](specs/run_lifecycle.alang)) and embedded app policies are checked against Z3 before execution, guaranteeing staged-draft isolation, single- or multi-stage approval gates, bounded retry loops, and safe rollback.
@@ -42,17 +42,19 @@ Instead of bolting fragile prompt-driven tool loops onto the outside of your app
 Needs **Node >= 24** (plus `alang` on `PATH` for `spec:check` / `spec:build`).
 
 ```bash
-# 1. Verify formal A-Lang Ω v2.2.0 lifecycle & vector/decimal specs (with Z3)
+# 1. Verify formal A-Lang Ω v2.2.1 lifecycle & vector/decimal specs (with Z3)
 alang check specs/run_lifecycle.alang --z3 --strict
 alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
-alang cas status --store .alang-cas
+alang cas status --store .alang-cas --compact
 
-# 2. Run all 16 test suites (lifecycle, sandbox, dual-loop, concurrency, security, runner HTTP/UDS, SQLite, Omega v2.2.0 chaos & Potao pilot)
+# 2. Run all 20 test suites (121 tests: lifecycle, sandbox, dual-loop, concurrency, security, runner HTTP/UDS, SQLite, Omega chaos, VeteranLesson, blind wind-tunnel & Potao pilot)
 npm test
 
-# 3. Run the two embedded apps + Potao Deck real-project pilot demos
+# 3. Run embedded apps, Potao Deck pilot, and multi-hop .alang relay / blind wind-tunnel benchmarks
 npm run demo:kernel
 npm run pilot:potao
+npm run pilot:relay
+npm run pilot:blind-bench
 ```
 
 Optional external sandbox bridge & local DevTools console:
@@ -73,13 +75,13 @@ Inside [`StateKernel`](src/kernel/kernel.ts), every request follows an **Action-
                 │
                 ├─[hit & passes AlangRulePack]──▶ Draft ─▶ Gate / Multi-Stage Flow ─▶ Commit + Outbox
                 │
-                └─[miss or boundary violation]──▶ Slow Path: Planner Self-Heal (ZeroCapabilityRuntime)
+                └─[miss or boundary violation]──▶ Slow Path: Planner Self-Heal (ZeroCapabilityRuntime + VeteranLessons)
                                                        │
                                                        ▼
-                                          PatternObserver tracks & regresses
+                                          PatternObserver + LessonRegistry (0-token distillation)
                                                        │
                                                        ▼
-                                      Auto-crystallize new 0-Token Action (or drop stale on spec upgrade)
+                                      Auto-crystallize 0-Token Action + persist VeteranLesson (SQLite)
 ```
 
 Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang):
@@ -97,7 +99,8 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 | **Zero-Trust Principal & Fencing** | [`capability.ts`](src/kernel/capability.ts) / `kernel_fencing_watermarks` | Ed25519 `CapabilityToken` (`human`/`verifier`/`agent` non-self-signing), millisecond CRL key revocation, and strict monotonic `FencingToken` watermarks preventing ABA & zombie replays |
 | **5-Tier Epistemic Firewall** | [`epistemic.ts`](src/kernel/epistemic.ts) | `axiom < verified < grounded < claim < untrusted` taint guard, Jøsang subjective logic `consensus` with 64-bit `AncestryMask` anti-Sybil echo-chamber protection, and `createMultiModelConsensusPlanner()` |
 | **Dual-Tier Execution Fence** | [`WasmReflexPool` / `ZeroCapabilityWorkerPool`](src/kernel/runtime.ts) | Tier-0 zero-I/O W3C WebAssembly reflex pool (sub-ms, SHA-256 bit-flip guarded) + Tier-1 pre-warmed `Worker --permission` & locked `vm.createContext` pool |
-| **A-Lang Ω v2.2.0 & CAS Ledger** | [`AlangRulePack` / `AlangCASClient`](src/kernel/alang-pack.ts) | `(memory ...)` 4-state Z3 evolution (`evolveRulePacks()`), SHA-256 pinned `(import ...)`, bounded `vec` quantifiers, 128-bit `scale_mul`, RFC-6962 `.alang-cas` Merkle audit, GBNF constrained grammars, and zero-Z3 Farkas certificate fallback |
+| **A-Lang Ω v2.2.1 & CAS Ledger** | [`AlangRulePack` / `AlangCASClient`](src/kernel/alang-pack.ts) | `(memory ...)` 4-state Z3 evolution, non-numeric `(world ...)` / `lens --compact` / `--audit-doc` / `createWorldValidator()`, SHA-256 pinned `(import ...)`, bounded `vec` quantifiers, 128-bit `scale_mul`, RFC-6962 `.alang-cas` (`compactStatus` / `history` / `initHumanTrust`), GBNF grammars, and zero-Z3 Farkas certificates |
+| **Veteran Pitfall Memory** | [`lessons.ts`](src/kernel/lessons.ts) / `kernel_lessons` | 0-token distillation from `fulfill()` self-heals, action boundary fallbacks & supervisor `recordLesson()`, SHA-256 fingerprint deduplication (`hits`), tenant isolation, and relevance-ranked wakeup injection into `getAgentContext()` |
 | **Federated AL2A MPST Bus** | [`AlangBusBridge`](src/kernel/bus-bridge.ts) | Serverless local (`.alang-cas`) & remote 128-byte `"AL2A"` Ed25519-signed MPST sessions, 0-token symbolic residual solving (`partial-eval` / `solve`), and `transcript_merkle_root` outbox anchoring |
 | **Persistence & Fenced Outbox** | [`SqliteKernelStore`](src/kernel/store.ts) / Outbox | `node:sqlite`-backed versions, SHA-256 + Ed25519 signed actions (Tier-0/Tier-1), `kernel_fencing_watermarks`, and Fenced Saga `kernel_outbox` (auto-cancels pending forward effects on rollback + fenced compensation) |
 | **Action-First Dual-Loop** | `fulfill()` · [`PatternObserver`](src/kernel/observer.ts) · [`planner.ts`](src/kernel/planner.ts) | Runs Tier-0 WASM or Tier-1 0-token actions first; falls back to constrained multi-model consensus self-healing and crystallizes verified patterns |
@@ -112,6 +115,7 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 | **Software A — Nonlinear Timeline Editor** | `direct_tx` + `auto` crystallization, one-click Undo, and agent composition of previously crystallized `actions.*` | [`timeline-editor.ts`](examples/embedded-apps/timeline-editor.ts), [`timeline_rules.alang`](examples/embedded-apps/specs/timeline_rules.alang) |
 | **Software B — Engineering Ledger Approval** | Both single `approval_gate` and 3-stage joint `alang_flow` approvals with Outbox compensation | [`ledger-approval.ts`](examples/embedded-apps/ledger-approval.ts), [`ledger_rules.alang`](examples/embedded-apps/specs/ledger_rules.alang), [`multistage_approval.alang`](examples/embedded-apps/specs/multistage_approval.alang) |
 | **Real Pilot — Potao Deck Generator** | Zero-modification attachment to sibling `../potao-deck`; combines A-Lang + native `validateStory()`, `fulfill()` self-heal, crystallization, and Outbox `.pptx` build + Undo rebuild | [`adapter.ts`](examples/pilots/potao-deck/adapter.ts), [`potao_deck_rules.alang`](examples/pilots/potao-deck/specs/potao_deck_rules.alang) |
+| **Multi-Hop Relay & Blind Wind-Tunnel** | 5-hop novel & engineering shift handover (`world` + `memory`) plus a pluggable live-LLM blind benchmark (`5/5` 1st-try pass across independent 0-tool subagents) with automatic `rejected.jsonl` friction mining | [`alang-relay-sandbox.ts`](src/sandbox/alang-relay-sandbox.ts), [`blind-wind-tunnel.ts`](src/sandbox/blind-wind-tunnel.ts), [`blind-bench.ts`](examples/pilots/alang-relay-sandbox/blind-bench.ts) |
 
 ---
 

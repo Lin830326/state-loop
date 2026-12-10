@@ -3,7 +3,7 @@
   "version": "0.4.0",
   "type": "module",
   "private": true,
-  "description": "內嵌於未來軟體的 State over Action + 雙循環（Dual-Loop）Agent Harness 框架",
+  "description": "內嵌於未來軟體的 State over Action + 雙循環（Dual-Loop）Agent Harness 框架（含 0-Token 動作結晶、VeteranLesson 老員工踩坑記憶與 A-Lang Ω Z3/World 把關）",
   "engines": {
     "node": ">=24"
   },

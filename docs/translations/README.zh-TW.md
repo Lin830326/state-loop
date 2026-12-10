@@ -16,11 +16,11 @@
   <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="../../src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
-  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.0-118d4f" alt="Specs: A-Lang Omega v2.2.0"/></a>
+  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.1-118d4f" alt="Specs: A-Lang Omega v2.2.1"/></a>
 </p>
 
-<p><b>不靠外掛脆弱腳本，讓軟體內部具備可證明的確定性 AI 狀態演化核心——全面對齊 A-Lang Ω v2.2.0。</b><br/>
-採 Node 24 + TypeScript 零第三方依賴實作，直接嵌入任意軟體 State——整合 Ed25519 主體能力憑證與單調圍欄、五階認知防回音室共識、Tier-0 W3C WASM 反射池與預熱零權限 Worker/VM 沙盒、RFC-6962 CAS 結晶記憶帳本、零 Z3 Farkas 容災憑證、Fenced Saga Outbox 與免 Server AL2A MPST 聯邦匯流排。</p>
+<p><b>不靠外掛脆弱腳本，讓軟體內部具備可證明的確定性 AI 狀態演化核心——全面對齊 A-Lang Ω v2.2.1 與老員工踩坑記憶。</b><br/>
+採 Node 24 + TypeScript 零第三方依賴實作，直接嵌入任意軟體 State——整合 Ed25519 主體能力憑證與單調圍欄、五階認知防回音室共識、Tier-0 W3C WASM 反射池與預熱零權限 Worker/VM 沙盒、SQLite 跨重啟老員工踩坑記憶（<code>VeteranLesson</code>）、非數值 <code>world</code>/<code>lens</code> 跨棒交接驗證、RFC-6962 CAS 結晶記憶帳本、零 Z3 Farkas 容災憑證、Fenced Saga Outbox 與免 Server AL2A MPST 聯邦匯流排。</p>
 
 </div>
 
@@ -30,7 +30,7 @@
 
 - **純 In-Process、不綁 UI、零 npm 依賴。** 原生跑在 **Node >= 24**（`node:sqlite`、`Worker --permission`、`vm.createContext`），沒有任何 `dependencies` 與 `devDependencies`（[package.json](../../package.json)）。
 - **4 邏輯安全柱 ＋ 第 5 執行圍欄。** 每次寫入皆先進入獨立 Draft 事務，通過 RBAC/RLS 權限、樂觀鎖＋`rebaseTransaction()`、確定性檢核、`ZeroCapabilityRuntime`（零 fs／零子行程／無 `process` 或 `fetch`／記憶體與超時強停），並支援完整 `undo()` 與 `rollbackTo()`。
-- **一等公民 A-Lang + Z3 治理與雙循環自癒。** 業務規則與多關卡審批寫成 `.alang` 經 `alang --z3 --strict` 嚴格證明；`fulfill()` 優先走已結晶的 0-Token Action，撞到新規則邊界才退回 Planner 自癒修正，並由 `PatternObserver` 沉澱成新 Action——規格升級時 `revalidateActions()` 也會自動淘汰過期 Action。
+- **一等公民 A-Lang + Z3/World 治理、雙循環自癒與老員工踩坑記憶。** 業務規則、多關卡審批與非數值 `world` 交接契約寫成 `.alang` 經 `alang --z3 --strict` 嚴格證明；`fulfill()` 優先走已結晶的 0-Token Action，撞到新規則邊界才退回 Planner 自癒修正，並自動以 0-Token 提煉 `VeteranLesson` 存入 SQLite（`kernel_lessons`）讓下次直接避開已知陷阱，同時由 `PatternObserver` 沉澱成新 Action——規格升級時 `revalidateActions()` 也會自動淘汰過期 Action。
 
 > [!NOTE]
 > **由 [`A-Lang`](https://github.com/Lin830326/alang) 提供形式化規則保證：** 核心生命週期不變量（[`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang)）與各範例規則在執行前皆通過 Z3 證明，從結構上杜絕繞過 Draft 驗證、跳關核准或無窮重試迴圈。
@@ -42,17 +42,19 @@
 需求環境：**Node >= 24**（執行 `spec:check` / `spec:build` 時需已安裝 `alang`）。
 
 ```bash
-# 1. 檢查 A-Lang Ω v2.2.0 核心與向量／定點規格（含 Z3 證明與 .alang-cas 帳本喚醒）
+# 1. 檢查 A-Lang Ω v2.2.1 核心與向量／定點規格（含 Z3 證明與 .alang-cas 極簡帳本喚醒）
 alang check specs/run_lifecycle.alang --z3 --strict
 alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
-alang cas status --store .alang-cas
+alang cas status --store .alang-cas --compact
 
-# 2. 執行全部 16 支測試套件（含 Omega v2.2.0 六大混沌劇本、Runner HTTP/UDS、併發 Rebase、多關卡 Flow、Outbox 補償與 Potao Pilot）
+# 2. 執行全部 20 支測試套件（121 項測試：含 Omega 六大混沌劇本、VeteranLesson 老員工記憶、多棒盲測風洞、Runner HTTP/UDS、併發 Rebase 與 Potao Pilot）
 npm test
 
-# 3. 執行雙異質內嵌軟體 StateKernel 示範與 Potao Deck 真實專案 Pilot
+# 3. 執行雙異質內嵌軟體、Potao Deck Pilot 與多棒接力／真實盲測風洞
 npm run demo:kernel
 npm run pilot:potao
+npm run pilot:relay
+npm run pilot:blind-bench
 ```
 
 選配外部沙盒橋接與本機 DevTools 控制台：
@@ -73,13 +75,13 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
             │
             ├─[命中且通過 AlangRulePack]──▶ Draft ─▶ 單關／多關卡 Flow ─▶ Commit + Outbox 派發
             │
-            └─[未命中或撞到規則邊界]────▶ 慢路徑：Planner 自癒修正（ZeroCapabilityRuntime 隔離）
+            └─[未命中或撞到規則邊界]────▶ 慢路徑：Planner 自癒修正（ZeroCapabilityRuntime ＋ 老員工記憶注入）
                                                │
                                                ▼
-                                    PatternObserver 收集樣本與回歸驗證
+                                    PatternObserver ＋ LessonRegistry（0-Token 經驗提煉）
                                                │
                                                ▼
-                                自動結晶為新 0-Token Action（規格升級時自動 revalidate 淘汰舊版）
+                                自動結晶 0-Token Action ＋ 落盤 VeteranLesson（SQLite 跨重啟）
 ```
 
 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang) 守住的核心生命週期不變量：
@@ -97,7 +99,8 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | **零信任主體憑證與單調圍欄** | [`capability.ts`](../../src/kernel/capability.ts) / `kernel_fencing_watermarks` | Ed25519 `CapabilityToken`（`human`/`verifier`/`agent` 不可自簽）、毫秒級 CRL 公鑰撤銷與嚴格單調 `FencingToken` 水位鎖（防 ABA 與殭屍重放） |
 | **五階認知防火牆與多模型共識** | [`epistemic.ts`](../../src/kernel/epistemic.ts) | `axiom < verified < grounded < claim < untrusted` 污點防線、Jøsang 主觀邏輯 `consensus` ＋ 64-bit `AncestryMask` 反女巫回音室與 `createMultiModelConsensusPlanner()` |
 | **雙層執行安全圍欄** | [`WasmReflexPool` / `ZeroCapabilityWorkerPool`](../../src/kernel/runtime.ts) | Tier-0 零 I/O W3C WebAssembly 反射池（微秒級、SHA-256 防 1-bit 翻轉）＋ Tier-1 常駐預熱 `Worker --permission` 與鎖死 `vm.createContext` 池 |
-| **A-Lang Ω v2.2.0 與 CAS 記憶帳本** | [`AlangRulePack` / `AlangCASClient`](../../src/kernel/alang-pack.ts) | `(memory ...)` 4 態 Z3 演化（`evolveRulePacks()`）、SHA-256 釘選 `(import ...)`、有界向量量詞、128-bit `scale_mul`、RFC-6962 `.alang-cas` 透明稽核、GBNF 受約束文法與零 Z3 Farkas 容災降級 |
+| **A-Lang Ω v2.2.1 與 CAS 記憶帳本** | [`AlangRulePack` / `AlangCASClient`](../../src/kernel/alang-pack.ts) | `(memory ...)` 4 態 Z3 演化、非數值 `(world ...)`／`lens --compact`／`--audit-doc`／`createWorldValidator()`、SHA-256 釘選 `(import ...)`、有界向量量詞、128-bit `scale_mul`、RFC-6962 `.alang-cas`（`compactStatus`/`history`/`initHumanTrust`）、GBNF 文法與零 Z3 Farkas 憑證 |
+| **老員工踩坑記憶閉環** | [`lessons.ts`](../../src/kernel/lessons.ts) / `kernel_lessons` | 自 `fulfill()` 撞牆自癒、Action 邊界退回與主管口述 `recordLesson()` 0-Token 提煉經驗，以 SHA-256 指紋去重防膨脹（`hits`）、嚴格多租戶隔離，並依相關性排序注入 `getAgentContext()` |
 | **跨核心 AL2A MPST 聯邦匯流排** | [`AlangBusBridge`](../../src/kernel/bus-bridge.ts) | 免 Server 本地（`.alang-cas`）與遠端雙模 128-byte `"AL2A"` Ed25519 簽章會話、0-Token 符號殘差求解（`partial-eval`/`solve`）與 `transcript_merkle_root` Outbox 錨定 |
 | **持久記憶與圍欄補償出站** | [`SqliteKernelStore`](../../src/kernel/store.ts) / Outbox | 基於 `node:sqlite` 落盤版本鏈、SHA-256 + Ed25519 驗簽 Action（Tier-0/Tier-1）、`kernel_fencing_watermarks` 與 Fenced Saga `kernel_outbox`（回滾自動取消未送出正向事件＋圍欄補償） |
 | **Action-First 自癒雙循環** | `fulfill()` · [`PatternObserver`](../../src/kernel/observer.ts) · [`planner.ts`](../../src/kernel/planner.ts) | 優先走 Tier-0 WASM 或 Tier-1 0-Token Action；撞到規則邊界退回多模型共識自癒並固化沉澱 |
@@ -112,6 +115,7 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | **軟體 A — 非線性時間軸剪輯器** | 採 `direct_tx` + `auto` 自動結晶＋一鍵 Undo，並示範 Agent 組合既有已結晶 `actions.*` 的湧現能力 | [`timeline-editor.ts`](../../examples/embedded-apps/timeline-editor.ts)、[`timeline_rules.alang`](../../examples/embedded-apps/specs/timeline_rules.alang) |
 | **軟體 B — 工程估驗請款核銷** | 同時支援單關 `approval_gate` 與三關聯合簽核 `alang_flow` ＋ Outbox 補償 | [`ledger-approval.ts`](../../examples/embedded-apps/ledger-approval.ts)、[`ledger_rules.alang`](../../examples/embedded-apps/specs/ledger_rules.alang)、[`multistage_approval.alang`](../../examples/embedded-apps/specs/multistage_approval.alang) |
 | **真實專案 Pilot — Potao Deck 簡報產生器** | 零修改直接掛載鄰近專案 `../potao-deck`，整合 `potao_deck_rules.alang` + 原生 `validateStory()`、`fulfill()` 自癒、自動結晶，並透過 Outbox 呼叫 `buildStory()` 產出實體 `.pptx` / `manifest.json` 與 Undo 補償重建 | [`adapter.ts`](../../examples/pilots/potao-deck/adapter.ts)、[`potao_deck_rules.alang`](../../examples/pilots/potao-deck/specs/potao_deck_rules.alang) |
+| **多棒接力與真實 LLM 盲測風洞** | 5 棒小說寫作與跨班工程交接對照（`world`＋`memory`），以及可插拔真實 LLM 盲測風洞（5 隻獨立零工具 Subagent `5/5` 一次通過、零漂移）與 `rejected.jsonl` 自動摩擦挖掘 | [`alang-relay-sandbox.ts`](../../src/sandbox/alang-relay-sandbox.ts)、[`blind-wind-tunnel.ts`](../../src/sandbox/blind-wind-tunnel.ts)、[`blind-bench.ts`](../../examples/pilots/alang-relay-sandbox/blind-bench.ts) |
 
 ---
 
