@@ -16,11 +16,12 @@
   <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
+  <a href="src/kernel/aesa-types.ts"><img src="https://img.shields.io/badge/Evolution-SL--AESA%20v3-6f42c1" alt="Evolution: SL-AESA v3"/></a>
   <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.1-118d4f" alt="Specs: A-Lang Omega v2.2.1"/></a>
 </p>
 
-<p><b>Deterministic AI state evolution without external glue scripts — now powered by A-Lang Ω v2.2.1 &amp; Veteran Pitfall Memory.</b><br/>
-Embed a pure Node 24 TypeScript kernel directly into any software state — protected by principal-bound Ed25519 capability tokens, monotonic fencing watermarks, 5-tier epistemic consensus, Tier-0 W3C WASM reflex pools, pre-warmed zero-capability Worker/VM sandboxes, SQLite-persisted veteran pitfall memory (<code>VeteranLesson</code>), non-numeric <code>world</code>/<code>lens</code> relay validation, RFC-6962 CAS Merkle ledgers, Farkas zero-Z3 fallback proofs, transactional outboxes, and serverless AL2A MPST federation.</p>
+<p><b>Deterministic AI state evolution without external glue scripts — powered by SL-AESA v3 Autonomous Skill Evolution, A-Lang Ω v2.2.1 &amp; Veteran Pitfall Memory.</b><br/>
+Embed a pure Node 24 TypeScript kernel directly into any software state — protected by principal-bound Ed25519 capability tokens, monotonic fencing watermarks, 5-tier epistemic consensus, Tier-0 W3C WASM reflex pools, pre-warmed zero-capability SSI Worker/VM sandboxes (Write-Skew &amp; Phantom-Read witness checks + field-level taint tracking), CaMeL dual-LLM indirect prompt-injection defense, burnable zCDP holdout + <code>e-Process</code> + resetting <code>CUSUM</code> drift detection, causal sleep skill consolidation, SQLite-persisted veteran pitfall memory (<code>VeteranLesson</code>), non-numeric <code>world</code>/<code>lens</code> relay validation, RFC-6962 CAS Merkle ledgers, Farkas zero-Z3 fallback proofs, transactional outboxes, and serverless AL2A MPST federation.</p>
 
 </div>
 
@@ -30,7 +31,8 @@ Instead of bolting fragile prompt-driven tool loops onto the outside of your app
 
 - **In-process, UI-agnostic, zero npm dependencies.** Runs natively on **Node >= 24** (`node:sqlite`, `Worker --permission`, `vm.createContext`), with zero third-party `dependencies` or `devDependencies` ([package.json](package.json)).
 - **4 logical pillars + 5th execution fence.** Every mutation stages in an isolated Draft transaction with RBAC/RLS checks, optimistic concurrency + `rebaseTransaction()`, deterministic rule verification, `ZeroCapabilityRuntime` (no filesystem, no child processes, no `process`/`fetch`, memory/timeout enforced), and full `undo()` / `rollbackTo()`.
-- **First-class A-Lang + Z3/World governance, Action-First self-healing & veteran pitfall memory.** Software rules, multi-stage flows, and non-numeric `world` handoff contracts live in `.alang` specs proved by `alang --z3 --strict`; `fulfill()` tries 0-token crystallized actions first, falls back to the Planner to self-heal when hitting new boundaries, distills 0-token `VeteranLesson` notes into SQLite (`kernel_lessons`) so agents avoid known traps on Attempt 1 across restarts, and `PatternObserver` crystallizes verified recurring patterns — while automatically invalidating stale actions (`revalidateActions()`) whenever specs evolve.
+- **First-class A-Lang + Z3/World governance, Action-First self-healing & veteran pitfall memory.** Software rules, multi-stage flows, and non-numeric `world` handoff contracts live in `.alang` specs proved by `alang --z3 --strict` (v2.2.1 with UTF-8 BOM tolerance, compact CAS `@rule` summaries, and negation-aware doc auditing); `fulfill()` tries 0-token crystallized actions first, falls back to the Planner to self-heal when hitting new boundaries, distills 0-token `VeteranLesson` notes into SQLite (`kernel_lessons`), and `PatternObserver` crystallizes verified recurring patterns.
+- **SL-AESA v3 autonomous tool & skill maturation.** Recurring read-only diagnostic tools are semantically merged via Alpha-canonical AST + behavioral probe signatures, gated by cross-session/cross-task thresholds, qualified on burnable zCDP differential-privacy holdouts (`Thresholdout`), promoted via Anytime-Valid `e-Process`, monitored by resetting `CUSUM` drift detectors, and bundled with actions & lessons into non-conflicting `ConsolidatedSkillPack`s by an offline causal Shapley sleep consolidator — automatically moving stale assets to `probation` and pruning weak-model crutches whenever specs or model generations evolve.
 
 > [!NOTE]
 > **Powered by [`A-Lang`](https://github.com/Lin830326/alang) formal specs:** Lifecycle invariants ([`specs/run_lifecycle.alang`](specs/run_lifecycle.alang)) and embedded app policies are checked against Z3 before execution, guaranteeing staged-draft isolation, single- or multi-stage approval gates, bounded retry loops, and safe rollback.
@@ -47,7 +49,7 @@ alang check specs/run_lifecycle.alang --z3 --strict
 alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
 alang cas status --store .alang-cas --compact
 
-# 2. Run all 20 test suites (121 tests: lifecycle, sandbox, dual-loop, concurrency, security, runner HTTP/UDS, SQLite, Omega chaos, VeteranLesson, blind wind-tunnel & Potao pilot)
+# 2. Run all 24 test suites (136 tests: SL-AESA v3 SSI/Holdout/Dual-LLM/Causal-Sleep/E2E, lifecycle, sandbox, dual-loop, concurrency, security, runner HTTP/UDS, SQLite, Omega chaos, VeteranLesson, blind wind-tunnel & Potao pilot)
 npm test
 
 # 3. Run embedded apps, Potao Deck pilot, and multi-hop .alang relay / blind wind-tunnel benchmarks
@@ -71,17 +73,20 @@ npm run console   # optional local DevTools inspection server
 Inside [`StateKernel`](src/kernel/kernel.ts), every request follows an **Action-First Dual-Loop**:
 
 ```text
-  Request ─▶ Fast Path: 0-Token Crystallized Action (SHA-256 verified)
+  Request ─▶ Fast Path: 0-Token Crystallized Action (SHA-256 verified) + Active Read-Only Tools & SkillPacks
                 │
                 ├─[hit & passes AlangRulePack]──▶ Draft ─▶ Gate / Multi-Stage Flow ─▶ Commit + Outbox
                 │
-                └─[miss or boundary violation]──▶ Slow Path: Planner Self-Heal (ZeroCapabilityRuntime + VeteranLessons)
+                └─[miss or boundary violation]──▶ Slow Path: CaMeL Dual-LLM / Planner Self-Heal (SSI Sandbox + Lessons)
                                                        │
                                                        ▼
-                                          PatternObserver + LessonRegistry (0-token distillation)
+                                    PatternObserver + ToolRegistry + LessonRegistry (SQLite)
                                                        │
                                                        ▼
-                                      Auto-crystallize 0-Token Action + persist VeteranLesson (SQLite)
+                              Burnable zCDP Holdout + e-Process / CUSUM + Causal Sleep Consolidator
+                                                       │
+                                                       ▼
+                         Active 0-Token Actions, Read-Only Tools & Non-Conflicting SkillPacks (Auto-Pruned)
 ```
 
 Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang):
@@ -99,10 +104,14 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 | **Zero-Trust Principal & Fencing** | [`capability.ts`](src/kernel/capability.ts) / `kernel_fencing_watermarks` | Ed25519 `CapabilityToken` (`human`/`verifier`/`agent` non-self-signing), millisecond CRL key revocation, and strict monotonic `FencingToken` watermarks preventing ABA & zombie replays |
 | **5-Tier Epistemic Firewall** | [`epistemic.ts`](src/kernel/epistemic.ts) | `axiom < verified < grounded < claim < untrusted` taint guard, Jøsang subjective logic `consensus` with 64-bit `AncestryMask` anti-Sybil echo-chamber protection, and `createMultiModelConsensusPlanner()` |
 | **Dual-Tier Execution Fence** | [`WasmReflexPool` / `ZeroCapabilityWorkerPool`](src/kernel/runtime.ts) | Tier-0 zero-I/O W3C WebAssembly reflex pool (sub-ms, SHA-256 bit-flip guarded) + Tier-1 pre-warmed `Worker --permission` & locked `vm.createContext` pool |
-| **A-Lang Ω v2.2.1 & CAS Ledger** | [`AlangRulePack` / `AlangCASClient`](src/kernel/alang-pack.ts) | `(memory ...)` 4-state Z3 evolution, non-numeric `(world ...)` / `lens --compact` / `--audit-doc` / `createWorldValidator()`, SHA-256 pinned `(import ...)`, bounded `vec` quantifiers, 128-bit `scale_mul`, RFC-6962 `.alang-cas` (`compactStatus` / `history` / `initHumanTrust`), GBNF grammars, and zero-Z3 Farkas certificates |
+| **SSI Read-Only & Taint Runtime** | [`ssi-runtime.ts`](src/kernel/ssi-runtime.ts) / [`aesa-types.ts`](src/kernel/aesa-types.ts) | Zero-capability read-only mutation hard barrier (`RUNTIME_READONLY_MUTATION_VIOLATION`), full SSI `Read`/`Write`/`Absence`/`Keyset` witness conflict checks (Write-Skew & Phantom-Read defense), field-level Dual Security Lattice taint propagation, and zero-memorization literal leak scanner |
+| **Autonomous Tool & Skill Lifecycle** | [`assets.ts`](src/kernel/assets.ts) | Alpha-canonical AST + behavioral probe equivalence merging, cross-session/cross-task promotion gates, `BurnableHoldoutPool` (zCDP privacy budget & causal epoch rotation), Anytime-Valid `e-Process`, resetting `CUSUM` drift alarms, and model-epoch weak-patch pruning |
+| **CaMeL Dual-LLM Firewall** | [`dual-llm.ts`](src/kernel/dual-llm.ts) | Separates Privileged Planner (P-LLM, sees only `OpaqueUntrustedRef` placeholders) from Quarantined Extractor (Q-LLM) via a deterministic schema declassifier (`enum`, `int_range`, `regex_bounded`) |
+| **Causal Sleep Consolidator** | [`causal-sleep.ts`](src/kernel/causal-sleep.ts) | Compares success vs failure traces via log-odds uplift & Shapley attribution to prune background-noise tools, computes 2×2 pairwise negative-interference exclusion matrices, and routes non-conflicting RLS-authorized `ConsolidatedSkillPack`s |
+| **A-Lang Ω v2.2.1 & CAS Ledger** | [`AlangRulePack` / `AlangCASClient`](src/kernel/alang-pack.ts) | `(memory ...)` 4-state Z3 evolution, non-numeric `(world ...)` / `lens --compact` / negation-aware `--audit-doc` / `createWorldValidator()`, UTF-8 BOM tolerance, SHA-256 pinned `(import ...)`, bounded `vec` quantifiers, 128-bit `scale_mul`, RFC-6962 `.alang-cas` (`compactStatus` with `@rule` summaries / `history` / `initHumanTrust`), GBNF grammars, and zero-Z3 Farkas certificates |
 | **Veteran Pitfall Memory** | [`lessons.ts`](src/kernel/lessons.ts) / `kernel_lessons` | 0-token distillation from `fulfill()` self-heals, action boundary fallbacks & supervisor `recordLesson()`, SHA-256 fingerprint deduplication (`hits`), tenant isolation, and relevance-ranked wakeup injection into `getAgentContext()` |
 | **Federated AL2A MPST Bus** | [`AlangBusBridge`](src/kernel/bus-bridge.ts) | Serverless local (`.alang-cas`) & remote 128-byte `"AL2A"` Ed25519-signed MPST sessions, 0-token symbolic residual solving (`partial-eval` / `solve`), and `transcript_merkle_root` outbox anchoring |
-| **Persistence & Fenced Outbox** | [`SqliteKernelStore`](src/kernel/store.ts) / Outbox | `node:sqlite`-backed versions, SHA-256 + Ed25519 signed actions (Tier-0/Tier-1), `kernel_fencing_watermarks`, and Fenced Saga `kernel_outbox` (auto-cancels pending forward effects on rollback + fenced compensation) |
+| **Persistence & Fenced Outbox** | [`SqliteKernelStore`](src/kernel/store.ts) / Outbox | 12 domain-agnostic `node:sqlite` tables: versions, SHA-256 + Ed25519 signed actions, SHA-256 tamper-verified `kernel_tools` (`ToolIntegrityError`), `kernel_skills`, `kernel_holdout_epochs`, `kernel_execution_traces`, `kernel_fencing_watermarks`, `kernel_lessons`, and Fenced Saga `kernel_outbox` |
 | **Action-First Dual-Loop** | `fulfill()` · [`PatternObserver`](src/kernel/observer.ts) · [`planner.ts`](src/kernel/planner.ts) | Runs Tier-0 WASM or Tier-1 0-token actions first; falls back to constrained multi-model consensus self-healing and crystallizes verified patterns |
 | **Optional Bridge & DevTools** | [`StateLoopEngine`](src/core/engine.ts) · [`examples/devtools`](examples/devtools/console.ts) | Read-only `/input`, `/context` & `verify-output` sandbox bridge for existing apps, plus optional local DevTools console |
 
@@ -126,7 +135,8 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 | Letting AI modify domain state safely (schedules, ledgers, configs, timelines) | Isolates every write in Draft transactions guarded by RBAC, Z3-proven rules, and versioned rollback |
 | Cutting token cost & latency on repetitive edits | `fulfill()` executes SHA-256 verified crystallized actions at 0 LLM tokens, calling the Planner only on novel edge cases |
 | Separating deterministic commits from side effects (files, webhooks, `.pptx` export) | Transactional `kernel_outbox` ensures idempotency, retries, dead-lettering, and rollback compensation |
-| Running untrusted generated transforms in-process | `ZeroCapabilityRuntime` enforces `Worker --permission` + locked `vm.createContext` with strict timeout/memory caps |
+| Running untrusted generated transforms in-process | `ZeroCapabilityRuntime` & `ssi-runtime` enforce `Worker --permission` + locked `vm.createContext` with strict timeout/memory caps, Write-Skew/Phantom-Read SSI checks & field-level taint tracking |
+| Letting agents mature recurring tools & skills across sessions safely | SL-AESA v3 promotes only cross-task verified tools/skills via burnable zCDP holdouts, causal Shapley sleep consolidation & CaMeL dual-LLM isolation, while pruning obsolete patches as models improve |
 
 ---
 
@@ -136,7 +146,7 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 |---|---|
 | `npm run spec:check` | Verify [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) with `alang check --z3 --strict` |
 | `npm run spec:build` | Compile [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) to [`generated/run_lifecycle.ts`](generated/run_lifecycle.ts) + [`generated/run_lifecycle.test.ts`](generated/run_lifecycle.test.ts) |
-| `npm test` | Run all 16 `node:test` suites across lifecycle, security, runner HTTP/UDS, persistence, dual-loop, Omega v2.2.0 chaos & pilots |
+| `npm test` | Run all 24 `node:test` suites (136 tests) across SL-AESA v3, lifecycle, security, runner HTTP/UDS, persistence, dual-loop, Omega v2.2.1 chaos & pilots |
 | `npm run runner` | Start the stateless `sl-runner` HTTP/UDS execution server |
 | `npm run demo:kernel` | Run the Timeline Editor + Ledger Approval embedded `StateKernel` demo |
 | `npm run pilot:potao` | Run the Potao Deck external pilot demo |

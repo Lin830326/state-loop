@@ -16,11 +16,12 @@
   <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="../../src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
+  <a href="../../src/kernel/aesa-types.ts"><img src="https://img.shields.io/badge/Evolution-SL--AESA%20v3-6f42c1" alt="Evolution: SL-AESA v3"/></a>
   <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.1-118d4f" alt="Specs: A-Lang Omega v2.2.1"/></a>
 </p>
 
-<p><b>不靠外掛脆弱腳本，讓軟體內部具備可證明的確定性 AI 狀態演化核心——全面對齊 A-Lang Ω v2.2.1 與老員工踩坑記憶。</b><br/>
-採 Node 24 + TypeScript 零第三方依賴實作，直接嵌入任意軟體 State——整合 Ed25519 主體能力憑證與單調圍欄、五階認知防回音室共識、Tier-0 W3C WASM 反射池與預熱零權限 Worker/VM 沙盒、SQLite 跨重啟老員工踩坑記憶（<code>VeteranLesson</code>）、非數值 <code>world</code>/<code>lens</code> 跨棒交接驗證、RFC-6962 CAS 結晶記憶帳本、零 Z3 Farkas 容災憑證、Fenced Saga Outbox 與免 Server AL2A MPST 聯邦匯流排。</p>
+<p><b>不靠外掛脆弱腳本，讓軟體內部具備可證明的確定性 AI 狀態演化核心——全面整合 SL-AESA v3 自主工具／技能演化、A-Lang Ω v2.2.1 與老員工踩坑記憶。</b><br/>
+採 Node 24 + TypeScript 零第三方依賴實作，直接嵌入任意軟體 State——整合 Ed25519 主體能力憑證與單調圍欄、五階認知防回音室共識、Tier-0 W3C WASM 反射池與零權限 SSI Worker/VM 沙盒（寫偏斜／幻讀見證檢核＋欄位級汙點追蹤）、CaMeL 雙 LLM 間接提示詞注入防護、可銷毀 zCDP 保留集＋<code>e-Process</code>＋歸零式 <code>CUSUM</code> 漂移偵測、因果歸因睡眠技能整理、SQLite 跨重啟老員工踩坑記憶（<code>VeteranLesson</code>）、非數值 <code>world</code>/<code>lens</code> 跨棒交接驗證、RFC-6962 CAS 結晶記憶帳本、零 Z3 Farkas 容災憑證、Fenced Saga Outbox 與免 Server AL2A MPST 聯邦匯流排。</p>
 
 </div>
 
@@ -30,7 +31,8 @@
 
 - **純 In-Process、不綁 UI、零 npm 依賴。** 原生跑在 **Node >= 24**（`node:sqlite`、`Worker --permission`、`vm.createContext`），沒有任何 `dependencies` 與 `devDependencies`（[package.json](../../package.json)）。
 - **4 邏輯安全柱 ＋ 第 5 執行圍欄。** 每次寫入皆先進入獨立 Draft 事務，通過 RBAC/RLS 權限、樂觀鎖＋`rebaseTransaction()`、確定性檢核、`ZeroCapabilityRuntime`（零 fs／零子行程／無 `process` 或 `fetch`／記憶體與超時強停），並支援完整 `undo()` 與 `rollbackTo()`。
-- **一等公民 A-Lang + Z3/World 治理、雙循環自癒與老員工踩坑記憶。** 業務規則、多關卡審批與非數值 `world` 交接契約寫成 `.alang` 經 `alang --z3 --strict` 嚴格證明；`fulfill()` 優先走已結晶的 0-Token Action，撞到新規則邊界才退回 Planner 自癒修正，並自動以 0-Token 提煉 `VeteranLesson` 存入 SQLite（`kernel_lessons`）讓下次直接避開已知陷阱，同時由 `PatternObserver` 沉澱成新 Action——規格升級時 `revalidateActions()` 也會自動淘汰過期 Action。
+- **一等公民 A-Lang + Z3/World 治理、雙循環自癒與老員工踩坑記憶。** 業務規則、多關卡審批與非數值 `world` 交接契約寫成 `.alang` 經 `alang --z3 --strict` 嚴格證明（對齊 v2.2.1 UTF-8 BOM 容忍、CAS compact `@rule` 摘要與否定語境感知文稿稽核）；`fulfill()` 優先走已結晶的 0-Token Action，撞到新規則邊界才退回 Planner 自癒修正，並自動以 0-Token 提煉 `VeteranLesson` 存入 SQLite（`kernel_lessons`）。
+- **SL-AESA v3 自主工具與職業技能沉澱。** 反覆出現的唯讀診斷工具會透過 Alpha-等價 AST ＋ 行為探針指紋自動歸併、經跨獨立 Session／Task 門檻與可銷毀 zCDP 保留集（`Thresholdout`）驗收，再透過 `e-Process` 線上轉正與歸零式 `CUSUM` 監控退化；離線因果睡眠整理器會對照成功／失敗軌跡剔除背景噪音工具，把高因果貢獻的 Action＋Tool＋Lesson 打包成無互斥衝突的 `ConsolidatedSkillPack`，並於規格升級或換用更強模型世代時自動將舊補丁降級淘汰。
 
 > [!NOTE]
 > **由 [`A-Lang`](https://github.com/Lin830326/alang) 提供形式化規則保證：** 核心生命週期不變量（[`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang)）與各範例規則在執行前皆通過 Z3 證明，從結構上杜絕繞過 Draft 驗證、跳關核准或無窮重試迴圈。
@@ -47,7 +49,7 @@ alang check specs/run_lifecycle.alang --z3 --strict
 alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
 alang cas status --store .alang-cas --compact
 
-# 2. 執行全部 20 支測試套件（121 項測試：含 Omega 六大混沌劇本、VeteranLesson 老員工記憶、多棒盲測風洞、Runner HTTP/UDS、併發 Rebase 與 Potao Pilot）
+# 2. 執行全部 24 支測試套件（136 項測試：含 SL-AESA v3 SSI/Holdout/雙 LLM/因果睡眠/端到端、Omega 六大混沌劇本、VeteranLesson、多棒盲測風洞、Runner HTTP/UDS、併發 Rebase 與 Potao Pilot）
 npm test
 
 # 3. 執行雙異質內嵌軟體、Potao Deck Pilot 與多棒接力／真實盲測風洞
@@ -71,17 +73,20 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 在 [`StateKernel`](../../src/kernel/kernel.ts) 裡，每一次請求都會走標準的 **Action-First 雙循環**：
 
 ```text
-  請求 ─▶ 快路徑：0-Token 已結晶 Action（經 SHA-256 驗簽）
+  請求 ─▶ 快路徑：0-Token 已結晶 Action（SHA-256 驗簽）＋ 現役唯讀工具與職業技能包
             │
             ├─[命中且通過 AlangRulePack]──▶ Draft ─▶ 單關／多關卡 Flow ─▶ Commit + Outbox 派發
             │
-            └─[未命中或撞到規則邊界]────▶ 慢路徑：Planner 自癒修正（ZeroCapabilityRuntime ＋ 老員工記憶注入）
+            └─[未命中或撞到規則邊界]────▶ 慢路徑：CaMeL 雙 LLM / Planner 自癒（SSI 沙盒 ＋ 老員工記憶）
                                                │
                                                ▼
-                                    PatternObserver ＋ LessonRegistry（0-Token 經驗提煉）
+                               PatternObserver ＋ ToolRegistry ＋ LessonRegistry（SQLite）
                                                │
                                                ▼
-                                自動結晶 0-Token Action ＋ 落盤 VeteranLesson（SQLite 跨重啟）
+                           可銷毀 zCDP 保留集 ＋ e-Process / CUSUM ＋ 因果歸因睡眠整理器
+                                               │
+                                               ▼
+                         現役 0-Token Action、唯讀工具與無互斥技能包（隨規格／模型代際自動汰換）
 ```
 
 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang) 守住的核心生命週期不變量：
@@ -99,10 +104,14 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | **零信任主體憑證與單調圍欄** | [`capability.ts`](../../src/kernel/capability.ts) / `kernel_fencing_watermarks` | Ed25519 `CapabilityToken`（`human`/`verifier`/`agent` 不可自簽）、毫秒級 CRL 公鑰撤銷與嚴格單調 `FencingToken` 水位鎖（防 ABA 與殭屍重放） |
 | **五階認知防火牆與多模型共識** | [`epistemic.ts`](../../src/kernel/epistemic.ts) | `axiom < verified < grounded < claim < untrusted` 污點防線、Jøsang 主觀邏輯 `consensus` ＋ 64-bit `AncestryMask` 反女巫回音室與 `createMultiModelConsensusPlanner()` |
 | **雙層執行安全圍欄** | [`WasmReflexPool` / `ZeroCapabilityWorkerPool`](../../src/kernel/runtime.ts) | Tier-0 零 I/O W3C WebAssembly 反射池（微秒級、SHA-256 防 1-bit 翻轉）＋ Tier-1 常駐預熱 `Worker --permission` 與鎖死 `vm.createContext` 池 |
-| **A-Lang Ω v2.2.1 與 CAS 記憶帳本** | [`AlangRulePack` / `AlangCASClient`](../../src/kernel/alang-pack.ts) | `(memory ...)` 4 態 Z3 演化、非數值 `(world ...)`／`lens --compact`／`--audit-doc`／`createWorldValidator()`、SHA-256 釘選 `(import ...)`、有界向量量詞、128-bit `scale_mul`、RFC-6962 `.alang-cas`（`compactStatus`/`history`/`initHumanTrust`）、GBNF 文法與零 Z3 Farkas 憑證 |
+| **SSI 唯讀沙盒與汙點追蹤引擎** | [`ssi-runtime.ts`](../../src/kernel/ssi-runtime.ts) / [`aesa-types.ts`](../../src/kernel/aesa-types.ts) | 唯讀突變硬屏障（`RUNTIME_READONLY_MUTATION_VIOLATION`）、完整 SSI `Read`/`Write`/`Absence`/`Keyset` 見證衝突檢查（攔截寫偏斜與插入／區間幻讀）、欄位級雙重安全格汙點推導與零常數記憶外洩掃描 |
+| **自主工具與技能演化引擎** | [`assets.ts`](../../src/kernel/assets.ts) | Alpha-等價 AST ＋ 探針行為指紋語意歸併、跨獨立 Session／Task 晉升閘門、`BurnableHoldoutPool`（zCDP 隱私預算與因果輪換）、`e-Process` 轉正、歸零式 `CUSUM` 突變偵測與模型代際補丁自動淘汰 |
+| **CaMeL 雙 LLM 防注入隔離** | [`dual-llm.ts`](../../src/kernel/dual-llm.ts) | 將特權規劃器（P-LLM，僅見 `OpaqueUntrustedRef` 佔位符）與隔離萃取器（Q-LLM）物理分離，強制通過確定性 Schema 去汙點閘口（`enum` / `int_range` / `regex_bounded`） |
+| **因果歸因睡眠整理與技能路由** | [`causal-sleep.ts`](../../src/kernel/causal-sleep.ts) | 對照成功／失敗軌跡計算對數勝算比與 Shapley 增益以剔除背景噪音工具、建構 2×2 成對負向干擾互斥表，並依 RLS 權限選出無衝突 `ConsolidatedSkillPack` |
+| **A-Lang Ω v2.2.1 與 CAS 記憶帳本** | [`AlangRulePack` / `AlangCASClient`](../../src/kernel/alang-pack.ts) | `(memory ...)` 4 態 Z3 演化、非數值 `(world ...)`／`lens --compact`／否定語境感知 `--audit-doc`／`createWorldValidator()`、UTF-8 BOM 容忍、SHA-256 釘選 `(import ...)`、有界向量量詞、128-bit `scale_mul`、RFC-6962 `.alang-cas`（`compactStatus` 含 `@rule` 摘要／`history`／`initHumanTrust`）、GBNF 文法與零 Z3 Farkas 憑證 |
 | **老員工踩坑記憶閉環** | [`lessons.ts`](../../src/kernel/lessons.ts) / `kernel_lessons` | 自 `fulfill()` 撞牆自癒、Action 邊界退回與主管口述 `recordLesson()` 0-Token 提煉經驗，以 SHA-256 指紋去重防膨脹（`hits`）、嚴格多租戶隔離，並依相關性排序注入 `getAgentContext()` |
 | **跨核心 AL2A MPST 聯邦匯流排** | [`AlangBusBridge`](../../src/kernel/bus-bridge.ts) | 免 Server 本地（`.alang-cas`）與遠端雙模 128-byte `"AL2A"` Ed25519 簽章會話、0-Token 符號殘差求解（`partial-eval`/`solve`）與 `transcript_merkle_root` Outbox 錨定 |
-| **持久記憶與圍欄補償出站** | [`SqliteKernelStore`](../../src/kernel/store.ts) / Outbox | 基於 `node:sqlite` 落盤版本鏈、SHA-256 + Ed25519 驗簽 Action（Tier-0/Tier-1）、`kernel_fencing_watermarks` 與 Fenced Saga `kernel_outbox`（回滾自動取消未送出正向事件＋圍欄補償） |
+| **持久記憶與圍欄補償出站** | [`SqliteKernelStore`](../../src/kernel/store.ts) / Outbox | 12 張領域無關 `node:sqlite` 治理表：版本鏈、SHA-256 + Ed25519 驗簽 Action、SHA-256 防竄改 `kernel_tools`（`ToolIntegrityError`）、`kernel_skills`、`kernel_holdout_epochs`、`kernel_execution_traces`、`kernel_fencing_watermarks`、`kernel_lessons` 與 Fenced Saga `kernel_outbox` |
 | **Action-First 自癒雙循環** | `fulfill()` · [`PatternObserver`](../../src/kernel/observer.ts) · [`planner.ts`](../../src/kernel/planner.ts) | 優先走 Tier-0 WASM 或 Tier-1 0-Token Action；撞到規則邊界退回多模型共識自癒並固化沉澱 |
 | **選配橋接與檢視工具** | [`StateLoopEngine`](../../src/core/engine.ts) · [`examples/devtools`](../../examples/devtools/console.ts) | 供外部既有系統透過唯讀 `/input`、`/context` 與 `verify-output` 沙盒橋接，及選配本機 DevTools 控制台 |
 
@@ -126,7 +135,8 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | 讓 AI 安全修改核心資料（排程、帳本、時間軸、設定） | 所有異動先進入 Draft 事務，受 RBAC、Z3 規則證明與版本回滾保護 |
 | 壓低重複調整與微調操作的 Token 成本和延遲 | `fulfill()` 以 0 Token 直接跑通過 SHA-256 驗簽的結晶 Action，邊界例外才請 Planner 出馬 |
 | 把「狀態提交」跟「外部副作用（寫檔、通知、產生 `.pptx`）」乾淨解耦 | 透過 `kernel_outbox` 確保冪等、重試、死信隔離與 Rollback 補償重建 |
-| 在同一個行程內安全執行 AI 生成的轉換函式 | 交給 `ZeroCapabilityRuntime` 用 `--permission` Worker + 受限 VM 強制隔離資源與權限 |
+| 在同一個行程內安全執行 AI 生成的轉換與診斷函式 | 交給 `ZeroCapabilityRuntime` 與 `ssi-runtime` 用 `--permission` Worker + 受限 VM 強制隔離資源與權限，並提供寫偏斜／幻讀 SSI 見證與欄位級汙點追蹤 |
+| 讓 Agent 像人類專家一樣跨任務沉澱工具與職業技能 | SL-AESA v3 透過可銷毀 zCDP 保留集、因果 Shapley 睡眠整理與 CaMeL 雙 LLM 防注入，只晉升真正泛化的工具與技能包，並隨模型變強自動淘汰舊補丁 |
 
 ---
 
@@ -136,7 +146,7 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | --- | --- |
 | `npm run spec:check` | 檢查 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang)（含 Z3 證明） |
 | `npm run spec:build` | 編譯 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang) 為 [`generated/run_lifecycle.ts`](../../generated/run_lifecycle.ts) 與測試 |
-| `npm test` | 執行全部 16 支 `node:test` 測試套件（含 Runner HTTP/UDS 與 Omega v2.2.0 六大混沌劇本） |
+| `npm test` | 執行全部 24 支 `node:test` 測試套件（136 項測試，含 SL-AESA v3、Runner HTTP/UDS 與 Omega v2.2.1 混沌劇本） |
 | `npm run runner` | 啟動無狀態 `sl-runner` HTTP/UDS 容器隔離執行服務 |
 | `npm run demo:kernel` | 執行時間軸剪輯器與工程請款內嵌示範 |
 | `npm run pilot:potao` | 執行 Potao Deck 外部專案 Pilot 示範 |
