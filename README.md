@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.png" alt="State-Loop Logo" width="180" />
+
 <h1>State-Loop</h1>
 
 <p><b>Headless <i>State over Action</i> &amp; Dual-Loop execution harness where AI agents evolve inside your application's state.</b></p>

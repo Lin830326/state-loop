@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="../assets/logo.png" alt="State-Loop Logo" width="180" />
+
 <h1>State-Loop</h1>
 
 <p><b>讓 AI Agent 活在軟體裡面的純 Headless <i>State over Action ＋ 雙循環演化</i> Harness 框架。</b></p>
