@@ -1,8 +1,27 @@
 import { createHash } from 'node:crypto';
 import { assertPermission, hasPermission } from '../core/adapter.ts';
 import type { ActorContext, ValidationIssue, ValidationReport } from '../core/types.ts';
+import type {
+  AssetLifecycleState,
+  BurnableHoldoutEpoch,
+  CanonicalReadOnlyTool,
+  ConsolidatedSkillPack,
+  DeterministicExecutionEnv,
+  DualSecurityLabel,
+  FieldLabelMap,
+  ThresholdoutVerdict,
+  VerificationSovereigntyClass,
+  VerifiedExecutionEnvelope,
+} from './aesa-types.ts';
 import { AlangCASClient } from './alang-pack.ts';
 import type { AlangMemoryEvolutionReport, AlangRulePack } from './alang-pack.ts';
+import { BurnableHoldoutPool, SkillRegistry, ToolRegistry } from './assets.ts';
+import {
+  consolidateSkillsOffline,
+  selectNonConflictingSkills,
+} from './causal-sleep.ts';
+import type { CausalAssetAttribution, ExecutionTraceRecord } from './causal-sleep.ts';
+import { executeReadOnlyToolWithWitness } from './ssi-runtime.ts';
 import {
   CapabilityRevocationRegistry,
   CapabilitySecurityError,
@@ -115,6 +134,12 @@ export interface StateKernelOptions<TState = unknown> {
   autoDistillLessons?: boolean;
   /** getAgentContext() 單次注入之老員工踩坑經驗上限（預設 5，設為 0 可停用注入） */
   maxLessonsInContext?: number;
+  /** getAgentContext() 單次注入之無衝突職業技能包上限（預設 3） */
+  maxSkillsInContext?: number;
+  /** 唯讀工具跨任務晉升至 qualifying 所需之獨立 Session / Task 次數門檻（預設皆為 3） */
+  toolPromotionThreshold?: { minDistinctSessions?: number; minDistinctTasks?: number };
+  /** 欄位級雙重安全格標籤映射（供 runReadOnlyTool 執行汙點與權限推導） */
+  fieldLabels?: FieldLabelMap;
 }
 
 export interface EvolveStateOptions {
@@ -208,8 +233,13 @@ export class StateKernel<TState = unknown> {
   readonly observer: PatternObserver;
   readonly actionRegistry: ActionRegistry;
   readonly lessonRegistry = new LessonRegistry();
+  readonly toolRegistry: ToolRegistry;
+  readonly skillRegistry = new SkillRegistry();
+  readonly holdoutPool = new BurnableHoldoutPool();
   readonly autoDistillLessons: boolean;
   readonly maxLessonsInContext: number;
+  readonly maxSkillsInContext: number;
+  readonly fieldLabels?: FieldLabelMap;
   readonly runtimeLimits?: RuntimeLimits;
   readonly store: KernelStore;
   readonly flowPolicy?: AlangFlowPolicy<TState>;
@@ -224,6 +254,7 @@ export class StateKernel<TState = unknown> {
   private validatorsData: StateValidator<TState>[];
   private readonly transactions = new Map<string, KernelTransaction<TState>>();
   private readonly effectHandlers = new Map<string, EffectHandler>();
+  private readonly executionTraces: ExecutionTraceRecord[] = [];
   private txSeq = 0;
   private effectSeq = 0;
   private lastCasMerkleRoot = '';
@@ -245,8 +276,11 @@ export class StateKernel<TState = unknown> {
       mode: options.crystallizationMode ?? 'suggest',
     });
     this.actionRegistry = new ActionRegistry();
+    this.toolRegistry = new ToolRegistry(options.toolPromotionThreshold);
     this.autoDistillLessons = options.autoDistillLessons ?? true;
     this.maxLessonsInContext = Math.max(0, options.maxLessonsInContext ?? 5);
+    this.maxSkillsInContext = Math.max(0, options.maxSkillsInContext ?? 3);
+    this.fieldLabels = options.fieldLabels;
     this.runtimeLimits = options.runtimeLimits;
     this.store =
       options.store ??
@@ -311,6 +345,21 @@ export class StateKernel<TState = unknown> {
 
     const savedLessons = this.store.loadLessons?.(domain) ?? [];
     this.lessonRegistry.hydrate(savedLessons);
+
+    const savedTools = this.store.loadTools?.(domain) ?? [];
+    this.toolRegistry.hydrate(savedTools);
+
+    const savedSkills = this.store.loadSkills?.(domain) ?? [];
+    this.skillRegistry.hydrate(savedSkills);
+
+    const savedEpochs = this.store.loadHoldoutEpochs?.(domain) ?? [];
+    this.holdoutPool.hydrate(savedEpochs);
+
+    const savedTraces = this.store.loadExecutionTraces?.(domain) ?? [];
+    this.executionTraces.length = 0;
+    for (const trace of savedTraces) {
+      this.executionTraces.push(trace);
+    }
   }
 
   /** 取得活在軟體裡的 Agent 上下文（授權 State + .alang 規格原文 + 可組合 Action + 相關老員工踩坑記憶） */
@@ -341,7 +390,47 @@ export class StateKernel<TState = unknown> {
       actor.tenantId,
     ).length;
 
-    return {
+    const actorPermSet = new Set(actor.permissions);
+    const availableReadOnlyTools = this.toolRegistry
+      .listTools({ domain: this.driver.domain, tenantId: actor.tenantId, state: 'active' })
+      .filter((t) =>
+        t.securityLabel.confidentialityClearance.requiredPermissions.every((p) =>
+          actorPermSet.has(p),
+        ),
+      )
+      .map((t) => ({
+        toolId: t.toolId,
+        name: t.name,
+        description: t.description,
+        integrityLevel: t.securityLabel.integrityLevel,
+        rlsScopeTag: t.securityLabel.confidentialityClearance.rlsScopeTag,
+      }));
+
+    const goalTokens = (taskHint?.goal ?? '')
+      .toLowerCase()
+      .split(/[\s,.;:!?/\\|()[\]{}"'`]+/)
+      .filter(Boolean);
+    const paramKeys = Object.keys(taskHint?.params ?? {});
+    const selectedSkills = selectNonConflictingSkills({
+      skills: this.skillRegistry.listSkills({
+        domain: this.driver.domain,
+        tenantId: actor.tenantId,
+        state: 'active',
+      }),
+      intentKeywords: goalTokens,
+      paramKeys,
+      maxSkills: this.maxSkillsInContext,
+      actorPermissions: actor.permissions,
+    }).map((s) => ({
+      skillId: s.skillId,
+      name: s.name,
+      canonicalSop: [...s.canonicalSop],
+      boundActionIds: [...s.boundActionIds],
+      boundToolIds: [...s.boundToolIds],
+      boundLessonFingerprints: [...s.boundLessonFingerprints],
+    }));
+
+    const context: AgentKernelContext<TState> = {
       domain: this.driver.domain,
       actor,
       state,
@@ -350,6 +439,13 @@ export class StateKernel<TState = unknown> {
       veteranLessons,
       recentObservationsCount,
     };
+    if (availableReadOnlyTools.length > 0) {
+      context.availableReadOnlyTools = availableReadOnlyTools;
+    }
+    if (selectedSkills.length > 0) {
+      context.activeSkills = selectedSkills;
+    }
+    return context;
   }
 
   getTransaction(txId: string): KernelTransaction<TState> | undefined {
@@ -1046,6 +1142,24 @@ export class StateKernel<TState = unknown> {
     const revalidation = await this.revalidateActions(actor);
 
     const activeSpecHash = revalidation.rulePackDigest;
+    const probationToolIds = this.toolRegistry.onRulePackEvolved(
+      this.driver.domain,
+      activeSpecHash,
+    );
+    for (const toolId of probationToolIds) {
+      const updated = this.toolRegistry.getTool(toolId);
+      if (updated) this.store.saveTool?.(updated);
+    }
+
+    const probationSkillIds = this.skillRegistry.onRulePackEvolved(
+      this.driver.domain,
+      activeSpecHash,
+    );
+    for (const skillId of probationSkillIds) {
+      const updated = this.skillRegistry.getSkill(skillId);
+      if (updated) this.store.saveSkill?.(updated);
+    }
+
     const scope = `${this.driver.domain}::${actor.tenantId}`;
     this.store.saveWatermark?.({
       domain: this.driver.domain,
@@ -1062,6 +1176,8 @@ export class StateKernel<TState = unknown> {
       casMerkleRoot,
       activeSpecHash,
       revalidation,
+      probationToolIds,
+      probationSkillIds,
     };
   }
 
@@ -1984,6 +2100,254 @@ export class StateKernel<TState = unknown> {
     this.store.saveAction(action);
     this.store.saveCandidate(candidate);
     return action;
+  }
+
+  // ============================================================================
+  // SL-AESA v3：唯讀工具演化、可銷毀保留集、因果睡眠整理與模型代際演進
+  // ============================================================================
+
+  /** 註冊可銷毀差分隱私保留集世代並寫入持久化儲存 */
+  registerHoldoutEpoch(epoch: BurnableHoldoutEpoch): void {
+    this.holdoutPool.registerEpoch(epoch);
+    this.store.saveHoldoutEpoch?.(epoch);
+  }
+
+  /** 將已銷毀保留集輪換至因果後繼新世代並持久化 */
+  rotateHoldoutEpoch(previousEpochId: string, nextEpoch: BurnableHoldoutEpoch): void {
+    this.holdoutPool.rotateEpoch(previousEpochId, nextEpoch);
+    this.store.saveHoldoutEpoch?.(nextEpoch);
+  }
+
+  /** 記錄候選唯讀診斷工具觀察（支援語意等價歸併、零常數外洩隔離與跨任務門檻晉升） */
+  registerReadOnlyToolObservation(input: {
+    actor: ActorContext;
+    name: string;
+    description: string;
+    sovereigntyClass?: VerificationSovereigntyClass;
+    sourceCode: string;
+    behavioralSignatureHash: string;
+    ioShapeSignature: string;
+    taskGoalDigest: string;
+    sessionId: string;
+    securityLabel?: DualSecurityLabel;
+    originModelEpoch?: string;
+    sensitiveLiterals?: string[];
+  }): { tool: CanonicalReadOnlyTool; merged: boolean; transitionedTo?: AssetLifecycleState } {
+    const defaultLabel: DualSecurityLabel = input.securityLabel ?? {
+      integrityLevel: 'verified',
+      confidentialityClearance: {
+        tenantId: input.actor.tenantId,
+        requiredPermissions: ['snapshot:read'],
+        rlsScopeTag: 'global_schema_only',
+      },
+      provenanceDagRoot: createHash('sha256')
+        .update(`${this.driver.domain}\0${input.actor.tenantId}\0${input.name}`, 'utf8')
+        .digest('hex'),
+      ancestorSourceIds: [],
+    };
+    const res = this.toolRegistry.registerCandidateObservation({
+      tenantId: input.actor.tenantId,
+      domain: this.driver.domain,
+      name: input.name,
+      description: input.description,
+      sovereigntyClass: input.sovereigntyClass ?? 'class_a_formal',
+      sourceCode: input.sourceCode,
+      behavioralSignatureHash: input.behavioralSignatureHash,
+      ioShapeSignature: input.ioShapeSignature,
+      taskGoalDigest: input.taskGoalDigest,
+      sessionId: input.sessionId,
+      securityLabel: defaultLabel,
+      validatedRuleDigest: computeRulePacksDigest(this.rulePacksData),
+      originModelEpoch: input.originModelEpoch ?? 'epoch-default',
+      sensitiveLiterals: input.sensitiveLiterals,
+    });
+    this.store.saveTool?.(res.tool);
+    return res;
+  }
+
+  /** 使用可銷毀差分隱私保留集驗收 qualifying 工具並決定是否晉升至 canary_active */
+  qualifyToolWithHoldout(
+    toolId: string,
+    input: {
+      epochId: string;
+      trainScore: number;
+      holdoutScore: number;
+      threshold: number;
+      maxGap: number;
+      sigma: number;
+      noiseSeed?: number;
+    },
+  ): { tool: CanonicalReadOnlyTool; verdict: ThresholdoutVerdict } {
+    const verdict = this.holdoutPool.evaluateThresholdout(input);
+    const updatedEpoch = this.holdoutPool.getEpoch(input.epochId);
+    if (updatedEpoch) this.store.saveHoldoutEpoch?.(updatedEpoch);
+    const tool = this.toolRegistry.promoteToCanary(toolId, verdict);
+    this.store.saveTool?.(tool);
+    return { tool, verdict };
+  }
+
+  /** 記錄唯讀工具之線上隨機分流結果（驅動 e-Process 轉正或 CUSUM 退化警報） */
+  recordToolOnlineOutcome(
+    toolId: string,
+    input: { success: boolean; likelihoodRatio?: number },
+  ): { tool: CanonicalReadOnlyTool; transitionedTo?: AssetLifecycleState } {
+    const res = this.toolRegistry.recordOnlineOutcome(toolId, input);
+    this.store.saveTool?.(res.tool);
+    return res;
+  }
+
+  /** 於零能力 SSI 沙盒中執行已授權唯讀工具，回傳結果、存取見證與欄位級雙重安全格標籤 */
+  async runReadOnlyTool<TResult = unknown>(options: {
+    actor: ActorContext;
+    toolIdOrName: string;
+    params?: Record<string, unknown>;
+    env?: DeterministicExecutionEnv;
+    fieldLabels?: FieldLabelMap;
+    allowNonActive?: boolean;
+  }): Promise<VerifiedExecutionEnvelope<TResult>> {
+    assertPermission(options.actor, 'snapshot:read');
+    const candidates = this.toolRegistry.listTools({
+      domain: this.driver.domain,
+      tenantId: options.actor.tenantId,
+    });
+    const tool = candidates.find(
+      (t) => t.toolId === options.toolIdOrName || t.name === options.toolIdOrName,
+    );
+    if (!tool) {
+      throw new Error(`找不到唯讀工具：${options.toolIdOrName}`);
+    }
+    if (!options.allowNonActive && tool.state !== 'active' && tool.state !== 'canary_active') {
+      throw new Error(
+        `唯讀工具 "${tool.name}" (${tool.toolId}) 目前狀態為 ${tool.state}，不允許於線上呼叫`,
+      );
+    }
+    for (const reqPerm of tool.securityLabel.confidentialityClearance.requiredPermissions) {
+      assertPermission(options.actor, reqPerm);
+    }
+
+    const scopedState = await this.driver.readState(options.actor);
+    const mergedLabels: FieldLabelMap | undefined =
+      this.fieldLabels || options.fieldLabels
+        ? { ...(this.fieldLabels ?? {}), ...(options.fieldLabels ?? {}) }
+        : undefined;
+
+    return executeReadOnlyToolWithWitness<TState, TResult>({
+      sourceCode: tool.sourceCode,
+      state: scopedState,
+      params: options.params,
+      env: options.env,
+      fieldLabels: mergedLabels,
+      defaultLabel: tool.securityLabel,
+      limits: this.runtimeLimits,
+    });
+  }
+
+  /** 記錄任務執行軌跡（含成功與失敗對照）供離線因果睡眠整理器使用 */
+  recordExecutionTrace(trace: ExecutionTraceRecord): void {
+    const cloned = structuredClone(trace);
+    this.executionTraces.push(cloned);
+    this.store.saveExecutionTrace?.(cloned);
+  }
+
+  /** 執行離線因果歸因睡眠整理，將去噪後之高因果貢獻元件打包為候選職業技能包並持久化 */
+  consolidateSkills(options: {
+    actor: ActorContext;
+    defaultLabel?: DualSecurityLabel;
+    minCooccurrence?: number;
+    pairwiseInterference?: Record<string, string[]>;
+    sensitiveLiterals?: string[];
+    evaluatedModelEpoch?: string;
+  }): {
+    candidateSkills: ConsolidatedSkillPack[];
+    prunedNoiseAssets: CausalAssetAttribution[];
+    attributions: CausalAssetAttribution[];
+  } {
+    const tenantTraces = this.executionTraces.filter(
+      (t) => t.domain === this.driver.domain && t.tenantId === options.actor.tenantId,
+    );
+    const defaultLabel: DualSecurityLabel = options.defaultLabel ?? {
+      integrityLevel: 'grounded',
+      confidentialityClearance: {
+        tenantId: options.actor.tenantId,
+        requiredPermissions: ['snapshot:read'],
+        rlsScopeTag: 'global_schema_only',
+      },
+      provenanceDagRoot: createHash('sha256')
+        .update(`${this.driver.domain}\0${options.actor.tenantId}\0skills`, 'utf8')
+        .digest('hex'),
+      ancestorSourceIds: [],
+    };
+    const res = consolidateSkillsOffline({
+      domain: this.driver.domain,
+      tenantId: options.actor.tenantId,
+      traces: tenantTraces,
+      defaultLabel,
+      rulePackDigest: computeRulePacksDigest(this.rulePacksData),
+      minCooccurrence: options.minCooccurrence,
+      pairwiseInterference: options.pairwiseInterference,
+      sensitiveLiterals: options.sensitiveLiterals,
+      evaluatedModelEpoch: options.evaluatedModelEpoch,
+    });
+    for (const skill of res.candidateSkills) {
+      this.skillRegistry.registerSkill(skill);
+      this.store.saveSkill?.(skill);
+    }
+    return res;
+  }
+
+  /** 使用可銷毀保留集驗收候選技能包並決定是否進入 canary_active */
+  qualifySkillWithHoldout(
+    skillId: string,
+    input: {
+      epochId: string;
+      trainScore: number;
+      holdoutScore: number;
+      threshold: number;
+      maxGap: number;
+      sigma: number;
+      noiseSeed?: number;
+    },
+  ): { skill: ConsolidatedSkillPack; verdict: ThresholdoutVerdict } {
+    const verdict = this.holdoutPool.evaluateThresholdout(input);
+    const updatedEpoch = this.holdoutPool.getEpoch(input.epochId);
+    if (updatedEpoch) this.store.saveHoldoutEpoch?.(updatedEpoch);
+    const skill = this.skillRegistry.promoteToCanary(skillId, verdict);
+    this.store.saveSkill?.(skill);
+    return { skill, verdict };
+  }
+
+  /** 記錄職業技能包之線上表現（驅動 e-Process 轉正或 CUSUM 漂移降級） */
+  recordSkillOnlineOutcome(
+    skillId: string,
+    input: { success: boolean; likelihoodRatio?: number },
+  ): { skill: ConsolidatedSkillPack; transitionedTo?: AssetLifecycleState } {
+    const res = this.skillRegistry.recordOnlineOutcome(skillId, input);
+    this.store.saveSkill?.(res.skill);
+    return res;
+  }
+
+  /** 模型代際升級掃描：將舊世代工具與技能包轉入 probation 以供反事實消融決定保留或淘汰 */
+  onModelEpochUpgraded(newModelEpoch: string): {
+    probationToolIds: string[];
+    probationSkillIds: string[];
+  } {
+    const probationToolIds = this.toolRegistry.onModelEpochUpgraded(
+      this.driver.domain,
+      newModelEpoch,
+    );
+    for (const toolId of probationToolIds) {
+      const updated = this.toolRegistry.getTool(toolId);
+      if (updated) this.store.saveTool?.(updated);
+    }
+    const probationSkillIds = this.skillRegistry.onModelEpochUpgraded(
+      this.driver.domain,
+      newModelEpoch,
+    );
+    for (const skillId of probationSkillIds) {
+      const updated = this.skillRegistry.getSkill(skillId);
+      if (updated) this.store.saveSkill?.(updated);
+    }
+    return { probationToolIds, probationSkillIds };
   }
 
   private persistTx(tx: KernelTransaction<TState>): void {

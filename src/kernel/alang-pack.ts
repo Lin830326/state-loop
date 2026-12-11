@@ -165,7 +165,13 @@ function execAlangCli(alangBin: string, args: string[]): Promise<CliExecResult> 
 
 type SExprNode = string | SExprNode[];
 
-function parseSExpressions(source: string): SExprNode[] {
+/** 剝除 Windows PowerShell UTF-8 檔案常見之前置 BOM（對齊 alang 2.2.1 parser.go 補丁） */
+function stripUtf8Bom(text: string): string {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
+}
+
+function parseSExpressions(rawSource: string): SExprNode[] {
+  const source = stripUtf8Bom(rawSource);
   const tokens: string[] = [];
   let i = 0;
   while (i < source.length) {
@@ -361,7 +367,7 @@ export class AlangRulePack {
     tempDirToClean?: string;
   }) {
     this.name = params.name;
-    this.source = params.source;
+    this.source = stripUtf8Bom(params.source);
     this.proofs = params.proofs;
     this.compiledPath = params.compiledPath;
     this.specPath = params.specPath;
@@ -370,7 +376,7 @@ export class AlangRulePack {
     this.verificationMode = params.verificationMode;
     this.tempDirToClean = params.tempDirToClean;
 
-    const meta = extractSpecMetadata(params.source);
+    const meta = extractSpecMetadata(this.source);
     this.catalog = meta.catalog;
     this.flowGatePrincipals = meta.flowGatePrincipals;
     this.flowEdges = meta.flowEdges;
@@ -382,7 +388,7 @@ export class AlangRulePack {
     options?: CompileAlangOptions,
   ): Promise<AlangRulePack> {
     const absPath = resolve(alFilePath);
-    const source = await readFile(absPath, 'utf8');
+    const source = stripUtf8Bom(await readFile(absPath, 'utf8'));
     const name = basename(absPath).replace(/\.(alang|al|alir|albc)$/, '');
     return AlangRulePack.compileInternal(name, absPath, source, options, false, true);
   }
@@ -390,9 +396,10 @@ export class AlangRulePack {
   /** 從純文字 `.alang` 規格字串驗證、編譯並載入（支援透過 options.baseDir 解析相對 import） */
   static async compileFromSource(
     name: string,
-    source: string,
+    rawSource: string,
     options?: CompileAlangOptions,
   ): Promise<AlangRulePack> {
+    const source = stripUtf8Bom(rawSource);
     const safeName = name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec';
     if (options?.baseDir) {
       const absBase = resolve(options.baseDir);
@@ -439,7 +446,7 @@ export class AlangRulePack {
     options?: CompileAlangOptions,
   ): Promise<AlangRulePack> {
     const absPath = resolve(alFilePath);
-    const source = await readFile(absPath, 'utf8');
+    const source = stripUtf8Bom(await readFile(absPath, 'utf8'));
     const name = basename(absPath).replace(/\.(alang|al|alir|albc)$/, '');
     const alangBin = options?.alangBinary ?? 'alang';
 
@@ -856,7 +863,10 @@ export class AlangRulePack {
     });
   }
 
-  /** 掃描 `.md` 草稿是否觸犯 `(world ...)` 的交接禁令（forbid）或視角穿幫（forbid_leak） */
+  /**
+   * 掃描 `.md` 草稿是否觸犯 `(world ...)` 的交接禁令（forbid）或視角穿幫（forbid_leak）。
+   * 支援 alang 2.2.1 否定語境感知稽核（重申禁令如「不可…」不誤報，但 `forbid_leak` 維持嚴格阻斷）。
+   */
   async auditDocument(
     docContent: string,
     options?: { world?: string },

@@ -291,3 +291,63 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('alang 2.2.1 補丁驗證：UTF-8 BOM 容忍、CAS compact @rule 摘要與否定語境感知 auditDocument', async () => {
+  const bomSource = `\uFEFF(module "bom_pricing_patch")
+(memory discount_policy
+  (epoch 1)
+  (parent "genesis")
+  (evolution tighten)
+  (inputs (vip bool) (discount_pct (int 0 100)))
+  (invariant (implies (not vip) (<= discount_pct 20)) "E_NON_VIP_CAP"))
+
+(rule quote_guard
+  (inputs (vip bool) (discount_pct (int 0 100)))
+  (require (implies (not vip) (<= discount_pct 20)) "E_NON_VIP_CAP"))`;
+
+  const dir = await mkdtemp(join(tmpdir(), 'sl-alang-patch-'));
+  const bomFilePath = join(dir, 'bom_pricing.alang');
+  await writeFile(bomFilePath, bomSource, 'utf8');
+
+  const packFromSource = await AlangRulePack.compileFromSource('bom_pricing_src', bomSource);
+  const packFromFile = await AlangRulePack.compileFromFile(bomFilePath);
+  const worldPack = await AlangRulePack.compileFromSource('hybrid_ops_negation', HYBRID_V1);
+
+  try {
+    // 1. UTF-8 BOM 容忍與摘要不變性（已剝除前置 \uFEFF）
+    assert.equal(packFromSource.source.startsWith('\uFEFF'), false);
+    assert.equal(packFromFile.source.startsWith('\uFEFF'), false);
+    assert.equal(packFromSource.source, packFromFile.source);
+    assert.deepEqual(packFromSource.catalog.rules, ['quote_guard']);
+    assert.deepEqual(packFromFile.catalog.rules, ['quote_guard']);
+
+    // 2. CAS compactStatus 列出 @rule 摘要
+    const cas = new AlangCASClient(join(dir, '.alang-cas'));
+    const commitRes = await cas.commit(packFromFile, { author: 'patch-tester' });
+    assert.equal(commitRes.ok, true);
+    const compact = await cas.compactStatus();
+    assert.ok(compact.includes('@rule quote_guard('), `預期含 @rule 摘要，實際：\n${compact}`);
+    assert.ok(compact.includes('requires=1'), `預期含 requires=1，實際：\n${compact}`);
+
+    // 3. 否定語境感知 auditDocument：重申禁令不誤報、肯定違規必攔、forbid_leak 維持嚴格
+    const negatedRestatement = await worldPack.auditDocument(
+      '現場嚴格遵守安全規範，不可強行解除風鎖。',
+    );
+    assert.equal(negatedRestatement.ok, true);
+
+    const affirmativeViolation = await worldPack.auditDocument(
+      '因工期緊迫，現場直接強行解除風鎖作業。',
+    );
+    assert.equal(affirmativeViolation.ok, false);
+    assert.ok((affirmativeViolation.violations ?? []).some((v) => v.code === 'E_CRANE_LOCK'));
+
+    const negatedLeak = await worldPack.auditDocument('大家切勿對外透露底價保留12%。');
+    assert.equal(negatedLeak.ok, false);
+    assert.ok((negatedLeak.violations ?? []).some((v) => v.code === 'E_MARGIN_LEAK'));
+  } finally {
+    await packFromSource.dispose();
+    await packFromFile.dispose();
+    await worldPack.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

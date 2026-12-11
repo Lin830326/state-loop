@@ -49,6 +49,22 @@ function buildUserPrompt<TState>(ctx: PlannerAttemptContext<TState>): string {
           )
           .join('\n');
 
+  const readOnlyToolsText =
+    !ctx.kernelContext.availableReadOnlyTools || ctx.kernelContext.availableReadOnlyTools.length === 0
+      ? ''
+      : '已晉升之零能力唯讀診斷工具：\n' +
+        ctx.kernelContext.availableReadOnlyTools
+          .map((t) => `- ${t.name} (${t.toolId}) // ${t.description} [${t.integrityLevel}]`)
+          .join('\n');
+
+  const activeSkillsText =
+    !ctx.kernelContext.activeSkills || ctx.kernelContext.activeSkills.length === 0
+      ? ''
+      : '已載入之現役職業技能包（無互斥衝突）：\n' +
+        ctx.kernelContext.activeSkills
+          .map((s) => `- ${s.name} (${s.skillId}): ${s.canonicalSop.join(' ')}`)
+          .join('\n');
+
   const errorText =
     ctx.previousErrors.length === 0
       ? ''
@@ -67,6 +83,8 @@ function buildUserPrompt<TState>(ctx: PlannerAttemptContext<TState>): string {
     `目前授權狀態 state：\n${JSON.stringify(ctx.kernelContext.state, null, 2)}`,
     `必須遵守的 A-Lang 規格原文：\n${rulesText}`,
     `可直接組合呼叫的已結晶 Action：\n${actionsText}`,
+    readOnlyToolsText,
+    activeSkillsText,
     lessonsText,
     errorText,
     '請只回傳一個純 JavaScript 函式表達式 `(state, params, actions) => nextState`（不得使用 fs / fetch / process，不可直接突變原 state 建議回傳新物件）。',

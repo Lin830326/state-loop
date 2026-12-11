@@ -1,0 +1,1123 @@
+import { createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
+import type {
+  DeterministicExecutionEnv,
+  DualSecurityLabel,
+  FieldLabelMap,
+  SSIAccessWitness,
+  SSIConflictCheckResult,
+  SSIConflictDetail,
+  SSIContainerKeysetRead,
+  SSIPointRead,
+  SSIReadOnlyToolRequest,
+  SSITransformRequest,
+  VerifiedExecutionEnvelope,
+  ZeroMemorizationScanResult,
+} from './aesa-types.ts';
+import type { EpistemicLevel } from './epistemic.ts';
+import {
+  DEFAULT_MAX_MEMORY_MB,
+  DEFAULT_MAX_OUTPUT_BYTES,
+  DEFAULT_TIMEOUT_MS,
+  RuntimeSecurityError,
+} from './runtime.ts';
+
+// ============================================================================
+// 1. 規範化確定性序列化、路徑解析與精確差異計算
+// ============================================================================
+
+const DANGEROUS_PATH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const EPISTEMIC_RANK: Record<EpistemicLevel, number> = {
+  axiom: 0,
+  verified: 1,
+  grounded: 2,
+  claim: 3,
+  untrusted: 4,
+};
+
+const RANK_TO_EPISTEMIC: EpistemicLevel[] = [
+  'axiom',
+  'verified',
+  'grounded',
+  'claim',
+  'untrusted',
+];
+
+/**
+ * 規範化確定性 JSON 序列化：遞迴排序物件鍵，確保不同屬性插入順序產出完全一致的雜湊。
+ */
+export function canonicalJsonStringify(value: unknown): string {
+  if (value === undefined) return 'undefined';
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) => (item === undefined ? 'null' : canonicalJsonStringify(item)));
+    return `[${items.join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const pairs: string[] = [];
+  for (const key of keys) {
+    const v = obj[key];
+    if (v === undefined) continue;
+    pairs.push(`${JSON.stringify(key)}:${canonicalJsonStringify(v)}`);
+  }
+  return `{${pairs.join(',')}}`;
+}
+
+/** 計算任意 JSON 值之規範化 SHA-256 十六進位雜湊 */
+export function computeCanonicalDigest(value: unknown): string {
+  return createHash('sha256').update(canonicalJsonStringify(value), 'utf8').digest('hex');
+}
+
+/** 將路徑中的精確陣列索引 `[0]`、`[12]` 正規化為萬用路徑 `[*]` */
+export function normalizePathForWildcard(path: string): string {
+  return path.replace(/\[\d+\]/g, '[*]');
+}
+
+/** 將點號與中括號混合路徑（如 `orders[0].items[2].price`）拆解為安全區段陣列 */
+function parseCanonicalPath(canonicalPath: string): string[] {
+  if (!canonicalPath) return [];
+  const segments: string[] = [];
+  const tokenRe = /([^.[\]]+)|\[(\d+)\]/g;
+  let match: RegExpExecArray | null = tokenRe.exec(canonicalPath);
+  while (match !== null) {
+    const seg = match[1] ?? match[2];
+    if (seg !== undefined) {
+      if (DANGEROUS_PATH_KEYS.has(seg)) {
+        throw new RuntimeSecurityError('RUNTIME_DANGEROUS_PATH', `禁止存取危險屬性路徑：${seg}`);
+      }
+      segments.push(seg);
+    }
+    match = tokenRe.exec(canonicalPath);
+  }
+  return segments;
+}
+
+/** 依據規範路徑讀取目標物件中的精確值與存在性 */
+export function readPathAt(root: unknown, canonicalPath: string): { exists: boolean; value: unknown } {
+  if (canonicalPath === '') {
+    return { exists: root !== undefined, value: root };
+  }
+  const segments = parseCanonicalPath(canonicalPath);
+  let cursor: unknown = root;
+  for (const seg of segments) {
+    if (cursor === null || cursor === undefined || typeof cursor !== 'object') {
+      return { exists: false, value: undefined };
+    }
+    if (Array.isArray(cursor)) {
+      const idx = Number(seg);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cursor.length) {
+        return { exists: false, value: undefined };
+      }
+      cursor = cursor[idx];
+    } else {
+      const obj = cursor as Record<string, unknown>;
+      if (!Object.prototype.hasOwnProperty.call(obj, seg)) {
+        return { exists: false, value: undefined };
+      }
+      cursor = obj[seg];
+    }
+  }
+  return { exists: true, value: cursor };
+}
+
+/**
+ * 計算兩個狀態物件間的精確差異路徑（保留陣列索引 `[0]`、`[1]`，供 SSI 衝突檢測使用）。
+ */
+export function computeExactDiffPaths(before: unknown, after: unknown): string[] {
+  const paths = new Set<string>();
+
+  const walk = (a: unknown, b: unknown, prefix: string): void => {
+    if (Object.is(a, b)) return;
+    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+      paths.add(prefix || '$');
+      return;
+    }
+
+    const aIsArray = Array.isArray(a);
+    const bIsArray = Array.isArray(b);
+    if (aIsArray !== bIsArray) {
+      paths.add(prefix || '$');
+      return;
+    }
+
+    if (aIsArray && bIsArray) {
+      if (a.length !== b.length) {
+        paths.add(`${prefix || '$'}.$length`);
+      }
+      const maxLen = Math.max(a.length, b.length);
+      for (let i = 0; i < maxLen; i += 1) {
+        const nextPrefix = prefix ? `${prefix}[${i}]` : `[${i}]`;
+        walk(a[i], b[i], nextPrefix);
+      }
+      return;
+    }
+
+    const objA = a as Record<string, unknown>;
+    const objB = b as Record<string, unknown>;
+    const keys = new Set([...Object.keys(objA), ...Object.keys(objB)]);
+    for (const key of keys) {
+      const nextPrefix = prefix ? `${prefix}.${key}` : key;
+      walk(objA[key], objB[key], nextPrefix);
+    }
+  };
+
+  walk(before, after, '');
+  return Array.from(paths).sort();
+}
+
+function pathsOverlap(pathA: string, pathB: string): boolean {
+  if (pathA === pathB) return true;
+  if (pathA === '$' || pathB === '$') return true;
+  if (pathA.startsWith(`${pathB}.`) || pathA.startsWith(`${pathB}[`)) return true;
+  if (pathB.startsWith(`${pathA}.`) || pathB.startsWith(`${pathA}[`)) return true;
+  return false;
+}
+
+// ============================================================================
+// 2. 欄位級雙重安全格汙點推導與零常數外洩掃描
+// ============================================================================
+
+function createDefaultLabel(): DualSecurityLabel {
+  return {
+    integrityLevel: 'verified',
+    confidentialityClearance: {
+      tenantId: 'default',
+      requiredPermissions: [],
+      rlsScopeTag: 'global_schema_only',
+    },
+    provenanceDagRoot: createHash('sha256').update('verified::default::[]', 'utf8').digest('hex'),
+    ancestorSourceIds: [],
+  };
+}
+
+function collectPathPrefixes(path: string): string[] {
+  if (!path) return [''];
+  const prefixes = new Set<string>();
+  const addVariants = (p: string): void => {
+    prefixes.add(p);
+    prefixes.add(normalizePathForWildcard(p));
+  };
+  addVariants(path);
+
+  const segments = parseCanonicalPath(path);
+  let acc = '';
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (/^\d+$/.test(seg)) {
+      acc = `${acc}[${seg}]`;
+    } else {
+      acc = acc ? `${acc}.${seg}` : seg;
+    }
+    addVariants(acc);
+  }
+  return Array.from(prefixes);
+}
+
+/**
+ * 依據沙盒存取路徑與欄位安全標籤映射，計算雙重安全格上界（Lattice Join）：
+ *   - 完整性等級取最大 rank（最低可信度），從執行層根治隱式控制流汙點洗白
+ *   - 機密權限取聯集、RLS 範圍取最嚴格交集組合
+ *   - 祖先證據 ID 以排序整數陣列合併（無 64-bit 位元遮罩上限）
+ */
+export function computeDerivedDualLabel(
+  accessedPaths: string[],
+  fieldLabels?: FieldLabelMap,
+  defaultLabel?: DualSecurityLabel,
+): DualSecurityLabel {
+  const base = defaultLabel ?? createDefaultLabel();
+  let maxRank = EPISTEMIC_RANK[base.integrityLevel];
+  const tenantId = base.confidentialityClearance.tenantId;
+  const permissions = new Set<string>(base.confidentialityClearance.requiredPermissions);
+  const nonGlobalScopes = new Set<string>();
+  if (
+    base.confidentialityClearance.rlsScopeTag &&
+    base.confidentialityClearance.rlsScopeTag !== 'global_schema_only'
+  ) {
+    nonGlobalScopes.add(base.confidentialityClearance.rlsScopeTag);
+  }
+  const ancestors = new Set<number>(base.ancestorSourceIds);
+  const provenanceRoots = new Set<string>();
+  if (base.provenanceDagRoot) {
+    provenanceRoots.add(base.provenanceDagRoot);
+  }
+
+  if (fieldLabels) {
+    for (const accessedPath of accessedPaths) {
+      const candidates = collectPathPrefixes(accessedPath);
+      for (const candidateKey of candidates) {
+        const matched = fieldLabels[candidateKey];
+        if (!matched) continue;
+        const rank = EPISTEMIC_RANK[matched.integrityLevel];
+        if (rank > maxRank) {
+          maxRank = rank;
+        }
+        for (const perm of matched.confidentialityClearance.requiredPermissions) {
+          permissions.add(perm);
+        }
+        const scope = matched.confidentialityClearance.rlsScopeTag;
+        if (scope && scope !== 'global_schema_only') {
+          nonGlobalScopes.add(scope);
+        }
+        for (const srcId of matched.ancestorSourceIds) {
+          ancestors.add(srcId);
+        }
+        if (matched.provenanceDagRoot) {
+          provenanceRoots.add(matched.provenanceDagRoot);
+        }
+      }
+    }
+  }
+
+  const integrityLevel = RANK_TO_EPISTEMIC[maxRank] ?? 'untrusted';
+  const sortedPerms = Array.from(permissions).sort();
+  const sortedScopes = Array.from(nonGlobalScopes).sort();
+  const rlsScopeTag = sortedScopes.length === 0 ? 'global_schema_only' : sortedScopes.join('+');
+  const sortedAncestors = Array.from(ancestors).sort((a, b) => a - b);
+  const sortedRoots = Array.from(provenanceRoots).sort();
+
+  const provenanceDagRoot = createHash('sha256')
+    .update(
+      canonicalJsonStringify({
+        integrityLevel,
+        tenantId,
+        rlsScopeTag,
+        ancestors: sortedAncestors,
+        parents: sortedRoots,
+      }),
+      'utf8',
+    )
+    .digest('hex');
+
+  return {
+    integrityLevel,
+    confidentialityClearance: {
+      tenantId,
+      requiredPermissions: sortedPerms,
+      rlsScopeTag,
+    },
+    provenanceDagRoot,
+    ancestorSourceIds: sortedAncestors,
+  };
+}
+
+/**
+ * 零常數記憶外洩靜態掃描器（Zero-Memorization Constant Sanitizer）：
+ * 移除註解後檢查候選工具碼是否寫死租戶特定私密字串、實體 ID 或機密常數。
+ */
+export function scanZeroMemorizationLeaks(
+  sourceCode: string,
+  sensitiveLiterals: string[],
+): ZeroMemorizationScanResult {
+  const withoutComments = sourceCode
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n\r]*/g, ' ');
+  const leaked = new Set<string>();
+  for (const raw of sensitiveLiterals) {
+    const literal = raw.trim();
+    if (literal.length < 3) continue;
+    if (withoutComments.includes(literal)) {
+      leaked.add(literal);
+    }
+  }
+  const leakedLiterals = Array.from(leaked).sort();
+  return {
+    passed: leakedLiterals.length === 0,
+    leakedLiterals,
+  };
+}
+
+// ============================================================================
+// 3. 完整 SSI 衝突檢查器（寫-寫 / 讀-寫偏斜 / 插入幻讀 / 容器鍵集幻讀）
+// ============================================================================
+
+/**
+ * 驗證分支之 `SSIAccessWitness` 在面對主線演進（`mainLineBefore -> mainLineAfter`）時
+ * 是否滿足嚴格可序列化（Strict Serializability）無衝突條件。
+ */
+export function checkSSIConflict(
+  witness: SSIAccessWitness,
+  mainLineBefore: unknown,
+  mainLineAfter: unknown,
+): SSIConflictCheckResult {
+  const conflicts: SSIConflictDetail[] = [];
+  const mainDiffPaths = computeExactDiffPaths(mainLineBefore, mainLineAfter);
+
+  // 1. Write-Write 衝突檢查
+  for (const wPath of witness.writePaths) {
+    for (const mPath of mainDiffPaths) {
+      if (pathsOverlap(wPath, mPath)) {
+        conflicts.push({
+          kind: 'write_write',
+          path: wPath,
+          reason: `寫入路徑 "${wPath}" 與主線變更路徑 "${mPath}" 重疊`,
+        });
+        break;
+      }
+    }
+  }
+
+  // 2. Read-Write Skew 檢查（即使 writePaths 完全不相交，只要讀取前提被主線改動即攔截）
+  for (const read of witness.pointReads) {
+    const current = readPathAt(mainLineAfter, read.path);
+    if (!current.exists) {
+      conflicts.push({
+        kind: 'read_write_skew',
+        path: read.path,
+        reason: `讀取前提路徑 "${read.path}" 已被主線移除`,
+      });
+      continue;
+    }
+    const currentDigest = computeCanonicalDigest(current.value);
+    if (currentDigest !== read.valueDigest) {
+      conflicts.push({
+        kind: 'read_write_skew',
+        path: read.path,
+        reason: `讀取前提路徑 "${read.path}" 的值已遭主線異動（Write Skew 風險）`,
+      });
+    }
+  }
+
+  // 3. Absence Phantom 檢查（先前確認不存在的鍵已被主線插入）
+  for (const absentPath of witness.absenceReads) {
+    const current = readPathAt(mainLineAfter, absentPath);
+    if (current.exists && current.value !== undefined) {
+      conflicts.push({
+        kind: 'phantom_insert',
+        path: absentPath,
+        reason: `原不存在之鍵 "${absentPath}" 已被主線新增（插入幻讀）`,
+      });
+    }
+  }
+
+  // 4. Container Keyset / Range Phantom 檢查（容器鍵集合或陣列長度已遭主線改變）
+  for (const containerRead of witness.containerKeysetReads) {
+    const current = readPathAt(mainLineAfter, containerRead.path);
+    if (!current.exists || current.value === null || typeof current.value !== 'object') {
+      conflicts.push({
+        kind: 'phantom_keyset',
+        path: containerRead.path,
+        reason: `已掃描容器 "${containerRead.path || '<root>'}" 已不存在或型別改變`,
+      });
+      continue;
+    }
+    if (Array.isArray(current.value)) {
+      const currentKeysetDigest = computeCanonicalDigest(Object.keys(current.value).sort());
+      if (
+        (containerRead.length !== undefined && current.value.length !== containerRead.length) ||
+        currentKeysetDigest !== containerRead.keysetDigest
+      ) {
+        conflicts.push({
+          kind: 'phantom_keyset',
+          path: containerRead.path,
+          reason: `已掃描陣列 "${containerRead.path || '<root>'}" 長度或索引鍵集已變動（區間幻讀）`,
+        });
+      }
+    } else {
+      const currentKeysetDigest = computeCanonicalDigest(
+        Object.keys(current.value as Record<string, unknown>).sort(),
+      );
+      if (currentKeysetDigest !== containerRead.keysetDigest) {
+        conflicts.push({
+          kind: 'phantom_keyset',
+          path: containerRead.path,
+          reason: `已掃描物件 "${containerRead.path || '<root>'}" 鍵集合已變動（枚舉幻讀）`,
+        });
+      }
+    }
+  }
+
+  const hasConflict = conflicts.length > 0;
+  return {
+    hasConflict,
+    conflicts,
+    canFastMerge: !hasConflict,
+    requiresDeterministicReplay: hasConflict,
+  };
+}
+
+// ============================================================================
+// 4. 零能力 SSI Worker 執行緒池（含 Read/Write/Absence/Keyset Proxy）
+// ============================================================================
+
+const SSI_WORKER_SCRIPT = `
+'use strict';
+const { parentPort } = require('node:worker_threads');
+const vm = require('node:vm');
+
+parentPort.on('message', (req) => {
+  const {
+    id,
+    mode,
+    sourceCode,
+    stateJson,
+    paramsJson,
+    envJson,
+    actionSources,
+    timeoutMs,
+    maxOutputBytes,
+  } = req;
+  const started = performance.now();
+  try {
+    if (
+      !process.permission ||
+      process.permission.has('fs.read') ||
+      process.permission.has('fs.write') ||
+      process.permission.has('child') ||
+      process.permission.has('worker')
+    ) {
+      const err = new Error('Worker permission model 未正確啟用或具備非法權限');
+      err.code = 'RUNTIME_PERMISSION_NOT_ENFORCED';
+      throw err;
+    }
+
+    const sandbox = Object.create(null);
+    sandbox.__stateJson = stateJson;
+    sandbox.__paramsJson = paramsJson;
+    sandbox.__envJson = envJson;
+    sandbox.__readOnly = mode === 'readonly';
+
+    const ctx = vm.createContext(sandbox, {
+      codeGeneration: { strings: false, wasm: false },
+    });
+
+    // 封鎖非確定性內建 API（Math.random / Date）
+    vm.runInContext(
+      '(function() {' +
+      '  function deny(api) {' +
+      '    const e = new Error("禁止在確定性沙盒中使用 " + api + "，請改用注入之 env.logicalTimestamp 或 env.deterministicSeed");' +
+      '    e.name = "DeterministicViolationError";' +
+      '    e.code = "RUNTIME_NONDETERMINISTIC_API";' +
+      '    throw e;' +
+      '  }' +
+      '  Object.defineProperty(Math, "random", { value: function() { deny("Math.random()"); }, writable: false, configurable: false });' +
+      '  function BlockedDate() { deny("Date / new Date()"); }' +
+      '  BlockedDate.now = function() { deny("Date.now()"); };' +
+      '  BlockedDate.parse = function() { deny("Date.parse()"); };' +
+      '  BlockedDate.UTC = function() { deny("Date.UTC()"); };' +
+      '  Object.freeze(BlockedDate);' +
+      '  Object.defineProperty(globalThis, "Date", { value: BlockedDate, writable: false, configurable: false });' +
+      '  Object.freeze(Math);' +
+      '})();',
+      ctx,
+      { timeout: timeoutMs },
+    );
+
+    // 注入安全結構化深拷貝（structuredClone）
+    vm.runInContext(
+      '(function() {' +
+      '  function cloneValue(val, seen) {' +
+      '    if (val === null || typeof val !== "object") {' +
+      '      if (typeof val === "function" || typeof val === "symbol") {' +
+      '        const e = new Error("DataCloneError: function/symbol cannot be cloned");' +
+      '        e.name = "DataCloneError";' +
+      '        throw e;' +
+      '      }' +
+      '      return val;' +
+      '    }' +
+      '    if (seen.has(val)) return seen.get(val);' +
+      '    if (Array.isArray(val)) {' +
+      '      const arr = [];' +
+      '      seen.set(val, arr);' +
+      '      for (let i = 0; i < val.length; i++) {' +
+      '        if (i in val) arr[i] = cloneValue(val[i], seen);' +
+      '      }' +
+      '      return arr;' +
+      '    }' +
+      '    const out = {};' +
+      '    seen.set(val, out);' +
+      '    const keys = Object.keys(val);' +
+      '    for (let i = 0; i < keys.length; i++) {' +
+      '      const k = keys[i];' +
+      '      out[k] = cloneValue(val[k], seen);' +
+      '    }' +
+      '    return out;' +
+      '  }' +
+      '  function safeStructuredClone(value) { return cloneValue(value, new WeakMap()); }' +
+      '  Object.freeze(safeStructuredClone);' +
+      '  Object.defineProperty(globalThis, "structuredClone", { value: safeStructuredClone, writable: false, configurable: false });' +
+      '})();',
+      ctx,
+      { timeout: timeoutMs },
+    );
+
+    // 建置 SSI Read/Write/Absence/Keyset Proxy 包裝器
+    vm.runInContext(
+      '(function() {' +
+      '  const __rawState = JSON.parse(__stateJson);' +
+      '  const __params = JSON.parse(__paramsJson);' +
+      '  const __env = Object.freeze(JSON.parse(__envJson));' +
+      '  delete globalThis.__stateJson;' +
+      '  delete globalThis.__paramsJson;' +
+      '  delete globalThis.__envJson;' +
+      '  const __pointReads = new Map();' +
+      '  const __absenceReads = new Set();' +
+      '  const __containerKeysets = new Map();' +
+      '  const __vmWritePaths = new Set();' +
+      '  const __proxyCache = new WeakMap();' +
+      '  let __trackingEnabled = true;' +
+      '  const MUTATING_ARRAY_METHODS = new Set(["push","pop","shift","unshift","splice","sort","reverse","fill","copyWithin"]);' +
+      '  const IGNORED_PROPS = new Set(["toJSON","then","valueOf","toString"]);' +
+      '  function canonicalJson(val) {' +
+      '    if (val === undefined) return "undefined";' +
+      '    if (val === null || typeof val !== "object") return JSON.stringify(val);' +
+      '    if (Array.isArray(val)) {' +
+      '      const parts = [];' +
+      '      for (let i = 0; i < val.length; i++) parts.push(val[i] === undefined ? "null" : canonicalJson(val[i]));' +
+      '      return "[" + parts.join(",") + "]";' +
+      '    }' +
+      '    const keys = Object.keys(val).sort();' +
+      '    const pairs = [];' +
+      '    for (let i = 0; i < keys.length; i++) {' +
+      '      const k = keys[i];' +
+      '      if (val[k] === undefined) continue;' +
+      '      pairs.push(JSON.stringify(k) + ":" + canonicalJson(val[k]));' +
+      '    }' +
+      '    return "{" + pairs.join(",") + "}";' +
+      '  }' +
+      '  function joinPath(base, prop, isArray) {' +
+      '    if (isArray && /^(0|[1-9]\\d*)$/.test(prop)) {' +
+      '      return base ? base + "[" + prop + "]" : "[" + prop + "]";' +
+      '    }' +
+      '    return base ? base + "." + prop : prop;' +
+      '  }' +
+      '  function throwReadOnlyError(op, path) {' +
+      '    const e = new Error("唯讀工具禁止對狀態執行 " + op + " 操作：" + (path || "<root>"));' +
+      '    e.name = "ReadOnlyMutationError";' +
+      '    e.code = "RUNTIME_READONLY_MUTATION_VIOLATION";' +
+      '    throw e;' +
+      '  }' +
+      '  function recordContainerKeyset(target, path) {' +
+      '    if (!__trackingEnabled) return;' +
+      '    const keys = Object.keys(target).sort();' +
+      '    __containerKeysets.set(path, {' +
+      '      keysJson: canonicalJson(keys),' +
+      '      length: Array.isArray(target) ? target.length : undefined,' +
+      '    });' +
+      '  }' +
+      '  function wrapProxy(target, path, readOnly) {' +
+      '    if (target === null || typeof target !== "object") return target;' +
+      '    let byPath = __proxyCache.get(target);' +
+      '    if (byPath && byPath.has(path)) return byPath.get(path);' +
+      '    const isArr = Array.isArray(target);' +
+      '    const proxy = new Proxy(target, {' +
+      '      get(t, prop) {' +
+      '        if (typeof prop === "symbol" || IGNORED_PROPS.has(prop)) {' +
+      '          return Reflect.get(t, prop, t);' +
+      '        }' +
+      '        if (isArr) {' +
+      '          if (readOnly && MUTATING_ARRAY_METHODS.has(prop)) {' +
+      '            return function() { throwReadOnlyError("Array." + prop, path); };' +
+      '          }' +
+      '          if (prop === "length") {' +
+      '            recordContainerKeyset(t, path);' +
+      '            return t.length;' +
+      '          }' +
+      '          if (!Object.prototype.hasOwnProperty.call(t, prop) && typeof t[prop] === "function") {' +
+      '            return t[prop];' +
+      '          }' +
+      '        }' +
+      '        const childPath = joinPath(path, prop, isArr);' +
+      '        if (!Object.prototype.hasOwnProperty.call(t, prop)) {' +
+      '          if (prop in t) {' +
+      '            return Reflect.get(t, prop, t);' +
+      '          }' +
+      '          if (__trackingEnabled) __absenceReads.add(childPath);' +
+      '          return undefined;' +
+      '        }' +
+      '        const val = t[prop];' +
+      '        if (val === undefined) {' +
+      '          if (__trackingEnabled) __absenceReads.add(childPath);' +
+      '          return undefined;' +
+      '        }' +
+      '        if (val === null || typeof val !== "object") {' +
+      '          if (__trackingEnabled) __pointReads.set(childPath, canonicalJson(val));' +
+      '          return val;' +
+      '        }' +
+      '        return wrapProxy(val, childPath, readOnly);' +
+      '      },' +
+      '      has(t, prop) {' +
+      '        if (typeof prop === "string" && __trackingEnabled) {' +
+      '          const childPath = joinPath(path, prop, isArr);' +
+      '          if (Object.prototype.hasOwnProperty.call(t, prop) && t[prop] !== undefined) {' +
+      '            const v = t[prop];' +
+      '            if (v === null || typeof v !== "object") __pointReads.set(childPath, canonicalJson(v));' +
+      '          } else if (!(prop in t)) {' +
+      '            __absenceReads.add(childPath);' +
+      '          }' +
+      '        }' +
+      '        return Reflect.has(t, prop);' +
+      '      },' +
+      '      ownKeys(t) {' +
+      '        recordContainerKeyset(t, path);' +
+      '        return Reflect.ownKeys(t);' +
+      '      },' +
+      '      set(t, prop, val) {' +
+      '        const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
+      '        if (readOnly) throwReadOnlyError("set", childPath);' +
+      '        if (__trackingEnabled && typeof prop === "string") __vmWritePaths.add(childPath);' +
+      '        return Reflect.set(t, prop, val);' +
+      '      },' +
+      '      deleteProperty(t, prop) {' +
+      '        const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
+      '        if (readOnly) throwReadOnlyError("delete", childPath);' +
+      '        if (__trackingEnabled && typeof prop === "string") __vmWritePaths.add(childPath);' +
+      '        return Reflect.deleteProperty(t, prop);' +
+      '      },' +
+      '      defineProperty(t, prop, desc) {' +
+      '        const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
+      '        if (readOnly) throwReadOnlyError("defineProperty", childPath);' +
+      '        if (__trackingEnabled && typeof prop === "string") __vmWritePaths.add(childPath);' +
+      '        return Reflect.defineProperty(t, prop, desc);' +
+      '      },' +
+      '      setPrototypeOf(t, proto) {' +
+      '        if (readOnly) throwReadOnlyError("setPrototypeOf", path);' +
+      '        return Reflect.setPrototypeOf(t, proto);' +
+      '      },' +
+      '    });' +
+      '    if (!byPath) {' +
+      '      byPath = new Map();' +
+      '      __proxyCache.set(target, byPath);' +
+      '    }' +
+      '    byPath.set(path, proxy);' +
+      '    return proxy;' +
+      '  }' +
+      '  globalThis.__state = wrapProxy(__rawState, "", globalThis.__readOnly);' +
+      '  globalThis.__params = __params;' +
+      '  globalThis.__env = __env;' +
+      '  globalThis.__stopTracking = function() { __trackingEnabled = false; };' +
+      '  globalThis.__collectWitnessJson = function() {' +
+      '    const pointReads = [];' +
+      '    __pointReads.forEach(function(canonicalVal, p) { pointReads.push({ path: p, canonicalVal: canonicalVal }); });' +
+      '    const containerKeysetReads = [];' +
+      '    __containerKeysets.forEach(function(entry, p) { containerKeysetReads.push({ path: p, keysJson: entry.keysJson, length: entry.length }); });' +
+      '    return JSON.stringify({' +
+      '      pointReads: pointReads,' +
+      '      absenceReads: Array.from(__absenceReads),' +
+      '      containerKeysetReads: containerKeysetReads,' +
+      '      vmWritePaths: Array.from(__vmWritePaths),' +
+      '    });' +
+      '  };' +
+      '})();',
+      ctx,
+      { timeout: timeoutMs },
+    );
+
+    let invokeExpr;
+    if (mode === 'readonly') {
+      invokeExpr =
+        '(function() {' +
+        '  const fn = (' + sourceCode + ');' +
+        '  if (typeof fn !== "function") { throw new TypeError("唯讀工具必須是一個函式 (state, params, env) => result"); }' +
+        '  const out = fn(__state, __params, __env);' +
+        '  __stopTracking();' +
+        '  if (out === undefined) { return "null"; }' +
+        '  const json = JSON.stringify(out);' +
+        '  if (typeof json !== "string") { throw new TypeError("唯讀工具回傳值無法序列化為 JSON"); }' +
+        '  return json;' +
+        '})()';
+    } else {
+      const actionEntries = [];
+      for (const [name, code] of Object.entries(actionSources || {})) {
+        actionEntries.push(JSON.stringify(name) + ': (' + code + ')');
+      }
+      const actionsLiteral = 'Object.freeze({' + actionEntries.join(',') + '})';
+      vm.runInContext('var __actions = ' + actionsLiteral + ';', ctx, { timeout: timeoutMs });
+      invokeExpr =
+        '(function() {' +
+        '  const fn = (' + sourceCode + ');' +
+        '  if (typeof fn !== "function") { throw new TypeError("轉換程式必須是一個函式 (state, params, actions, env) => nextState"); }' +
+        '  const out = fn(__state, __params, __actions, __env);' +
+        '  __stopTracking();' +
+        '  if (out === undefined || out === null || typeof out !== "object") { throw new TypeError("轉換函式必須回傳新狀態物件"); }' +
+        '  const json = JSON.stringify(out);' +
+        '  if (typeof json !== "string") { throw new TypeError("轉換函式回傳值無法序列化為 JSON"); }' +
+        '  return json;' +
+        '})()';
+    }
+
+    const resultJson = vm.runInContext(invokeExpr, ctx, { timeout: timeoutMs });
+    const outputBytes = Buffer.byteLength(resultJson, 'utf8');
+    if (outputBytes > maxOutputBytes) {
+      const err = new Error(
+        '沙盒執行結果大小 (' + outputBytes + ' bytes) 超過上限 (' + maxOutputBytes + ' bytes)',
+      );
+      err.code = 'RUNTIME_OUTPUT_LIMIT_EXCEEDED';
+      throw err;
+    }
+
+    const rawWitnessJson = vm.runInContext('__collectWitnessJson()', ctx, { timeout: timeoutMs });
+
+    parentPort.postMessage({
+      id,
+      ok: true,
+      resultJson,
+      rawWitnessJson,
+      outputBytes,
+      durationMs: performance.now() - started,
+    });
+  } catch (err) {
+    parentPort.postMessage({
+      id,
+      ok: false,
+      errorName: err && err.name ? String(err.name) : 'Error',
+      errorCode: err && err.code ? String(err.code) : 'RUNTIME_EXECUTION_ERROR',
+      errorMessage: err && err.message ? String(err.message) : String(err),
+    });
+  }
+});
+`;
+
+interface SSIWorkerRawWitness {
+  pointReads: Array<{ path: string; canonicalVal: string }>;
+  absenceReads: string[];
+  containerKeysetReads: Array<{ path: string; keysJson: string; length?: number }>;
+  vmWritePaths: string[];
+}
+
+interface SSIWorkerResponsePayload {
+  id: number;
+  ok: boolean;
+  resultJson?: string;
+  rawWitnessJson?: string;
+  outputBytes?: number;
+  durationMs?: number;
+  errorName?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+interface PooledSSIWorkerEntry {
+  worker: Worker;
+  maxMemoryMb: number;
+  busy: boolean;
+}
+
+/**
+ * 專用於 SL-AESA v3 之零能力 SSI Worker 池：
+ * 強制啟用 Node `--permission`、支援唯讀硬屏障與完整 Read/Write/Absence/Keyset Witness 捕獲。
+ */
+export class SSIZeroCapabilityWorkerPool {
+  private readonly maxIdlePerBucket: number;
+  private readonly idleBuckets = new Map<number, PooledSSIWorkerEntry[]>();
+  private reqSeq = 0;
+
+  constructor(maxIdlePerBucket = 4) {
+    this.maxIdlePerBucket = Math.max(1, maxIdlePerBucket);
+  }
+
+  private spawnWorker(maxMemoryMb: number): PooledSSIWorkerEntry {
+    const worker = new Worker(SSI_WORKER_SCRIPT, {
+      eval: true,
+      execArgv: ['--permission'],
+      resourceLimits: {
+        maxOldGenerationSizeMb: maxMemoryMb,
+        maxYoungGenerationSizeMb: Math.max(8, Math.floor(maxMemoryMb / 4)),
+      },
+    });
+    return { worker, maxMemoryMb, busy: true };
+  }
+
+  private acquire(maxMemoryMb: number): PooledSSIWorkerEntry {
+    const bucket = this.idleBuckets.get(maxMemoryMb);
+    while (bucket && bucket.length > 0) {
+      const entry = bucket.pop()!;
+      entry.busy = true;
+      entry.worker.ref();
+      return entry;
+    }
+    return this.spawnWorker(maxMemoryMb);
+  }
+
+  private release(entry: PooledSSIWorkerEntry): void {
+    entry.busy = false;
+    let bucket = this.idleBuckets.get(entry.maxMemoryMb);
+    if (!bucket) {
+      bucket = [];
+      this.idleBuckets.set(entry.maxMemoryMb, bucket);
+    }
+    if (bucket.length < this.maxIdlePerBucket) {
+      entry.worker.unref();
+      bucket.push(entry);
+    } else {
+      void entry.worker.terminate();
+    }
+  }
+
+  async run<TState, TResult>(input: {
+    mode: 'readonly' | 'transform';
+    sourceCode: string;
+    state: TState;
+    params?: Record<string, unknown>;
+    availableActions?: Record<string, string>;
+    env?: DeterministicExecutionEnv;
+    fieldLabels?: FieldLabelMap;
+    defaultLabel?: DualSecurityLabel;
+    timeoutMs: number;
+    maxMemoryMb: number;
+    maxOutputBytes: number;
+  }): Promise<VerifiedExecutionEnvelope<TResult>> {
+    const { timeoutMs, maxMemoryMb, maxOutputBytes } = input;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'timeoutMs 必須為正數');
+    }
+    if (!Number.isFinite(maxMemoryMb) || maxMemoryMb <= 0) {
+      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxMemoryMb 必須為正數');
+    }
+    if (!Number.isFinite(maxOutputBytes) || maxOutputBytes <= 0) {
+      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes 必須為正數');
+    }
+
+    const env: DeterministicExecutionEnv = input.env ?? {
+      logicalTimestamp: '1970-01-01T00:00:00.000Z',
+      deterministicSeed: 0,
+    };
+
+    const stateJson = JSON.stringify(input.state);
+    const paramsJson = JSON.stringify(input.params ?? {});
+    const envJson = JSON.stringify(env);
+    const reqId = ++this.reqSeq;
+
+    const entry = this.acquire(maxMemoryMb);
+    const { worker } = entry;
+    let timer: NodeJS.Timeout | undefined;
+    let poison = false;
+
+    try {
+      const payload = await new Promise<SSIWorkerResponsePayload>((resolvePromise, rejectPromise) => {
+        let settled = false;
+
+        const cleanup = (): void => {
+          worker.off('message', onMessage);
+          worker.off('error', onError);
+          worker.off('exit', onExit);
+        };
+
+        const onMessage = (msg: SSIWorkerResponsePayload): void => {
+          if (msg.id !== reqId || settled) return;
+          settled = true;
+          cleanup();
+          resolvePromise(msg);
+        };
+
+        const onError = (err: Error & { code?: string }): void => {
+          if (settled) return;
+          settled = true;
+          poison = true;
+          cleanup();
+          const isOom =
+            err.code === 'ERR_WORKER_OUT_OF_MEMORY' ||
+            /out of memory|heap limit/i.test(err.message);
+          rejectPromise(
+            new RuntimeSecurityError(
+              isOom ? 'RUNTIME_MEMORY_LIMIT_EXCEEDED' : 'RUNTIME_WORKER_ERROR',
+              isOom
+                ? `隔離執行超出記憶體上限（${maxMemoryMb}MB）：${err.message}`
+                : `隔離執行緒錯誤：${err.message}`,
+            ),
+          );
+        };
+
+        const onExit = (code: number): void => {
+          if (settled) return;
+          settled = true;
+          poison = true;
+          cleanup();
+          rejectPromise(
+            new RuntimeSecurityError(
+              'RUNTIME_EXITED_UNEXPECTEDLY',
+              `隔離執行環境異常結束（exitCode=${code}）`,
+            ),
+          );
+        };
+
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          poison = true;
+          cleanup();
+          void worker.terminate();
+          rejectPromise(
+            new RuntimeSecurityError(
+              'RUNTIME_TIMEOUT',
+              `SSI 隔離執行超時（超過 ${timeoutMs}ms），已強制終止隔離執行緒`,
+            ),
+          );
+        }, timeoutMs + 150);
+
+        worker.on('message', onMessage);
+        worker.on('error', onError);
+        worker.on('exit', onExit);
+
+        worker.postMessage({
+          id: reqId,
+          mode: input.mode,
+          sourceCode: input.sourceCode,
+          stateJson,
+          paramsJson,
+          envJson,
+          actionSources: input.availableActions ?? {},
+          timeoutMs,
+          maxOutputBytes,
+        });
+      });
+
+      if (!payload.ok) {
+        const msg = payload.errorMessage ?? 'SSI 隔離執行失敗';
+        if (payload.errorCode === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || msg.includes('timed out')) {
+          poison = true;
+          throw new RuntimeSecurityError(
+            'RUNTIME_TIMEOUT',
+            `程式超過執行上限 ${timeoutMs}ms，已由隔離沙盒強制中斷`,
+          );
+        }
+        throw new RuntimeSecurityError(
+          payload.errorCode ?? 'RUNTIME_EXECUTION_ERROR',
+          `${payload.errorName ?? 'Error'}: ${msg}`,
+        );
+      }
+
+      const rawResult = payload.resultJson ?? 'null';
+      const outputBytes = payload.outputBytes ?? Buffer.byteLength(rawResult, 'utf8');
+      if (outputBytes > maxOutputBytes) {
+        throw new RuntimeSecurityError(
+          'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
+          `沙盒輸出大小 (${outputBytes} bytes) 超過上限 (${maxOutputBytes} bytes)`,
+        );
+      }
+
+      const output = JSON.parse(rawResult) as TResult;
+      const rawWitness = JSON.parse(
+        payload.rawWitnessJson ??
+          '{"pointReads":[],"absenceReads":[],"containerKeysetReads":[],"vmWritePaths":[]}',
+      ) as SSIWorkerRawWitness;
+
+      const pointReads: SSIPointRead[] = rawWitness.pointReads
+        .map((r) => ({
+          path: r.path,
+          valueDigest: createHash('sha256').update(r.canonicalVal, 'utf8').digest('hex'),
+        }))
+        .sort((a, b) => a.path.localeCompare(b.path));
+
+      const absenceReads = Array.from(new Set(rawWitness.absenceReads)).sort();
+
+      const containerKeysetReads: SSIContainerKeysetRead[] = rawWitness.containerKeysetReads
+        .map((c) => ({
+          path: c.path,
+          keysetDigest: createHash('sha256').update(c.keysJson, 'utf8').digest('hex'),
+          length: c.length,
+        }))
+        .sort((a, b) => a.path.localeCompare(b.path));
+
+      const writePaths =
+        input.mode === 'readonly'
+          ? []
+          : Array.from(
+              new Set([
+                ...computeExactDiffPaths(input.state, output),
+                ...rawWitness.vmWritePaths,
+              ]),
+            ).sort();
+
+      const witness: SSIAccessWitness = {
+        pointReads,
+        absenceReads,
+        containerKeysetReads,
+        writePaths,
+      };
+
+      const accessedPaths = [
+        ...pointReads.map((r) => r.path),
+        ...absenceReads,
+        ...containerKeysetReads.map((c) => c.path).filter(Boolean),
+      ];
+
+      const derivedOutputLabel = computeDerivedDualLabel(
+        accessedPaths,
+        input.fieldLabels,
+        input.defaultLabel,
+      );
+
+      return {
+        output,
+        witness,
+        derivedOutputLabel,
+        durationMs: payload.durationMs ?? 0,
+        outputBytes,
+        env,
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (poison) {
+        await worker.terminate();
+      } else {
+        this.release(entry);
+      }
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    const terms: Promise<number>[] = [];
+    for (const bucket of this.idleBuckets.values()) {
+      for (const entry of bucket) {
+        terms.push(entry.worker.terminate());
+      }
+    }
+    this.idleBuckets.clear();
+    await Promise.all(terms);
+  }
+}
+
+const DEFAULT_SSI_WORKER_POOL = new SSIZeroCapabilityWorkerPool(4);
+
+/** 主動關閉全域 SSI 零能力 Worker 池 */
+export async function shutdownSSIRuntimePool(): Promise<void> {
+  await DEFAULT_SSI_WORKER_POOL.shutdown();
+}
+
+/**
+ * 執行零能力唯讀診斷／輔助工具（`(state, params, env) => result`）：
+ *   - 任何試圖突變 State 的操作皆立即拋出 `RUNTIME_READONLY_MUTATION_VIOLATION`
+ *   - 自動捕獲完整 Read/Absence/Keyset Witness 並推導欄位級雙重安全格汙點標籤
+ */
+export async function executeReadOnlyToolWithWitness<TState = unknown, TResult = unknown>(
+  request: SSIReadOnlyToolRequest<TState>,
+): Promise<VerifiedExecutionEnvelope<TResult>> {
+  return DEFAULT_SSI_WORKER_POOL.run<TState, TResult>({
+    mode: 'readonly',
+    sourceCode: request.sourceCode,
+    state: request.state,
+    params: request.params,
+    env: request.env,
+    fieldLabels: request.fieldLabels,
+    defaultLabel: request.defaultLabel,
+    timeoutMs: request.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    maxMemoryMb: request.limits?.maxMemoryMb ?? DEFAULT_MAX_MEMORY_MB,
+    maxOutputBytes: request.limits?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+  });
+}
+
+/**
+ * 執行附帶完整 SSI 存取見證之狀態轉換（`(state, params, actions, env) => nextState`）：
+ *   - 捕獲 ReadSet + AbsenceSet + ContainerKeyset + WriteSet，供後續 `checkSSIConflict` 偵測寫偏斜與幻讀
+ */
+export async function executeTransformWithSSIWitness<TState = unknown>(
+  request: SSITransformRequest<TState>,
+): Promise<VerifiedExecutionEnvelope<TState>> {
+  return DEFAULT_SSI_WORKER_POOL.run<TState, TState>({
+    mode: 'transform',
+    sourceCode: request.sourceCode,
+    state: request.state,
+    params: request.params,
+    availableActions: request.availableActions,
+    env: request.env,
+    fieldLabels: request.fieldLabels,
+    defaultLabel: request.defaultLabel,
+    timeoutMs: request.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    maxMemoryMb: request.limits?.maxMemoryMb ?? DEFAULT_MAX_MEMORY_MB,
+    maxOutputBytes: request.limits?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+  });
+}

@@ -4,6 +4,12 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { verifyDetachedEd25519 } from './capability.ts';
 import type {
+  BurnableHoldoutEpoch,
+  CanonicalReadOnlyTool,
+  ConsolidatedSkillPack,
+} from './aesa-types.ts';
+import type { ExecutionTraceRecord } from './causal-sleep.ts';
+import type {
   CrystallizationCandidate,
   CrystallizedAction,
   ExecutionObservation,
@@ -36,6 +42,23 @@ export class ActionIntegrityError extends Error {
   }
 }
 
+/** 從持久化儲存載入唯讀工具時，若發現程式碼雜湊與驗簽不符則拋出此錯誤 */
+export class ToolIntegrityError extends Error {
+  readonly code = 'TOOL_CODE_INTEGRITY_VIOLATION';
+  readonly toolId: string;
+  readonly toolName: string;
+
+  constructor(toolId: string, toolName: string, message?: string) {
+    super(
+      message ??
+        `唯讀工具 "${toolName}" (${toolId}) 的程式碼雜湊驗簽失敗，疑似遭外部竄改`,
+    );
+    this.name = 'ToolIntegrityError';
+    this.toolId = toolId;
+    this.toolName = toolName;
+  }
+}
+
 /**
  * 內嵌核心的領域無關持久化介面（KernelStore）。
  * 保存版本鏈、事務紀錄、行為觀察、結晶候選與已結晶的 0-Token Action。
@@ -58,6 +81,14 @@ export interface KernelStore {
   loadWatermarks?(domain: string): FencingWatermarkRecord[];
   saveLesson?(lesson: VeteranLesson): void;
   loadLessons?(domain: string): VeteranLesson[];
+  saveTool?(tool: CanonicalReadOnlyTool): void;
+  loadTools?(domain: string): CanonicalReadOnlyTool[];
+  saveSkill?(skill: ConsolidatedSkillPack): void;
+  loadSkills?(domain: string): ConsolidatedSkillPack[];
+  saveHoldoutEpoch?(epoch: BurnableHoldoutEpoch): void;
+  loadHoldoutEpochs?(domain: string): BurnableHoldoutEpoch[];
+  saveExecutionTrace?(trace: ExecutionTraceRecord): void;
+  loadExecutionTraces?(domain: string, tenantId?: string): ExecutionTraceRecord[];
   close(): void;
 }
 
@@ -71,6 +102,10 @@ export class InMemoryKernelStore implements KernelStore {
   private readonly outbox = new Map<string, OutboxEffectRecord>();
   private readonly watermarks = new Map<string, FencingWatermarkRecord>();
   private readonly lessons = new Map<string, VeteranLesson>();
+  private readonly tools = new Map<string, CanonicalReadOnlyTool>();
+  private readonly skills = new Map<string, ConsolidatedSkillPack>();
+  private readonly holdoutEpochs = new Map<string, BurnableHoldoutEpoch>();
+  private readonly executionTraces = new Map<string, ExecutionTraceRecord>();
 
   saveVersion<TState>(domain: string, version: number, state: TState): void {
     let domainMap = this.versions.get(domain);
@@ -178,6 +213,46 @@ export class InMemoryKernelStore implements KernelStore {
       .map((l) => structuredClone(l));
   }
 
+  saveTool(tool: CanonicalReadOnlyTool): void {
+    this.tools.set(tool.toolId, structuredClone(tool));
+  }
+
+  loadTools(domain: string): CanonicalReadOnlyTool[] {
+    return Array.from(this.tools.values())
+      .filter((t) => t.domain === domain)
+      .map((t) => structuredClone(t));
+  }
+
+  saveSkill(skill: ConsolidatedSkillPack): void {
+    this.skills.set(skill.skillId, structuredClone(skill));
+  }
+
+  loadSkills(domain: string): ConsolidatedSkillPack[] {
+    return Array.from(this.skills.values())
+      .filter((s) => s.domain === domain)
+      .map((s) => structuredClone(s));
+  }
+
+  saveHoldoutEpoch(epoch: BurnableHoldoutEpoch): void {
+    this.holdoutEpochs.set(epoch.epochId, structuredClone(epoch));
+  }
+
+  loadHoldoutEpochs(domain: string): BurnableHoldoutEpoch[] {
+    return Array.from(this.holdoutEpochs.values())
+      .filter((e) => e.domain === domain)
+      .map((e) => structuredClone(e));
+  }
+
+  saveExecutionTrace(trace: ExecutionTraceRecord): void {
+    this.executionTraces.set(trace.traceId, structuredClone(trace));
+  }
+
+  loadExecutionTraces(domain: string, tenantId?: string): ExecutionTraceRecord[] {
+    return Array.from(this.executionTraces.values())
+      .filter((t) => t.domain === domain && (!tenantId || t.tenantId === tenantId))
+      .map((t) => structuredClone(t));
+  }
+
   close(): void {
     // 記憶體實作無需釋放外部資源
   }
@@ -191,7 +266,11 @@ export type KernelTableName =
   | 'kernel_actions'
   | 'kernel_outbox'
   | 'kernel_fencing_watermarks'
-  | 'kernel_lessons';
+  | 'kernel_lessons'
+  | 'kernel_tools'
+  | 'kernel_skills'
+  | 'kernel_holdout_epochs'
+  | 'kernel_execution_traces';
 
 /**
  * 基於 Node 24 內建 `node:sqlite` 的 StateKernel 持久記憶儲存：
@@ -303,6 +382,46 @@ export class SqliteKernelStore implements KernelStore {
         updated_at TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         UNIQUE (domain, tenant_id, fingerprint)
+      );
+
+      CREATE TABLE IF NOT EXISTS kernel_tools (
+        tool_id TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        state TEXT NOT NULL,
+        code_digest TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS kernel_skills (
+        skill_id TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        state TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS kernel_holdout_epochs (
+        epoch_id TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        status TEXT NOT NULL,
+        rho_remaining REAL NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS kernel_execution_traces (
+        trace_id TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        success INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
       );
     `);
   }
@@ -658,6 +777,167 @@ export class SqliteKernelStore implements KernelStore {
       )
       .all(domain) as Array<{ payload_json: string }>;
     return rows.map((r) => JSON.parse(r.payload_json) as VeteranLesson);
+  }
+
+  saveTool(tool: CanonicalReadOnlyTool): void {
+    const codeDigest = computeCodeDigest(tool.sourceCode);
+    this.db
+      .prepare(
+        `INSERT INTO kernel_tools (
+           tool_id, domain, tenant_id, name, state, code_digest, updated_at, payload_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tool_id) DO UPDATE SET
+           name = excluded.name,
+           state = excluded.state,
+           code_digest = excluded.code_digest,
+           updated_at = excluded.updated_at,
+           payload_json = excluded.payload_json`,
+      )
+      .run(
+        tool.toolId,
+        tool.domain,
+        tool.tenantId,
+        tool.name,
+        tool.state,
+        codeDigest,
+        tool.updatedAt,
+        JSON.stringify(tool),
+      );
+  }
+
+  loadTools(domain: string): CanonicalReadOnlyTool[] {
+    const rows = this.db
+      .prepare(
+        `SELECT tool_id, name, code_digest, payload_json FROM kernel_tools
+         WHERE domain = ?
+         ORDER BY updated_at ASC, rowid ASC`,
+      )
+      .all(domain) as Array<{
+      tool_id: string;
+      name: string;
+      code_digest: string;
+      payload_json: string;
+    }>;
+
+    return rows.map((row) => {
+      const parsed = JSON.parse(row.payload_json) as CanonicalReadOnlyTool;
+      const recomputed = computeCodeDigest(parsed.sourceCode);
+      if (recomputed !== row.code_digest) {
+        throw new ToolIntegrityError(
+          row.tool_id,
+          row.name,
+          `唯讀工具 "${row.name}" (${row.tool_id}) 程式碼雜湊不符（預期 ${row.code_digest}，實際 ${recomputed}）`,
+        );
+      }
+      return parsed;
+    });
+  }
+
+  saveSkill(skill: ConsolidatedSkillPack): void {
+    this.db
+      .prepare(
+        `INSERT INTO kernel_skills (
+           skill_id, domain, tenant_id, name, state, updated_at, payload_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(skill_id) DO UPDATE SET
+           name = excluded.name,
+           state = excluded.state,
+           updated_at = excluded.updated_at,
+           payload_json = excluded.payload_json`,
+      )
+      .run(
+        skill.skillId,
+        skill.domain,
+        skill.tenantId,
+        skill.name,
+        skill.state,
+        skill.updatedAt,
+        JSON.stringify(skill),
+      );
+  }
+
+  loadSkills(domain: string): ConsolidatedSkillPack[] {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM kernel_skills
+         WHERE domain = ?
+         ORDER BY updated_at ASC, rowid ASC`,
+      )
+      .all(domain) as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as ConsolidatedSkillPack);
+  }
+
+  saveHoldoutEpoch(epoch: BurnableHoldoutEpoch): void {
+    this.db
+      .prepare(
+        `INSERT INTO kernel_holdout_epochs (
+           epoch_id, domain, status, rho_remaining, updated_at, payload_json
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(epoch_id) DO UPDATE SET
+           status = excluded.status,
+           rho_remaining = excluded.rho_remaining,
+           updated_at = excluded.updated_at,
+           payload_json = excluded.payload_json`,
+      )
+      .run(
+        epoch.epochId,
+        epoch.domain,
+        epoch.status,
+        epoch.rhoBudgetRemaining,
+        epoch.burnedAt ?? new Date().toISOString(),
+        JSON.stringify(epoch),
+      );
+  }
+
+  loadHoldoutEpochs(domain: string): BurnableHoldoutEpoch[] {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM kernel_holdout_epochs
+         WHERE domain = ?
+         ORDER BY rowid ASC`,
+      )
+      .all(domain) as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as BurnableHoldoutEpoch);
+  }
+
+  saveExecutionTrace(trace: ExecutionTraceRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO kernel_execution_traces (
+           trace_id, domain, tenant_id, session_id, success, created_at, payload_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(trace_id) DO UPDATE SET
+           success = excluded.success,
+           payload_json = excluded.payload_json`,
+      )
+      .run(
+        trace.traceId,
+        trace.domain,
+        trace.tenantId,
+        trace.sessionId,
+        trace.success ? 1 : 0,
+        new Date().toISOString(),
+        JSON.stringify(trace),
+      );
+  }
+
+  loadExecutionTraces(domain: string, tenantId?: string): ExecutionTraceRecord[] {
+    const rows = tenantId
+      ? (this.db
+          .prepare(
+            `SELECT payload_json FROM kernel_execution_traces
+             WHERE domain = ? AND tenant_id = ?
+             ORDER BY rowid ASC`,
+          )
+          .all(domain, tenantId) as Array<{ payload_json: string }>)
+      : (this.db
+          .prepare(
+            `SELECT payload_json FROM kernel_execution_traces
+             WHERE domain = ?
+             ORDER BY rowid ASC`,
+          )
+          .all(domain) as Array<{ payload_json: string }>);
+    return rows.map((r) => JSON.parse(r.payload_json) as ExecutionTraceRecord);
   }
 
   /** 檢視資料表欄位清單（供架構純淨度測試檢查） */

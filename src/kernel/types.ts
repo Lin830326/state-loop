@@ -236,6 +236,10 @@ export interface EvolveRulePacksReport {
   casMerkleRoot?: string;
   activeSpecHash: string;
   revalidation: RevalidationReport;
+  /** 規則熱升級後自動進入 probation 重驗之唯讀工具 ID 清單 */
+  probationToolIds?: string[];
+  /** 規則熱升級後自動進入 probation 重驗之職業技能包 ID 清單 */
+  probationSkillIds?: string[];
 }
 
 /** 每次成功提交的轉換觀察紀錄 */
@@ -346,6 +350,25 @@ export interface RecordLessonOptions {
   paramKeys?: string[];
 }
 
+/** 注入至 AgentKernelContext 之唯讀診斷工具摘要 */
+export interface ReadOnlyToolContextItem {
+  toolId: string;
+  name: string;
+  description: string;
+  integrityLevel: EpistemicLevel;
+  rlsScopeTag: string;
+}
+
+/** 注入至 AgentKernelContext 之現役職業技能包摘要 */
+export interface SkillPackContextItem {
+  skillId: string;
+  name: string;
+  canonicalSop: string[];
+  boundActionIds: string[];
+  boundToolIds: string[];
+  boundLessonFingerprints: string[];
+}
+
 /** 提供給活在軟體裡的 Agent 的上下文視圖 */
 export interface AgentKernelContext<TState = unknown> {
   domain: string;
@@ -358,6 +381,10 @@ export interface AgentKernelContext<TState = unknown> {
   /** 依當前任務排序的精簡老員工踩坑經驗（跨重啟持久化，防範重蹈覆轍） */
   veteranLessons: VeteranLessonContextItem[];
   recentObservationsCount: number;
+  /** 目前已晉升之零能力唯讀診斷工具清單（受 RLS 權限過濾） */
+  availableReadOnlyTools?: ReadOnlyToolContextItem[];
+  /** 依當前任務意圖與互斥約束選出之現役職業技能包清單 */
+  activeSkills?: SkillPackContextItem[];
 }
 
 /** 單次自癒嘗試撞到規則後的錯誤回饋 */
