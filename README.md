@@ -4,30 +4,28 @@
 
 <h1>State-Loop</h1>
 
-<p><b>Headless <i>State over Action</i> &amp; Dual-Loop execution harness where AI agents evolve inside your application's state.</b></p>
+<p><b>In-app AI execution kernel for Node.js — draft transactions, zero-token crystallized actions, and sandboxed rollbacks.</b></p>
 
-<div align="center">
-<details><summary><b>Read this in other languages</b></summary>
-
-<a href="README.md">English</a> | <a href="docs/translations/README.zh-TW.md">繁體中文</a>
-
-</details>
-</div>
+<p>
+  <a href="#get-started-30-seconds"><b>Quickstart</b></a> ·
+  <a href="#see-it-in-action">Architecture</a> ·
+  <a href="#embedded-apps--real-project-pilot">Demos</a> ·
+  <b>English</b> ·
+  <a href="docs/translations/README.zh-TW.md">繁體中文</a>
+</p>
 
 <p>
   <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
-  <a href="src/kernel/aesa-types.ts"><img src="https://img.shields.io/badge/Evolution-SL--AESA%20v3-6f42c1" alt="Evolution: SL-AESA v3"/></a>
-  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.1-118d4f" alt="Specs: A-Lang Omega v2.2.1"/></a>
+  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9-118d4f" alt="Specs: A-Lang Omega"/></a>
 </p>
-
-<p><b>Deterministic AI state evolution without external glue scripts — powered by SL-AESA v3 Autonomous Skill Evolution, A-Lang Ω v2.2.1 &amp; Veteran Pitfall Memory.</b><br/>
-Embed a pure Node 24 TypeScript kernel directly into any software state — protected by principal-bound Ed25519 capability tokens, monotonic fencing watermarks, 5-tier epistemic consensus, Tier-0 W3C WASM reflex pools, pre-warmed zero-capability SSI Worker/VM sandboxes (Write-Skew &amp; Phantom-Read witness checks + field-level taint tracking), CaMeL dual-LLM indirect prompt-injection defense, burnable zCDP holdout + <code>e-Process</code> + resetting <code>CUSUM</code> drift detection, causal sleep skill consolidation, SQLite-persisted veteran pitfall memory (<code>VeteranLesson</code>), non-numeric <code>world</code>/<code>lens</code> relay validation, RFC-6962 CAS Merkle ledgers, Farkas zero-Z3 fallback proofs, transactional outboxes, and serverless AL2A MPST federation.</p>
 
 </div>
 
 ---
+
+> **100% local · Zero telemetry · Zero npm dependencies.** Embeds directly into any Node >= 24 application state using built-in `node:sqlite`, `Worker --permission`, and `vm.createContext` — backed by Z3-verified A-Lang Ω policies, Ed25519 capability tokens, CaMeL dual-LLM defense, and SL-AESA v3 autonomous skill evolution ([full architecture below](#core-architecture-4-logical-pillars--5th-sandbox-fence)).
 
 Instead of bolting fragile prompt-driven tool loops onto the outside of your app, **State-Loop** lets your software run an **Action-First Dual-Loop** inside its own state kernel (`StateKernel`), turning repeated agent repairs into proven, hashed, zero-token deterministic actions.
 

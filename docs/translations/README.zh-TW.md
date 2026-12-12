@@ -4,30 +4,26 @@
 
 <h1>State-Loop</h1>
 
-<p><b>讓 AI Agent 活在軟體裡面的純 Headless <i>State over Action ＋ 雙循環演化</i> Harness 框架。</b></p>
+<p><b>專為 Node.js 設計的應用內 AI 狀態執行核心——草稿事務隔離、零 Token 結晶動作與安全沙盒回滾。</b></p>
 
-<div align="center">
-<details><summary><b>切換語言 / Read this in other languages</b></summary>
-
-<a href="../../README.md">English</a> | <a href="README.zh-TW.md">繁體中文</a>
-
-</details>
-</div>
+<p>
+  <a href="#30-秒快速上手"><b>30 秒上手</b></a> ·
+  <a href="../../README.md">English</a> ·
+  <b>繁體中文</b>
+</p>
 
 <p>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="../../src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
-  <a href="../../src/kernel/aesa-types.ts"><img src="https://img.shields.io/badge/Evolution-SL--AESA%20v3-6f42c1" alt="Evolution: SL-AESA v3"/></a>
-  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9%20v2.2.1-118d4f" alt="Specs: A-Lang Omega v2.2.1"/></a>
+  <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Specs-A--Lang%20%CE%A9-118d4f" alt="Specs: A-Lang Omega"/></a>
 </p>
-
-<p><b>不靠外掛脆弱腳本，讓軟體內部具備可證明的確定性 AI 狀態演化核心——全面整合 SL-AESA v3 自主工具／技能演化、A-Lang Ω v2.2.1 與老員工踩坑記憶。</b><br/>
-採 Node 24 + TypeScript 零第三方依賴實作，直接嵌入任意軟體 State——整合 Ed25519 主體能力憑證與單調圍欄、五階認知防回音室共識、Tier-0 W3C WASM 反射池與零權限 SSI Worker/VM 沙盒（寫偏斜／幻讀見證檢核＋欄位級汙點追蹤）、CaMeL 雙 LLM 間接提示詞注入防護、可銷毀 zCDP 保留集＋<code>e-Process</code>＋歸零式 <code>CUSUM</code> 漂移偵測、因果歸因睡眠技能整理、SQLite 跨重啟老員工踩坑記憶（<code>VeteranLesson</code>）、非數值 <code>world</code>/<code>lens</code> 跨棒交接驗證、RFC-6962 CAS 結晶記憶帳本、零 Z3 Farkas 容災憑證、Fenced Saga Outbox 與免 Server AL2A MPST 聯邦匯流排。</p>
 
 </div>
 
 ---
+
+> **100% 本地執行 · 零遙測 · 零第三方 npm 依賴。** 直接嵌入任意 Node >= 24 應用程式狀態（原生 `node:sqlite`、`Worker --permission`、`vm.createContext`），內建 Z3 驗證之 A-Lang Ω 規則閘門、Ed25519 能力憑證、CaMeL 雙 LLM 防注入隔離與 SL-AESA v3 自主工具／技能演化（完整安全與演化層見下方核心架構表）。
 
 傳統讓 Agent 操作軟體常常是在外部硬搭脆弱的檔案或 UI 橋接腳本；**State-Loop** 把 **Action-First 雙循環（Dual-Loop）** 直接放進軟體自身的狀態核心（`StateKernel`），讓重複修正經回歸驗證後沉澱為 0-Token 確定性 Action。
 
