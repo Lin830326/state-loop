@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -838,5 +838,94 @@ test('斷鏈 5：CaMeL 雙域汙點隔離成為 getAgentContext() 預設防線 �
     );
   } finally {
     kernel.close();
+  }
+});
+
+test('防呆改進：compileFromFile 自動取 (module "...") 觸發跨檔 Z3 演化 ＋ actionMatchStrategy="param_keys_unique" 免手寫 actionMatcher 自動命中 0-Token Action', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'sl-footgun-guard-'));
+  const v1File = join(tmpDir, 'policy_v1.alang');
+  const v2IllegalRelaxFile = join(tmpDir, 'policy_v2_relax.alang');
+
+  const v1Src = `(module "shared_invoice_policy")
+(memory invoice_cap
+  (epoch 1)
+  (parent "genesis")
+  (evolution tighten)
+  (inputs (amount (int 0 1000000)))
+  (invariant (<= amount 100000) "E_AMOUNT_CAP"))`;
+
+  const v2RelaxSrc = `(module "shared_invoice_policy")
+(memory invoice_cap
+  (epoch 2)
+  (parent "genesis")
+  (evolution tighten)
+  (inputs (amount (int 0 1000000)))
+  (invariant (<= amount 300000) "E_AMOUNT_CAP"))`;
+
+  await writeFile(v1File, v1Src, 'utf8');
+  await writeFile(v2IllegalRelaxFile, v2RelaxSrc, 'utf8');
+
+  const packV1 = await AlangRulePack.compileFromFile(v1File);
+  const packV2Relax = await AlangRulePack.compileFromFile(v2IllegalRelaxFile);
+
+  const kernel = new StateKernel<InvoiceLedgerState>({
+    driver: new InMemoryStateDriver<InvoiceLedgerState>({
+      domain: 'footgun-guard-domain',
+      initialState: makeInitialState(),
+    }),
+    governanceMode: 'direct_tx',
+    rulePacks: [packV1],
+    crystallizationMode: 'auto',
+    crystallizationThreshold: 2,
+    actionMatchStrategy: 'param_keys_unique',
+  });
+
+  try {
+    // 1. compileFromFile 應自動採用檔案內 (module "...") 名稱而非檔名
+    assert.equal(packV1.name, 'shared_invoice_policy');
+    assert.equal(packV2Relax.name, 'shared_invoice_policy');
+
+    // 2. 不同檔名 (policy_v1.alang -> policy_v2_relax.alang) 熱升級時必觸發 Z3 4 態演化並攔截未授權放寬
+    await assert.rejects(
+      () => kernel.evolveRulePacks([packV2Relax], [], ADMIN_ACTOR),
+      /E_MEMORY_ILLEGAL_RELAXATION|E_MEMORY_EVOLUTION_DENIED/,
+    );
+
+    // 3. actionMatchStrategy: 'param_keys_unique' 下，自然語言 goal 免寫 actionMatcher 即可自動命中結晶 Action
+    const code = `(s, p) => ({ ...s, invoices: [...s.invoices, { id: String(p.invoiceId), status: 'pending', amount: Number(p.amount), customerNote: 'auto' }] })`;
+    const r1 = await kernel.fulfill({
+      actor: ADMIN_ACTOR,
+      goal: '建立第一張發票',
+      params: { invoiceId: 'inv-auto-1', amount: 1000 },
+      planner: async () => ({ transformCode: code, tokensUsed: 100 }),
+    });
+    const r2 = await kernel.fulfill({
+      actor: ADMIN_ACTOR,
+      goal: '建立第二張發票',
+      params: { invoiceId: 'inv-auto-2', amount: 2000 },
+      planner: async () => ({ transformCode: code, tokensUsed: 100 }),
+    });
+    assert.equal(r1.route, 'agent_emergent');
+    assert.equal(r2.route, 'agent_emergent');
+
+    let plannerCalledOnThird = false;
+    const r3 = await kernel.fulfill({
+      actor: ADMIN_ACTOR,
+      goal: '完全不同的中文描述也能自動走零 Token 快路徑',
+      params: { invoiceId: 'inv-auto-3', amount: 3000 },
+      planner: async () => {
+        plannerCalledOnThird = true;
+        return { transformCode: code, tokensUsed: 100 };
+      },
+    });
+    assert.equal(r3.tx.status, 'committed');
+    assert.equal(r3.route, 'crystallized_action');
+    assert.equal(r3.totalTokensUsed, 0);
+    assert.equal(plannerCalledOnThird, false);
+  } finally {
+    kernel.close();
+    await packV1.dispose();
+    await packV2Relax.dispose();
+    await rm(tmpDir, { recursive: true, force: true });
   }
 });

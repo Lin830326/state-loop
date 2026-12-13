@@ -4,6 +4,29 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Added
+- **First-Class Apprenticeship Learning Loop (`kernel.learnFromExemplars()`)**:
+  - Added domain-agnostic `distillExemplarsPipeline()` (`src/kernel/apprenticeship.ts`) and `StateKernel.learnFromExemplars()` implementing the 4-stage **Replicate → Deconstruct → Distill → Apply** closed loop.
+  - Enforces source allowlist filtering (`E_EXEMPLAR_SOURCE_DENIED`), CaMeL `UntrustedPayloadVault` physical isolation, deterministic declassification gates (`regex_bounded` / `enum`), prompt-injection detection (`E_EPISTEMIC_TAINT_VIOLATION`), and zero-memorization literal leak scanning (`E_ZERO_MEMORIZATION_LEAK`).
+  - Persists distilled principles as `VeteranLesson` (`kind: 'apprenticeship'`) without modifying any locked SQLite governance table schema, and optionally synthesizes a candidate `ConsolidatedSkillPack` wired into `BurnableHoldoutPool` → `canary_active` → `e-Process` promotion and `CUSUM` degradation.
+  - Added automatic retirement cleanup (`archiveBoundLessonsOnRetire`, default `true`) in `resolveSkillProbation()` and `runProbationAblation()` so retiring an ineffective apprenticeship skill automatically archives its bound `apprenticeship` lessons while preserving `manual_note` lessons.
+  - Added `tests/apprenticeship_loop.test.ts` covering security gates, `e-Process` promotion, `CUSUM` retirement cleanup across SQLite cold restarts, and `evolveRulePacks()` archival.
+- **Agent Integration Map (`AGENTS.md`)**:
+  - Added layered coding-agent integration guide with exact API signatures, minimal `StateKernel` skeleton, and Top-6 gotchas verified via blind subagent integration testing.
+- **4 New End-to-End Pilot Applications & Tests**:
+  - **Site Change-Order Copilot** (`examples/pilots/site-change-order/`, `npm run pilot:site`, `tests/pilot_site_change_order.test.ts`).
+  - **Aesthetic Frontend Studio** (`examples/pilots/aesthetic-frontend-studio/`, `npm run pilot:aesthetic`, `tests/pilot_aesthetic_frontend.test.ts`).
+  - **Market Pulse / 鮮價誌 FRESH LENS** (`examples/pilots/market-pulse-app/`, `npm run pilot:market`, `tests/pilot_market_pulse.test.ts`) — Japanese minimalist 2.5D photography marketing showcase powered by `kernel.learnFromExemplars()`.
+  - **Kigumi Tower / 木構疊塔** (`examples/pilots/kigumi-tower-game/`, `npm run pilot:kigumi`, `tests/pilot_kigumi_tower.test.ts`) — playable 2.5D Japanese timber stacking mini-game demonstrating Mentor → Apprentice coaching (`recordLesson` + `evolveRulePacks` v1→v2 + `learnFromExemplars` + 0-Token crystallization + `e-Process` promotion) with live Rookie v1 vs Mentored Veteran v2 toggle.
+
+### Improved
+- `AlangRulePack.compileFromFile()` now prefers the `(module "...")` declaration inside the `.alang` file over the filename, enabling seamless cross-file `(memory ...)` matching during `evolveRulePacks()`.
+- Added `actionMatchStrategy: 'param_keys_unique'` on `StateKernel` so natural-language or dynamic `goal` strings can hit crystallized 0-Token actions when parameter key signatures uniquely match.
+
+---
+
 ## [0.5.0] - 2026-12-13
 
 ### Highlights

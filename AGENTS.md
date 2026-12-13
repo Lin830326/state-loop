@@ -1,0 +1,143 @@
+# AGENTS.md — State-Loop Agent 整合與施工地圖
+
+> 本文件為 **第一層軟導航地圖**（供 Coding Agent 與外部整合者在 30 秒內正確接入 State-Loop）。
+> **第二層硬紅線** 由 `specs/run_lifecycle.alang`（Z3 證明）、`.alang-cas` 與 `tests/architecture.test.ts` 強制把關；任何對本倉庫的修改完成後，皆須通過 `npm run spec:check` 與 `npm test`。
+
+---
+
+## 1. 不可違反的專案紅線
+
+- **零外部 npm 依賴**：`package.json` 的 `dependencies` 與 `devDependencies` 必須永遠為 `{}`，僅使用 Node `>= 24` 原生模組（`node:sqlite`、`node:crypto`、`node:worker_threads`、`node:vm`、`node:test`）。
+- **核心純 Headless 與領域無關**：`src/core/` 與 `src/kernel/` 不得包含任何特定業務領域詞彙、不得引入 HTTP Server（`src/server` 禁止存在），且 SQLite 治理表欄位受 `tests/architecture.test.ts` 鎖定。
+- **不改寫唯讀沙盒憲法**：`skills/SKILL.md` 僅供選配外部沙盒模式（`StateLoopEngine`）唯讀使用；內核演化資產一律結構化存於 SQLite（`kernel_actions` / `kernel_tools` / `kernel_skills` / `kernel_lessons`）。
+
+---
+
+## 2. 30 秒選型決策
+
+| 場景 | 選用入口 | 說明 |
+| :--- | :--- | :--- |
+| **內嵌進 Node.js 應用狀態（首選）** | `StateKernel` (`src/kernel/kernel.ts`) | 直接治理任意 JSON State，支援 Draft/Verify/Commit/Rollback、0-Token 結晶、CaMeL 防注入、Outbox 補償與 SL-AESA v3 自主演化 |
+| **外部既有系統檔案橋接** | `StateLoopEngine` (`src/core/engine.ts`) | 透過唯讀 `/input`、`/context` 與 `/output` + `verify-output` 沙盒執行 |
+
+---
+
+## 3. 最小可跑通 `StateKernel` 接線骨架
+
+```ts
+import {
+  AlangRulePack,
+  InMemoryStateDriver,
+  StateKernel,
+} from './src/index.ts';
+import type { ActorContext } from './src/index.ts';
+
+// 1. 載入 A-Lang 規格（compileFromFile 會自動採用檔案內 (module "...") 當名稱）
+const pack = await AlangRulePack.compileFromFile('./specs/my_policy.alang');
+
+// 2. 建立狀態驗證器（注意：itemMapper 第二參數是 index，不是 ctx）
+const validator = pack.createListRuleValidator(
+  'my_rule_name',
+  (ctx) => ctx.after.items,
+  (item, _index) => ({ path: `items.${item.id}`, input: { amount: item.amount } }),
+);
+
+// 3. 建立內核（開啟自動結晶、唯一參數鍵自動快路徑與自動遙測）
+const driver = new InMemoryStateDriver({ domain: 'my-domain', initialState: { items: [] } });
+const kernel = new StateKernel({
+  driver,
+  governanceMode: 'direct_tx',          // 或 'approval_gate' | 'alang_flow'
+  rulePacks: [pack],
+  validators: [validator],
+  dbPath: './my-domain.sqlite',         // 選配：跨重啟持久化
+  crystallizationMode: 'auto',
+  crystallizationThreshold: 3,
+  actionMatchStrategy: 'param_keys_unique',
+  autoTelemetry: true,                  // 預設 true：自動寫 Trace 並驅動 e-Process / CUSUM
+  canaryTrafficRatio: 0.2,              // 預設 0.2：對 canary_active 工具/技能確定性分流
+});
+
+// 4. 選配：註冊 Outbox 副作用與回滾補償（注意鍵名為 effectName，處理器傳 { execute, compensate? } 物件）
+//    StateKernelOptions 內傳入：
+//    effectExtractor: ({ tx }) => tx.afterState ? [{ effectName: 'sync_summary', payload: { version: tx.nextVersion } }] : [],
+kernel.registerEffectHandler('sync_summary', {
+  execute: async (effect) => { /* 提交後派發外部副作用 */ },
+  compensate: async (effect) => { /* undo 後呼叫 dispatchPendingEffects() 會觸發補償 */ },
+});
+
+// 5. 執行業務目標（優先走已結晶 0-Token Action，未命中或撞邊界才進 Planner 自癒）
+const actor: ActorContext = {
+  userId: 'u1',
+  tenantId: 't1',
+  roles: ['editor', 'approver'],
+  permissions: ['snapshot:read', 'state:commit', 'state:approve', 'state:rollback'],
+  rlsScope: {},
+};
+
+const res = await kernel.fulfill({
+  actor,
+  goal: '新增一筆資料',
+  params: { id: 'A-1', amount: 500 },
+  planner: async (ctx) => ({
+    // 必須是純函式表達式 (state, params, actions) => nextState（禁止 fs/fetch/process/Date.now/Math.random）
+    transformCode: `(s, p) => ({ ...s, items: [...s.items, { id: String(p.id), amount: Number(p.amount) }] })`,
+    tokensUsed: 120,
+  }),
+});
+// 注意：狀態在 res.tx.status（'committed' | 'staged' | 'failed'），不是 res.status
+
+// 6. 若有註冊 effectExtractor + registerEffectHandler，提交或 undo 後派發 Outbox
+await kernel.dispatchPendingEffects(actor.tenantId);
+
+// 7. 結束時釋放資源
+kernel.close();
+await pack.dispose();
+```
+
+---
+
+## 4. 最容易猜錯的精確 API 速查表
+
+| 需求 | 正確簽章（請勿憑直覺改名） |
+| :--- | :--- |
+| 編譯 `.alang` 檔案 | `await AlangRulePack.compileFromFile(filePath, { name?, baseDir? })`（優先取 `(module "...")`） |
+| 編譯 `.alang` 字串 | `await AlangRulePack.compileFromSource(name, source, { baseDir? })` |
+| 陣列規則驗證器 | `pack.createListRuleValidator(ruleName, (ctx) => items, (item, index) => ({ path, input }))` |
+| 取得 Agent 上下文 | `await kernel.getAgentContext(actor, { goal?, params?, sessionId? })` → `{ state, rulesSource, availableActions, veteranLessons, activeSkills?, untrustedRefs?, untrustedVault? }` |
+| `fulfill()` 回傳形狀 | `{ tx: { status, error, beforeState, afterState }, route, attempts, totalTokensUsed, distilledLesson?, telemetry? }` |
+| Outbox 萃取與註冊 | `effectExtractor: ({ tx, actor, flowEffects }) => [{ effectName, payload, maxAttempts? }]` ＋ `kernel.registerEffectHandler(effectName, { execute, compensate? })` |
+| 派發 Outbox 副作用 | `await kernel.dispatchPendingEffects(tenantId?)`（**不是** `dispatchOutbox`） |
+| 一鍵回滾上一版 | `await kernel.undo(actor, reason)`（回傳還原後 `TState`，版本看 `driver.getCurrentVersion()`） |
+| CaMeL 隔離去汙點萃取 | `const { extracted, declassifiedTo } = await kernel.extractDeclassifiedField({ vault, refId, schema, verifiedBy, qLlmExtractor: ({ rawValue, schema }) => ... })` |
+| 規格熱升級（Z3 演化） | `await kernel.evolveRulePacks(nextPacks, nextValidators, actor, { archiveStaleLessons?: true })`（回傳含 `archivedLessonIds`、`probationToolIds`、`probationSkillIds`） |
+| 模型代際升級掃描 | `kernel.onModelEpochUpgraded(newModelEpoch)`（**不是** `upgradeModelEpoch`） |
+| 臨摹外部範例學習（師承閉環） | `await kernel.learnFromExemplars({ actor, exemplars, deconstructor, allowedSourceMatcher?, allowedArchetypes?, sensitiveLiterals?, synthesizeSkillPack? })`（CaMeL 隔離防注入 → `VeteranLesson (kind: 'apprenticeship')` ＋候選 `ConsolidatedSkillPack`） |
+| 離線因果睡眠整理技能 | `kernel.consolidateSkills({ actor, minCooccurrence, rulePackDigest: 'current', modelEpoch: 'current', maxTraceAgeMs })` |
+| Probation 重考結案 | `kernel.listProbationAssets(tenantId)` / `kernel.resolveToolProbation(...)` / `kernel.resolveSkillProbation(..., { archiveBoundLessonsOnRetire?: true })` / `await kernel.runProbationAblation({ actor, assetKind, assetId, cases, toolProbeParams? })` |
+
+---
+
+## 5. Top 6 實戰避坑備忘（Gotchas）
+
+1. **沙盒禁止非確定性 API**：Planner 輸出的 `transformCode` 執行於 `ZeroCapabilityRuntime`，禁止 `Date.now()`、`new Date()`、`Math.random()`、`fs`、`fetch`、`process`、`eval`；深拷貝可用內建 `structuredClone(state)`。
+2. **自然語言 `goal` 要命中自動結晶 Action**：預設 `actionMatchStrategy` 為 `'exact_name'`；若 `goal` 為中文或動態句型，請在 `StateKernel` 或 `fulfill()` 設定 `actionMatchStrategy: 'param_keys_unique'`（或傳自訂 `actionMatcher`）。
+3. **CaMeL 雙域汙點隔離預設開啟**：`fieldLabels` 為**路徑映射物件**（不是陣列），例如 `{ 'items[*].note': { integrityLevel: 'untrusted', confidentialityClearance: { tenantId, requiredPermissions: ['snapshot:read'], rlsScopeTag: 'note' }, provenanceDagRoot: 'root', ancestorSourceIds: [1] } }`。`getAgentContext()` 會自動將該欄位替換為 `{ __opaqueUntrustedRef: true, refId, ... }`，原始值存於 `ctx.untrustedVault`；萃取請走 `extractDeclassifiedField()`：
+   - `schema` 判別鍵為 `kind`（`{ kind: 'enum', allowedValues: [...] }`、`{ kind: 'int_range', min, max }`、`{ kind: 'regex_bounded', pattern, maxLength }`）；
+   - `qLlmExtractor` 入參為 `{ rawValue, schema }` 物件，回傳值在 `.extracted`（不是 `.value`）。
+4. **`e-Process` 轉正門檻為 1000（$p < 0.001$）**：資產過 `BurnableHoldoutPool` 進入 `canary_active` 後，預設單次成功 `likelihoodRatio = 1.8`，需連續 **12 筆**線上成功樣本（$1.8^{12} \approx 1156.8 \ge 1000$）才會自動轉正為 `active`。
+5. **Canary 遙測路徑差異**：`fulfill()` 走 0-Token Action 快路徑時不呼叫 `getAgentContext()`，因此 Canary 技能包的線上抽樣由慢路徑任務驅動；Canary 唯讀工具則可透過 `fulfill({ usedToolIds })` 或 Planner 回傳 `usedToolIds` 自動累計成敗。
+6. **規則熱升級連動**：呼叫 `evolveRulePacks()` 會自動比對同名 `(memory ...)` 做 Z3 4 態證明（未授權放寬必拒）、預設歸檔舊規格自動筆記（保留 `manual_note`）、重驗舊 Action，並將舊工具與技能打入 `probation`；後續務必呼叫 `runProbationAblation()` 決定重返 `active`、淘汰為 `superseded` 或隔離為 `quarantined`。
+
+---
+
+## 6. 範例與驗證路標
+
+- **完整全閉環實戰範本（推薦對照）**：`examples/pilots/site-change-order/app.ts`、`examples/pilots/site-change-order/demo.ts`（執行 `npm run pilot:site`）
+- **臨摹師承 + 2.5D 行銷前端範本**：`examples/pilots/market-pulse-app/apprenticeship.ts`、`examples/pilots/market-pulse-app/app.ts`（執行 `npm run pilot:market`）
+- **雙異質內嵌基礎範本**：`examples/embedded-apps/demo-kernel.ts`（執行 `npm run demo:kernel`）
+- **SL-AESA v3 五大閉環與臨摹師承測試**：`tests/aesa_v3_closed_loop.test.ts`、`tests/apprenticeship_loop.test.ts`
+- **接外部 OpenAI / Ollama LLM**：`createOpenAICompatiblePlanner()`（`src/kernel/planner.ts`）
+- **必跑驗證指令**：
+  - `npm run spec:check`（驗證 `specs/run_lifecycle.alang` Z3 `--strict`）
+  - `alang cas status --store .alang-cas --compact`（檢視結晶記憶帳本紅線）
+  - `npm test`（執行全部測試套件，含架構純淨度與零依賴檢查）

@@ -16,6 +16,7 @@ export * from './kernel/ssi-runtime.ts';
 export * from './kernel/assets.ts';
 export * from './kernel/dual-llm.ts';
 export * from './kernel/causal-sleep.ts';
+export * from './kernel/apprenticeship.ts';
 export * from './kernel/alang-pack.ts';
 export * from './kernel/bus-bridge.ts';
 export * from './kernel/store.ts';

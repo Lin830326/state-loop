@@ -1,0 +1,44 @@
+; 木構疊塔 (KIGUMI TOWER) 遊戲平衡與手感規格 v2（導師調教老員工標準版）
+; 經 Z3 單調演化證明（tighten）：比 v1 更嚴格把關寬容度、頓幀打擊感、木屑粒子、五聲音階音效與零 AI 霓虹味。
+(module "kigumi_game_policy")
+
+(memory fairness_guard
+  (epoch 2)
+  (parent "genesis")
+  (evolution tighten)
+  (inputs
+    (max_crane_speed_x100 (int 50 500))
+    (min_perfect_tolerance_px (int 1 30))
+    (min_block_width_px (int 60 260)))
+  (invariant (<= max_crane_speed_x100 260) "E_SPEED_CAP_V2")
+  (invariant (>= min_perfect_tolerance_px 9) "E_TOLERANCE_FLOOR_V2")
+  (invariant (>= min_block_width_px 145) "E_WIDTH_FLOOR_V2"))
+
+(rule tier_balance_rule
+  (inputs
+    (crane_speed_x100 (int 40 500))
+    (perfect_tolerance_px (int 1 30))
+    (wind_gust_x100 (int 0 200))
+    (block_width_px (int 60 260))
+    (combo_heal_streak (int 1 12)))
+  (require (>= crane_speed_x100 90) "E_SPEED_TOO_SLOW" (note "節奏明快，吊臂速度至少 0.90x"))
+  (require (<= crane_speed_x100 260) "E_SPEED_UNFAIR" (note "導師紅線：吊臂速度上限收緊至 2.60x，維持手感與心流"))
+  (require (>= perfect_tolerance_px 9) "E_HITBOX_TOO_STINGY" (note "導師紅線：採 Celeste 寬容判準，PERFECT 容錯須 >= 9px"))
+  (require (<= wind_gust_x100 85) "E_WIND_EXTREME" (note "導師紅線：高空側風限縮在 0.85x 內，可預測且不靠運氣"))
+  (require (>= block_width_px 145) "E_BLOCK_TOO_NARROW" (note "導師紅線：首層檜木樑至少 145px，前 5 層讓玩家先建立成就感"))
+  (require (>= combo_heal_streak 3) "E_COMBO_HEAL_TOO_EASY" (note "連擊回寬門檻至少 3 連擊"))
+  (require (<= combo_heal_streak 6) "E_COMBO_HEAL_TOO_HARD" (note "連擊回寬獎勵不可超過 6 連擊，讓玩家看得到希望")))
+
+(rule game_feel_craft_rule
+  (inputs
+    (hitstop_ms (int 0 150))
+    (particle_burst_enabled bool)
+    (synth_audio_enabled bool)
+    (neon_slop_count (int 0 20))
+    (has_visual_guides bool))
+  (require (= neon_slop_count 0) "E_SLOP_NEON_FORBIDDEN" (note "導師紅線：徹底禁用廉價霓虹紫光，全面採用日式木構和紙色系"))
+  (require (>= hitstop_ms 35) "E_MISSING_HITSTOP" (note "導師紅線：完美榫接必須有 >= 35ms 頓幀回饋"))
+  (require (<= hitstop_ms 80) "E_HITSTOP_LAGGY" (note "頓幀上限 80ms，俐落不拖泥帶水"))
+  (require particle_burst_enabled "E_MISSING_PARTICLES" (note "導師紅線：落地與完美對齊須有木屑／金箔粒子回饋"))
+  (require synth_audio_enabled "E_MISSING_AUDIO_JUICE" (note "導師紅線：須內建 Web Audio 五聲音階木魚／榫接音效"))
+  (require has_visual_guides "E_MISSING_VISUAL_GUIDE" (note "導師紅線：須提供細線垂直對齊準線與側風風向標")))

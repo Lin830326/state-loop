@@ -1,0 +1,30 @@
+; 鮮價誌 (Market Pulse) 市場行情與沉浸前端美學規格
+; 同時把關：
+;   1. 肉品菜價行情資料邊界（杜絕負數、異常離群與缺通路）
+;   2. 反 AI Slop 美學與動態體驗紅線（零紫藍發光、零 Emoji 圖示、保留互動核心）
+(module "market_pulse_policy")
+
+(rule market_item_price_rule
+  (inputs
+    (current_price (int 1 50000))
+    (last_year_price (int 1 50000))
+    (last_quarter_price (int 1 50000))
+    (channel_count (int 1 10)))
+  (require (>= current_price 5) "E_PRICE_TOO_LOW" (note "單品參考價不得低於 5 元"))
+  (require (<= current_price 20000) "E_PRICE_OUTLIER" (note "單品參考價異常過高，疑似爬蟲錯位"))
+  (require (>= channel_count 5) "E_CHANNELS_INCOMPLETE" (note "每項商品必須齊備 5 大通路報價（傳統市場/超市/大賣場/Costco/量販）")))
+
+(rule market_ui_craft_rule
+  (inputs
+    (purple_glow_count (int 0 50))
+    (emoji_icon_count (int 0 50))
+    (heading_body_ratio_x100 (int 100 800))
+    (has_camera_scanner_moment bool)
+    (has_scroll_choreography bool)
+    (has_typewriter_feedback bool))
+  (require (= purple_glow_count 0) "E_SLOP_PURPLE_GLOW" (note "嚴禁紫藍發光 AI 模板"))
+  (require (= emoji_icon_count 0) "E_SLOP_EMOJI_ICON" (note "嚴禁使用 Emoji 作為介面圖示"))
+  (require (>= heading_body_ratio_x100 260) "E_WEAK_TYPE_SCALE" (note "標題與內文比例須 >= 2.6 倍維持清晰層級"))
+  (require has_camera_scanner_moment "E_MISSING_CAMERA_MOMENT" (note "必須具備實境鏡頭掃描互動核心"))
+  (require has_scroll_choreography "E_MISSING_SCROLL_TRANSITION" (note "必須具備滾動轉場敘事編排"))
+  (require has_typewriter_feedback "E_MISSING_TYPEWRITER" (note "買菜小白建議須具可中斷打字機動態呈現")))

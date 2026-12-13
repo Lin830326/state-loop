@@ -18,6 +18,8 @@ import type {
 } from './aesa-types.ts';
 import { AlangCASClient } from './alang-pack.ts';
 import type { AlangMemoryEvolutionReport, AlangRulePack } from './alang-pack.ts';
+import { distillExemplarsPipeline } from './apprenticeship.ts';
+import type { LearnFromExemplarsOptions, LearnFromExemplarsReport } from './apprenticeship.ts';
 import { BurnableHoldoutPool, SkillRegistry, ToolRegistry } from './assets.ts';
 import {
   consolidateSkillsOffline,
@@ -159,6 +161,8 @@ export interface StateKernelOptions<TState = unknown> {
   currentModelEpoch?: string;
   /** 當設定 fieldLabels 且含 untrusted 欄位時，是否在 getAgentContext() 自動啟用 CaMeL 雙域淨化（預設 true） */
   sanitizeUntrustedInContext?: boolean;
+  /** fulfill() 未提供自訂 actionMatcher 時的 0-Token Action 比對策略（預設 'exact_name'；設為 'param_keys_unique' 可依唯一參數鍵自動命中） */
+  actionMatchStrategy?: 'exact_name' | 'param_keys_unique';
 }
 
 export interface EvolveStateOptions {
@@ -214,6 +218,8 @@ export interface FulfillOptions<TState = unknown> {
   canaryTrafficRatio?: number;
   /** 選配：覆寫本次是否對上下文中 untrusted 欄位執行 CaMeL 淨化 */
   sanitizeUntrusted?: boolean;
+  /** 選配：覆寫本次 0-Token Action 比對策略（'exact_name' 或 'param_keys_unique'） */
+  actionMatchStrategy?: 'exact_name' | 'param_keys_unique';
 }
 
 function setValueAtDotPath(root: unknown, dotPath: string, value: unknown): void {
@@ -290,6 +296,7 @@ export class StateKernel<TState = unknown> {
   readonly canaryTrafficRatio: number;
   readonly autoTelemetry: boolean;
   readonly sanitizeUntrustedInContext: boolean;
+  readonly actionMatchStrategy: 'exact_name' | 'param_keys_unique';
   readonly runtimeLimits?: RuntimeLimits;
   readonly store: KernelStore;
   readonly flowPolicy?: AlangFlowPolicy<TState>;
@@ -336,6 +343,7 @@ export class StateKernel<TState = unknown> {
     this.canaryTrafficRatio = Math.min(1, Math.max(0, options.canaryTrafficRatio ?? 0.2));
     this.autoTelemetry = options.autoTelemetry ?? true;
     this.sanitizeUntrustedInContext = options.sanitizeUntrustedInContext ?? true;
+    this.actionMatchStrategy = options.actionMatchStrategy ?? 'exact_name';
     this.currentModelEpochData = options.currentModelEpoch ?? 'epoch-default';
     this.runtimeLimits = options.runtimeLimits;
     this.store =
@@ -672,6 +680,76 @@ export class StateKernel<TState = unknown> {
     return lesson;
   }
 
+  /**
+   * 領域無關「複刻 → 理解 → 學習 → 應用」臨摹師承循環（Apprenticeship Learning Loop）：
+   *   1. 來源白名單校驗 ＋ CaMeL UntrustedPayloadVault 物理隔離所有外部 exemplar 原始素材
+   *   2. 交由無寫入權限的隔離拆解器（deconstructor）提煉結構、機制與經驗原則，並以確定性去汙點閘口把關
+   *   3. 通過提示詞注入偵測與零記憶外洩掃描後，寫入結構化 VeteranLesson（kind = 'apprenticeship'）
+   *   4. 選配合成候選 ConsolidatedSkillPack（state = 'candidate'），接軌 Holdout → Canary → Active / CUSUM 自動淘汰
+   */
+  async learnFromExemplars(
+    options: LearnFromExemplarsOptions,
+  ): Promise<LearnFromExemplarsReport> {
+    if (
+      !hasPermission(options.actor, 'state:commit') &&
+      !hasPermission(options.actor, 'recipe:promote')
+    ) {
+      assertPermission(options.actor, 'state:commit');
+    }
+
+    const defaultLabel: DualSecurityLabel = options.defaultLabel ?? {
+      integrityLevel: 'grounded',
+      confidentialityClearance: {
+        tenantId: options.actor.tenantId,
+        requiredPermissions: ['snapshot:read'],
+        rlsScopeTag: 'global_schema_only',
+      },
+      provenanceDagRoot: createHash('sha256')
+        .update(`${this.driver.domain}\0${options.actor.tenantId}\0apprenticeship`, 'utf8')
+        .digest('hex'),
+      ancestorSourceIds: [],
+    };
+
+    const rulePackDigest = computeRulePacksDigest(this.rulePacksData);
+    const pipeline = await distillExemplarsPipeline({
+      domain: this.driver.domain,
+      tenantId: options.actor.tenantId,
+      rulePackDigest,
+      modelEpoch: this.currentModelEpochData,
+      exemplars: options.exemplars,
+      deconstructor: options.deconstructor,
+      allowedSourceMatcher: options.allowedSourceMatcher,
+      allowedArchetypes: options.allowedArchetypes,
+      sensitiveLiterals: options.sensitiveLiterals,
+      synthesizeSkillPack: options.synthesizeSkillPack,
+      skillPackName: options.skillPackName,
+      defaultLabel,
+      sovereigntyClass: options.sovereigntyClass,
+      goalPattern: options.goalPattern,
+    });
+
+    const distilledLessons: VeteranLesson[] = [];
+    for (const draft of pipeline.lessonDrafts) {
+      const saved = this.lessonRegistry.upsert(draft);
+      this.store.saveLesson?.(saved);
+      distilledLessons.push(saved);
+    }
+
+    if (pipeline.candidateSkillPack) {
+      this.skillRegistry.registerSkill(pipeline.candidateSkillPack);
+      this.store.saveSkill?.(pipeline.candidateSkillPack);
+    }
+
+    return {
+      totalExemplars: options.exemplars.length,
+      acceptedExemplarIds: pipeline.acceptedExemplarIds,
+      rejectedExemplars: pipeline.rejectedExemplars,
+      distilledLessons,
+      ...(pipeline.candidateSkillPack ? { candidateSkillPack: pipeline.candidateSkillPack } : {}),
+      isolatedRefCount: pipeline.isolatedRefCount,
+    };
+  }
+
   /** 列出指定租戶累積的老員工踩坑經驗（預設僅回傳現役 active 條目） */
   listLessons(tenantId: string, includeArchived = false): VeteranLesson[] {
     return this.lessonRegistry.list(this.driver.domain, tenantId, includeArchived);
@@ -736,6 +814,18 @@ export class StateKernel<TState = unknown> {
       });
     } else {
       matchedAction = activeActions.find((a) => a.name === options.goal.trim());
+      const strategy = options.actionMatchStrategy ?? this.actionMatchStrategy;
+      if (!matchedAction && strategy === 'param_keys_unique') {
+        const incomingKeys = Object.keys(params).sort().join(',');
+        if (incomingKeys.length > 0) {
+          const sameKeyActions = activeActions.filter(
+            (a) => [...a.paramKeys].sort().join(',') === incomingKeys,
+          );
+          if (sameKeyActions.length === 1) {
+            matchedAction = sameKeyActions[0];
+          }
+        }
+      }
     }
 
     let fallbackReason: string | undefined;
@@ -1437,11 +1527,14 @@ export class StateKernel<TState = unknown> {
     const evolutionReports: AlangMemoryEvolutionReport[] = [];
     for (const nextPack of nextPacks) {
       if (nextPack.catalog.memories.length === 0) continue;
-      const oldPack = this.rulePacksData.find((p) => p.name === nextPack.name);
-      if (!oldPack || oldPack.catalog.memories.length === 0) continue;
+      const sameNameOldPack = this.rulePacksData.find((p) => p.name === nextPack.name);
 
       for (const memName of nextPack.catalog.memories) {
-        if (!oldPack.catalog.memories.includes(memName)) continue;
+        const oldPack =
+          sameNameOldPack && sameNameOldPack.catalog.memories.includes(memName)
+            ? sameNameOldPack
+            : this.rulePacksData.find((p) => p.catalog.memories.includes(memName));
+        if (!oldPack) continue;
         const rep = await oldPack.evolveMemory(nextPack, {
           unit: memName,
           humanAuthorized: options?.humanAuthorized,
@@ -2822,7 +2915,7 @@ export class StateKernel<TState = unknown> {
     return updated;
   }
 
-  /** 針對 probation 狀態之職業技能包執行重考結案並持久化（通過轉 active、零/負增益轉 superseded、違規轉 quarantined） */
+  /** 針對 probation 狀態之職業技能包執行重考結案並持久化（通過轉 active、零/負增益轉 superseded、違規轉 quarantined；淘汰時預設自動歸檔綁定之 apprenticeship 經驗） */
   resolveSkillProbation(
     skillId: string,
     input: {
@@ -2831,6 +2924,8 @@ export class StateKernel<TState = unknown> {
       passRateDeltaBps: number;
       newRuleDigest?: string;
       newModelEpoch?: string;
+      /** 技能包被淘汰為 superseded 或 quarantined 時，是否自動歸檔綁定之 apprenticeship 經驗（預設 true，保留 manual_note） */
+      archiveBoundLessonsOnRetire?: boolean;
     },
   ): ConsolidatedSkillPack {
     if (
@@ -2853,6 +2948,23 @@ export class StateKernel<TState = unknown> {
       newModelEpoch: input.newModelEpoch ?? this.currentModelEpochData,
     });
     this.store.saveSkill?.(updated);
+
+    if (
+      (updated.state === 'superseded' || updated.state === 'quarantined') &&
+      input.archiveBoundLessonsOnRetire !== false &&
+      updated.boundLessonFingerprints.length > 0
+    ) {
+      const archived = this.lessonRegistry.archiveByFingerprints(
+        this.driver.domain,
+        input.actor.tenantId,
+        updated.boundLessonFingerprints,
+        ['apprenticeship'],
+      );
+      for (const lesson of archived) {
+        this.store.saveLesson?.(lesson);
+      }
+    }
+
     return updated;
   }
 
@@ -2870,6 +2982,8 @@ export class StateKernel<TState = unknown> {
     /** 當 assetKind === 'tool' 時可選傳入探測參數，先於零能力沙盒重驗該工具是否仍可安全無誤執行 */
     toolProbeParams?: Record<string, unknown>;
     newModelEpoch?: string;
+    /** 當 assetKind === 'skill' 且結案淘汰為 superseded/quarantined 時，是否自動歸檔綁定之 apprenticeship 經驗（預設 true） */
+    archiveBoundLessonsOnRetire?: boolean;
   }): Promise<ProbationAblationReport> {
     const cases = options.evaluator ? await options.evaluator() : (options.cases ?? []);
     if (cases.length === 0) {
@@ -2917,6 +3031,7 @@ export class StateKernel<TState = unknown> {
             passRateDeltaBps,
             newRuleDigest: rulePackDigest,
             newModelEpoch: effectiveModelEpoch,
+            archiveBoundLessonsOnRetire: options.archiveBoundLessonsOnRetire,
           });
 
     return {

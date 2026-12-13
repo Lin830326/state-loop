@@ -1,0 +1,35 @@
+; 前端美學去 AI 味規則 V1（基礎反 Slop 護欄）
+; 將 AI 生成網頁最常見的廉價視覺訊號量化為 Z3 可證明硬不變量
+(module "aesthetic_craft_policy")
+
+(rule frontend_craft_rule
+  (inputs
+    (purple_glow_count (int 0 50))
+    (emoji_icon_count (int 0 50))
+    (hype_badge_count (int 0 50))
+    (slop_loop_anim_count (int 0 50))
+    (accent_color_count (int 0 10))
+    (heading_body_ratio_x100 (int 100 800))
+    (uses_cjk_editorial_font bool)
+    (has_asymmetric_grid bool)
+    (has_signature_moment bool))
+  (require (= purple_glow_count 0) "E_SLOP_PURPLE_GLOW" (note "禁止紫藍漸層背景、發光霓虹邊框與裝飾性光球"))
+  (require (= emoji_icon_count 0) "E_SLOP_EMOJI_ICON" (note "禁止以 Emoji 充當介面圖示，應改為單一線條圖示或純排版"))
+  (require (= hype_badge_count 0) "E_SLOP_HYPE_COPY" (note "禁止浮誇口號、驚嘆號與 New/Beta 閃亮徽章"))
+  (require (= slop_loop_anim_count 0) "E_SLOP_LOOP_ANIM" (note "禁止無意義呼吸光暈與循環跳動動畫"))
+  (require (<= accent_color_count 2) "E_ACCENT_OVERFLOW" (note "V1 全站點綴色不得超過 2 種，維持中性基底克制"))
+  (require (>= heading_body_ratio_x100 200) "E_WEAK_TYPE_HIERARCHY" (note "主標與內文字級比例至少達 2.0 倍")))
+
+(memory aesthetic_craft_memory
+  (epoch 1)
+  (parent "genesis")
+  (evolution tighten)
+  (inputs
+    (purple_glow_count (int 0 50))
+    (emoji_icon_count (int 0 50))
+    (accent_color_count (int 0 10))
+    (heading_body_ratio_x100 (int 100 800)))
+  (invariant (= purple_glow_count 0) "E_MEM_NO_PURPLE_GLOW" (note "永不退回紫藍發光 AI 模板"))
+  (invariant (= emoji_icon_count 0) "E_MEM_NO_EMOJI_ICON" (note "介面永不混入 Emoji 圖示"))
+  (invariant (<= accent_color_count 2) "E_MEM_ACCENT_CAP" (note "點綴色數量硬上限 <= 2"))
+  (invariant (>= heading_body_ratio_x100 200) "E_MEM_TYPE_FLOOR" (note "排版張力下限 >= 2.0x")))

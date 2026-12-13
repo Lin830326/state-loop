@@ -45,6 +45,8 @@ export interface CompileAlangOptions {
   alangBinary?: string;
   /** 指定產出檔案目錄（若省略則自動使用系統暫存目錄） */
   outDir?: string;
+  /** 顯式指定規格包名稱（未設時 compileFromFile 會優先採用檔案內之 (module "...") 名稱，其次才退回檔名） */
+  name?: string;
   /** 供 compileFromSource 解析相對路徑 (import "...") 的基準目錄 */
   baseDir?: string;
   /** 模擬或強制測試 Z3 不可用情境（供 loadWithFarkasFallback 容災驗證） */
@@ -389,7 +391,11 @@ export class AlangRulePack {
   ): Promise<AlangRulePack> {
     const absPath = resolve(alFilePath);
     const source = stripUtf8Bom(await readFile(absPath, 'utf8'));
-    const name = basename(absPath).replace(/\.(alang|al|alir|albc)$/, '');
+    const moduleMatch = /\(\s*module\s+"([^"]+)"\s*\)/.exec(source);
+    const name =
+      options?.name?.trim() ||
+      moduleMatch?.[1]?.trim() ||
+      basename(absPath).replace(/\.(alang|al|alir|albc)$/, '');
     return AlangRulePack.compileInternal(name, absPath, source, options, false, true);
   }
 

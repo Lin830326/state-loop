@@ -294,6 +294,34 @@ export class LessonRegistry {
     return archivedList;
   }
 
+  /** 依指紋集合批量歸檔經驗（供淘汰過時臨摹技能包時連動清除無效臨摹經驗，預設僅限 apprenticeship） */
+  archiveByFingerprints(
+    domain: string,
+    tenantId: string,
+    fingerprints: string[],
+    allowedKinds: VeteranLessonKind[] = ['apprenticeship'],
+  ): VeteranLesson[] {
+    if (fingerprints.length === 0) return [];
+    const fpSet = new Set(fingerprints);
+    const kindSet = new Set(allowedKinds);
+    const archivedList: VeteranLesson[] = [];
+    const now = new Date().toISOString();
+    for (const lesson of this.byId.values()) {
+      if (
+        lesson.domain === domain &&
+        lesson.tenantId === tenantId &&
+        lesson.status === 'active' &&
+        kindSet.has(lesson.kind) &&
+        fpSet.has(lesson.fingerprint)
+      ) {
+        const updated: VeteranLesson = { ...lesson, status: 'archived', updatedAt: now };
+        this.byId.set(updated.lessonId, updated);
+        archivedList.push(structuredClone(updated));
+      }
+    }
+    return archivedList;
+  }
+
   list(domain: string, tenantId: string, includeArchived = false): VeteranLesson[] {
     return Array.from(this.byId.values())
       .filter(

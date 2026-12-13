@@ -316,7 +316,7 @@ export interface KernelTransaction<TState = unknown> {
   casMerkleRoot?: string;
 }
 
-export type VeteranLessonKind = 'self_heal' | 'action_fallback' | 'manual_note';
+export type VeteranLessonKind = 'self_heal' | 'action_fallback' | 'manual_note' | 'apprenticeship';
 
 /** 老員工踩坑經驗紀錄（由撞牆自癒、結晶退回或人工口述筆記沉澱而成，全領域無關） */
 export interface VeteranLesson {

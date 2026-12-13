@@ -1,0 +1,24 @@
+; 工地設計變更單控管規格 V1（開工期預算政策）
+; 由 Z3 證明所有規則可滿足且無死條件，並鎖定結晶記憶防止未授權放寬紅線
+(module "site_change_policy")
+
+(rule change_order_rule
+  (inputs
+    (amount (int 0 2000000))
+    (is_urgent bool)
+    (cumulative_total (int 0 5000000))
+    (contract_budget (int 100000 5000000)))
+  (require (> amount 0) "E_AMOUNT_POSITIVE" (note "變更單金額必須大於 0"))
+  (require (<= amount 200000) "E_SINGLE_ORDER_CAP" (note "V1 單張變更單上限 200,000 元"))
+  (require (implies is_urgent (<= amount 120000)) "E_URGENT_FASTTRACK_CAP" (note "V1 現場緊急搶修先施作上限 120,000 元"))
+  (require (<= cumulative_total contract_budget) "E_BUDGET_EXCEEDED" (note "累計追加金額不可超過合約變更預備金")))
+
+(memory site_change_policy_memory
+  (epoch 1)
+  (parent "genesis")
+  (evolution tighten)
+  (inputs
+    (amount (int 0 2000000))
+    (is_urgent bool))
+  (invariant (<= amount 200000) "E_MEM_SINGLE_ORDER_CAP" (note "單張變更單硬上限 200,000 元"))
+  (invariant (implies is_urgent (<= amount 120000)) "E_MEM_URGENT_CAP" (note "緊急搶修單硬上限 120,000 元")))

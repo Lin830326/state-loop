@@ -1,0 +1,38 @@
+; 木構疊塔 (KIGUMI TOWER) 遊戲平衡與手感規格 v1（實習生起跑基準版）
+; 只守住「不至於完全不能玩」的最低安全底線，尚未要求打擊感、音效與防刁難寬容度。
+(module "kigumi_game_policy")
+
+(memory fairness_guard
+  (epoch 1)
+  (parent "genesis")
+  (evolution tighten)
+  (inputs
+    (max_crane_speed_x100 (int 50 500))
+    (min_perfect_tolerance_px (int 1 30))
+    (min_block_width_px (int 60 260)))
+  (invariant (<= max_crane_speed_x100 320) "E_SPEED_CAP_V1")
+  (invariant (>= min_perfect_tolerance_px 4) "E_TOLERANCE_FLOOR_V1")
+  (invariant (>= min_block_width_px 120) "E_WIDTH_FLOOR_V1"))
+
+(rule tier_balance_rule
+  (inputs
+    (crane_speed_x100 (int 40 500))
+    (perfect_tolerance_px (int 1 30))
+    (wind_gust_x100 (int 0 200))
+    (block_width_px (int 60 260))
+    (combo_heal_streak (int 1 12)))
+  (require (>= crane_speed_x100 80) "E_SPEED_TOO_SLOW" (note "吊臂速度過慢會讓節奏停滯"))
+  (require (<= crane_speed_x100 320) "E_SPEED_UNFAIR" (note "吊臂速度過快違反人類反應底線"))
+  (require (>= perfect_tolerance_px 4) "E_HITBOX_TOO_STINGY" (note "完美對齊容錯至少 4px"))
+  (require (<= wind_gust_x100 120) "E_WIND_EXTREME" (note "側風干擾不可超過 1.2x"))
+  (require (>= block_width_px 120) "E_BLOCK_TOO_NARROW" (note "初始樑柱寬度不得小於 120px")))
+
+(rule game_feel_craft_rule
+  (inputs
+    (hitstop_ms (int 0 150))
+    (particle_burst_enabled bool)
+    (synth_audio_enabled bool)
+    (neon_slop_count (int 0 20))
+    (has_visual_guides bool))
+  (require (<= neon_slop_count 2) "E_TOO_MUCH_NEON_SLOP" (note "禁止大量廉價霓虹紫光特效"))
+  (require (<= hitstop_ms 120) "E_HITSTOP_LAGGY" (note "頓幀時間不可超過 120ms 以免像卡頓")))

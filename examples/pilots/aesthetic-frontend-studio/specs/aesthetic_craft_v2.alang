@@ -1,0 +1,38 @@
+; 前端美學藝術感規格 V2（吸收 Awwwards / Codrops / S5-Style / 獨立設計工作室後收緊）
+; 嚴格收緊（tighten）：單一點綴色、>= 2.6x 雜誌級字級張力、專屬 CJK 印刷體、非對稱網格與專屬互動視覺核心
+(module "aesthetic_craft_policy")
+
+(rule frontend_craft_rule
+  (inputs
+    (purple_glow_count (int 0 50))
+    (emoji_icon_count (int 0 50))
+    (hype_badge_count (int 0 50))
+    (slop_loop_anim_count (int 0 50))
+    (accent_color_count (int 0 10))
+    (heading_body_ratio_x100 (int 100 800))
+    (uses_cjk_editorial_font bool)
+    (has_asymmetric_grid bool)
+    (has_signature_moment bool))
+  (require (= purple_glow_count 0) "E_SLOP_PURPLE_GLOW" (note "禁止紫藍漸層背景、發光霓虹邊框與裝飾性光球"))
+  (require (= emoji_icon_count 0) "E_SLOP_EMOJI_ICON" (note "禁止以 Emoji 充當介面圖示"))
+  (require (= hype_badge_count 0) "E_SLOP_HYPE_COPY" (note "禁止浮誇口號、驚嘆號與閃亮徽章"))
+  (require (= slop_loop_anim_count 0) "E_SLOP_LOOP_ANIM" (note "禁止無意義循環動畫"))
+  (require (<= accent_color_count 1) "E_ACCENT_SINGLE_ONLY" (note "V2 全站介面僅允許單一主題點綴色，讓留白與內容發聲"))
+  (require (>= heading_body_ratio_x100 260) "E_EDITORIAL_TYPE_TENSION" (note "V2 編輯部等級主標與內文比例須 >= 2.6 倍"))
+  (require uses_cjk_editorial_font "E_CJK_FONT_REQUIRED" (note "中文介面必須載入專屬 CJK 印刷字體，不可退回系統預設"))
+  (require has_asymmetric_grid "E_ASYMMETRIC_GRID_REQUIRED" (note "打破制式均分 3 欄模板，採用非對稱建築網格"))
+  (require has_signature_moment "E_SIGNATURE_MOMENT_REQUIRED" (note "首屏須具備專屬本產品世界的互動視覺核心")))
+
+(memory aesthetic_craft_memory
+  (epoch 2)
+  (parent "genesis")
+  (evolution tighten)
+  (inputs
+    (purple_glow_count (int 0 50))
+    (emoji_icon_count (int 0 50))
+    (accent_color_count (int 0 10))
+    (heading_body_ratio_x100 (int 100 800)))
+  (invariant (= purple_glow_count 0) "E_MEM_NO_PURPLE_GLOW" (note "永不退回紫藍發光 AI 模板"))
+  (invariant (= emoji_icon_count 0) "E_MEM_NO_EMOJI_ICON" (note "介面永不混入 Emoji 圖示"))
+  (invariant (<= accent_color_count 1) "E_MEM_ACCENT_CAP" (note "V2 點綴色硬上限收緊至 <= 1"))
+  (invariant (>= heading_body_ratio_x100 260) "E_MEM_TYPE_FLOOR" (note "V2 排版張力下限收緊至 >= 2.6x")))
