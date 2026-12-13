@@ -1,6 +1,6 @@
 {
   "name": "state-loop",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "type": "module",
   "private": true,
   "description": "內嵌於未來軟體的 State over Action + 雙循環（Dual-Loop）與 SL-AESA v3 自主工具／技能演化 Harness 框架（含零能力 SSI 沙盒、CaMeL 雙 LLM 防注入、因果睡眠整理、0-Token 結晶、老員工記憶與 A-Lang Ω v2.2.1 Z3/World 把關）",

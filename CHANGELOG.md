@@ -4,7 +4,12 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
-## [Unreleased]
+## [0.6.0] - 2026-12-13
+
+### Highlights
+- **First-class Apprenticeship Learning Loop (`kernel.learnFromExemplars()`)** — domain-agnostic **Replicate → Deconstruct → Distill → Apply** closed loop protected by CaMeL untrusted-source isolation, zero-memorization leak scanning, `e-Process` promotion, and automatic retirement cleanup.
+- **Layered Agent Onboarding (`AGENTS.md`)** verified via blind subagent integration testing, plus **4 new end-to-end pilot applications** including a playable 2.5D Japanese timber stacking mini-game demonstrating Mentor → Apprentice coaching.
+- **Zero external npm dependencies**, untouched locked SQLite governance schemas, and **29 test files / 148 passing tests**.
 
 ### Added
 - **First-Class Apprenticeship Learning Loop (`kernel.learnFromExemplars()`)**:
