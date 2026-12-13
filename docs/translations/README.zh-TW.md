@@ -47,7 +47,7 @@ alang check specs/run_lifecycle.alang --z3 --strict
 alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
 alang cas status --store .alang-cas --compact
 
-# 2. 執行全部 24 支測試套件（136 項測試：含 SL-AESA v3 SSI/Holdout/雙 LLM/因果睡眠/端到端、Omega 六大混沌劇本、VeteranLesson、多棒盲測風洞、Runner HTTP/UDS、併發 Rebase 與 Potao Pilot）
+# 2. 執行全部 25 支測試套件（140 項測試：含 SL-AESA v3 SSI/Holdout/雙 LLM/因果睡眠/閉環/端到端、Omega 六大混沌劇本、VeteranLesson、多棒盲測風洞、Runner HTTP/UDS、併發 Rebase 與 Potao Pilot）
 npm test
 
 # 3. 執行雙異質內嵌軟體、Potao Deck Pilot 與多棒接力／真實盲測風洞
@@ -144,7 +144,7 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | --- | --- |
 | `npm run spec:check` | 檢查 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang)（含 Z3 證明） |
 | `npm run spec:build` | 編譯 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang) 為 [`generated/run_lifecycle.ts`](../../generated/run_lifecycle.ts) 與測試 |
-| `npm test` | 執行全部 24 支 `node:test` 測試套件（136 項測試，含 SL-AESA v3、Runner HTTP/UDS 與 Omega v2.2.1 混沌劇本） |
+| `npm test` | 執行全部 25 支 `node:test` 測試套件（140 項測試，含 SL-AESA v3 自主閉環、Runner HTTP/UDS 與 Omega v2.2.1 混沌劇本） |
 | `npm run runner` | 啟動無狀態 `sl-runner` HTTP/UDS 容器隔離執行服務 |
 | `npm run demo:kernel` | 執行時間軸剪輯器與工程請款內嵌示範 |
 | `npm run pilot:potao` | 執行 Potao Deck 外部專案 Pilot 示範 |

@@ -916,7 +916,7 @@ export class SqliteKernelStore implements KernelStore {
         trace.tenantId,
         trace.sessionId,
         trace.success ? 1 : 0,
-        new Date().toISOString(),
+        trace.recordedAt ?? new Date().toISOString(),
         JSON.stringify(trace),
       );
   }

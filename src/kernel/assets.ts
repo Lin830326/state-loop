@@ -594,7 +594,11 @@ export class ToolRegistry {
     const moved: string[] = [];
     const now = new Date().toISOString();
     for (const tool of this.tools.values()) {
-      if (tool.domain === domain && tool.state === 'active' && tool.validatedRuleDigest !== newRuleDigest) {
+      if (
+        tool.domain === domain &&
+        (tool.state === 'active' || tool.state === 'canary_active') &&
+        tool.validatedRuleDigest !== newRuleDigest
+      ) {
         tool.state = 'probation';
         tool.updatedAt = now;
         moved.push(tool.toolId);
@@ -607,7 +611,11 @@ export class ToolRegistry {
     const moved: string[] = [];
     const now = new Date().toISOString();
     for (const tool of this.tools.values()) {
-      if (tool.domain === domain && tool.state === 'active' && tool.originModelEpoch !== newModelEpoch) {
+      if (
+        tool.domain === domain &&
+        (tool.state === 'active' || tool.state === 'canary_active') &&
+        tool.originModelEpoch !== newModelEpoch
+      ) {
         tool.state = 'probation';
         tool.updatedAt = now;
         moved.push(tool.toolId);
@@ -733,7 +741,11 @@ export class SkillRegistry {
     const moved: string[] = [];
     const now = new Date().toISOString();
     for (const skill of this.skills.values()) {
-      if (skill.domain === domain && skill.state === 'active' && skill.validatedRuleDigest !== newRuleDigest) {
+      if (
+        skill.domain === domain &&
+        (skill.state === 'active' || skill.state === 'canary_active') &&
+        skill.validatedRuleDigest !== newRuleDigest
+      ) {
         skill.state = 'probation';
         skill.updatedAt = now;
         moved.push(skill.skillId);
@@ -747,7 +759,11 @@ export class SkillRegistry {
     const now = new Date().toISOString();
     for (const skill of this.skills.values()) {
       const evaluatedEpoch = skill.ablationMetrics?.evaluatedModelEpoch;
-      if (skill.domain === domain && skill.state === 'active' && evaluatedEpoch !== newModelEpoch) {
+      if (
+        skill.domain === domain &&
+        (skill.state === 'active' || skill.state === 'canary_active') &&
+        evaluatedEpoch !== newModelEpoch
+      ) {
         skill.state = 'probation';
         skill.updatedAt = now;
         moved.push(skill.skillId);
@@ -779,9 +795,20 @@ export class SkillRegistry {
       skill.state = 'active';
       skill.cusum = createInitialCusum();
       if (input.newRuleDigest) skill.validatedRuleDigest = input.newRuleDigest;
-      if (input.newModelEpoch && skill.ablationMetrics) {
-        skill.ablationMetrics.evaluatedModelEpoch = input.newModelEpoch;
-        skill.ablationMetrics.passRateDeltaBps = input.passRateDeltaBps;
+      if (input.newModelEpoch) {
+        if (skill.ablationMetrics) {
+          skill.ablationMetrics.evaluatedModelEpoch = input.newModelEpoch;
+          skill.ablationMetrics.passRateDeltaBps = input.passRateDeltaBps;
+        } else {
+          skill.ablationMetrics = {
+            evaluatedModelEpoch: input.newModelEpoch,
+            passRateDeltaBps: input.passRateDeltaBps,
+            medianStepsDelta: 0,
+            p99LatencyDeltaMs: 0,
+            causalShapleyGain: 0,
+            eValue: skill.eProcess.wealth,
+          };
+        }
       }
     }
     skill.updatedAt = now;

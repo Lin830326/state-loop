@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
+  AssetLifecycleState,
   ConsolidatedSkillPack,
   DualSecurityLabel,
   VerificationSovereigntyClass,
@@ -27,6 +28,10 @@ export interface ExecutionTraceRecord {
   stepsUsed: number;
   latencyMs: number;
   rulePackDigest: string;
+  /** 軌跡紀錄時間戳（ISO 8601，供滑動時間窗過濾使用） */
+  recordedAt?: string;
+  /** 產生此軌跡時的模型世代標籤（供跨代際隔離歸因） */
+  modelEpoch?: string;
 }
 
 export type CausalAssetKind = 'action' | 'tool' | 'lesson';
@@ -403,17 +408,20 @@ export function selectNonConflictingSkills(input: {
   paramKeys: string[];
   maxSkills?: number;
   actorPermissions?: string[];
+  /** 允許納入挑選的生命週期狀態（預設僅 ['active']；金絲雀分流時可傳 ['active', 'canary_active']） */
+  allowedStates?: AssetLifecycleState[];
 }): ConsolidatedSkillPack[] {
   const maxSkills = Math.max(0, input.maxSkills ?? 3);
   if (maxSkills === 0) return [];
 
+  const allowedStateSet = new Set<AssetLifecycleState>(input.allowedStates ?? ['active']);
   const targetKeywords = new Set(input.intentKeywords.map((k) => k.trim().toLowerCase()).filter(Boolean));
   const targetParams = new Set(input.paramKeys);
   const actorPerms = input.actorPermissions ? new Set(input.actorPermissions) : undefined;
 
   const scored = input.skills
     .filter((skill) => {
-      if (skill.state !== 'active') return false;
+      if (!allowedStateSet.has(skill.state)) return false;
       if (actorPerms) {
         for (const reqPerm of skill.securityLabel.confidentialityClearance.requiredPermissions) {
           if (!actorPerms.has(reqPerm)) return false;

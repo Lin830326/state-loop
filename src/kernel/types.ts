@@ -4,8 +4,10 @@ import type {
   ValidationIssue,
   ValidationReport,
 } from '../core/types.ts';
+import type { AssetLifecycleState, OpaqueUntrustedRef } from './aesa-types.ts';
 import type { AlangMemoryEvolutionReport, AlangProofCertificate, AlangRulePack } from './alang-pack.ts';
 import type { CapabilityToken, PrincipalKind } from './capability.ts';
+import type { UntrustedPayloadVault } from './dual-llm.ts';
 import type { EpistemicLevel, SubjectiveOpinion } from './epistemic.ts';
 import type { WasmInputBindingSpec, WasmOutputBindingSpec } from './runtime.ts';
 
@@ -240,6 +242,8 @@ export interface EvolveRulePacksReport {
   probationToolIds?: string[];
   /** 規則熱升級後自動進入 probation 重驗之職業技能包 ID 清單 */
   probationSkillIds?: string[];
+  /** 規則熱升級後自動歸檔之舊規格老員工踩坑經驗 ID 清單 */
+  archivedLessonIds?: string[];
 }
 
 /** 每次成功提交的轉換觀察紀錄 */
@@ -357,6 +361,8 @@ export interface ReadOnlyToolContextItem {
   description: string;
   integrityLevel: EpistemicLevel;
   rlsScopeTag: string;
+  /** 資產生命週期狀態（供金絲雀分流辨識） */
+  lifecycleState?: 'active' | 'canary_active';
 }
 
 /** 注入至 AgentKernelContext 之現役職業技能包摘要 */
@@ -367,6 +373,8 @@ export interface SkillPackContextItem {
   boundActionIds: string[];
   boundToolIds: string[];
   boundLessonFingerprints: string[];
+  /** 資產生命週期狀態（供金絲雀分流辨識） */
+  lifecycleState?: 'active' | 'canary_active';
 }
 
 /** 提供給活在軟體裡的 Agent 的上下文視圖 */
@@ -381,10 +389,16 @@ export interface AgentKernelContext<TState = unknown> {
   /** 依當前任務排序的精簡老員工踩坑經驗（跨重啟持久化，防範重蹈覆轍） */
   veteranLessons: VeteranLessonContextItem[];
   recentObservationsCount: number;
-  /** 目前已晉升之零能力唯讀診斷工具清單（受 RLS 權限過濾） */
+  /** 目前已晉升（或金絲雀抽樣命中）之零能力唯讀診斷工具清單（受 RLS 權限過濾） */
   availableReadOnlyTools?: ReadOnlyToolContextItem[];
-  /** 依當前任務意圖與互斥約束選出之現役職業技能包清單 */
+  /** 依當前任務意圖與互斥約束選出之現役／金絲雀職業技能包清單 */
   activeSkills?: SkillPackContextItem[];
+  /** 若存在金絲雀資產抽樣命中，標示本次上下文屬於實驗組（treatment）或對照組（control） */
+  canaryCohort?: 'treatment' | 'control';
+  /** CaMeL 雙域淨化所抽離之未信任欄位不透明參照清單（原始位元組絕不暴露在 state 中） */
+  untrustedRefs?: OpaqueUntrustedRef[];
+  /** 與 untrustedRefs 配對之隔離原始資料保險庫（僅供 Q-LLM 搭配去汙點閘口安全萃取） */
+  untrustedVault?: UntrustedPayloadVault;
 }
 
 /** 單次自癒嘗試撞到規則後的錯誤回饋 */
@@ -408,9 +422,28 @@ export interface PlannerAttemptContext<TState = unknown> {
 /** 抽象化的轉換產生器介面（可接模擬器、本機 Ollama 或任意雲端 LLM） */
 export type KernelPlanner<TState = unknown> = (
   ctx: PlannerAttemptContext<TState>,
-) => Promise<{ transformCode: string; tokensUsed?: number }>;
+) => Promise<{
+  transformCode: string;
+  tokensUsed?: number;
+  epistemicLevel?: EpistemicLevel;
+  /** 選配：明確回報本次實際呼叫之唯讀工具 ID，供自動因果歸因與 CUSUM/e-Process 追蹤 */
+  usedToolIds?: string[];
+  /** 選配：明確回報本次實際採納之技能包 ID（未填時預設歸因於上下文注入之 activeSkills） */
+  usedSkillIds?: string[];
+  /** 選配：明確回報本次參考之老員工經驗指紋 */
+  usedLessonFingerprints?: string[];
+}>;
 
 export type FulfillRoute = 'crystallized_action' | 'agent_emergent' | 'agent_fallback';
+
+/** fulfill() 自動遙測掛鉤之產出摘要 */
+export interface FulfillTelemetryReport {
+  traceId: string;
+  sessionId: string;
+  recordedAt: string;
+  skillTransitions: Array<{ skillId: string; transitionedTo: AssetLifecycleState }>;
+  toolTransitions: Array<{ toolId: string; transitionedTo: AssetLifecycleState }>;
+}
 
 /** fulfill() 統一入口的執行結果 */
 export interface FulfillResult<TState = unknown> {
@@ -422,6 +455,30 @@ export interface FulfillResult<TState = unknown> {
   previousErrors: PlannerFailureFeedback[];
   /** 若本次執行歷經撞牆自癒或 Action 退回而成功，附帶本次沉澱或強化之老員工經驗 */
   distilledLesson?: VeteranLesson;
+  /** 若啟用 autoTelemetry，附帶本次自動寫入之執行軌跡與資產狀態轉移摘要 */
+  telemetry?: FulfillTelemetryReport;
+}
+
+/** 反事實消融重測單一樣本對照結果（用於 resolveProbation 自動判定保留或淘汰） */
+export interface ProbationAblationCase {
+  caseId?: string;
+  withAssetPassed: boolean;
+  withoutAssetPassed: boolean;
+  ruleViolation?: boolean;
+}
+
+/** 反事實消融重測總結報告 */
+export interface ProbationAblationReport {
+  assetKind: 'tool' | 'skill';
+  assetId: string;
+  totalCases: number;
+  withPassRate: number;
+  withoutPassRate: number;
+  passRateDeltaBps: number;
+  passedRuleCheck: boolean;
+  resolvedState: AssetLifecycleState;
+  rulePackDigest: string;
+  modelEpoch?: string;
 }
 
 /** .alang 規則升級後執行全面健檢的報告 */
@@ -434,6 +491,8 @@ export interface RevalidationReport {
     name: string;
     reason: string;
   }>;
+  /** 當啟用 archiveStaleLessons 時，列出本次自動歸檔的舊規格踩坑經驗 ID */
+  archivedLessonIds?: string[];
 }
 
 /** A-Lang (flow ...) 執行期狀態快照形狀 */

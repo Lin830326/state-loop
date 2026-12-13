@@ -49,7 +49,7 @@ alang check specs/run_lifecycle.alang --z3 --strict
 alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
 alang cas status --store .alang-cas --compact
 
-# 2. Run all 24 test suites (136 tests: SL-AESA v3 SSI/Holdout/Dual-LLM/Causal-Sleep/E2E, lifecycle, sandbox, dual-loop, concurrency, security, runner HTTP/UDS, SQLite, Omega chaos, VeteranLesson, blind wind-tunnel & Potao pilot)
+# 2. Run all 25 test suites (140 tests: SL-AESA v3 SSI/Holdout/Dual-LLM/Causal-Sleep/Closed-Loop/E2E, lifecycle, sandbox, dual-loop, concurrency, security, runner HTTP/UDS, SQLite, Omega chaos, VeteranLesson, blind wind-tunnel & Potao pilot)
 npm test
 
 # 3. Run embedded apps, Potao Deck pilot, and multi-hop .alang relay / blind wind-tunnel benchmarks
@@ -146,7 +146,7 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 |---|---|
 | `npm run spec:check` | Verify [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) with `alang check --z3 --strict` |
 | `npm run spec:build` | Compile [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) to [`generated/run_lifecycle.ts`](generated/run_lifecycle.ts) + [`generated/run_lifecycle.test.ts`](generated/run_lifecycle.test.ts) |
-| `npm test` | Run all 24 `node:test` suites (136 tests) across SL-AESA v3, lifecycle, security, runner HTTP/UDS, persistence, dual-loop, Omega v2.2.1 chaos & pilots |
+| `npm test` | Run all 25 `node:test` suites (140 tests) across SL-AESA v3 closed-loop, lifecycle, security, runner HTTP/UDS, persistence, dual-loop, Omega v2.2.1 chaos & pilots |
 | `npm run runner` | Start the stateless `sl-runner` HTTP/UDS execution server |
 | `npm run demo:kernel` | Run the Timeline Editor + Ledger Approval embedded `StateKernel` demo |
 | `npm run pilot:potao` | Run the Potao Deck external pilot demo |

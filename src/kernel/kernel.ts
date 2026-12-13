@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { assertPermission, hasPermission } from '../core/adapter.ts';
 import type { ActorContext, ValidationIssue, ValidationReport } from '../core/types.ts';
 import type {
@@ -6,9 +7,11 @@ import type {
   BurnableHoldoutEpoch,
   CanonicalReadOnlyTool,
   ConsolidatedSkillPack,
+  DeclassifierSchema,
   DeterministicExecutionEnv,
   DualSecurityLabel,
   FieldLabelMap,
+  QuarantinedExtractionResult,
   ThresholdoutVerdict,
   VerificationSovereigntyClass,
   VerifiedExecutionEnvelope,
@@ -21,6 +24,11 @@ import {
   selectNonConflictingSkills,
 } from './causal-sleep.ts';
 import type { CausalAssetAttribution, ExecutionTraceRecord } from './causal-sleep.ts';
+import {
+  UntrustedPayloadVault,
+  runQuarantinedExtraction,
+  sanitizeStateForPrivilegedPlanner,
+} from './dual-llm.ts';
 import { executeReadOnlyToolWithWitness } from './ssi-runtime.ts';
 import {
   CapabilityRevocationRegistry,
@@ -62,6 +70,7 @@ import type {
   EvolveRulePacksReport,
   ExecutionObservation,
   FulfillResult,
+  FulfillTelemetryReport,
   KernelEpistemicPolicy,
   KernelGovernanceMode,
   KernelPlanner,
@@ -69,6 +78,8 @@ import type {
   OutboxEffectRecord,
   OutboxStatus,
   PlannerFailureFeedback,
+  ProbationAblationCase,
+  ProbationAblationReport,
   RecordLessonOptions,
   RevalidationReport,
   RuntimeLimits,
@@ -138,8 +149,16 @@ export interface StateKernelOptions<TState = unknown> {
   maxSkillsInContext?: number;
   /** 唯讀工具跨任務晉升至 qualifying 所需之獨立 Session / Task 次數門檻（預設皆為 3） */
   toolPromotionThreshold?: { minDistinctSessions?: number; minDistinctTasks?: number };
-  /** 欄位級雙重安全格標籤映射（供 runReadOnlyTool 執行汙點與權限推導） */
+  /** 欄位級雙重安全格標籤映射（供 runReadOnlyTool 與 getAgentContext CaMeL 淨化使用） */
   fieldLabels?: FieldLabelMap;
+  /** 金絲雀（canary_active）資產之確定性線上抽樣分流比例（0..1，預設 0.2，設為 0 停用分流） */
+  canaryTrafficRatio?: number;
+  /** 是否在 fulfill() 結束時自動寫入 ExecutionTrace 並回報注入之技能／工具線上成敗（預設 true） */
+  autoTelemetry?: boolean;
+  /** 目前模型世代標籤（預設 'epoch-default'，呼叫 onModelEpochUpgraded 時自動同步更新） */
+  currentModelEpoch?: string;
+  /** 當設定 fieldLabels 且含 untrusted 欄位時，是否在 getAgentContext() 自動啟用 CaMeL 雙域淨化（預設 true） */
+  sanitizeUntrustedInContext?: boolean;
 }
 
 export interface EvolveStateOptions {
@@ -183,6 +202,18 @@ export interface FulfillOptions<TState = unknown> {
   epistemicInput?: EpistemicInputEnvelope;
   /** 選配單調圍欄權杖 */
   fencingToken?: number;
+  /** 選配會話 ID（供金絲雀確定性分流與執行軌跡追蹤使用） */
+  sessionId?: string;
+  /** 選配：宿主於呼叫 fulfill() 前已替本次任務執行之唯讀工具 ID 清單（併入因果歸因與 CUSUM/e-Process 回報） */
+  usedToolIds?: string[];
+  /** 選配：覆寫本次是否自動記錄 ExecutionTrace 與回報技能／工具成敗（未設時跟隨 Kernel.autoTelemetry） */
+  recordTelemetry?: boolean;
+  /** 選配：是否允許本次任務參與 canary_active 資產抽樣分流（預設 true） */
+  includeCanary?: boolean;
+  /** 選配：覆寫本次呼叫之金絲雀分流比例（0..1） */
+  canaryTrafficRatio?: number;
+  /** 選配：覆寫本次是否對上下文中 untrusted 欄位執行 CaMeL 淨化 */
+  sanitizeUntrusted?: boolean;
 }
 
 function setValueAtDotPath(root: unknown, dotPath: string, value: unknown): void {
@@ -220,6 +251,22 @@ function computeRulePacksDigest(rulePacks: AlangRulePack[]): string {
   return hash.digest('hex');
 }
 
+/** 確定性金絲雀分流雜湊抽樣（同一 seedKey 與比例保證重現，零非確定性亂數） */
+function shouldSampleCanary(seedKey: string, ratio: number): boolean {
+  if (ratio <= 0) return false;
+  if (ratio >= 1) return true;
+  const digest = createHash('sha256').update(seedKey, 'utf8').digest();
+  const bucket = digest.readUInt32BE(0) / 0xffffffff;
+  return bucket < ratio;
+}
+
+function extractGoalKeywords(goal: string): string[] {
+  return goal
+    .toLowerCase()
+    .split(/[\s,.;:!?/\\|()[\]{}"'`]+/)
+    .filter(Boolean);
+}
+
 /**
  * 內嵌式未來軟體核心引擎（StateKernel）：
  *   - 邏輯安全 4 柱：RBAC/RLS 權限、事務隔離（Draft + 樂觀鎖/Rebase）、alang 規則與自訂流、版本撤銷
@@ -240,6 +287,9 @@ export class StateKernel<TState = unknown> {
   readonly maxLessonsInContext: number;
   readonly maxSkillsInContext: number;
   readonly fieldLabels?: FieldLabelMap;
+  readonly canaryTrafficRatio: number;
+  readonly autoTelemetry: boolean;
+  readonly sanitizeUntrustedInContext: boolean;
   readonly runtimeLimits?: RuntimeLimits;
   readonly store: KernelStore;
   readonly flowPolicy?: AlangFlowPolicy<TState>;
@@ -252,11 +302,13 @@ export class StateKernel<TState = unknown> {
 
   private rulePacksData: AlangRulePack[];
   private validatorsData: StateValidator<TState>[];
+  private currentModelEpochData: string;
   private readonly transactions = new Map<string, KernelTransaction<TState>>();
   private readonly effectHandlers = new Map<string, EffectHandler>();
   private readonly executionTraces: ExecutionTraceRecord[] = [];
   private txSeq = 0;
   private effectSeq = 0;
+  private traceSeq = 0;
   private lastCasMerkleRoot = '';
 
   constructor(options: StateKernelOptions<TState>) {
@@ -281,6 +333,10 @@ export class StateKernel<TState = unknown> {
     this.maxLessonsInContext = Math.max(0, options.maxLessonsInContext ?? 5);
     this.maxSkillsInContext = Math.max(0, options.maxSkillsInContext ?? 3);
     this.fieldLabels = options.fieldLabels;
+    this.canaryTrafficRatio = Math.min(1, Math.max(0, options.canaryTrafficRatio ?? 0.2));
+    this.autoTelemetry = options.autoTelemetry ?? true;
+    this.sanitizeUntrustedInContext = options.sanitizeUntrustedInContext ?? true;
+    this.currentModelEpochData = options.currentModelEpoch ?? 'epoch-default';
     this.runtimeLimits = options.runtimeLimits;
     this.store =
       options.store ??
@@ -300,6 +356,10 @@ export class StateKernel<TState = unknown> {
 
   get validators(): StateValidator<TState>[] {
     return [...this.validatorsData];
+  }
+
+  get currentModelEpoch(): string {
+    return this.currentModelEpochData;
   }
 
   private hydrateFromStore(): void {
@@ -360,15 +420,41 @@ export class StateKernel<TState = unknown> {
     for (const trace of savedTraces) {
       this.executionTraces.push(trace);
     }
+    this.traceSeq = savedTraces.length;
   }
 
-  /** 取得活在軟體裡的 Agent 上下文（授權 State + .alang 規格原文 + 可組合 Action + 相關老員工踩坑記憶） */
+  /**
+   * 取得活在軟體裡的 Agent 上下文：
+   *   - 預設啟用 CaMeL 雙域淨化（若 fieldLabels 含 untrusted 欄位，原始資料抽離進 untrustedVault）
+   *   - 支援 active + 確定性金絲雀（canary_active）分流注入唯讀工具與無衝突職業技能包
+   */
   async getAgentContext(
     actor: ActorContext,
-    taskHint?: { goal?: string; params?: Record<string, unknown> },
+    taskHint?: {
+      goal?: string;
+      params?: Record<string, unknown>;
+      sessionId?: string;
+      includeCanary?: boolean;
+      canaryTrafficRatio?: number;
+      sanitizeUntrusted?: boolean;
+    },
   ): Promise<AgentKernelContext<TState>> {
     assertPermission(actor, 'snapshot:read');
-    const state = await this.driver.readState(actor);
+    const rawState = await this.driver.readState(actor);
+
+    const shouldSanitize = taskHint?.sanitizeUntrusted ?? this.sanitizeUntrustedInContext;
+    let exposedState: TState = rawState;
+    let untrustedRefs: AgentKernelContext<TState>['untrustedRefs'];
+    let untrustedVault: UntrustedPayloadVault | undefined;
+    if (shouldSanitize && this.fieldLabels && Object.keys(this.fieldLabels).length > 0) {
+      const sanitized = sanitizeStateForPrivilegedPlanner(rawState, this.fieldLabels);
+      if (sanitized.redactedRefs.length > 0) {
+        exposedState = sanitized.sanitizedState as TState;
+        untrustedRefs = sanitized.redactedRefs;
+        untrustedVault = sanitized.vault;
+      }
+    }
+
     const rulesSource = this.rulePacksData.map((pack) => ({
       name: pack.name,
       source: pack.source,
@@ -391,36 +477,77 @@ export class StateKernel<TState = unknown> {
     ).length;
 
     const actorPermSet = new Set(actor.permissions);
-    const availableReadOnlyTools = this.toolRegistry
-      .listTools({ domain: this.driver.domain, tenantId: actor.tenantId, state: 'active' })
-      .filter((t) =>
-        t.securityLabel.confidentialityClearance.requiredPermissions.every((p) =>
-          actorPermSet.has(p),
-        ),
-      )
-      .map((t) => ({
-        toolId: t.toolId,
-        name: t.name,
-        description: t.description,
-        integrityLevel: t.securityLabel.integrityLevel,
-        rlsScopeTag: t.securityLabel.confidentialityClearance.rlsScopeTag,
-      }));
+    const goalTokens = extractGoalKeywords(taskHint?.goal ?? '');
+    const paramKeys = Object.keys(taskHint?.params ?? {}).sort();
+    const effectiveCanaryRatio =
+      (taskHint?.includeCanary ?? true)
+        ? Math.min(1, Math.max(0, taskHint?.canaryTrafficRatio ?? this.canaryTrafficRatio))
+        : 0;
+    const canarySeed =
+      taskHint?.sessionId ??
+      `${actor.tenantId}::${actor.userId}::${taskHint?.goal ?? ''}::${paramKeys.join(',')}`;
 
-    const goalTokens = (taskHint?.goal ?? '')
-      .toLowerCase()
-      .split(/[\s,.;:!?/\\|()[\]{}"'`]+/)
-      .filter(Boolean);
-    const paramKeys = Object.keys(taskHint?.params ?? {});
+    const hasToolPermission = (tool: CanonicalReadOnlyTool): boolean =>
+      tool.securityLabel.confidentialityClearance.requiredPermissions.every((p) =>
+        actorPermSet.has(p),
+      );
+    const hasSkillPermission = (skill: ConsolidatedSkillPack): boolean =>
+      skill.securityLabel.confidentialityClearance.requiredPermissions.every((p) =>
+        actorPermSet.has(p),
+      );
+
+    const activeTools = this.toolRegistry
+      .listTools({ domain: this.driver.domain, tenantId: actor.tenantId, state: 'active' })
+      .filter(hasToolPermission);
+    const eligibleCanaryTools =
+      effectiveCanaryRatio > 0
+        ? this.toolRegistry
+            .listTools({
+              domain: this.driver.domain,
+              tenantId: actor.tenantId,
+              state: 'canary_active',
+            })
+            .filter(hasToolPermission)
+        : [];
+    const sampledCanaryTools = eligibleCanaryTools.filter((t) =>
+      shouldSampleCanary(`tool:${canarySeed}:${t.toolId}`, effectiveCanaryRatio),
+    );
+
+    const availableReadOnlyTools = [...activeTools, ...sampledCanaryTools].map((t) => ({
+      toolId: t.toolId,
+      name: t.name,
+      description: t.description,
+      integrityLevel: t.securityLabel.integrityLevel,
+      rlsScopeTag: t.securityLabel.confidentialityClearance.rlsScopeTag,
+      lifecycleState: t.state as 'active' | 'canary_active',
+    }));
+
+    const activeSkillCandidates = this.skillRegistry.listSkills({
+      domain: this.driver.domain,
+      tenantId: actor.tenantId,
+      state: 'active',
+    });
+    const eligibleCanarySkills =
+      effectiveCanaryRatio > 0
+        ? this.skillRegistry
+            .listSkills({
+              domain: this.driver.domain,
+              tenantId: actor.tenantId,
+              state: 'canary_active',
+            })
+            .filter(hasSkillPermission)
+        : [];
+    const sampledCanarySkills = eligibleCanarySkills.filter((s) =>
+      shouldSampleCanary(`skill:${canarySeed}:${s.skillId}`, effectiveCanaryRatio),
+    );
+
     const selectedSkills = selectNonConflictingSkills({
-      skills: this.skillRegistry.listSkills({
-        domain: this.driver.domain,
-        tenantId: actor.tenantId,
-        state: 'active',
-      }),
+      skills: [...activeSkillCandidates, ...sampledCanarySkills],
       intentKeywords: goalTokens,
       paramKeys,
       maxSkills: this.maxSkillsInContext,
       actorPermissions: actor.permissions,
+      allowedStates: ['active', 'canary_active'],
     }).map((s) => ({
       skillId: s.skillId,
       name: s.name,
@@ -428,12 +555,19 @@ export class StateKernel<TState = unknown> {
       boundActionIds: [...s.boundActionIds],
       boundToolIds: [...s.boundToolIds],
       boundLessonFingerprints: [...s.boundLessonFingerprints],
+      lifecycleState: s.state as 'active' | 'canary_active',
     }));
+
+    const hasCanaryCandidates =
+      eligibleCanaryTools.length > 0 || eligibleCanarySkills.length > 0;
+    const hasCanaryInjected =
+      sampledCanaryTools.length > 0 ||
+      selectedSkills.some((s) => s.lifecycleState === 'canary_active');
 
     const context: AgentKernelContext<TState> = {
       domain: this.driver.domain,
       actor,
-      state,
+      state: exposedState,
       rulesSource,
       availableActions,
       veteranLessons,
@@ -445,7 +579,32 @@ export class StateKernel<TState = unknown> {
     if (selectedSkills.length > 0) {
       context.activeSkills = selectedSkills;
     }
+    if (hasCanaryCandidates) {
+      context.canaryCohort = hasCanaryInjected ? 'treatment' : 'control';
+    }
+    if (untrustedRefs && untrustedRefs.length > 0 && untrustedVault) {
+      context.untrustedRefs = untrustedRefs;
+      context.untrustedVault = untrustedVault;
+    }
     return context;
+  }
+
+  /**
+   * 搭配 getAgentContext() 產生的 untrustedVault 執行隔離 Q-LLM 萃取與確定性去汙點閘口，
+   * 確保來自 untrusted 欄位的資訊必須通過封閉 Schema 校驗後才可升格為 grounded。
+   */
+  async extractDeclassifiedField<T = unknown>(options: {
+    vault: UntrustedPayloadVault;
+    refId: string;
+    schema: DeclassifierSchema;
+    verifiedBy: string;
+    qLlmExtractor: (payload: {
+      rawValue: unknown;
+      schema: DeclassifierSchema;
+    }) => Promise<unknown> | unknown;
+    auditedAt?: string;
+  }): Promise<QuarantinedExtractionResult<T>> {
+    return runQuarantinedExtraction<T>(options);
   }
 
   getTransaction(txId: string): KernelTransaction<TState> | undefined {
@@ -555,8 +714,15 @@ export class StateKernel<TState = unknown> {
    *   2. 未命中、或 Action 在邊界情境違規時，自動退回 Planner 進入「讀取 .alang → 寫 f() → 撞牆回饋修正」自癒迴圈
    */
   async fulfill(options: FulfillOptions<TState>): Promise<FulfillResult<TState>> {
+    const startedAtMs = performance.now();
     const params = options.params ?? {};
     const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
+    const sessionId =
+      options.sessionId ??
+      `fulfill-${this.traceSeq + 1}-${createHash('sha256')
+        .update(`${options.actor.tenantId}\0${options.goal}\0${Date.now()}`, 'utf8')
+        .digest('hex')
+        .slice(0, 8)}`;
     const activeActions = this.listActions(options.actor.tenantId, false);
 
     let matchedAction: CrystallizedAction | undefined;
@@ -585,12 +751,24 @@ export class StateKernel<TState = unknown> {
           fencingToken: options.fencingToken,
         });
         if (tx.status === 'committed' || tx.status === 'staged') {
+          const telemetry = this.emitFulfillTelemetry({
+            options,
+            sessionId,
+            success: true,
+            stepsUsed: 1,
+            latencyMs: Math.max(0, Math.round(performance.now() - startedAtMs)),
+            usedActionIds: [matchedAction.actionId],
+            usedToolIds: options.usedToolIds ?? [],
+            usedSkillIds: [],
+            usedLessonFingerprints: [],
+          });
           return {
             tx,
             route: 'crystallized_action',
             attempts: 1,
             totalTokensUsed: 0,
             previousErrors: [],
+            ...(telemetry ? { telemetry } : {}),
           };
         }
         lastFailedActionTx = tx;
@@ -602,6 +780,17 @@ export class StateKernel<TState = unknown> {
 
     if (!options.planner) {
       if (lastFailedActionTx) {
+        const telemetry = this.emitFulfillTelemetry({
+          options,
+          sessionId,
+          success: false,
+          stepsUsed: 1,
+          latencyMs: Math.max(0, Math.round(performance.now() - startedAtMs)),
+          usedActionIds: matchedAction ? [matchedAction.actionId] : [],
+          usedToolIds: options.usedToolIds ?? [],
+          usedSkillIds: [],
+          usedLessonFingerprints: [],
+        });
         return {
           tx: lastFailedActionTx,
           route: 'crystallized_action',
@@ -609,6 +798,7 @@ export class StateKernel<TState = unknown> {
           totalTokensUsed: 0,
           fallbackReason,
           previousErrors: [],
+          ...(telemetry ? { telemetry } : {}),
         };
       }
       throw new Error('NO_PLANNER_AVAILABLE: 未命中已結晶 Action，且未提供 planner');
@@ -617,12 +807,24 @@ export class StateKernel<TState = unknown> {
     const previousErrors: PlannerFailureFeedback[] = [];
     let totalTokensUsed = 0;
     let lastTx: KernelTransaction<TState> | undefined;
+    const collectedToolIds = new Set<string>(options.usedToolIds ?? []);
+    const collectedSkillIds = new Set<string>();
+    const collectedLessonFingerprints = new Set<string>();
+    let lastInjectedSkillIds: string[] = [];
+    let lastInjectedLessonIds: string[] = [];
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const kernelContext = await this.getAgentContext(options.actor, {
         goal: options.goal,
         params,
+        sessionId,
+        includeCanary: options.includeCanary,
+        canaryTrafficRatio: options.canaryTrafficRatio,
+        sanitizeUntrusted: options.sanitizeUntrusted,
       });
+      lastInjectedSkillIds = (kernelContext.activeSkills ?? []).map((s) => s.skillId);
+      lastInjectedLessonIds = kernelContext.veteranLessons.map((l) => l.lessonId);
+
       const plan = await options.planner({
         attempt,
         maxAttempts,
@@ -635,14 +837,19 @@ export class StateKernel<TState = unknown> {
       const tokensThisAttempt = plan.tokensUsed ?? 0;
       totalTokensUsed += tokensThisAttempt;
 
-      const planWithMeta = plan as {
-        transformCode: string;
-        tokensUsed?: number;
-        epistemicLevel?: EpistemicLevel;
-      };
+      for (const tid of plan.usedToolIds ?? []) {
+        if (tid) collectedToolIds.add(tid);
+      }
+      for (const sid of plan.usedSkillIds ?? []) {
+        if (sid) collectedSkillIds.add(sid);
+      }
+      for (const fp of plan.usedLessonFingerprints ?? []) {
+        if (fp) collectedLessonFingerprints.add(fp);
+      }
+
       const effectiveEpistemic =
         options.epistemicInput ??
-        (planWithMeta.epistemicLevel ? { level: planWithMeta.epistemicLevel } : undefined);
+        (plan.epistemicLevel ? { level: plan.epistemicLevel } : undefined);
 
       try {
         const tx = await this.evolveState({
@@ -689,6 +896,26 @@ export class StateKernel<TState = unknown> {
               this.store.saveLesson?.(distilledLesson);
             }
           }
+
+          const resolvedSkillIds =
+            collectedSkillIds.size > 0 ? Array.from(collectedSkillIds) : lastInjectedSkillIds;
+          const resolvedLessonFingerprints =
+            collectedLessonFingerprints.size > 0
+              ? Array.from(collectedLessonFingerprints)
+              : this.resolveLessonFingerprintsByIds(options.actor.tenantId, lastInjectedLessonIds);
+
+          const telemetry = this.emitFulfillTelemetry({
+            options,
+            sessionId,
+            success: true,
+            stepsUsed: attempt,
+            latencyMs: Math.max(0, Math.round(performance.now() - startedAtMs)),
+            usedActionIds: [],
+            usedToolIds: Array.from(collectedToolIds),
+            usedSkillIds: resolvedSkillIds,
+            usedLessonFingerprints: resolvedLessonFingerprints,
+          });
+
           return {
             tx,
             route: fallbackReason ? 'agent_fallback' : 'agent_emergent',
@@ -697,6 +924,7 @@ export class StateKernel<TState = unknown> {
             fallbackReason,
             previousErrors,
             ...(distilledLesson ? { distilledLesson } : {}),
+            ...(telemetry ? { telemetry } : {}),
           };
         }
 
@@ -723,6 +951,25 @@ export class StateKernel<TState = unknown> {
       }
     }
 
+    const failedSkillIds =
+      collectedSkillIds.size > 0 ? Array.from(collectedSkillIds) : lastInjectedSkillIds;
+    const failedLessonFingerprints =
+      collectedLessonFingerprints.size > 0
+        ? Array.from(collectedLessonFingerprints)
+        : this.resolveLessonFingerprintsByIds(options.actor.tenantId, lastInjectedLessonIds);
+
+    const failureTelemetry = this.emitFulfillTelemetry({
+      options,
+      sessionId,
+      success: false,
+      stepsUsed: maxAttempts,
+      latencyMs: Math.max(0, Math.round(performance.now() - startedAtMs)),
+      usedActionIds: [],
+      usedToolIds: Array.from(collectedToolIds),
+      usedSkillIds: failedSkillIds,
+      usedLessonFingerprints: failedLessonFingerprints,
+    });
+
     if (lastTx) {
       return {
         tx: lastTx,
@@ -731,12 +978,102 @@ export class StateKernel<TState = unknown> {
         totalTokensUsed,
         fallbackReason,
         previousErrors,
+        ...(failureTelemetry ? { telemetry: failureTelemetry } : {}),
       };
     }
 
     throw new Error(
       `自癒閉環在 ${maxAttempts} 次嘗試後仍失敗：${previousErrors.at(-1)?.error ?? '未知錯誤'}`,
     );
+  }
+
+  private resolveLessonFingerprintsByIds(tenantId: string, lessonIds: string[]): string[] {
+    if (lessonIds.length === 0) return [];
+    const idSet = new Set(lessonIds);
+    const activeLessons = this.lessonRegistry.list(this.driver.domain, tenantId, false);
+    const fps: string[] = [];
+    for (const lesson of activeLessons) {
+      if (idSet.has(lesson.lessonId)) {
+        fps.push(lesson.fingerprint);
+      }
+    }
+    return fps;
+  }
+
+  private emitFulfillTelemetry(input: {
+    options: FulfillOptions<TState>;
+    sessionId: string;
+    success: boolean;
+    stepsUsed: number;
+    latencyMs: number;
+    usedActionIds: string[];
+    usedToolIds: string[];
+    usedSkillIds: string[];
+    usedLessonFingerprints: string[];
+  }): FulfillTelemetryReport | undefined {
+    const shouldRecord = input.options.recordTelemetry ?? this.autoTelemetry;
+    if (!shouldRecord) return undefined;
+
+    this.traceSeq += 1;
+    const recordedAt = new Date().toISOString();
+    const traceId = `trace-${this.traceSeq}-${createHash('sha256')
+      .update(`${this.driver.domain}\0${input.sessionId}\0${recordedAt}\0${this.traceSeq}`, 'utf8')
+      .digest('hex')
+      .slice(0, 10)}`;
+    const rulePackDigest = computeRulePacksDigest(this.rulePacksData);
+    const goalDigest = createHash('sha256')
+      .update(input.options.goal, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+
+    this.recordExecutionTrace({
+      traceId,
+      domain: this.driver.domain,
+      tenantId: input.options.actor.tenantId,
+      sessionId: input.sessionId,
+      goalDigest,
+      intentKeywords: extractGoalKeywords(input.options.goal),
+      paramKeys: Object.keys(input.options.params ?? {}).sort(),
+      success: input.success,
+      usedActionIds: [...new Set(input.usedActionIds)],
+      usedToolIds: [...new Set(input.usedToolIds)],
+      usedLessonFingerprints: [...new Set(input.usedLessonFingerprints)],
+      stepsUsed: input.stepsUsed,
+      latencyMs: input.latencyMs,
+      rulePackDigest,
+      recordedAt,
+      modelEpoch: this.currentModelEpochData,
+    });
+
+    const skillTransitions: Array<{ skillId: string; transitionedTo: AssetLifecycleState }> = [];
+    for (const skillId of new Set(input.usedSkillIds)) {
+      const skill = this.skillRegistry.getSkill(skillId);
+      if (skill && (skill.state === 'active' || skill.state === 'canary_active')) {
+        const res = this.recordSkillOnlineOutcome(skillId, { success: input.success });
+        if (res.transitionedTo) {
+          skillTransitions.push({ skillId, transitionedTo: res.transitionedTo });
+        }
+      }
+    }
+
+    const toolTransitions: Array<{ toolId: string; transitionedTo: AssetLifecycleState }> = [];
+    for (const toolId of new Set(input.usedToolIds)) {
+      const tool = this.toolRegistry.getTool(toolId);
+      if (tool && (tool.state === 'active' || tool.state === 'canary_active')) {
+        const res = this.recordToolOnlineOutcome(toolId, { success: input.success });
+        if (res.transitionedTo) {
+          toolTransitions.push({ toolId, transitionedTo: res.transitionedTo });
+        }
+      }
+    }
+
+    return {
+      traceId,
+      sessionId: input.sessionId,
+      recordedAt,
+      skillTransitions,
+      toolTransitions,
+    };
   }
 
   /**
@@ -1087,7 +1424,13 @@ export class StateKernel<TState = unknown> {
     nextPacks: AlangRulePack[],
     nextValidators: StateValidator<TState>[],
     actor: ActorContext,
-    options?: { humanAuthorized?: boolean; casStoreDir?: string; author?: string },
+    options?: {
+      humanAuthorized?: boolean;
+      casStoreDir?: string;
+      author?: string;
+      /** 規格熱升級時是否自動歸檔舊規格下產生的自動踩坑經驗（保留 manual_note，預設 true） */
+      archiveStaleLessons?: boolean;
+    },
   ): Promise<EvolveRulePacksReport> {
     assertPermission(actor, 'state:approve');
 
@@ -1139,7 +1482,9 @@ export class StateKernel<TState = unknown> {
     }
 
     this.updateRules(nextPacks, nextValidators);
-    const revalidation = await this.revalidateActions(actor);
+    const revalidation = await this.revalidateActions(actor, {
+      archiveStaleLessons: options?.archiveStaleLessons ?? true,
+    });
 
     const activeSpecHash = revalidation.rulePackDigest;
     const probationToolIds = this.toolRegistry.onRulePackEvolved(
@@ -1178,6 +1523,7 @@ export class StateKernel<TState = unknown> {
       revalidation,
       probationToolIds,
       probationSkillIds,
+      archivedLessonIds: revalidation.archivedLessonIds ?? [],
     };
   }
 
@@ -1289,6 +1635,7 @@ export class StateKernel<TState = unknown> {
       }
     }
 
+    let archivedLessonIds: string[] | undefined;
     if (options?.archiveStaleLessons) {
       const archivedLessons = this.lessonRegistry.archiveByStaleRuleDigest(
         this.driver.domain,
@@ -1298,6 +1645,7 @@ export class StateKernel<TState = unknown> {
       for (const lesson of archivedLessons) {
         this.store.saveLesson?.(lesson);
       }
+      archivedLessonIds = archivedLessons.map((l) => l.lessonId);
     }
 
     return {
@@ -1305,6 +1653,7 @@ export class StateKernel<TState = unknown> {
       checkedCount: activeActions.length,
       keptActions,
       invalidatedActions,
+      ...(archivedLessonIds !== undefined ? { archivedLessonIds } : {}),
     };
   }
 
@@ -2245,8 +2594,21 @@ export class StateKernel<TState = unknown> {
   /** 記錄任務執行軌跡（含成功與失敗對照）供離線因果睡眠整理器使用 */
   recordExecutionTrace(trace: ExecutionTraceRecord): void {
     const cloned = structuredClone(trace);
+    if (!cloned.recordedAt) {
+      cloned.recordedAt = new Date().toISOString();
+    }
+    if (!cloned.modelEpoch) {
+      cloned.modelEpoch = this.currentModelEpochData;
+    }
     this.executionTraces.push(cloned);
     this.store.saveExecutionTrace?.(cloned);
+  }
+
+  /** 列出該租戶已紀錄之執行軌跡（支援稽核與自訂查詢） */
+  listExecutionTraces(tenantId?: string): ExecutionTraceRecord[] {
+    return this.executionTraces
+      .filter((t) => t.domain === this.driver.domain && (!tenantId || t.tenantId === tenantId))
+      .map((t) => structuredClone(t));
   }
 
   /** 執行離線因果歸因睡眠整理，將去噪後之高因果貢獻元件打包為候選職業技能包並持久化 */
@@ -2257,14 +2619,66 @@ export class StateKernel<TState = unknown> {
     pairwiseInterference?: Record<string, string[]>;
     sensitiveLiterals?: string[];
     evaluatedModelEpoch?: string;
+    /** 依規格雜湊過濾軌跡：'current' 僅取當前規格包、'all' 或省略不過濾、或指定特定 digest */
+    rulePackDigest?: string | 'current' | 'all';
+    /** 依模型世代過濾軌跡：'current' 僅取當前模型世代、'all' 或省略不過濾、或指定特定 epoch */
+    modelEpoch?: string | 'current' | 'all';
+    /** 僅納入此 ISO 時間戳之後（含）的軌跡 */
+    sinceTimestamp?: string;
+    /** 滑動時間窗上限（毫秒）：僅納入距 now 不超過此時間窗的軌跡 */
+    maxTraceAgeMs?: number;
+    /** 計算滑動時間窗的基準時間（預設為當前時間） */
+    now?: Date | string;
   }): {
     candidateSkills: ConsolidatedSkillPack[];
     prunedNoiseAssets: CausalAssetAttribution[];
     attributions: CausalAssetAttribution[];
+    totalTraceCount: number;
+    filteredTraceCount: number;
   } {
+    const currentDigest = computeRulePacksDigest(this.rulePacksData);
     const tenantTraces = this.executionTraces.filter(
       (t) => t.domain === this.driver.domain && t.tenantId === options.actor.tenantId,
     );
+
+    const targetRuleDigest =
+      options.rulePackDigest === 'current'
+        ? currentDigest
+        : options.rulePackDigest && options.rulePackDigest !== 'all'
+          ? options.rulePackDigest
+          : undefined;
+    const targetModelEpoch =
+      options.modelEpoch === 'current'
+        ? this.currentModelEpochData
+        : options.modelEpoch && options.modelEpoch !== 'all'
+          ? options.modelEpoch
+          : undefined;
+
+    const nowMs =
+      options.now instanceof Date
+        ? options.now.getTime()
+        : typeof options.now === 'string'
+          ? Date.parse(options.now)
+          : Date.now();
+    const sinceMs = options.sinceTimestamp ? Date.parse(options.sinceTimestamp) : undefined;
+    const windowStartMs =
+      options.maxTraceAgeMs !== undefined ? nowMs - Math.max(0, options.maxTraceAgeMs) : undefined;
+    const cutoffMs =
+      sinceMs !== undefined && windowStartMs !== undefined
+        ? Math.max(sinceMs, windowStartMs)
+        : sinceMs ?? windowStartMs;
+
+    const filteredTraces = tenantTraces.filter((t) => {
+      if (targetRuleDigest !== undefined && t.rulePackDigest !== targetRuleDigest) return false;
+      if (targetModelEpoch !== undefined && t.modelEpoch !== targetModelEpoch) return false;
+      if (cutoffMs !== undefined && Number.isFinite(cutoffMs)) {
+        if (!t.recordedAt) return false;
+        const ts = Date.parse(t.recordedAt);
+        if (!Number.isFinite(ts) || ts < cutoffMs) return false;
+      }
+      return true;
+    });
+
     const defaultLabel: DualSecurityLabel = options.defaultLabel ?? {
       integrityLevel: 'grounded',
       confidentialityClearance: {
@@ -2280,19 +2694,23 @@ export class StateKernel<TState = unknown> {
     const res = consolidateSkillsOffline({
       domain: this.driver.domain,
       tenantId: options.actor.tenantId,
-      traces: tenantTraces,
+      traces: filteredTraces,
       defaultLabel,
-      rulePackDigest: computeRulePacksDigest(this.rulePacksData),
+      rulePackDigest: currentDigest,
       minCooccurrence: options.minCooccurrence,
       pairwiseInterference: options.pairwiseInterference,
       sensitiveLiterals: options.sensitiveLiterals,
-      evaluatedModelEpoch: options.evaluatedModelEpoch,
+      evaluatedModelEpoch: options.evaluatedModelEpoch ?? this.currentModelEpochData,
     });
     for (const skill of res.candidateSkills) {
       this.skillRegistry.registerSkill(skill);
       this.store.saveSkill?.(skill);
     }
-    return res;
+    return {
+      ...res,
+      totalTraceCount: tenantTraces.length,
+      filteredTraceCount: filteredTraces.length,
+    };
   }
 
   /** 使用可銷毀保留集驗收候選技能包並決定是否進入 canary_active */
@@ -2326,11 +2744,12 @@ export class StateKernel<TState = unknown> {
     return res;
   }
 
-  /** 模型代際升級掃描：將舊世代工具與技能包轉入 probation 以供反事實消融決定保留或淘汰 */
+  /** 模型代際升級掃描：同步更新當前模型世代並將舊世代工具與技能包轉入 probation 以供反事實消融決定保留或淘汰 */
   onModelEpochUpgraded(newModelEpoch: string): {
     probationToolIds: string[];
     probationSkillIds: string[];
   } {
+    this.currentModelEpochData = newModelEpoch;
     const probationToolIds = this.toolRegistry.onModelEpochUpgraded(
       this.driver.domain,
       newModelEpoch,
@@ -2348,6 +2767,170 @@ export class StateKernel<TState = unknown> {
       if (updated) this.store.saveSkill?.(updated);
     }
     return { probationToolIds, probationSkillIds };
+  }
+
+  /** 列出目前處於 probation（留校察看／待反事實消融重測）狀態之唯讀工具與職業技能包 */
+  listProbationAssets(tenantId?: string): {
+    tools: CanonicalReadOnlyTool[];
+    skills: ConsolidatedSkillPack[];
+  } {
+    return {
+      tools: this.toolRegistry.listTools({
+        domain: this.driver.domain,
+        tenantId,
+        state: 'probation',
+      }),
+      skills: this.skillRegistry.listSkills({
+        domain: this.driver.domain,
+        tenantId,
+        state: 'probation',
+      }),
+    };
+  }
+
+  /** 針對 probation 狀態之唯讀工具執行重考結案並持久化（通過轉 active、零/負增益轉 superseded、違規轉 quarantined） */
+  resolveToolProbation(
+    toolId: string,
+    input: {
+      actor: ActorContext;
+      passedRuleCheck: boolean;
+      passRateDeltaBps: number;
+      newRuleDigest?: string;
+      newModelEpoch?: string;
+    },
+  ): CanonicalReadOnlyTool {
+    if (
+      !hasPermission(input.actor, 'state:approve') &&
+      !hasPermission(input.actor, 'recipe:promote') &&
+      !hasPermission(input.actor, 'state:commit')
+    ) {
+      assertPermission(input.actor, 'state:approve');
+    }
+    const existing = this.toolRegistry.getTool(toolId);
+    if (!existing || existing.domain !== this.driver.domain || existing.tenantId !== input.actor.tenantId) {
+      throw new Error(`找不到屬於當前租戶的唯讀工具：${toolId}`);
+    }
+    const effectiveRuleDigest =
+      input.newRuleDigest ?? (input.passedRuleCheck ? computeRulePacksDigest(this.rulePacksData) : undefined);
+    const updated = this.toolRegistry.resolveProbation(toolId, {
+      passedRuleCheck: input.passedRuleCheck,
+      passRateDeltaBps: input.passRateDeltaBps,
+      newRuleDigest: effectiveRuleDigest,
+      newModelEpoch: input.newModelEpoch ?? this.currentModelEpochData,
+    });
+    this.store.saveTool?.(updated);
+    return updated;
+  }
+
+  /** 針對 probation 狀態之職業技能包執行重考結案並持久化（通過轉 active、零/負增益轉 superseded、違規轉 quarantined） */
+  resolveSkillProbation(
+    skillId: string,
+    input: {
+      actor: ActorContext;
+      passedRuleCheck: boolean;
+      passRateDeltaBps: number;
+      newRuleDigest?: string;
+      newModelEpoch?: string;
+    },
+  ): ConsolidatedSkillPack {
+    if (
+      !hasPermission(input.actor, 'state:approve') &&
+      !hasPermission(input.actor, 'recipe:promote') &&
+      !hasPermission(input.actor, 'state:commit')
+    ) {
+      assertPermission(input.actor, 'state:approve');
+    }
+    const existing = this.skillRegistry.getSkill(skillId);
+    if (!existing || existing.domain !== this.driver.domain || existing.tenantId !== input.actor.tenantId) {
+      throw new Error(`找不到屬於當前租戶的職業技能包：${skillId}`);
+    }
+    const effectiveRuleDigest =
+      input.newRuleDigest ?? (input.passedRuleCheck ? computeRulePacksDigest(this.rulePacksData) : undefined);
+    const updated = this.skillRegistry.resolveProbation(skillId, {
+      passedRuleCheck: input.passedRuleCheck,
+      passRateDeltaBps: input.passRateDeltaBps,
+      newRuleDigest: effectiveRuleDigest,
+      newModelEpoch: input.newModelEpoch ?? this.currentModelEpochData,
+    });
+    this.store.saveSkill?.(updated);
+    return updated;
+  }
+
+  /**
+   * 輕量反事實消融重測器（Probation Ablation Helper）：
+   * 依據成對對照樣本（withAsset vs withoutAsset）或可選工具沙盒探測，自動計算 passRateDeltaBps
+   * 並結案持久化為 active / superseded / quarantined，徹底打通 probation 出口閉環。
+   */
+  async runProbationAblation(options: {
+    actor: ActorContext;
+    assetKind: 'tool' | 'skill';
+    assetId: string;
+    cases?: ProbationAblationCase[];
+    evaluator?: () => Promise<ProbationAblationCase[]> | ProbationAblationCase[];
+    /** 當 assetKind === 'tool' 時可選傳入探測參數，先於零能力沙盒重驗該工具是否仍可安全無誤執行 */
+    toolProbeParams?: Record<string, unknown>;
+    newModelEpoch?: string;
+  }): Promise<ProbationAblationReport> {
+    const cases = options.evaluator ? await options.evaluator() : (options.cases ?? []);
+    if (cases.length === 0) {
+      throw new Error('E_ABLATION_EMPTY_CASES: 反事實消融重測至少需提供 1 筆對照樣本');
+    }
+
+    let sandboxProbeOk = true;
+    if (options.assetKind === 'tool' && options.toolProbeParams !== undefined) {
+      try {
+        await this.runReadOnlyTool({
+          actor: options.actor,
+          toolIdOrName: options.assetId,
+          params: options.toolProbeParams,
+          allowNonActive: true,
+        });
+      } catch {
+        sandboxProbeOk = false;
+      }
+    }
+
+    const totalCases = cases.length;
+    const withPassed = cases.filter((c) => c.withAssetPassed).length;
+    const withoutPassed = cases.filter((c) => c.withoutAssetPassed).length;
+    const hasRuleViolation = cases.some((c) => c.ruleViolation === true);
+
+    const withPassRate = withPassed / totalCases;
+    const withoutPassRate = withoutPassed / totalCases;
+    const passRateDeltaBps = Math.round((withPassRate - withoutPassRate) * 10000);
+    const passedRuleCheck = sandboxProbeOk && !hasRuleViolation;
+    const rulePackDigest = computeRulePacksDigest(this.rulePacksData);
+    const effectiveModelEpoch = options.newModelEpoch ?? this.currentModelEpochData;
+
+    const resolved =
+      options.assetKind === 'tool'
+        ? this.resolveToolProbation(options.assetId, {
+            actor: options.actor,
+            passedRuleCheck,
+            passRateDeltaBps,
+            newRuleDigest: rulePackDigest,
+            newModelEpoch: effectiveModelEpoch,
+          })
+        : this.resolveSkillProbation(options.assetId, {
+            actor: options.actor,
+            passedRuleCheck,
+            passRateDeltaBps,
+            newRuleDigest: rulePackDigest,
+            newModelEpoch: effectiveModelEpoch,
+          });
+
+    return {
+      assetKind: options.assetKind,
+      assetId: options.assetId,
+      totalCases,
+      withPassRate: Number(withPassRate.toFixed(6)),
+      withoutPassRate: Number(withoutPassRate.toFixed(6)),
+      passRateDeltaBps,
+      passedRuleCheck,
+      resolvedState: resolved.state,
+      rulePackDigest,
+      modelEpoch: effectiveModelEpoch,
+    };
   }
 
   private persistTx(tx: KernelTransaction<TState>): void {
