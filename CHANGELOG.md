@@ -4,6 +4,34 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [0.7.0] - 2026-12-14
+
+### Highlights
+- **Remote Heterogeneous Control Plane (`HttpStateDriver` + `createRemoteDomainValidator`)** — attach existing Python / .NET / Java Systems of Record and domain calculation engines over HTTP or UDS/Named Pipes with optimistic locking (`expectedRevisionTag`, HTTP 409 → `StaleTransactionError`) and multi-entity actor scoping.
+- **v4 Evolution Primitives (PR 1–3 + v4.1 Persistence & Pilot)** — first-class Class-B batch contact-sheet verification (`createBatchGroundedValidator`), Tier-2 SHA-256 attested external CLI bridges + versioned Outbox Canary with SQLite-persisted `e-Process` / `CUSUM` telemetry, and bidirectional `ConsolidatedSkillPack` ⇄ `SKILL.md` portability bridge.
+- **Zero external npm dependencies**, untouched locked 8-table SQLite governance schemas, and **34 test files / 167 passing tests**.
+
+### Added
+- **Remote Heterogeneous Driver & Domain Validator (`src/kernel/remote.ts`, `tests/kernel_remote_driver.test.ts`)**:
+  - Added `HttpStateDriver` supporting async `readSnapshot()`, `resolveCurrentVersion()`, `expectedRevisionTag` (ETag/hash optimistic concurrency), and `RemoteVersionConflictError` → `StaleTransactionError` rebase translation.
+  - Added `createRemoteDomainValidator()` supporting HTTP/UDS endpoints with configurable `fail_closed` / `throw` transport policy.
+- **PR 1 — Batch Grounded Contact-Sheet Verifier (`src/kernel/grounded-verifier.ts`, `tests/grounded_verifier.test.ts`)**:
+  - Added domain-agnostic `createBatchGroundedValidator()` aligned with `class_b_grounded`: zero-cost skip on empty diffs, automatic chunking (`maxItemsPerSheet`), `[sheet:<sha256>]` traceable issue codes, optional `requireExplicitVerdictPerItem` omission guard, and `onAllBatchesPassed` callback.
+  - Updated `StateKernel.validateStateWithValidators()` so warning-only reports commit cleanly while preserving warnings in `tx.validation.issues`, while errors block commit and feed `fulfill()` self-healing + `VeteranLesson` distillation.
+- **PR 2 & v4.1 — Tier-2 Attested CLI Bridge & Versioned Outbox Canary (`src/kernel/external-bridge.ts`, `tests/external_bridge_evolution.test.ts`)**:
+  - Added `computeFileSha256()`, `verifyBridgeScriptAttestation()`, and `invokeAttestedBridge()` with `shell: false`, stdin JSON payloads, pre-execution SHA-256 tamper rejection (`BRIDGE_DIGEST_MISMATCH`), executable allowlists, timeout process termination, output byte limits, and optional CaMeL `outputDeclassifier`.
+  - Extended `CanonicalReadOnlyTool` with `tier: 'tier2_attested_cli'` and added `kernel.registerAttestedExternalTool()` + `kernel.invokeReadOnlyTool()`.
+  - Added `kernel.registerVersionedEffectHandler()` and `kernel.getEffectHandlerStatus()` (100% compatible with `registerEffectHandler()`), wiring deterministic Canary traffic routing, Anytime-Valid `e-Process` auto-promotion, resetting `CUSUM` quarantine with automatic fallback to `active`, versioned rollback compensation, and SQLite cold-restart persistence (`kernel_effect_handlers`) so `e-Process` progress and `quarantined` circuit-breakers survive restarts.
+- **PR 3 — `ConsolidatedSkillPack` ⇄ `SKILL.md` Portability Bridge (`src/kernel/skill-portability.ts`, `tests/skill_portability.test.ts`)**:
+  - Added `exportActiveSkillPackToDir()` (blocks non-`active` packs by default; outputs valid YAML frontmatter `SKILL.md`, `manifest.json`, optional `references/lessons.md`, `resources/spec.alang`, and SHA-256 attested `scripts/*`).
+  - Added `importSkillDirAsApprenticeship()` (verifies script path safety and SHA-256 digests, then routes all imported steps through `kernel.learnFromExemplars()` CaMeL isolation and `sensitiveLiterals` scanning, downgrading imported skills to `candidate`).
+- **v4 End-to-End Integration Pilot (`examples/pilots/v4-grounded-pipeline/demo.ts`, `npm run pilot:v4`, `tests/pilot_v4_grounded_pipeline.test.ts`)**:
+  - Connects PR 1 batch grounded self-healing, PR 2 Tier-2 attested CLI + cold-restart Outbox Canary promotion, and PR 3 cross-domain skill export/import in a single zero-dependency flow.
+- **Roadmap & Onboarding Docs**:
+  - Added [docs/evolution-roadmap-v4.md](docs/evolution-roadmap-v4.md) and updated `AGENTS.md` API quick reference with all new v0.7.0 primitives.
+
+---
+
 ## [0.6.0] - 2026-12-13
 
 ### Highlights

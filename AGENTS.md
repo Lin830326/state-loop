@@ -18,6 +18,7 @@
 | 場景 | 選用入口 | 說明 |
 | :--- | :--- | :--- |
 | **內嵌進 Node.js 應用狀態（首選）** | `StateKernel` (`src/kernel/kernel.ts`) | 直接治理任意 JSON State，支援 Draft/Verify/Commit/Rollback、0-Token 結晶、CaMeL 防注入、Outbox 補償與 SL-AESA v3 自主演化 |
+| **異質語言控制面（Python / .NET / Java）** | `StateKernel` ＋ `HttpStateDriver` ＋ `createRemoteDomainValidator` (`src/kernel/remote.ts`) | Node 端跑滿血 `StateKernel` ＋ A-Lang，透過 HTTP/UDS 掛載既有異質系統之 System of Record 與專業計算驗證引擎 |
 | **外部既有系統檔案橋接** | `StateLoopEngine` (`src/core/engine.ts`) | 透過唯讀 `/input`、`/context` 與 `/output` + `verify-output` 沙盒執行 |
 
 ---
@@ -114,6 +115,12 @@ await pack.dispose();
 | 臨摹外部範例學習（師承閉環） | `await kernel.learnFromExemplars({ actor, exemplars, deconstructor, allowedSourceMatcher?, allowedArchetypes?, sensitiveLiterals?, synthesizeSkillPack? })`（CaMeL 隔離防注入 → `VeteranLesson (kind: 'apprenticeship')` ＋候選 `ConsolidatedSkillPack`） |
 | 離線因果睡眠整理技能 | `kernel.consolidateSkills({ actor, minCooccurrence, rulePackDigest: 'current', modelEpoch: 'current', maxTraceAgeMs })` |
 | Probation 重考結案 | `kernel.listProbationAssets(tenantId)` / `kernel.resolveToolProbation(...)` / `kernel.resolveSkillProbation(..., { archiveBoundLessonsOnRetire?: true })` / `await kernel.runProbationAblation({ actor, assetKind, assetId, cases, toolProbeParams? })` |
+| 遠端異質狀態驅動器（HTTP / UDS） | `new HttpStateDriver({ domain, baseUrl?, socketPath?, endpoints?, readMethod?, headers?, getHeaders?, timeoutMs? })`（支援 `readSnapshot`、`expectedRevisionTag` 與 HTTP 409 → `StaleTransactionError`） |
+| 遠端領域確定性驗證器（HTTP / UDS） | `createRemoteDomainValidator({ name?, baseUrl?, socketPath?, endpoint?, headers?, timeoutMs?, onTransportError?: 'fail_closed' \| 'throw' })` |
+| 批次接觸表實證驗收器（Class-B） | `createBatchGroundedValidator({ validatorName, selectItems, composeBatchSheet, inspectBatchSheet, maxItemsPerSheet?, requireExplicitVerdictPerItem?, onAllBatchesPassed? })`（純 `warning` 放行並保留於 `tx.validation.issues`） |
+| Tier-2 雜湊驗真外部 CLI 橋接器 | `await invokeAttestedBridge(spec, stdinPayload, { allowedExecutables? })` / `kernel.registerAttestedExternalTool(...)` / `await kernel.invokeReadOnlyTool(...)`（防竄改 `BRIDGE_DIGEST_MISMATCH`＋零 Shell 注入） |
+| 版本化 Outbox Canary 與熔斷 | `kernel.registerVersionedEffectHandler(effectName, { handlerId, version, lifecycleState, bridgeSpec?, execute, compensate? })` ＋ `kernel.getEffectHandlerStatus(effectName?)` ＋ `await kernel.dispatchPendingEffects(tenantId?, { canaryTrafficRatio? })` |
+| 技能包 ⇄ `SKILL.md` 雙向遷移橋 | `await exportActiveSkillPackToDir(pack, outDir, { allowNonActive?, alangSpecSource?, lessons?, tools? })` / `await importSkillDirAsApprenticeship(kernel, actor, skillDir, { allowedSourceMatcher?, sensitiveLiterals?, skillPackName? })` |
 
 ---
 

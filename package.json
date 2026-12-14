@@ -1,6 +1,6 @@
 {
   "name": "state-loop",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
   "private": true,
   "description": "內嵌於未來軟體的 State over Action + 雙循環（Dual-Loop）與 SL-AESA v3 自主工具／技能演化 Harness 框架（含零能力 SSI 沙盒、CaMeL 雙 LLM 防注入、因果睡眠整理、0-Token 結晶、老員工記憶與 A-Lang Ω v2.2.1 Z3/World 把關）",
@@ -13,7 +13,7 @@
     "spec:check": "alang check specs/run_lifecycle.alang --z3 --strict",
     "spec:build": "alang build specs/run_lifecycle.alang --out generated/run_lifecycle.ts --target ts --z3 --strict --emit-tests generated/run_lifecycle.test.ts",
     "spec:explain": "alang explain specs/run_lifecycle.alang --z3 --strict",
-    "test": "node --test generated/run_lifecycle.test.ts tests/lifecycle.test.ts tests/sandbox.test.ts tests/dual_loop.test.ts tests/adapters_e2e.test.ts tests/architecture.test.ts tests/store_persistence.test.ts tests/executors.test.ts tests/console_http.test.ts tests/kernel_security.test.ts tests/runner_http.test.ts tests/kernel_evolution.test.ts tests/kernel_maturation.test.ts tests/kernel_production.test.ts tests/kernel_omega_v2.test.ts tests/pilot_potao_deck.test.ts tests/alang-relay-sandbox.test.ts tests/alang-pack-world.test.ts tests/blind-wind-tunnel.test.ts tests/veteran_lessons.test.ts tests/aesa_v3_ssi_runtime.test.ts tests/aesa_v3_assets.test.ts tests/aesa_v3_dual_llm_and_sleep.test.ts tests/aesa_v3_kernel_e2e.test.ts tests/aesa_v3_closed_loop.test.ts tests/apprenticeship_loop.test.ts tests/pilot_site_change_order.test.ts tests/pilot_aesthetic_frontend.test.ts tests/pilot_market_pulse.test.ts tests/pilot_kigumi_tower.test.ts",
+    "test": "node --test generated/run_lifecycle.test.ts tests/lifecycle.test.ts tests/sandbox.test.ts tests/dual_loop.test.ts tests/adapters_e2e.test.ts tests/architecture.test.ts tests/store_persistence.test.ts tests/executors.test.ts tests/console_http.test.ts tests/kernel_security.test.ts tests/runner_http.test.ts tests/kernel_evolution.test.ts tests/kernel_maturation.test.ts tests/kernel_production.test.ts tests/kernel_omega_v2.test.ts tests/kernel_remote_driver.test.ts tests/grounded_verifier.test.ts tests/external_bridge_evolution.test.ts tests/skill_portability.test.ts tests/pilot_v4_grounded_pipeline.test.ts tests/pilot_potao_deck.test.ts tests/alang-relay-sandbox.test.ts tests/alang-pack-world.test.ts tests/blind-wind-tunnel.test.ts tests/veteran_lessons.test.ts tests/aesa_v3_ssi_runtime.test.ts tests/aesa_v3_assets.test.ts tests/aesa_v3_dual_llm_and_sleep.test.ts tests/aesa_v3_kernel_e2e.test.ts tests/aesa_v3_closed_loop.test.ts tests/apprenticeship_loop.test.ts tests/pilot_site_change_order.test.ts tests/pilot_aesthetic_frontend.test.ts tests/pilot_market_pulse.test.ts tests/pilot_kigumi_tower.test.ts",
     "runner": "node src/runner/cli.ts",
     "demo": "node src/demo.ts",
     "demo:kernel": "node examples/embedded-apps/demo-kernel.ts",
@@ -22,6 +22,7 @@
     "pilot:aesthetic": "node examples/pilots/aesthetic-frontend-studio/demo.ts",
     "pilot:market": "node examples/pilots/market-pulse-app/demo.ts",
     "pilot:kigumi": "node examples/pilots/kigumi-tower-game/demo.ts",
+    "pilot:v4": "node examples/pilots/v4-grounded-pipeline/demo.ts",
     "pilot:relay": "node examples/pilots/alang-relay-sandbox/demo.ts",
     "pilot:blind-bench": "node examples/pilots/alang-relay-sandbox/blind-bench.ts",
     "console": "node examples/devtools/console-demo.ts"
