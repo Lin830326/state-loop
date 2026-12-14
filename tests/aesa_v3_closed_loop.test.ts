@@ -575,7 +575,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
   } finally {
     await packV1.dispose();
     await packV2.dispose();
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -926,6 +926,6 @@ test('防呆改進：compileFromFile 自動取 (module "...") 觸發跨檔 Z3 �
     kernel.close();
     await packV1.dispose();
     await packV2Relax.dispose();
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

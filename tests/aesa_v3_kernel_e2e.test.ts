@@ -387,6 +387,6 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
   } finally {
     await packV1.dispose();
     await packV2.dispose();
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

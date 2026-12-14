@@ -412,7 +412,7 @@ test('臨摹師承閉環 2：CUSUM 實戰退化降級 → 消融淘汰自動歸�
     }
   } finally {
     await pack.dispose();
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

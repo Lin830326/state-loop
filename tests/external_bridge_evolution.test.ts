@@ -36,7 +36,8 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   try {
     await fn(dir);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    // Windows 上 SQLite（WAL）關閉後檔案可能短暫處於待刪除狀態，rmdir 會偶發 ENOTEMPTY；比照 kernel_maturation.test.ts 重試
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 

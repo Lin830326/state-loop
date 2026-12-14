@@ -180,7 +180,7 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
       await packV3.dispose();
     }
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -260,7 +260,7 @@ test('Omega 2：SHA-256 釘選跨檔 (import ...) + 有界向量量詞 + 128-bit
           err.diagnostics.some((d) => d.code === 'E_IMPORT_HASH_MISMATCH'),
       );
     } finally {
-      await rm(tmpDir, { recursive: true, force: true });
+      await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   } finally {
     await pack.dispose();
@@ -572,7 +572,7 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
     );
   } finally {
     await pack.dispose();
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -741,7 +741,7 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
     assert.equal(freshAfterRestart.status, 'committed');
     restarted.close();
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -1024,6 +1024,6 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
     assert.equal(outbox[0].transcriptMerkleRoot, transcript.transcript_merkle_root);
     buyerKernel.close();
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

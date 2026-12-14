@@ -135,6 +135,6 @@ test('SqliteRunStore 跨重啟持久化：重啟引擎後可續辦 Approve -> Co
   } finally {
     if (engine1) await engine1.close();
     if (engine2) await engine2.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

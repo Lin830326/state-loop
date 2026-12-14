@@ -73,7 +73,7 @@ test('開放沙盒接力模式（免 API Key）：openSandboxRun -> 外部寫檔
     assert.ok(finalized.scriptContent?.includes('STATE_LOOP_OUTPUT_DIR'));
   } finally {
     await engine.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -112,7 +112,7 @@ test('createCliBridgeExecutor：呼叫外部 CLI 指令並整合 verify-output �
     assert.equal(run.verifyAttempts, 1);
   } finally {
     await engine.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -272,6 +272,6 @@ test('createOpenAICompatibleExecutor：模擬 Ollama/API tool-calling 迴圈、�
     assert.ok(capturedToolMessages.some((m) => m.includes('SEC_SCRIPT_FORBIDDEN')));
   } finally {
     await engine.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

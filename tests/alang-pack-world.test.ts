@@ -216,7 +216,7 @@ test('AlangRulePack SDK 升級：worlds 目錄、getWorldLens、auditDocument、
       assert.equal(sol.price, 9500);
       assert.equal(sol.lead_days, 5);
     } finally {
-      await rm(dealDir, { recursive: true, force: true });
+      await rm(dealDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   } finally {
     await pack.dispose();
@@ -288,7 +288,7 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
     await p1.dispose();
     await p2.dispose();
     await p3.dispose();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -348,6 +348,6 @@ test('alang 2.2.1 補丁驗證：UTF-8 BOM 容忍、CAS compact @rule 摘要與�
     await packFromSource.dispose();
     await packFromFile.dispose();
     await worldPack.dispose();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

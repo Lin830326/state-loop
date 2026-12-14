@@ -187,7 +187,7 @@ test('領域 1 E2E（敘事 HTML 報表）：RLS 隔離 + 資安掃描閉環 + D
     assert.ok(adapter.getActiveReport().html.includes('2026-Q4'));
     assert.equal(engine.getRun(run2.runId)?.lifecycle.state, 'rolled_back');
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -329,6 +329,6 @@ test('領域 2 E2E（異常數據對帳 JSON）：數值平衡閉環 + 強制人
         err.ruleErrors.includes('human_approval_required'),
     );
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
