@@ -7,9 +7,11 @@ import type {
   BurnableHoldoutEpoch,
   CanonicalReadOnlyTool,
   ConsolidatedSkillPack,
+  CusumDriftState,
   DeclassifierSchema,
   DeterministicExecutionEnv,
   DualSecurityLabel,
+  EProcessState,
   FieldLabelMap,
   QuarantinedExtractionResult,
   ThresholdoutVerdict,
@@ -20,7 +22,15 @@ import { AlangCASClient } from './alang-pack.ts';
 import type { AlangMemoryEvolutionReport, AlangRulePack } from './alang-pack.ts';
 import { distillExemplarsPipeline } from './apprenticeship.ts';
 import type { LearnFromExemplarsOptions, LearnFromExemplarsReport } from './apprenticeship.ts';
-import { BurnableHoldoutPool, SkillRegistry, ToolRegistry } from './assets.ts';
+import {
+  BurnableHoldoutPool,
+  SkillRegistry,
+  ToolRegistry,
+  createInitialCusum,
+  createInitialEProcess,
+  updateCusum,
+  updateEProcess,
+} from './assets.ts';
 import {
   consolidateSkillsOffline,
   selectNonConflictingSkills,
@@ -31,6 +41,12 @@ import {
   runQuarantinedExtraction,
   sanitizeStateForPrivilegedPlanner,
 } from './dual-llm.ts';
+import {
+  ExternalBridgeError,
+  invokeAttestedBridge,
+  verifyBridgeScriptAttestation,
+} from './external-bridge.ts';
+import type { AttestedExternalBridgeSpec } from './external-bridge.ts';
 import { executeReadOnlyToolWithWitness } from './ssi-runtime.ts';
 import {
   CapabilityRevocationRegistry,
@@ -58,6 +74,7 @@ import {
 import { WasmReflexPool, executeIsolatedTransform } from './runtime.ts';
 import { InMemoryKernelStore, SqliteKernelStore, computeCodeDigest } from './store.ts';
 import type { KernelStore } from './store.ts';
+import { RemoteVersionConflictError } from './types.ts';
 import type {
   AgentKernelContext,
   AlangFlowContextShape,
@@ -68,6 +85,7 @@ import type {
   EffectDispatchReport,
   EffectExtractor,
   EffectHandler,
+  EffectHandlerEvolutionState,
   EpistemicInputEnvelope,
   EvolveRulePacksReport,
   ExecutionObservation,
@@ -86,10 +104,30 @@ import type {
   RevalidationReport,
   RuntimeLimits,
   StateDriver,
+  StateSnapshot,
   StateValidator,
+  VersionedEffectHandlerRegistration,
   VeteranLesson,
   WasmReflexRegistrationOptions,
 } from './types.ts';
+
+interface VersionedEffectHandlerEntry {
+  effectName: string;
+  handlerId: string;
+  version: string;
+  lifecycleState: AssetLifecycleState;
+  bridgeSpec?: AttestedExternalBridgeSpec;
+  execute: EffectHandler['execute'];
+  compensate?: EffectHandler['compensate'];
+  eProcess: EProcessState;
+  cusum: CusumDriftState;
+  cusumOptions?: { baselineRate?: number; degradedRate?: number; alarmThreshold?: number };
+  invocations: number;
+  successes: number;
+  failures: number;
+  registeredAt: string;
+  updatedAt: string;
+}
 
 /** 併發事務衝突：草稿所基於的基底版本已過期，必須先執行 Rebase */
 export class StaleTransactionError extends Error {
@@ -163,6 +201,8 @@ export interface StateKernelOptions<TState = unknown> {
   sanitizeUntrustedInContext?: boolean;
   /** fulfill() 未提供自訂 actionMatcher 時的 0-Token Action 比對策略（預設 'exact_name'；設為 'param_keys_unique' 可依唯一參數鍵自動命中） */
   actionMatchStrategy?: 'exact_name' | 'param_keys_unique';
+  /** 選配：Tier-2 外部確定性 CLI 橋接器允許執行的主程式白名單 */
+  allowedBridgeExecutables?: string[];
 }
 
 export interface EvolveStateOptions {
@@ -297,6 +337,7 @@ export class StateKernel<TState = unknown> {
   readonly autoTelemetry: boolean;
   readonly sanitizeUntrustedInContext: boolean;
   readonly actionMatchStrategy: 'exact_name' | 'param_keys_unique';
+  readonly allowedBridgeExecutables?: string[];
   readonly runtimeLimits?: RuntimeLimits;
   readonly store: KernelStore;
   readonly flowPolicy?: AlangFlowPolicy<TState>;
@@ -312,6 +353,8 @@ export class StateKernel<TState = unknown> {
   private currentModelEpochData: string;
   private readonly transactions = new Map<string, KernelTransaction<TState>>();
   private readonly effectHandlers = new Map<string, EffectHandler>();
+  private readonly versionedEffectHandlers = new Map<string, VersionedEffectHandlerEntry[]>();
+  private readonly persistedEffectHandlerStates = new Map<string, EffectHandlerEvolutionState>();
   private readonly executionTraces: ExecutionTraceRecord[] = [];
   private txSeq = 0;
   private effectSeq = 0;
@@ -344,6 +387,9 @@ export class StateKernel<TState = unknown> {
     this.autoTelemetry = options.autoTelemetry ?? true;
     this.sanitizeUntrustedInContext = options.sanitizeUntrustedInContext ?? true;
     this.actionMatchStrategy = options.actionMatchStrategy ?? 'exact_name';
+    this.allowedBridgeExecutables = options.allowedBridgeExecutables
+      ? [...options.allowedBridgeExecutables]
+      : undefined;
     this.currentModelEpochData = options.currentModelEpoch ?? 'epoch-default';
     this.runtimeLimits = options.runtimeLimits;
     this.store =
@@ -368,6 +414,36 @@ export class StateKernel<TState = unknown> {
 
   get currentModelEpoch(): string {
     return this.currentModelEpochData;
+  }
+
+  /**
+   * 統一讀取驅動器快照（優先使用非同步 readSnapshot 以支援遠端異質 System of Record 與多實體路由）。
+   */
+  private async readDriverSnapshot(actor: ActorContext): Promise<StateSnapshot<TState>> {
+    if (this.driver.readSnapshot) {
+      return this.driver.readSnapshot(actor);
+    }
+    const version = this.driver.resolveCurrentVersion
+      ? (await this.driver.resolveCurrentVersion(actor)).version
+      : this.driver.getCurrentVersion();
+    const state = await this.driver.readState(actor);
+    return { state, version };
+  }
+
+  /**
+   * 統一解析目前遠端／本地版本與選配修訂標籤（優先走非同步 resolveCurrentVersion 或 readSnapshot）。
+   */
+  private async resolveDriverVersion(
+    actor: ActorContext,
+  ): Promise<{ version: number; revisionTag?: string }> {
+    if (this.driver.resolveCurrentVersion) {
+      return this.driver.resolveCurrentVersion(actor);
+    }
+    if (this.driver.readSnapshot) {
+      const snap = await this.driver.readSnapshot(actor);
+      return { version: snap.version, revisionTag: snap.revisionTag };
+    }
+    return { version: this.driver.getCurrentVersion() };
   }
 
   private hydrateFromStore(): void {
@@ -429,6 +505,12 @@ export class StateKernel<TState = unknown> {
       this.executionTraces.push(trace);
     }
     this.traceSeq = savedTraces.length;
+
+    const savedHandlerStates = this.store.loadEffectHandlerStates?.(domain) ?? [];
+    this.persistedEffectHandlerStates.clear();
+    for (const hs of savedHandlerStates) {
+      this.persistedEffectHandlerStates.set(`${hs.effectName}::${hs.handlerId}`, hs);
+    }
   }
 
   /**
@@ -448,7 +530,7 @@ export class StateKernel<TState = unknown> {
     },
   ): Promise<AgentKernelContext<TState>> {
     assertPermission(actor, 'snapshot:read');
-    const rawState = await this.driver.readState(actor);
+    const { state: rawState } = await this.readDriverSnapshot(actor);
 
     const shouldSanitize = taskHint?.sanitizeUntrusted ?? this.sanitizeUntrustedInContext;
     let exposedState: TState = rawState;
@@ -780,6 +862,146 @@ export class StateKernel<TState = unknown> {
   /** 註冊外部副作用的執行與回滾補償處理器（由宿主執行，Sandbox 內程式碼永遠不可直接觸及外界） */
   registerEffectHandler(effectName: string, handler: EffectHandler): void {
     this.effectHandlers.set(effectName, handler);
+  }
+
+  /**
+   * 註冊版本化外部副作用處理器（與 registerEffectHandler 100% 並存相容）：
+   *   - 支援同一 effectName 並存 active 基準版與 canary_active 金絲雀新版
+   *   - 金絲雀成功推進 e-Process（達門檻自動晉升為新 active、舊版轉 superseded）
+   *   - 金絲雀失敗推進重置式 CUSUM（達警戒自動打入 quarantined 並自動回退 active 舊版投遞）
+   */
+  registerVersionedEffectHandler(
+    effectName: string,
+    registration: VersionedEffectHandlerRegistration,
+  ): EffectHandlerEvolutionState {
+    if (!effectName.trim()) {
+      throw new Error('effectName 不可為空');
+    }
+    if (!registration.handlerId.trim()) {
+      throw new Error('VersionedEffectHandlerRegistration.handlerId 不可為空');
+    }
+    if (registration.bridgeSpec && registration.bridgeSpec.capabilityMode !== 'outbox_effect') {
+      throw new ExternalBridgeError(
+        'BRIDGE_CAPABILITY_MISMATCH',
+        registration.bridgeSpec.bridgeId,
+        `Outbox 處理器僅允許綁定 capabilityMode 為 "outbox_effect" 的橋接規格（目前為 "${registration.bridgeSpec.capabilityMode}"）`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const list = this.versionedEffectHandlers.get(effectName) ?? [];
+    const persistKey = `${effectName}::${registration.handlerId}`;
+    const savedState = !registration.resetEvolutionState
+      ? this.persistedEffectHandlerStates.get(persistKey)
+      : undefined;
+    const restoredFromStore = Boolean(savedState && savedState.version === registration.version);
+
+    if (!restoredFromStore) {
+      for (const existing of list) {
+        if (existing.handlerId === registration.handlerId) continue;
+        if (
+          registration.lifecycleState === 'active' &&
+          existing.lifecycleState === 'active'
+        ) {
+          existing.lifecycleState = 'superseded';
+          existing.updatedAt = now;
+          this.persistEffectHandlerState(existing);
+        } else if (
+          registration.lifecycleState === 'canary_active' &&
+          existing.lifecycleState === 'canary_active'
+        ) {
+          existing.lifecycleState = 'superseded';
+          existing.updatedAt = now;
+          this.persistEffectHandlerState(existing);
+        }
+      }
+    }
+
+    const entry: VersionedEffectHandlerEntry = {
+      effectName,
+      handlerId: registration.handlerId,
+      version: registration.version,
+      lifecycleState: restoredFromStore ? savedState!.lifecycleState : registration.lifecycleState,
+      bridgeSpec: registration.bridgeSpec ? structuredClone(registration.bridgeSpec) : undefined,
+      execute: registration.execute,
+      compensate: registration.compensate,
+      eProcess: restoredFromStore
+        ? structuredClone(savedState!.eProcess)
+        : createInitialEProcess(registration.eProcessOptions),
+      cusum: restoredFromStore
+        ? structuredClone(savedState!.cusum)
+        : createInitialCusum(registration.cusumOptions),
+      cusumOptions: registration.cusumOptions ? { ...registration.cusumOptions } : undefined,
+      invocations: restoredFromStore ? savedState!.invocations : 0,
+      successes: restoredFromStore ? savedState!.successes : 0,
+      failures: restoredFromStore ? savedState!.failures : 0,
+      registeredAt: restoredFromStore ? savedState!.registeredAt : now,
+      updatedAt: restoredFromStore ? savedState!.updatedAt : now,
+    };
+
+    const existingIdx = list.findIndex((item) => item.handlerId === registration.handlerId);
+    if (existingIdx >= 0) {
+      list[existingIdx] = entry;
+    } else {
+      list.push(entry);
+    }
+    this.versionedEffectHandlers.set(effectName, list);
+    return this.persistEffectHandlerState(entry);
+  }
+
+  private persistEffectHandlerState(
+    entry: VersionedEffectHandlerEntry,
+  ): EffectHandlerEvolutionState {
+    const state = this.toEffectHandlerEvolutionState(entry);
+    this.persistedEffectHandlerStates.set(`${entry.effectName}::${entry.handlerId}`, state);
+    this.store.saveEffectHandlerState?.(this.driver.domain, state);
+    return state;
+  }
+
+  /** 查詢已註冊之版本化 Outbox 副作用處理器演化狀態（e-Process / CUSUM / 生命週期） */
+  getEffectHandlerStatus(effectName?: string): EffectHandlerEvolutionState[] {
+    if (effectName !== undefined) {
+      return (this.versionedEffectHandlers.get(effectName) ?? []).map((e) =>
+        this.toEffectHandlerEvolutionState(e),
+      );
+    }
+    const all: EffectHandlerEvolutionState[] = [];
+    for (const entries of this.versionedEffectHandlers.values()) {
+      for (const entry of entries) {
+        all.push(this.toEffectHandlerEvolutionState(entry));
+      }
+    }
+    return all;
+  }
+
+  private toEffectHandlerEvolutionState(
+    entry: VersionedEffectHandlerEntry,
+  ): EffectHandlerEvolutionState {
+    return {
+      effectName: entry.effectName,
+      handlerId: entry.handlerId,
+      version: entry.version,
+      lifecycleState: entry.lifecycleState,
+      hasBridgeSpec: Boolean(entry.bridgeSpec),
+      ...(entry.bridgeSpec ? { bridgeId: entry.bridgeSpec.bridgeId } : {}),
+      eProcess: structuredClone(entry.eProcess),
+      cusum: structuredClone(entry.cusum),
+      invocations: entry.invocations,
+      successes: entry.successes,
+      failures: entry.failures,
+      registeredAt: entry.registeredAt,
+      updatedAt: entry.updatedAt,
+    };
+  }
+
+  private hasCompensatorForEffect(effectName: string): boolean {
+    if (this.effectHandlers.get(effectName)?.compensate) return true;
+    const versioned = this.versionedEffectHandlers.get(effectName) ?? [];
+    return versioned.some(
+      (entry) =>
+        (entry.lifecycleState === 'active' || entry.lifecycleState === 'canary_active') &&
+        Boolean(entry.compensate),
+    );
   }
 
   listOutboxEffects(tenantId: string, status?: OutboxStatus): OutboxEffectRecord[] {
@@ -1316,8 +1538,9 @@ export class StateKernel<TState = unknown> {
     }
 
     const prevBase = tx.baseVersion;
-    const currentVersion = this.driver.getCurrentVersion();
-    const beforeState = await this.driver.readState(actor);
+    const snapshot = await this.readDriverSnapshot(actor);
+    const currentVersion = snapshot.version;
+    const beforeState = snapshot.state;
     const draftInputState = this.driver.cloneState(beforeState);
     const availableActions = this.actionRegistry.getSourceMap(
       this.driver.domain,
@@ -1327,6 +1550,7 @@ export class StateKernel<TState = unknown> {
     tx.rebasedFromVersion = prevBase;
     tx.rebaseCount = (tx.rebaseCount ?? 0) + 1;
     tx.baseVersion = currentVersion;
+    tx.baseRevisionTag = snapshot.revisionTag;
     tx.nextVersion = currentVersion + 1;
     tx.beforeState = beforeState;
     tx.approval = undefined;
@@ -1448,7 +1672,8 @@ export class StateKernel<TState = unknown> {
       tx.capabilityToken = capabilityToken;
     }
 
-    const currentVersion = this.driver.getCurrentVersion();
+    const remoteHead = await this.resolveDriverVersion(actor);
+    const currentVersion = remoteHead.version;
     const extracted = this.flowPolicy.ruleInputsExtractor?.({
       tx,
       action,
@@ -1471,7 +1696,12 @@ export class StateKernel<TState = unknown> {
     const isCommitStep = step.effects.includes(this.flowPolicy.commitEffect);
     if (isCommitStep) {
       assertPermission(actor, 'state:commit');
-      if (tx.baseVersion !== currentVersion) {
+      if (
+        tx.baseVersion !== currentVersion ||
+        (tx.baseRevisionTag !== undefined &&
+          remoteHead.revisionTag !== undefined &&
+          tx.baseRevisionTag !== remoteHead.revisionTag)
+      ) {
         throw new StaleTransactionError(tx.txId, tx.baseVersion, currentVersion);
       }
       tx.flowContext = step.ctx;
@@ -1813,11 +2043,20 @@ export class StateKernel<TState = unknown> {
   /**
    * 派發 Transactional Outbox 中待處理或可重試的外部副作用。
    * 保證冪等：已 delivered 或已 dead_letter 的紀錄絕對不會重複執行。
+   * 同時支援版本化處理器（registerVersionedEffectHandler）之確定性 Canary 分流、
+   * e-Process 自動晉升轉正與 CUSUM 漂移隔離回退。
    */
-  async dispatchPendingEffects(tenantId?: string): Promise<EffectDispatchReport> {
+  async dispatchPendingEffects(
+    tenantId?: string,
+    options?: { canaryTrafficRatio?: number },
+  ): Promise<EffectDispatchReport> {
     const all = this.store.loadOutboxEffects(this.driver.domain, { tenantId });
     const actionable = all.filter(
       (e) => e.status === 'pending' || e.status === 'failed_retryable',
+    );
+    const effectiveCanaryRatio = Math.min(
+      1,
+      Math.max(0, options?.canaryTrafficRatio ?? this.canaryTrafficRatio),
     );
 
     const report: EffectDispatchReport = {
@@ -1827,8 +2066,170 @@ export class StateKernel<TState = unknown> {
       deadLettered: [],
       skippedNoHandler: [],
     };
+    const handlerRouting: NonNullable<EffectDispatchReport['handlerRouting']> = [];
+    const handlerTransitions: NonNullable<EffectDispatchReport['handlerTransitions']> = [];
 
     for (const effect of actionable) {
+      const versionedList = this.versionedEffectHandlers.get(effect.effectName);
+      const activeEntry = versionedList?.find(
+        (e) => e.lifecycleState === 'active' && (!effect.isCompensation || Boolean(e.compensate)),
+      );
+      const canaryEntry = versionedList?.find(
+        (e) =>
+          e.lifecycleState === 'canary_active' && (!effect.isCompensation || Boolean(e.compensate)),
+      );
+
+      let selectedVersioned: VersionedEffectHandlerEntry | undefined;
+      if (canaryEntry && activeEntry) {
+        const hitCanary = shouldSampleCanary(
+          `outbox:${effect.effectName}:${effect.effectId}:${canaryEntry.handlerId}`,
+          effectiveCanaryRatio,
+        );
+        selectedVersioned = hitCanary ? canaryEntry : activeEntry;
+      } else if (canaryEntry) {
+        selectedVersioned = canaryEntry;
+      } else if (activeEntry) {
+        selectedVersioned = activeEntry;
+      }
+
+      if (selectedVersioned) {
+        const chosenRoute =
+          selectedVersioned.lifecycleState === 'canary_active' ? 'canary_active' : 'active';
+        report.processed += 1;
+        effect.attempts += 1;
+        const now = new Date().toISOString();
+        effect.updatedAt = now;
+
+        try {
+          if (
+            selectedVersioned.bridgeSpec?.scriptPath &&
+            selectedVersioned.bridgeSpec?.expectedScriptSha256
+          ) {
+            await verifyBridgeScriptAttestation(
+              selectedVersioned.bridgeSpec.bridgeId,
+              selectedVersioned.bridgeSpec.scriptPath,
+              selectedVersioned.bridgeSpec.expectedScriptSha256,
+            );
+          }
+
+          if (effect.isCompensation) {
+            await selectedVersioned.compensate!(structuredClone(effect));
+          } else {
+            await selectedVersioned.execute(structuredClone(effect));
+          }
+
+          selectedVersioned.invocations += 1;
+          selectedVersioned.successes += 1;
+          selectedVersioned.updatedAt = now;
+
+          if (chosenRoute === 'canary_active') {
+            const ep = updateEProcess(selectedVersioned.eProcess, 1.8);
+            selectedVersioned.eProcess = ep.next;
+            selectedVersioned.cusum = updateCusum(selectedVersioned.cusum, true);
+            if (ep.promoted) {
+              for (const other of versionedList ?? []) {
+                if (
+                  other.handlerId !== selectedVersioned.handlerId &&
+                  other.lifecycleState === 'active'
+                ) {
+                  other.lifecycleState = 'superseded';
+                  other.updatedAt = now;
+                  this.persistEffectHandlerState(other);
+                  handlerTransitions.push({
+                    effectName: effect.effectName,
+                    handlerId: other.handlerId,
+                    version: other.version,
+                    transitionedTo: 'superseded',
+                  });
+                }
+              }
+              selectedVersioned.lifecycleState = 'active';
+              selectedVersioned.cusum = createInitialCusum(selectedVersioned.cusumOptions);
+              handlerTransitions.push({
+                effectName: effect.effectName,
+                handlerId: selectedVersioned.handlerId,
+                version: selectedVersioned.version,
+                transitionedTo: 'active',
+              });
+            }
+          } else {
+            selectedVersioned.cusum = updateCusum(selectedVersioned.cusum, true);
+          }
+
+          this.persistEffectHandlerState(selectedVersioned);
+          effect.status = 'delivered';
+          effect.lastError = undefined;
+          this.store.saveOutboxEffect(effect);
+          report.delivered.push(effect.effectId);
+          handlerRouting.push({
+            effectId: effect.effectId,
+            effectName: effect.effectName,
+            handlerId: selectedVersioned.handlerId,
+            version: selectedVersioned.version,
+            route: chosenRoute,
+            succeeded: true,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          selectedVersioned.invocations += 1;
+          selectedVersioned.failures += 1;
+          selectedVersioned.updatedAt = now;
+
+          let canaryQuarantinedWithFallback = false;
+          if (chosenRoute === 'canary_active') {
+            selectedVersioned.cusum = updateCusum(selectedVersioned.cusum, false);
+            const ep = updateEProcess(selectedVersioned.eProcess, 0.4);
+            selectedVersioned.eProcess = ep.next;
+
+            if (selectedVersioned.cusum.alarmed) {
+              selectedVersioned.lifecycleState = 'quarantined';
+              handlerTransitions.push({
+                effectName: effect.effectName,
+                handlerId: selectedVersioned.handlerId,
+                version: selectedVersioned.version,
+                transitionedTo: 'quarantined',
+              });
+              canaryQuarantinedWithFallback = Boolean(activeEntry);
+            } else if (ep.rejected) {
+              selectedVersioned.lifecycleState = 'superseded';
+              handlerTransitions.push({
+                effectName: effect.effectName,
+                handlerId: selectedVersioned.handlerId,
+                version: selectedVersioned.version,
+                transitionedTo: 'superseded',
+              });
+              canaryQuarantinedWithFallback = Boolean(activeEntry);
+            }
+          } else {
+            selectedVersioned.cusum = updateCusum(selectedVersioned.cusum, false);
+          }
+
+          this.persistEffectHandlerState(selectedVersioned);
+          effect.lastError = msg;
+          if (canaryQuarantinedWithFallback && effect.attempts >= effect.maxAttempts) {
+            // 金絲雀剛被熔斷隔離且存在健康 active 舊版：保留 1 次由舊版完成投遞之機會
+            effect.maxAttempts = effect.attempts + 1;
+          }
+          effect.status =
+            effect.attempts >= effect.maxAttempts ? 'dead_letter' : 'failed_retryable';
+          this.store.saveOutboxEffect(effect);
+          if (effect.status === 'dead_letter') {
+            report.deadLettered.push(effect.effectId);
+          } else {
+            report.retryable.push(effect.effectId);
+          }
+          handlerRouting.push({
+            effectId: effect.effectId,
+            effectName: effect.effectName,
+            handlerId: selectedVersioned.handlerId,
+            version: selectedVersioned.version,
+            route: chosenRoute,
+            succeeded: false,
+          });
+        }
+        continue;
+      }
+
       const handler = this.effectHandlers.get(effect.effectName);
       if (!handler || (effect.isCompensation && !handler.compensate)) {
         report.skippedNoHandler.push(effect.effectId);
@@ -1849,6 +2250,16 @@ export class StateKernel<TState = unknown> {
         effect.lastError = undefined;
         this.store.saveOutboxEffect(effect);
         report.delivered.push(effect.effectId);
+        if (handlerRouting.length > 0) {
+          handlerRouting.push({
+            effectId: effect.effectId,
+            effectName: effect.effectName,
+            handlerId: 'legacy',
+            version: 'legacy',
+            route: 'legacy',
+            succeeded: true,
+          });
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         effect.lastError = msg;
@@ -1863,12 +2274,18 @@ export class StateKernel<TState = unknown> {
       }
     }
 
+    if (handlerRouting.length > 0) {
+      report.handlerRouting = handlerRouting;
+    }
+    if (handlerTransitions.length > 0) {
+      report.handlerTransitions = handlerTransitions;
+    }
     return report;
   }
 
   /** 一鍵 Undo 至前一版本 */
   async undo(actor: ActorContext, reason = '一鍵 Undo'): Promise<TState> {
-    const current = this.driver.getCurrentVersion();
+    const { version: current } = await this.resolveDriverVersion(actor);
     if (current <= 0) {
       throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
     }
@@ -1943,8 +2360,7 @@ export class StateKernel<TState = unknown> {
     });
     for (const eff of delivered) {
       if (eff.isCompensation || eff.version <= targetVersion) continue;
-      const handler = this.effectHandlers.get(eff.effectName);
-      if (!handler?.compensate) continue;
+      if (!this.hasCompensatorForEffect(eff.effectName)) continue;
 
       this.effectSeq += 1;
       const now = new Date().toISOString();
@@ -2076,8 +2492,9 @@ export class StateKernel<TState = unknown> {
     this.txSeq += 1;
     const txId = `tx-${Date.now()}-${this.txSeq}`;
     const now = new Date().toISOString();
-    const baseVersion = this.driver.getCurrentVersion();
-    const beforeState = await this.driver.readState(options.actor);
+    const snapshot = await this.readDriverSnapshot(options.actor);
+    const baseVersion = snapshot.version;
+    const beforeState = snapshot.state;
     const draftState = this.driver.cloneState(beforeState);
     const params = options.params ?? {};
 
@@ -2092,6 +2509,7 @@ export class StateKernel<TState = unknown> {
       sourceCode: action.sourceCode,
       params: structuredClone(params),
       baseVersion,
+      baseRevisionTag: snapshot.revisionTag,
       nextVersion: baseVersion + 1,
       status: 'failed',
       requiresApproval: this.governanceMode !== 'direct_tx',
@@ -2209,8 +2627,9 @@ export class StateKernel<TState = unknown> {
     this.txSeq += 1;
     const txId = `tx-${Date.now()}-${this.txSeq}`;
     const now = new Date().toISOString();
-    const baseVersion = this.driver.getCurrentVersion();
-    const beforeState = await this.driver.readState(input.actor);
+    const snapshot = await this.readDriverSnapshot(input.actor);
+    const baseVersion = snapshot.version;
+    const beforeState = snapshot.state;
     const draftInputState = this.driver.cloneState(beforeState);
     const availableActions = this.actionRegistry.getSourceMap(
       this.driver.domain,
@@ -2228,6 +2647,7 @@ export class StateKernel<TState = unknown> {
       sourceCode: input.sourceCode,
       params: structuredClone(input.params),
       baseVersion,
+      baseRevisionTag: snapshot.revisionTag,
       nextVersion: baseVersion + 1,
       status: 'failed',
       requiresApproval: this.governanceMode !== 'direct_tx',
@@ -2308,7 +2728,9 @@ export class StateKernel<TState = unknown> {
     initialRequiresApproval: boolean,
   ): Promise<ValidationReport> {
     const allIssues: ValidationIssue[] = [];
+    let allOk = true;
     let validatorRequiresApproval = false;
+    let mergedSummary: Record<string, unknown> | undefined;
     for (const validator of this.validatorsData) {
       const report = await validator({
         before: beforeState,
@@ -2319,13 +2741,21 @@ export class StateKernel<TState = unknown> {
       if (report.requiresHumanApproval) {
         validatorRequiresApproval = true;
       }
-      if (!report.ok) {
+      if (report.summary) {
+        mergedSummary = { ...(mergedSummary ?? {}), ...report.summary };
+      }
+      if (report.issues.length > 0) {
         allIssues.push(...report.issues);
       }
+      if (!report.ok) {
+        allOk = false;
+      }
     }
+    const hasErrorIssue = allIssues.some((i) => i.severity === 'error');
     return {
-      ok: allIssues.length === 0,
+      ok: allOk && !hasErrorIssue,
       issues: allIssues,
+      ...(mergedSummary ? { summary: mergedSummary } : {}),
       requiresHumanApproval: initialRequiresApproval || validatorRequiresApproval,
     };
   }
@@ -2345,23 +2775,41 @@ export class StateKernel<TState = unknown> {
       this.fencingSequencer.assertFresh(scope, incomingFencingToken);
     }
 
-    const currentVersion = this.driver.getCurrentVersion();
-    if (tx.baseVersion !== currentVersion) {
+    const remoteHead = await this.resolveDriverVersion(actor);
+    const currentVersion = remoteHead.version;
+    if (
+      tx.baseVersion !== currentVersion ||
+      (tx.baseRevisionTag !== undefined &&
+        remoteHead.revisionTag !== undefined &&
+        tx.baseRevisionTag !== remoteHead.revisionTag)
+    ) {
       throw new StaleTransactionError(tx.txId, tx.baseVersion, currentVersion);
+    }
+
+    const targetVersion = currentVersion + 1;
+    try {
+      await this.driver.commitState(tx.afterState, {
+        version: targetVersion,
+        actor,
+        summary: tx.goal,
+        approvedBy: tx.approval?.approvedBy,
+        expectedRevisionTag: tx.baseRevisionTag,
+      });
+    } catch (err) {
+      if (err instanceof RemoteVersionConflictError) {
+        throw new StaleTransactionError(
+          tx.txId,
+          tx.baseVersion,
+          err.actualVersion ?? currentVersion,
+        );
+      }
+      throw err;
     }
 
     const effectiveFencing =
       incomingFencingToken !== undefined
         ? this.fencingSequencer.validateAndAdvance(scope, incomingFencingToken)
         : this.fencingSequencer.issueNext(scope);
-
-    const targetVersion = currentVersion + 1;
-    await this.driver.commitState(tx.afterState, {
-      version: targetVersion,
-      actor,
-      summary: tx.goal,
-      approvedBy: tx.approval?.approvedBy,
-    });
 
     const committedFull = this.driver.getVersionState(targetVersion);
     if (committedFull !== undefined) {
@@ -2560,13 +3008,13 @@ export class StateKernel<TState = unknown> {
     this.store.saveHoldoutEpoch?.(nextEpoch);
   }
 
-  /** 記錄候選唯讀診斷工具觀察（支援語意等價歸併、零常數外洩隔離與跨任務門檻晉升） */
+  /** 記錄候選唯讀診斷工具觀察（支援語意等價歸併、零常數外洩隔離、tier2_attested_cli 與跨任務門檻晉升） */
   registerReadOnlyToolObservation(input: {
     actor: ActorContext;
     name: string;
     description: string;
     sovereigntyClass?: VerificationSovereigntyClass;
-    sourceCode: string;
+    sourceCode?: string;
     behavioralSignatureHash: string;
     ioShapeSignature: string;
     taskGoalDigest: string;
@@ -2574,7 +3022,31 @@ export class StateKernel<TState = unknown> {
     securityLabel?: DualSecurityLabel;
     originModelEpoch?: string;
     sensitiveLiterals?: string[];
+    tier?: 'tier0_wasm' | 'tier1_isolate' | 'tier2_attested_cli';
+    externalBridge?: AttestedExternalBridgeSpec;
   }): { tool: CanonicalReadOnlyTool; merged: boolean; transitionedTo?: AssetLifecycleState } {
+    const tier = input.tier ?? (input.externalBridge ? 'tier2_attested_cli' : 'tier1_isolate');
+    if (tier === 'tier2_attested_cli') {
+      if (!input.externalBridge) {
+        throw new Error('tier2_attested_cli 唯讀工具必須提供 externalBridge 規格');
+      }
+      if (input.externalBridge.capabilityMode !== 'read_only_inspector') {
+        throw new ExternalBridgeError(
+          'BRIDGE_CAPABILITY_MISMATCH',
+          input.externalBridge.bridgeId,
+          `唯讀工具僅允許綁定 capabilityMode 為 "read_only_inspector" 的橋接規格（目前為 "${input.externalBridge.capabilityMode}"）`,
+        );
+      }
+    }
+    const effectiveSourceCode =
+      input.sourceCode ??
+      (input.externalBridge
+        ? `/* tier2_attested_cli:${input.externalBridge.bridgeId}@${input.externalBridge.version}:${input.externalBridge.expectedScriptSha256 ?? 'unpinned'} */`
+        : '');
+    if (!effectiveSourceCode) {
+      throw new Error('registerReadOnlyToolObservation 需要提供 sourceCode 或 externalBridge');
+    }
+
     const defaultLabel: DualSecurityLabel = input.securityLabel ?? {
       integrityLevel: 'verified',
       confidentialityClearance: {
@@ -2593,18 +3065,62 @@ export class StateKernel<TState = unknown> {
       name: input.name,
       description: input.description,
       sovereigntyClass: input.sovereigntyClass ?? 'class_a_formal',
-      sourceCode: input.sourceCode,
+      sourceCode: effectiveSourceCode,
       behavioralSignatureHash: input.behavioralSignatureHash,
       ioShapeSignature: input.ioShapeSignature,
       taskGoalDigest: input.taskGoalDigest,
       sessionId: input.sessionId,
       securityLabel: defaultLabel,
       validatedRuleDigest: computeRulePacksDigest(this.rulePacksData),
-      originModelEpoch: input.originModelEpoch ?? 'epoch-default',
+      originModelEpoch: input.originModelEpoch ?? this.currentModelEpochData,
       sensitiveLiterals: input.sensitiveLiterals,
+      tier,
+      externalBridge: input.externalBridge,
     });
     this.store.saveTool?.(res.tool);
     return res;
+  }
+
+  /** 註冊經 SHA-256 驗真之 Tier-2 外部唯讀 CLI 工具觀察（自動推導行為指紋與錨定摘要，完整納入 Holdout/Canary/e-Process/CUSUM 演化閉環） */
+  registerAttestedExternalTool(input: {
+    actor: ActorContext;
+    name: string;
+    description: string;
+    externalBridge: AttestedExternalBridgeSpec;
+    taskGoalDigest: string;
+    sessionId: string;
+    sovereigntyClass?: VerificationSovereigntyClass;
+    securityLabel?: DualSecurityLabel;
+    originModelEpoch?: string;
+    sensitiveLiterals?: string[];
+  }): { tool: CanonicalReadOnlyTool; merged: boolean; transitionedTo?: AssetLifecycleState } {
+    const bridgeDigest = createHash('sha256')
+      .update(
+        `${input.externalBridge.bridgeId}\0${input.externalBridge.version}\0${input.externalBridge.expectedScriptSha256 ?? ''}`,
+        'utf8',
+      )
+      .digest('hex');
+    const ioShapeDigest = createHash('sha256')
+      .update(
+        `${input.externalBridge.capabilityMode}\0${JSON.stringify(input.externalBridge.outputDeclassifier ?? null)}`,
+        'utf8',
+      )
+      .digest('hex');
+    return this.registerReadOnlyToolObservation({
+      actor: input.actor,
+      name: input.name,
+      description: input.description,
+      sovereigntyClass: input.sovereigntyClass ?? 'class_b_grounded',
+      behavioralSignatureHash: bridgeDigest,
+      ioShapeSignature: ioShapeDigest,
+      taskGoalDigest: input.taskGoalDigest,
+      sessionId: input.sessionId,
+      securityLabel: input.securityLabel,
+      originModelEpoch: input.originModelEpoch,
+      sensitiveLiterals: input.sensitiveLiterals,
+      tier: 'tier2_attested_cli',
+      externalBridge: input.externalBridge,
+    });
   }
 
   /** 使用可銷毀差分隱私保留集驗收 qualifying 工具並決定是否晉升至 canary_active */
@@ -2638,7 +3154,7 @@ export class StateKernel<TState = unknown> {
     return res;
   }
 
-  /** 於零能力 SSI 沙盒中執行已授權唯讀工具，回傳結果、存取見證與欄位級雙重安全格標籤 */
+  /** 於零能力 SSI 沙盒或經雜湊驗真之 Tier-2 外部唯讀 CLI 橋接器中執行已授權唯讀工具，回傳結果、存取見證與雙重安全格標籤 */
   async runReadOnlyTool<TResult = unknown>(options: {
     actor: ActorContext;
     toolIdOrName: string;
@@ -2668,6 +3184,71 @@ export class StateKernel<TState = unknown> {
     }
 
     const scopedState = await this.driver.readState(options.actor);
+
+    if (tool.tier === 'tier2_attested_cli') {
+      if (!tool.externalBridge) {
+        throw new Error(`Tier-2 外部唯讀工具 "${tool.name}" 缺少 externalBridge 規格`);
+      }
+      if (tool.externalBridge.capabilityMode !== 'read_only_inspector') {
+        throw new ExternalBridgeError(
+          'BRIDGE_CAPABILITY_MISMATCH',
+          tool.externalBridge.bridgeId,
+          `唯讀工具不可派發非 read_only_inspector 之外部橋接規格`,
+        );
+      }
+
+      const bridgeRes = await invokeAttestedBridge(
+        tool.externalBridge,
+        {
+          domain: this.driver.domain,
+          tenantId: options.actor.tenantId,
+          state: scopedState,
+          params: options.params ?? {},
+        },
+        { allowedExecutables: this.allowedBridgeExecutables },
+      );
+
+      if (!bridgeRes.ok) {
+        throw new ExternalBridgeError(
+          bridgeRes.errorCode ?? 'BRIDGE_NON_ZERO_EXIT',
+          tool.externalBridge.bridgeId,
+          bridgeRes.stderr ?? '外部唯讀工具執行失敗',
+        );
+      }
+
+      const output = bridgeRes.stdoutJson as TResult;
+      const outputJson = JSON.stringify(output ?? null);
+      const outputBytes = Buffer.byteLength(outputJson, 'utf8');
+      const derivedLabel: DualSecurityLabel = structuredClone(tool.securityLabel);
+      if (tool.externalBridge.outputDeclassifier) {
+        derivedLabel.integrityLevel = 'grounded';
+      }
+
+      return {
+        output,
+        witness: {
+          pointReads: [
+            {
+              path: `$bridge.${tool.externalBridge.bridgeId}`,
+              valueDigest:
+                bridgeRes.verifiedScriptSha256 ??
+                createHash('sha256').update(outputJson, 'utf8').digest('hex'),
+            },
+          ],
+          absenceReads: [],
+          containerKeysetReads: [],
+          writePaths: [],
+        },
+        derivedOutputLabel: derivedLabel,
+        durationMs: bridgeRes.durationMs,
+        outputBytes,
+        env: options.env ?? {
+          logicalTimestamp: new Date().toISOString(),
+          deterministicSeed: 0,
+        },
+      };
+    }
+
     const mergedLabels: FieldLabelMap | undefined =
       this.fieldLabels || options.fieldLabels
         ? { ...(this.fieldLabels ?? {}), ...(options.fieldLabels ?? {}) }
@@ -2682,6 +3263,18 @@ export class StateKernel<TState = unknown> {
       defaultLabel: tool.securityLabel,
       limits: this.runtimeLimits,
     });
+  }
+
+  /** runReadOnlyTool() 之語意別名（支援 tier1_isolate 與 tier2_attested_cli 統一派發） */
+  async invokeReadOnlyTool<TResult = unknown>(options: {
+    actor: ActorContext;
+    toolIdOrName: string;
+    params?: Record<string, unknown>;
+    env?: DeterministicExecutionEnv;
+    fieldLabels?: FieldLabelMap;
+    allowNonActive?: boolean;
+  }): Promise<VerifiedExecutionEnvelope<TResult>> {
+    return this.runReadOnlyTool<TResult>(options);
   }
 
   /** 記錄任務執行軌跡（含成功與失敗對照）供離線因果睡眠整理器使用 */

@@ -12,6 +12,7 @@ import type { ExecutionTraceRecord } from './causal-sleep.ts';
 import type {
   CrystallizationCandidate,
   CrystallizedAction,
+  EffectHandlerEvolutionState,
   ExecutionObservation,
   FencingWatermarkRecord,
   KernelTransaction,
@@ -89,6 +90,8 @@ export interface KernelStore {
   loadHoldoutEpochs?(domain: string): BurnableHoldoutEpoch[];
   saveExecutionTrace?(trace: ExecutionTraceRecord): void;
   loadExecutionTraces?(domain: string, tenantId?: string): ExecutionTraceRecord[];
+  saveEffectHandlerState?(domain: string, state: EffectHandlerEvolutionState): void;
+  loadEffectHandlerStates?(domain: string): EffectHandlerEvolutionState[];
   close(): void;
 }
 
@@ -106,6 +109,7 @@ export class InMemoryKernelStore implements KernelStore {
   private readonly skills = new Map<string, ConsolidatedSkillPack>();
   private readonly holdoutEpochs = new Map<string, BurnableHoldoutEpoch>();
   private readonly executionTraces = new Map<string, ExecutionTraceRecord>();
+  private readonly effectHandlerStates = new Map<string, EffectHandlerEvolutionState>();
 
   saveVersion<TState>(domain: string, version: number, state: TState): void {
     let domainMap = this.versions.get(domain);
@@ -253,6 +257,24 @@ export class InMemoryKernelStore implements KernelStore {
       .map((t) => structuredClone(t));
   }
 
+  saveEffectHandlerState(domain: string, state: EffectHandlerEvolutionState): void {
+    this.effectHandlerStates.set(
+      `${domain}::${state.effectName}::${state.handlerId}`,
+      structuredClone(state),
+    );
+  }
+
+  loadEffectHandlerStates(domain: string): EffectHandlerEvolutionState[] {
+    const prefix = `${domain}::`;
+    const out: EffectHandlerEvolutionState[] = [];
+    for (const [key, value] of this.effectHandlerStates.entries()) {
+      if (key.startsWith(prefix)) {
+        out.push(structuredClone(value));
+      }
+    }
+    return out;
+  }
+
   close(): void {
     // 記憶體實作無需釋放外部資源
   }
@@ -270,7 +292,8 @@ export type KernelTableName =
   | 'kernel_tools'
   | 'kernel_skills'
   | 'kernel_holdout_epochs'
-  | 'kernel_execution_traces';
+  | 'kernel_execution_traces'
+  | 'kernel_effect_handlers';
 
 /**
  * 基於 Node 24 內建 `node:sqlite` 的 StateKernel 持久記憶儲存：
@@ -422,6 +445,17 @@ export class SqliteKernelStore implements KernelStore {
         success INTEGER NOT NULL,
         created_at TEXT NOT NULL,
         payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS kernel_effect_handlers (
+        domain TEXT NOT NULL,
+        effect_name TEXT NOT NULL,
+        handler_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        lifecycle_state TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY (domain, effect_name, handler_id)
       );
     `);
   }
@@ -938,6 +972,40 @@ export class SqliteKernelStore implements KernelStore {
           )
           .all(domain) as Array<{ payload_json: string }>);
     return rows.map((r) => JSON.parse(r.payload_json) as ExecutionTraceRecord);
+  }
+
+  saveEffectHandlerState(domain: string, state: EffectHandlerEvolutionState): void {
+    this.db
+      .prepare(
+        `INSERT INTO kernel_effect_handlers (
+           domain, effect_name, handler_id, version, lifecycle_state, updated_at, payload_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(domain, effect_name, handler_id) DO UPDATE SET
+           version = excluded.version,
+           lifecycle_state = excluded.lifecycle_state,
+           updated_at = excluded.updated_at,
+           payload_json = excluded.payload_json`,
+      )
+      .run(
+        domain,
+        state.effectName,
+        state.handlerId,
+        state.version,
+        state.lifecycleState,
+        state.updatedAt,
+        JSON.stringify(state),
+      );
+  }
+
+  loadEffectHandlerStates(domain: string): EffectHandlerEvolutionState[] {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM kernel_effect_handlers
+         WHERE domain = ?
+         ORDER BY rowid ASC`,
+      )
+      .all(domain) as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as EffectHandlerEvolutionState);
   }
 
   /** 檢視資料表欄位清單（供架構純淨度測試檢查） */

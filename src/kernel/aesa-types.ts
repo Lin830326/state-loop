@@ -1,4 +1,5 @@
 import type { EpistemicLevel } from './epistemic.ts';
+import type { AttestedExternalBridgeSpec } from './external-bridge.ts';
 import type { RuntimeLimits } from './types.ts';
 
 // ============================================================================
@@ -158,8 +159,10 @@ export interface CanonicalReadOnlyTool {
   behavioralSignatureHash: string;
   ioShapeSignature: string;
   sourceCode: string;
-  tier: 'tier0_wasm' | 'tier1_isolate';
+  tier: 'tier0_wasm' | 'tier1_isolate' | 'tier2_attested_cli';
   wasmSha256?: string;
+  /** 當 tier === 'tier2_attested_cli' 時，綁定經雜湊驗真之外部唯讀 CLI 橋接規格 */
+  externalBridge?: AttestedExternalBridgeSpec;
   distinctTaskDigests: string[];
   distinctSessionIds: string[];
   securityLabel: DualSecurityLabel;

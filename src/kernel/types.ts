@@ -4,11 +4,17 @@ import type {
   ValidationIssue,
   ValidationReport,
 } from '../core/types.ts';
-import type { AssetLifecycleState, OpaqueUntrustedRef } from './aesa-types.ts';
+import type {
+  AssetLifecycleState,
+  CusumDriftState,
+  EProcessState,
+  OpaqueUntrustedRef,
+} from './aesa-types.ts';
 import type { AlangMemoryEvolutionReport, AlangProofCertificate, AlangRulePack } from './alang-pack.ts';
 import type { CapabilityToken, PrincipalKind } from './capability.ts';
 import type { UntrustedPayloadVault } from './dual-llm.ts';
 import type { EpistemicLevel, SubjectiveOpinion } from './epistemic.ts';
+import type { AttestedExternalBridgeSpec } from './external-bridge.ts';
 import type { WasmInputBindingSpec, WasmOutputBindingSpec } from './runtime.ts';
 
 /** 內嵌軟體的治理模式：direct_tx 即時提交；approval_gate 單關人工核准；alang_flow 由自訂 .alang 狀態機驅動 */
@@ -23,6 +29,44 @@ export interface StateCommitMeta {
   actor: ActorContext;
   summary: string;
   approvedBy?: string;
+  /** 選配：提交前預期的基底修訂標籤（供遠端 System of Record 執行 ETag / Hash 樂觀鎖） */
+  expectedRevisionTag?: string;
+}
+
+/** 具版本號與選配修訂標籤（ETag / Git Hash / RowVersion）的狀態快照 */
+export interface StateSnapshot<TState = unknown> {
+  state: TState;
+  version: number;
+  revisionTag?: string;
+}
+
+/**
+ * 遠端狀態驅動器偵測到樂觀鎖衝突（例如 HTTP 409、ETag 或版本雜湊不符）時拋出。
+ * StateKernel 會自動轉譯為 StaleTransactionError，以銜接 rebaseTransaction() 流程。
+ */
+export class RemoteVersionConflictError extends Error {
+  readonly code = 'REMOTE_VERSION_CONFLICT';
+  readonly expectedVersion?: number;
+  readonly actualVersion?: number;
+  readonly expectedRevisionTag?: string;
+  readonly actualRevisionTag?: string;
+
+  constructor(
+    message: string,
+    details?: {
+      expectedVersion?: number;
+      actualVersion?: number;
+      expectedRevisionTag?: string;
+      actualRevisionTag?: string;
+    },
+  ) {
+    super(message);
+    this.name = 'RemoteVersionConflictError';
+    this.expectedVersion = details?.expectedVersion;
+    this.actualVersion = details?.actualVersion;
+    this.expectedRevisionTag = details?.expectedRevisionTag;
+    this.actualRevisionTag = details?.actualRevisionTag;
+  }
 }
 
 /**
@@ -33,6 +77,16 @@ export interface StateDriver<TState = unknown> {
   readonly domain: string;
   getCurrentVersion(): number;
   readState(actor: ActorContext): Promise<TState>;
+  /**
+   * 選配：單次非同步同時讀取當前狀態、遠端版本號與修訂標籤（ETag / Hash）。
+   * 供遠端異質系統（如 HttpStateDriver）避免同步快取過期並支援依 actor 作用域路由多實體。
+   */
+  readSnapshot?(actor: ActorContext): Promise<StateSnapshot<TState>>;
+  /**
+   * 選配：向遠端系統查詢指定操作者作用域的目前版本與修訂標籤。
+   * 未實作時，StateKernel 會退回 readSnapshot() 或同步 getCurrentVersion()。
+   */
+  resolveCurrentVersion?(actor: ActorContext): Promise<{ version: number; revisionTag?: string }>;
   cloneState(state: TState): TState;
   commitState(nextState: TState, meta: StateCommitMeta): Promise<void>;
   rollbackState(targetVersion: number, actor: ActorContext, reason: string): Promise<TState>;
@@ -291,6 +345,8 @@ export interface KernelTransaction<TState = unknown> {
   sourceCode: string;
   params: Record<string, unknown>;
   baseVersion: number;
+  /** 若驅動器支援外部修訂標籤（如 ETag / Git Hash），紀錄建立或 Rebase 時的基底標籤 */
+  baseRevisionTag?: string;
   nextVersion: number;
   rebasedFromVersion?: number;
   rebaseCount?: number;
@@ -582,6 +638,38 @@ export interface EffectHandler {
   compensate?: (effect: OutboxEffectRecord) => Promise<void> | void;
 }
 
+/** 版本化外部副作用執行器註冊設定（支援 Canary 分流、e-Process 自動轉正與 CUSUM 漂移熔斷回退） */
+export interface VersionedEffectHandlerRegistration extends EffectHandler {
+  handlerId: string;
+  version: string;
+  lifecycleState: 'active' | 'canary_active';
+  /** 選配：綁定經 SHA-256 驗真之外部副作用 CLI 橋接規格 */
+  bridgeSpec?: AttestedExternalBridgeSpec;
+  /** 選配：覆寫 e-Process 轉正參數（預設 promotionThreshold = 1000, alpha = 0.001） */
+  eProcessOptions?: { promotionThreshold?: number; alpha?: number };
+  /** 選配：覆寫重置式 CUSUM 熔斷參數（預設 baselineRate = 0.95, degradedRate = 0.5, alarmThreshold = 4.6） */
+  cusumOptions?: { baselineRate?: number; degradedRate?: number; alarmThreshold?: number };
+  /** 選配：強制重置此版本在持久化儲存中的 e-Process / CUSUM 與生命週期狀態（預設 false，重啟時自動延續歷史遙測） */
+  resetEvolutionState?: boolean;
+}
+
+/** 版本化外部副作用執行器之即時演化遙測狀態 */
+export interface EffectHandlerEvolutionState {
+  effectName: string;
+  handlerId: string;
+  version: string;
+  lifecycleState: AssetLifecycleState;
+  hasBridgeSpec: boolean;
+  bridgeId?: string;
+  eProcess: EProcessState;
+  cusum: CusumDriftState;
+  invocations: number;
+  successes: number;
+  failures: number;
+  registeredAt: string;
+  updatedAt: string;
+}
+
 /** 單次派發 Outbox 的結果報告 */
 export interface EffectDispatchReport {
   processed: number;
@@ -589,4 +677,20 @@ export interface EffectDispatchReport {
   retryable: string[];
   deadLettered: string[];
   skippedNoHandler: string[];
+  /** 若涉及版本化處理器，記錄每筆事件的路由與成敗明細 */
+  handlerRouting?: Array<{
+    effectId: string;
+    effectName: string;
+    handlerId: string;
+    version: string;
+    route: 'active' | 'canary_active' | 'legacy';
+    succeeded: boolean;
+  }>;
+  /** 若本次派發觸發版本晉升、取代或熔斷隔離，列出所有狀態轉移 */
+  handlerTransitions?: Array<{
+    effectName: string;
+    handlerId: string;
+    version: string;
+    transitionedTo: AssetLifecycleState;
+  }>;
 }

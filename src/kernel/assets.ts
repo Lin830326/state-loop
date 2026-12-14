@@ -10,6 +10,7 @@ import type {
   ThresholdoutVerdict,
   VerificationSovereigntyClass,
 } from './aesa-types.ts';
+import type { AttestedExternalBridgeSpec } from './external-bridge.ts';
 import type { RuntimeLimits } from './types.ts';
 import {
   canonicalJsonStringify,
@@ -429,8 +430,11 @@ export class ToolRegistry {
     validatedRuleDigest: string;
     originModelEpoch: string;
     sensitiveLiterals?: string[];
+    tier?: 'tier0_wasm' | 'tier1_isolate' | 'tier2_attested_cli';
+    externalBridge?: AttestedExternalBridgeSpec;
   }): { tool: CanonicalReadOnlyTool; merged: boolean; transitionedTo?: AssetLifecycleState } {
     const now = new Date().toISOString();
+    const tier = input.tier ?? 'tier1_isolate';
     const astCanonicalHash = computeAlphaCanonicalHash(input.sourceCode);
     const leakScan = scanZeroMemorizationLeaks(input.sourceCode, input.sensitiveLiterals ?? []);
 
@@ -448,7 +452,8 @@ export class ToolRegistry {
         behavioralSignatureHash: input.behavioralSignatureHash,
         ioShapeSignature: input.ioShapeSignature,
         sourceCode: input.sourceCode,
-        tier: 'tier1_isolate',
+        tier,
+        ...(input.externalBridge ? { externalBridge: structuredClone(input.externalBridge) } : {}),
         distinctTaskDigests: [input.taskGoalDigest],
         distinctSessionIds: [input.sessionId],
         securityLabel: structuredClone(input.securityLabel),
@@ -469,6 +474,9 @@ export class ToolRegistry {
       (t) =>
         t.tenantId === input.tenantId &&
         t.domain === input.domain &&
+        t.tier === tier &&
+        (tier !== 'tier2_attested_cli' ||
+          t.externalBridge?.bridgeId === input.externalBridge?.bridgeId) &&
         t.state !== 'quarantined' &&
         t.state !== 'superseded' &&
         (t.astCanonicalHash === astCanonicalHash ||
@@ -482,9 +490,12 @@ export class ToolRegistry {
       if (!existing.distinctSessionIds.includes(input.sessionId)) {
         existing.distinctSessionIds.push(input.sessionId);
       }
-      if (input.sourceCode.length < existing.sourceCode.length) {
+      if (tier !== 'tier2_attested_cli' && input.sourceCode.length < existing.sourceCode.length) {
         existing.sourceCode = input.sourceCode;
         existing.astCanonicalHash = astCanonicalHash;
+      }
+      if (input.externalBridge) {
+        existing.externalBridge = structuredClone(input.externalBridge);
       }
       existing.updatedAt = now;
 
@@ -516,7 +527,8 @@ export class ToolRegistry {
       behavioralSignatureHash: input.behavioralSignatureHash,
       ioShapeSignature: input.ioShapeSignature,
       sourceCode: input.sourceCode,
-      tier: 'tier1_isolate',
+      tier,
+      ...(input.externalBridge ? { externalBridge: structuredClone(input.externalBridge) } : {}),
       distinctTaskDigests: [input.taskGoalDigest],
       distinctSessionIds: [input.sessionId],
       securityLabel: structuredClone(input.securityLabel),

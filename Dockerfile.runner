@@ -12,6 +12,7 @@ WORKDIR /app
 COPY --chown=node:node package.json ./
 COPY --chown=node:node src/core/types.ts ./src/core/types.ts
 COPY --chown=node:node src/kernel/types.ts ./src/kernel/types.ts
+COPY --chown=node:node src/kernel/capability.ts ./src/kernel/capability.ts
 COPY --chown=node:node src/kernel/runtime.ts ./src/kernel/runtime.ts
 COPY --chown=node:node src/kernel/store.ts ./src/kernel/store.ts
 COPY --chown=node:node src/kernel/capability.ts ./src/kernel/capability.ts
