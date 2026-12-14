@@ -145,9 +145,20 @@ test('sl-runner：安全違規（逃逸、超時硬上限夾制、輸出大小�
     assert.equal(timeoutRes.status, 422);
     assert.equal((timeoutRes.data.error as { code: string }).code, 'RUNTIME_TIMEOUT');
     assert.ok(elapsed < 3000, `硬上限夾制失敗，耗時 ${elapsed}ms`);
+  } finally {
+    await runner.stop();
+  }
 
-    // 3. 輸出大小超過伺服器 maxOutputBytes=256 上限
-    const outputRes = await postJson(runner.address, '/v1/execute', {
+  // 3. 輸出大小超過伺服器 maxOutputBytes=256 上限
+  // 用另一個 runner：上一段逾時會終止 worker，重啟 worker 的時間計入 maxTimeoutMs=150 的計時器，
+  // 測試負載高時會先撞到 RUNTIME_TIMEOUT，而不是要驗證的 RUNTIME_OUTPUT_LIMIT_EXCEEDED。
+  const outputRunner = createTransformRunnerServer({
+    maxTimeoutMs: 2000,
+    maxOutputBytes: 256,
+  });
+  await outputRunner.start();
+  try {
+    const outputRes = await postJson(outputRunner.address, '/v1/execute', {
       sourceCode: `(state) => ({ big: 'z'.repeat(1024) })`,
       state: {},
       params: {},
@@ -156,7 +167,7 @@ test('sl-runner：安全違規（逃逸、超時硬上限夾制、輸出大小�
     assert.equal(outputRes.status, 422);
     assert.equal((outputRes.data.error as { code: string }).code, 'RUNTIME_OUTPUT_LIMIT_EXCEEDED');
   } finally {
-    await runner.stop();
+    await outputRunner.stop();
   }
 });
 

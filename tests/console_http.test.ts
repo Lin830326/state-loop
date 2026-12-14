@@ -256,6 +256,6 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
   } finally {
     await consoleServer.stop();
     await engine.close();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

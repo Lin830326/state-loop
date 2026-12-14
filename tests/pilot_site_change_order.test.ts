@@ -313,6 +313,6 @@ test('Site Change-Order Copilot 穩定版端到端：Z3 雙版規格、CaMeL 防
       await app2.dispose();
     }
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

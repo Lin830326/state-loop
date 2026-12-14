@@ -137,6 +137,6 @@ test('Aesthetic Frontend Studio：設計社群白名單搜尋、CaMeL 防爬蟲�
       await app.dispose();
     }
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

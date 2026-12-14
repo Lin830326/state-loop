@@ -349,7 +349,7 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
       await app2.dispose();
     }
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

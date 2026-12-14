@@ -156,7 +156,7 @@ test('Potao Pilot 1：A-Lang + validateStory 雙層防線、fulfill() 自癒、O
       await app.dispose();
     }
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -237,7 +237,7 @@ test('Potao Pilot 2：3 次重複模式自動結晶 + SQLite 跨重啟驗簽恢�
       await app2.dispose();
     }
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -322,6 +322,6 @@ test('Potao Pilot 3：approval_gate 多人併發衝突 -> StaleTransactionError 
       await app.dispose();
     }
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

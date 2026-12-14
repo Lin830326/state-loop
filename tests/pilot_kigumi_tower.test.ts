@@ -93,6 +93,6 @@ test('木構疊塔 KIGUMI TOWER：導師指導實習生全閉環（Z3 v1->v2 演
       await app.dispose();
     }
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

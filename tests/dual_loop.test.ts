@@ -190,6 +190,6 @@ test('雙循環引擎：冷啟動零範本 -> Promote Sample/Recipe -> /context 
     assert.equal(updatedRecipe?.usageCount, 1);
     assert.equal(updatedRecipe?.successCount, 1);
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

@@ -92,6 +92,6 @@ test('SandboxRunner：/input 與 /context 唯讀保護，並透過 verify-output
     if (sandbox) {
       await sandbox.cleanup();
     }
-    await rm(baseDir, { recursive: true, force: true });
+    await rm(baseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

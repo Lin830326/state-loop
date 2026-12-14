@@ -90,6 +90,6 @@ test('Market Pulse 鮮價誌：Z3 價格與美學規格、CaMeL 防爬蟲注入�
       await app.dispose();
     }
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

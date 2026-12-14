@@ -203,7 +203,7 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
     }
   } finally {
     await pack.dispose();
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
