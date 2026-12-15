@@ -121,6 +121,7 @@ await pack.dispose();
 | Tier-2 雜湊驗真外部 CLI 橋接器 | `await invokeAttestedBridge(spec, stdinPayload, { allowedExecutables? })` / `kernel.registerAttestedExternalTool(...)` / `await kernel.invokeReadOnlyTool(...)`（防竄改 `BRIDGE_DIGEST_MISMATCH`＋零 Shell 注入） |
 | 版本化 Outbox Canary 與熔斷 | `kernel.registerVersionedEffectHandler(effectName, { handlerId, version, lifecycleState, bridgeSpec?, execute, compensate? })` ＋ `kernel.getEffectHandlerStatus(effectName?)` ＋ `await kernel.dispatchPendingEffects(tenantId?, { canaryTrafficRatio? })` |
 | 技能包 ⇄ `SKILL.md` 雙向遷移橋 | `await exportActiveSkillPackToDir(pack, outDir, { allowNonActive?, alangSpecSource?, lessons?, tools? })` / `await importSkillDirAsApprenticeship(kernel, actor, skillDir, { allowedSourceMatcher?, sensitiveLiterals?, skillPackName? })` |
+| AI Desktop 標準 MCP Server（stdio） | `npm run mcp`（`src/mcp/cli.ts`）或 `createStateLoopMcpServer(options)`（`src/mcp/server.ts`，零外部依賴，提供 `sl_init_project`～`sl_import_skill` 10 個通用工具） |
 
 ---
 

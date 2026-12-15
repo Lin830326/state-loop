@@ -3455,6 +3455,24 @@ export class StateKernel<TState = unknown> {
     return { probationToolIds, probationSkillIds };
   }
 
+  /** 列出該租戶之唯讀診斷工具（可依生命週期狀態過濾） */
+  listTools(tenantId?: string, state?: AssetLifecycleState): CanonicalReadOnlyTool[] {
+    return this.toolRegistry.listTools({
+      domain: this.driver.domain,
+      tenantId,
+      state,
+    });
+  }
+
+  /** 列出該租戶之職業技能包（可依生命週期狀態過濾） */
+  listSkills(tenantId?: string, state?: AssetLifecycleState): ConsolidatedSkillPack[] {
+    return this.skillRegistry.listSkills({
+      domain: this.driver.domain,
+      tenantId,
+      state,
+    });
+  }
+
   /** 列出目前處於 probation（留校察看／待反事實消融重測）狀態之唯讀工具與職業技能包 */
   listProbationAssets(tenantId?: string): {
     tools: CanonicalReadOnlyTool[];

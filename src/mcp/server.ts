@@ -1,0 +1,1127 @@
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import type { ActorContext } from '../core/types.ts';
+import type { ConsolidatedSkillPack } from '../kernel/aesa-types.ts';
+import { AlangRulePack } from '../kernel/alang-pack.ts';
+import {
+  computeFileSha256,
+  invokeAttestedBridge,
+  type AttestedExternalBridgeSpec,
+} from '../kernel/external-bridge.ts';
+import { StateKernel } from '../kernel/kernel.ts';
+import {
+  exportActiveSkillPackToDir,
+  importSkillDirAsApprenticeship,
+} from '../kernel/skill-portability.ts';
+import { InMemoryStateDriver, type StateValidator } from '../kernel/types.ts';
+
+// ============================================================================
+// State-Loop 零依賴標準 MCP Server（Model Context Protocol / JSON-RPC 2.0）
+// 讓各大 AI Desktop（Antigravity / Claude Desktop / Cursor / Windsurf / Codex）
+// 免寫任何膠水程式碼，直接透過 stdio MCP 掛載 StateKernel、A-Lang Z3 紅線、
+// SQLite 狀態帳本、老員工經驗結晶、Tier-2 雜湊驗真外部橋接與 SKILL.md 遷移橋。
+// ============================================================================
+
+export const STATE_LOOP_MCP_SERVER_NAME = 'state-loop';
+export const STATE_LOOP_MCP_SERVER_VERSION = '0.7.0';
+export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
+
+export interface McpJsonRpcRequest {
+  jsonrpc: '2.0';
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface McpJsonRpcResponse {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result?: unknown;
+  error?: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpAlangSpecInput {
+  /** 磁碟上 .alang 檔案路徑（與 source 二擇一） */
+  path?: string;
+  /** 內聯 A-Lang 規格名稱（當使用 source 時必填） */
+  name?: string;
+  /** 內聯 A-Lang 規格原始碼（與 path 二擇一） */
+  source?: string;
+}
+
+export interface McpListRuleBinding {
+  /** 對應的 A-Lang 模組名稱（若僅載入單一規格包可省略） */
+  packName?: string;
+  /** A-Lang 規則名稱 */
+  ruleName: string;
+  /** State 中陣列欄位路徑（支援點號巢狀，例如 "items" 或 "pipeline.records"） */
+  arrayPath: string;
+  /** 用於定位錯誤路徑之項目識別欄位（預設 "id"） */
+  idField?: string;
+  /** 選配：A-Lang 輸入鍵 -> 項目屬性名之對應表；省略時直接將整個物件欄位傳入規則 */
+  fieldMap?: Record<string, string>;
+}
+
+export interface PersistedMcpProjectConfig {
+  schemaVersion: 1;
+  domain: string;
+  tenantId: string;
+  userId: string;
+  dbPath: string;
+  alangSpecs: McpAlangSpecInput[];
+  listRuleBindings: McpListRuleBinding[];
+  initialState: Record<string, unknown>;
+  crystallizationThreshold: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface LoadedWorkspaceHandle {
+  workspaceDir: string;
+  configPath: string;
+  config: PersistedMcpProjectConfig;
+  driver: InMemoryStateDriver<Record<string, unknown>>;
+  kernel: StateKernel<Record<string, unknown>>;
+  packs: AlangRulePack[];
+}
+
+export interface StateLoopMcpServerOptions {
+  /** 預設工作區根目錄（當工具呼叫省略 workspaceDir 時使用） */
+  defaultWorkspaceDir?: string;
+  /** 選配：Tier-2 外部橋接器允許的可執行檔白名單 */
+  allowedBridgeExecutables?: string[];
+  /** 預設租戶 ID（預設 "local"） */
+  defaultTenantId?: string;
+  /** 預設使用者 ID（預設 "desktop-user"） */
+  defaultUserId?: string;
+}
+
+function getByDotPath(obj: unknown, dotPath: string): unknown {
+  if (!dotPath) return obj;
+  const parts = dotPath.split('.').filter(Boolean);
+  let cur: unknown = obj;
+  for (const part of parts) {
+    if (cur === null || typeof cur !== 'object') return undefined;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+function defaultActorForConfig(cfg: PersistedMcpProjectConfig): ActorContext {
+  return {
+    userId: cfg.userId,
+    tenantId: cfg.tenantId,
+    roles: ['editor', 'approver', 'admin'],
+    permissions: [
+      'snapshot:read',
+      'state:commit',
+      'state:approve',
+      'state:rollback',
+      'recipe:promote',
+    ],
+    rlsScope: {},
+  };
+}
+
+async function compilePacksAndValidators(
+  workspaceDir: string,
+  specs: McpAlangSpecInput[],
+  bindings: McpListRuleBinding[],
+): Promise<{
+  packs: AlangRulePack[];
+  validators: StateValidator<Record<string, unknown>>[];
+}> {
+  const packs: AlangRulePack[] = [];
+  for (const spec of specs) {
+    if (spec.path) {
+      const abs = resolve(workspaceDir, spec.path);
+      packs.push(await AlangRulePack.compileFromFile(abs, { name: spec.name, baseDir: workspaceDir }));
+    } else if (spec.source) {
+      const packName = spec.name?.trim() || 'inline_policy';
+      packs.push(
+        await AlangRulePack.compileFromSource(packName, spec.source, { baseDir: workspaceDir }),
+      );
+    } else {
+      throw new Error('alangSpecs 每一項必須提供 path 或 source');
+    }
+  }
+
+  const validators: StateValidator<Record<string, unknown>>[] = [];
+  for (const binding of bindings) {
+    const targetPack = binding.packName
+      ? packs.find((p) => p.name === binding.packName)
+      : packs.length === 1
+        ? packs[0]
+        : packs.find((p) => p.source.includes(`(rule ${binding.ruleName}`));
+    if (!targetPack) {
+      throw new Error(
+        `找不到規則 "${binding.ruleName}" 所屬之 A-Lang 規格包（packName=${binding.packName ?? 'auto'}）`,
+      );
+    }
+    const idField = binding.idField ?? 'id';
+    const validator = targetPack.createListRuleValidator<Record<string, unknown>, Record<string, unknown>>(
+      binding.ruleName,
+      (ctx) => {
+        const list = getByDotPath(ctx.after, binding.arrayPath);
+        return Array.isArray(list) ? (list as Record<string, unknown>[]) : [];
+      },
+      (item, index) => {
+        const rawId = item && typeof item === 'object' ? item[idField] : undefined;
+        const itemTag = rawId !== undefined && rawId !== null ? String(rawId) : String(index);
+        let inputObj: Record<string, unknown>;
+        if (binding.fieldMap && Object.keys(binding.fieldMap).length > 0) {
+          inputObj = {};
+          for (const [ruleKey, itemProp] of Object.entries(binding.fieldMap)) {
+            inputObj[ruleKey] = getByDotPath(item, itemProp);
+          }
+        } else {
+          inputObj = item && typeof item === 'object' ? { ...item } : {};
+        }
+        return {
+          path: `${binding.arrayPath}.${itemTag}`,
+          input: inputObj,
+        };
+      },
+    );
+    validators.push(validator);
+  }
+
+  return { packs, validators };
+}
+
+function buildDeclarativeTransformCode(args: {
+  transformCode?: string;
+  mergePatch?: Record<string, unknown>;
+  appendToArray?: { arrayPath: string; items: unknown[] };
+}): { code: string; params: Record<string, unknown> } {
+  if (typeof args.transformCode === 'string' && args.transformCode.trim().length > 0) {
+    return { code: args.transformCode.trim(), params: {} };
+  }
+  if (args.appendToArray) {
+    const pathKey = args.appendToArray.arrayPath.trim();
+    if (!/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)*$/.test(pathKey)) {
+      throw new Error(`不合法的 arrayPath："${pathKey}"`);
+    }
+    return {
+      code: `(s, p) => {
+  const next = structuredClone(s);
+  const parts = String(p.__arrayPath).split('.');
+  let cur = next;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const k = parts[i];
+    if (!cur[k] || typeof cur[k] !== 'object') cur[k] = {};
+    cur = cur[k];
+  }
+  const leaf = parts[parts.length - 1];
+  const prev = Array.isArray(cur[leaf]) ? cur[leaf] : [];
+  cur[leaf] = [...prev, ...p.__items];
+  return next;
+}`,
+      params: {
+        __arrayPath: pathKey,
+        __items: args.appendToArray.items,
+      },
+    };
+  }
+  if (args.mergePatch && typeof args.mergePatch === 'object' && !Array.isArray(args.mergePatch)) {
+    return {
+      code: `(s, p) => ({ ...structuredClone(s), ...structuredClone(p.__patch) })`,
+      params: { __patch: args.mergePatch },
+    };
+  }
+  throw new Error('sl_commit 必須提供 transformCode、mergePatch 或 appendToArray 三者之一');
+}
+
+export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
+  {
+    name: 'sl_init_project',
+    description:
+      '初始化或重新載入指定工作區的 State-Loop 治理帳本（.state-loop/project.json 與 kernel.sqlite），可掛載 A-Lang 規格檔與宣告式清單驗證規則，完全免寫 TypeScript 膠水程式。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceDir: { type: 'string', description: '目標專案工作區絕對路徑（省略時使用預設目錄）' },
+        domain: { type: 'string', description: '專案領域識別碼（例如 "research-curation"、"site-ops"）' },
+        initialState: { type: 'object', description: '初始 JSON 狀態物件（僅在首次建立時生效）' },
+        alangSpecs: {
+          type: 'array',
+          description: '選配：要掛載的 A-Lang 規格清單（支援磁碟 path 或內聯 source）',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              name: { type: 'string' },
+              source: { type: 'string' },
+            },
+          },
+        },
+        listRuleBindings: {
+          type: 'array',
+          description: '選配：將 A-Lang rule 自動綁定至狀態陣列欄位之宣告式對應表',
+          items: {
+            type: 'object',
+            required: ['ruleName', 'arrayPath'],
+            properties: {
+              packName: { type: 'string' },
+              ruleName: { type: 'string' },
+              arrayPath: { type: 'string' },
+              idField: { type: 'string' },
+              fieldMap: { type: 'object' },
+            },
+          },
+        },
+        crystallizationThreshold: {
+          type: 'number',
+          description: '自動結晶 0-Token Action 所需重複次數（預設 3）',
+        },
+      },
+    },
+  },
+  {
+    name: 'sl_get_context',
+    description:
+      '極低 Token 喚醒當前工作區的 State-Loop 狀態、版本號、A-Lang 硬規則原文、現役老員工踩坑經驗（VeteranLessons）、已結晶 0-Token Actions 與現役技能包。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceDir: { type: 'string' },
+        goal: { type: 'string', description: '選配：當前任務目標，用於排序最相關的經驗與技能' },
+        params: { type: 'object', description: '選配：任務參數' },
+        compact: {
+          type: 'boolean',
+          description: '若為 true，僅回傳精簡狀態摘要與統計計數以極度節省 Token（預設 false）',
+        },
+      },
+    },
+  },
+  {
+    name: 'sl_commit',
+    description:
+      '透過 StateKernel 提交受 A-Lang 規格把關的狀態變更。支援純函式 transformCode、淺層合併 mergePatch 或陣列追加 appendToArray；若違反 A-Lang 規則將拒絕入帳並回傳結構化診斷供即時自癒，重複模式將自動結晶為 0-Token Action。',
+    inputSchema: {
+      type: 'object',
+      required: ['goal'],
+      properties: {
+        workspaceDir: { type: 'string' },
+        goal: { type: 'string', description: '本次狀態變更之業務目標說明' },
+        params: { type: 'object', description: '傳遞給 transformCode 或已結晶 Action 的參數' },
+        transformCode: {
+          type: 'string',
+          description: '純函式轉換程式碼，例如 "(s, p) => ({ ...s, count: s.count + 1 })"',
+        },
+        mergePatch: { type: 'object', description: '宣告式頂層合併物件（無須寫 JS）' },
+        appendToArray: {
+          type: 'object',
+          description: '宣告式陣列追加（無須寫 JS）',
+          required: ['arrayPath', 'items'],
+          properties: {
+            arrayPath: { type: 'string' },
+            items: { type: 'array' },
+          },
+        },
+        tokensUsed: { type: 'number', description: '選配：本次推論消耗之 Token 數' },
+      },
+    },
+  },
+  {
+    name: 'sl_undo',
+    description: '一鍵回滾狀態至上一版本（或指定 targetVersion），並完整寫入稽核紀錄。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceDir: { type: 'string' },
+        targetVersion: { type: 'number', description: '選配：指定回滾版本號；省略時回滾至上一版' },
+        reason: { type: 'string', description: '回滾原因說明' },
+      },
+    },
+  },
+  {
+    name: 'sl_record_lesson',
+    description:
+      '將使用者回饋、視覺偏好或踩坑避雷規則記為持久化 VeteranLesson（manual_note），跨對話與重啟自動喚醒。',
+    inputSchema: {
+      type: 'object',
+      required: ['guidance'],
+      properties: {
+        workspaceDir: { type: 'string' },
+        guidance: { type: 'string', description: '具體可執行的避坑規則或使用者偏好' },
+        triggerCodes: { type: 'array', items: { type: 'string' } },
+        goalPattern: { type: 'string' },
+        paramKeys: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
+    name: 'sl_list_lessons',
+    description: '查詢工作區內持久化之老員工踩坑經驗（支援 compact 極簡文字格式）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceDir: { type: 'string' },
+        includeArchived: { type: 'boolean' },
+        compact: { type: 'boolean' },
+        limit: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'sl_evolve_rules',
+    description:
+      '熱升級工作區之 A-Lang 規格與清單驗證綁定，自動執行 Z3 四態演化證明（防止未授權放寬規則）、重驗舊結晶 Action 並歸檔過期自動筆記（保留 manual_note）。',
+    inputSchema: {
+      type: 'object',
+      required: ['alangSpecs'],
+      properties: {
+        workspaceDir: { type: 'string' },
+        alangSpecs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              name: { type: 'string' },
+              source: { type: 'string' },
+            },
+          },
+        },
+        listRuleBindings: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['ruleName', 'arrayPath'],
+            properties: {
+              packName: { type: 'string' },
+              ruleName: { type: 'string' },
+              arrayPath: { type: 'string' },
+              idField: { type: 'string' },
+              fieldMap: { type: 'object' },
+            },
+          },
+        },
+        humanAuthorized: {
+          type: 'boolean',
+          description: '當規格涉及放寬（loosen）時，須明確經人工授權為 true',
+        },
+        archiveStaleLessons: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'sl_invoke_bridge',
+    description:
+      '安全呼叫經 SHA-256 雜湊驗真的外部確定性 CLI 腳本（零 Shell 注入、stdin JSON、逾時保護），或先計算腳本之 SHA-256 指紋供註冊防竄改。',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['hash', 'run'], description: 'hash=計算腳本SHA-256；run=驗真並執行' },
+        scriptPath: { type: 'string' },
+        bridgeId: { type: 'string' },
+        version: { type: 'string' },
+        executable: { type: 'string' },
+        expectedScriptSha256: { type: 'string' },
+        fixedArgs: { type: 'array', items: { type: 'string' } },
+        capabilityMode: { type: 'string', enum: ['read_only_inspector', 'outbox_effect'] },
+        timeoutMs: { type: 'number' },
+        cwd: { type: 'string' },
+        stdinPayload: { type: 'object' },
+      },
+    },
+  },
+  {
+    name: 'sl_export_skill',
+    description:
+      '將已轉正之 ConsolidatedSkillPack（或附帶當前活躍經驗之指定技能包）匯出為跨專案可移植之標準 SKILL.md 目錄結構（含 manifest.json、references/lessons.md 與 resources/spec.alang）。',
+    inputSchema: {
+      type: 'object',
+      required: ['outDir'],
+      properties: {
+        workspaceDir: { type: 'string' },
+        outDir: { type: 'string', description: '輸出技能目錄路徑' },
+        skillIdOrName: { type: 'string', description: '已存在於帳本內之技能包 ID 或名稱' },
+        allowNonActive: { type: 'boolean', description: '是否允許匯出尚未達 active 之技能包（預設 false）' },
+        adHocSkillName: {
+          type: 'string',
+          description: '選配：若尚無睡眠整理後之技能包，可直接以當前現役經驗與 SOP 合成可攜技能包（需搭配 allowNonActive: true）',
+        },
+        adHocSop: { type: 'array', items: { type: 'string' } },
+        adHocKeywords: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
+    name: 'sl_import_skill',
+    description:
+      '將外部標準 SKILL.md 技能目錄安全匯入當前工作區之 StateKernel（經 CaMeL 防注入與零常數外洩掃描，降格為 apprenticeship 經驗與候選技能包）。',
+    inputSchema: {
+      type: 'object',
+      required: ['skillDir'],
+      properties: {
+        workspaceDir: { type: 'string' },
+        skillDir: { type: 'string', description: '外部 SKILL.md 技能目錄路徑' },
+        skillPackName: { type: 'string' },
+        sensitiveLiterals: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+];
+
+export class StateLoopMcpServer {
+  private readonly handles = new Map<string, LoadedWorkspaceHandle>();
+  private readonly defaultWorkspaceDir: string;
+  private readonly allowedBridgeExecutables?: string[];
+  private readonly defaultTenantId: string;
+  private readonly defaultUserId: string;
+
+  constructor(options: StateLoopMcpServerOptions = {}) {
+    this.defaultWorkspaceDir = resolve(options.defaultWorkspaceDir ?? process.cwd());
+    this.allowedBridgeExecutables = options.allowedBridgeExecutables;
+    this.defaultTenantId = options.defaultTenantId ?? 'local';
+    this.defaultUserId = options.defaultUserId ?? 'desktop-user';
+  }
+
+  private resolveWorkspaceDir(raw?: unknown): string {
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return resolve(raw.trim());
+    }
+    return this.defaultWorkspaceDir;
+  }
+
+  private async openOrLoadWorkspace(workspaceDir: string): Promise<LoadedWorkspaceHandle> {
+    const existing = this.handles.get(workspaceDir);
+    if (existing) return existing;
+
+    const configPath = join(workspaceDir, '.state-loop', 'project.json');
+    if (!existsSync(configPath)) {
+      throw new Error(
+        `工作區 "${workspaceDir}" 尚未初始化 State-Loop，請先呼叫 sl_init_project`,
+      );
+    }
+    const raw = await readFile(configPath, 'utf8');
+    const cfg = JSON.parse(raw) as PersistedMcpProjectConfig;
+    return this.mountWorkspace(workspaceDir, configPath, cfg);
+  }
+
+  private async mountWorkspace(
+    workspaceDir: string,
+    configPath: string,
+    cfg: PersistedMcpProjectConfig,
+  ): Promise<LoadedWorkspaceHandle> {
+    const prev = this.handles.get(workspaceDir);
+    if (prev) {
+      prev.kernel.close();
+      for (const p of prev.packs) await p.dispose();
+      this.handles.delete(workspaceDir);
+    }
+
+    const { packs, validators } = await compilePacksAndValidators(
+      workspaceDir,
+      cfg.alangSpecs ?? [],
+      cfg.listRuleBindings ?? [],
+    );
+    const driver = new InMemoryStateDriver<Record<string, unknown>>({
+      domain: cfg.domain,
+      initialState: structuredClone(cfg.initialState ?? {}),
+    });
+    const kernel = new StateKernel<Record<string, unknown>>({
+      driver,
+      governanceMode: 'direct_tx',
+      rulePacks: packs,
+      validators,
+      dbPath: cfg.dbPath,
+      crystallizationMode: 'auto',
+      crystallizationThreshold: cfg.crystallizationThreshold ?? 3,
+      actionMatchStrategy: 'param_keys_unique',
+      autoTelemetry: true,
+      allowedBridgeExecutables: this.allowedBridgeExecutables,
+    });
+
+    const handle: LoadedWorkspaceHandle = {
+      workspaceDir,
+      configPath,
+      config: cfg,
+      driver,
+      kernel,
+      packs,
+    };
+    this.handles.set(workspaceDir, handle);
+    return handle;
+  }
+
+  async closeAll(): Promise<void> {
+    for (const handle of this.handles.values()) {
+      handle.kernel.close();
+      for (const p of handle.packs) {
+        await p.dispose();
+      }
+    }
+    this.handles.clear();
+  }
+
+  async callTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
+    switch (name) {
+      case 'sl_init_project':
+        return this.toolInitProject(args);
+      case 'sl_get_context':
+        return this.toolGetContext(args);
+      case 'sl_commit':
+        return this.toolCommit(args);
+      case 'sl_undo':
+        return this.toolUndo(args);
+      case 'sl_record_lesson':
+        return this.toolRecordLesson(args);
+      case 'sl_list_lessons':
+        return this.toolListLessons(args);
+      case 'sl_evolve_rules':
+        return this.toolEvolveRules(args);
+      case 'sl_invoke_bridge':
+        return this.toolInvokeBridge(args);
+      case 'sl_export_skill':
+        return this.toolExportSkill(args);
+      case 'sl_import_skill':
+        return this.toolImportSkill(args);
+      default:
+        throw new Error(`未知的 State-Loop MCP 工具：${name}`);
+    }
+  }
+
+  private async toolInitProject(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const metaDir = join(workspaceDir, '.state-loop');
+    const configPath = join(metaDir, 'project.json');
+    const dbPath = join(metaDir, 'kernel.sqlite');
+    await mkdir(metaDir, { recursive: true });
+
+    const now = new Date().toISOString();
+    let cfg: PersistedMcpProjectConfig;
+    let reloadedExisting = false;
+
+    if (existsSync(configPath)) {
+      reloadedExisting = true;
+      const existing = JSON.parse(await readFile(configPath, 'utf8')) as PersistedMcpProjectConfig;
+      cfg = {
+        ...existing,
+        domain: typeof args.domain === 'string' && args.domain.trim() ? args.domain.trim() : existing.domain,
+        alangSpecs: Array.isArray(args.alangSpecs)
+          ? (args.alangSpecs as McpAlangSpecInput[])
+          : existing.alangSpecs,
+        listRuleBindings: Array.isArray(args.listRuleBindings)
+          ? (args.listRuleBindings as McpListRuleBinding[])
+          : existing.listRuleBindings,
+        crystallizationThreshold:
+          typeof args.crystallizationThreshold === 'number'
+            ? args.crystallizationThreshold
+            : existing.crystallizationThreshold,
+        updatedAt: now,
+      };
+    } else {
+      const domain =
+        typeof args.domain === 'string' && args.domain.trim()
+          ? args.domain.trim()
+          : 'workspace-project';
+      cfg = {
+        schemaVersion: 1,
+        domain,
+        tenantId: this.defaultTenantId,
+        userId: this.defaultUserId,
+        dbPath,
+        alangSpecs: Array.isArray(args.alangSpecs) ? (args.alangSpecs as McpAlangSpecInput[]) : [],
+        listRuleBindings: Array.isArray(args.listRuleBindings)
+          ? (args.listRuleBindings as McpListRuleBinding[])
+          : [],
+        initialState:
+          args.initialState && typeof args.initialState === 'object' && !Array.isArray(args.initialState)
+            ? (args.initialState as Record<string, unknown>)
+            : {},
+        crystallizationThreshold:
+          typeof args.crystallizationThreshold === 'number' ? args.crystallizationThreshold : 3,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
+    await writeFile(configPath, JSON.stringify(cfg, null, 2), 'utf8');
+    const handle = await this.mountWorkspace(workspaceDir, configPath, cfg);
+    const actor = defaultActorForConfig(cfg);
+    return {
+      ok: true,
+      reloadedExisting,
+      workspaceDir,
+      domain: cfg.domain,
+      dbPath: cfg.dbPath,
+      currentVersion: handle.driver.getCurrentVersion(),
+      loadedRulePacks: handle.packs.map((p) => p.name),
+      activeLessonCount: handle.kernel.listLessons(actor.tenantId).length,
+      crystallizedActionCount: handle.kernel.listActions(actor.tenantId).length,
+    };
+  }
+
+  private async toolGetContext(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const actor = defaultActorForConfig(handle.config);
+    const ctx = await handle.kernel.getAgentContext(actor, {
+      goal: typeof args.goal === 'string' ? args.goal : undefined,
+      params:
+        args.params && typeof args.params === 'object' && !Array.isArray(args.params)
+          ? (args.params as Record<string, unknown>)
+          : undefined,
+    });
+    const compact = args.compact === true;
+    const stateObj = ctx.state ?? {};
+    const stateSummary: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(stateObj)) {
+      if (Array.isArray(v)) {
+        stateSummary[k] = { type: 'array', length: v.length };
+      } else if (v && typeof v === 'object') {
+        stateSummary[k] = { type: 'object', keys: Object.keys(v as Record<string, unknown>) };
+      } else {
+        stateSummary[k] = v;
+      }
+    }
+
+    return {
+      workspaceDir,
+      domain: ctx.domain,
+      currentVersion: handle.driver.getCurrentVersion(),
+      state: compact ? stateSummary : ctx.state,
+      rulesSource: compact
+        ? ctx.rulesSource.map((r) => ({ name: r.name, chars: r.source.length }))
+        : ctx.rulesSource,
+      availableActions: ctx.availableActions,
+      veteranLessons: ctx.veteranLessons,
+      activeSkills: ctx.activeSkills ?? [],
+      availableReadOnlyTools: ctx.availableReadOnlyTools ?? [],
+      recentObservationsCount: ctx.recentObservationsCount,
+    };
+  }
+
+  private async toolCommit(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const actor = defaultActorForConfig(handle.config);
+    const goal = typeof args.goal === 'string' && args.goal.trim() ? args.goal.trim() : '';
+    if (!goal) throw new Error('sl_commit 必須提供非空 goal');
+
+    const built = buildDeclarativeTransformCode({
+      transformCode: typeof args.transformCode === 'string' ? args.transformCode : undefined,
+      mergePatch:
+        args.mergePatch && typeof args.mergePatch === 'object' && !Array.isArray(args.mergePatch)
+          ? (args.mergePatch as Record<string, unknown>)
+          : undefined,
+      appendToArray:
+        args.appendToArray && typeof args.appendToArray === 'object'
+          ? (args.appendToArray as { arrayPath: string; items: unknown[] })
+          : undefined,
+    });
+
+    const userParams =
+      args.params && typeof args.params === 'object' && !Array.isArray(args.params)
+        ? (args.params as Record<string, unknown>)
+        : {};
+    const mergedParams = { ...userParams, ...built.params };
+    const tokensUsed = typeof args.tokensUsed === 'number' ? args.tokensUsed : 0;
+
+    const res = await handle.kernel.fulfill({
+      actor,
+      goal,
+      params: mergedParams,
+      maxAttempts: 1,
+      planner: async () => ({
+        transformCode: built.code,
+        tokensUsed,
+      }),
+    });
+
+    return {
+      ok: res.tx.status === 'committed',
+      txId: res.tx.txId,
+      status: res.tx.status,
+      route: res.route,
+      currentVersion: handle.driver.getCurrentVersion(),
+      diffPaths: res.tx.diffPaths,
+      error: res.tx.error,
+      validation: res.tx.validation,
+      crystallizedActions: handle.kernel.listActions(actor.tenantId).map((a) => a.name),
+      distilledLesson: res.distilledLesson
+        ? {
+            lessonId: res.distilledLesson.lessonId,
+            kind: res.distilledLesson.kind,
+            guidance: res.distilledLesson.guidance,
+          }
+        : undefined,
+    };
+  }
+
+  private async toolUndo(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const actor = defaultActorForConfig(handle.config);
+    const reason =
+      typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'MCP 一鍵回滾';
+
+    const restored =
+      typeof args.targetVersion === 'number'
+        ? await handle.kernel.rollbackTo(args.targetVersion, actor, reason)
+        : await handle.kernel.undo(actor, reason);
+
+    return {
+      ok: true,
+      currentVersion: handle.driver.getCurrentVersion(),
+      reason,
+      restoredState: restored,
+    };
+  }
+
+  private async toolRecordLesson(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const actor = defaultActorForConfig(handle.config);
+    const guidance = typeof args.guidance === 'string' ? args.guidance.trim() : '';
+    if (!guidance) throw new Error('sl_record_lesson 必須提供非空 guidance');
+
+    const lesson = handle.kernel.recordLesson({
+      actor,
+      guidance,
+      triggerCodes: Array.isArray(args.triggerCodes) ? (args.triggerCodes as string[]) : undefined,
+      goalPattern: typeof args.goalPattern === 'string' ? args.goalPattern : undefined,
+      paramKeys: Array.isArray(args.paramKeys) ? (args.paramKeys as string[]) : undefined,
+    });
+    return {
+      ok: true,
+      lessonId: lesson.lessonId,
+      fingerprint: lesson.fingerprint,
+      kind: lesson.kind,
+      guidance: lesson.guidance,
+      hits: lesson.hits,
+    };
+  }
+
+  private async toolListLessons(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const actor = defaultActorForConfig(handle.config);
+    if (args.compact === true) {
+      const limit = typeof args.limit === 'number' ? args.limit : 15;
+      return {
+        workspaceDir,
+        compact: handle.kernel.exportLessonsCompact(actor.tenantId, limit),
+      };
+    }
+    const lessons = handle.kernel.listLessons(actor.tenantId, args.includeArchived === true);
+    return {
+      workspaceDir,
+      count: lessons.length,
+      lessons,
+    };
+  }
+
+  private async toolEvolveRules(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const actor = defaultActorForConfig(handle.config);
+    if (!Array.isArray(args.alangSpecs) || args.alangSpecs.length === 0) {
+      throw new Error('sl_evolve_rules 必須提供非空 alangSpecs');
+    }
+    const nextSpecs = args.alangSpecs as McpAlangSpecInput[];
+    const nextBindings = Array.isArray(args.listRuleBindings)
+      ? (args.listRuleBindings as McpListRuleBinding[])
+      : handle.config.listRuleBindings;
+
+    const { packs: nextPacks, validators: nextValidators } = await compilePacksAndValidators(
+      workspaceDir,
+      nextSpecs,
+      nextBindings,
+    );
+
+    try {
+      const report = await handle.kernel.evolveRulePacks(nextPacks, nextValidators, actor, {
+        humanAuthorized: args.humanAuthorized === true,
+        archiveStaleLessons: args.archiveStaleLessons !== false,
+      });
+
+      const oldPacks = handle.packs;
+      handle.packs = nextPacks;
+      handle.config = {
+        ...handle.config,
+        alangSpecs: nextSpecs,
+        listRuleBindings: nextBindings,
+        updatedAt: new Date().toISOString(),
+      };
+      await writeFile(handle.configPath, JSON.stringify(handle.config, null, 2), 'utf8');
+      for (const p of oldPacks) await p.dispose();
+
+      return {
+        ok: true,
+        activeSpecHash: report.activeSpecHash,
+        evolutionReports: report.evolutionReports,
+        revalidation: report.revalidation,
+        archivedLessonIds: report.archivedLessonIds ?? [],
+        probationToolIds: report.probationToolIds ?? [],
+        probationSkillIds: report.probationSkillIds ?? [],
+      };
+    } catch (err) {
+      for (const p of nextPacks) await p.dispose();
+      throw err;
+    }
+  }
+
+  private async toolInvokeBridge(args: Record<string, unknown>): Promise<unknown> {
+    const action = args.action;
+    if (action === 'hash') {
+      if (typeof args.scriptPath !== 'string' || !args.scriptPath.trim()) {
+        throw new Error('sl_invoke_bridge (action="hash") 必須提供 scriptPath');
+      }
+      const absPath = resolve(args.scriptPath.trim());
+      const sha256 = await computeFileSha256(absPath);
+      return { ok: true, scriptPath: absPath, sha256 };
+    }
+
+    if (action === 'run') {
+      if (typeof args.executable !== 'string' || !args.executable.trim()) {
+        throw new Error('sl_invoke_bridge (action="run") 必須提供 executable');
+      }
+      const spec: AttestedExternalBridgeSpec = {
+        bridgeId:
+          typeof args.bridgeId === 'string' && args.bridgeId.trim()
+            ? args.bridgeId.trim()
+            : 'mcp-bridge',
+        version: typeof args.version === 'string' && args.version.trim() ? args.version.trim() : '1.0.0',
+        executable: args.executable.trim(),
+        scriptPath: typeof args.scriptPath === 'string' ? resolve(args.scriptPath.trim()) : undefined,
+        expectedScriptSha256:
+          typeof args.expectedScriptSha256 === 'string' ? args.expectedScriptSha256.trim() : undefined,
+        fixedArgs: Array.isArray(args.fixedArgs) ? (args.fixedArgs as string[]) : [],
+        capabilityMode:
+          args.capabilityMode === 'outbox_effect' ? 'outbox_effect' : 'read_only_inspector',
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 15000,
+        cwd: typeof args.cwd === 'string' ? resolve(args.cwd.trim()) : undefined,
+      };
+      const stdinPayload =
+        args.stdinPayload && typeof args.stdinPayload === 'object' && !Array.isArray(args.stdinPayload)
+          ? (args.stdinPayload as Record<string, unknown>)
+          : {};
+      return invokeAttestedBridge(spec, stdinPayload, {
+        allowedExecutables: this.allowedBridgeExecutables,
+      });
+    }
+
+    throw new Error(`不支援的 sl_invoke_bridge action："${String(action)}"`);
+  }
+
+  private async toolExportSkill(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const actor = defaultActorForConfig(handle.config);
+    const outDir = typeof args.outDir === 'string' ? resolve(workspaceDir, args.outDir.trim()) : '';
+    if (!outDir) throw new Error('sl_export_skill 必須提供 outDir');
+
+    const skills = handle.kernel.listSkills(actor.tenantId);
+    const lessons = handle.kernel.listLessons(actor.tenantId);
+    const tools = handle.kernel.listTools(actor.tenantId);
+    const allowNonActive = args.allowNonActive === true;
+
+    let pack: ConsolidatedSkillPack | undefined;
+    if (typeof args.skillIdOrName === 'string' && args.skillIdOrName.trim()) {
+      const target = args.skillIdOrName.trim();
+      pack = skills.find((s) => s.skillId === target || s.name === target);
+    } else if (skills.length > 0) {
+      pack = skills.find((s) => s.state === 'active') ?? skills[0];
+    }
+
+    if (!pack && typeof args.adHocSkillName === 'string' && args.adHocSkillName.trim()) {
+      const now = new Date().toISOString();
+      pack = {
+        skillId: `adhoc_${Date.now()}`,
+        tenantId: actor.tenantId,
+        domain: handle.config.domain,
+        name: args.adHocSkillName.trim(),
+        sovereigntyClass: 'class_b_grounded',
+        triggerSpec: {
+          intentKeywords: Array.isArray(args.adHocKeywords)
+            ? (args.adHocKeywords as string[])
+            : [handle.config.domain],
+          requiredStatePredicates: [],
+          paramKeyPatterns: [],
+        },
+        boundActionIds: handle.kernel.listActions(actor.tenantId).map((a) => a.actionId),
+        boundToolIds: tools.map((t) => t.toolId),
+        boundLessonFingerprints: lessons.map((l) => l.fingerprint),
+        canonicalSop: Array.isArray(args.adHocSop)
+          ? (args.adHocSop as string[])
+          : lessons.map((l) => l.guidance),
+        mutuallyExclusiveWith: [],
+        securityLabel: {
+          integrityLevel: 'grounded',
+          confidentialityClearance: {
+            tenantId: actor.tenantId,
+            requiredPermissions: ['snapshot:read'],
+            rlsScopeTag: 'portable_skill',
+          },
+          provenanceDagRoot: `mcp:${handle.config.domain}`,
+          ancestorSourceIds: [],
+        },
+        eProcess: { wealth: 1, observations: 0, promotionThreshold: 1000, alpha: 0.001 },
+        cusum: {
+          statistic: 0,
+          alarmThreshold: 8,
+          baselineRate: 0.95,
+          degradedRate: 0.7,
+          observations: 0,
+          alarmed: false,
+        },
+        validatedRuleDigest: 'mcp-export',
+        state: 'candidate',
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
+    if (!pack) {
+      throw new Error(
+        '找不到可匯出之 ConsolidatedSkillPack；請先透過 consolidateSkills 產出技能包，或提供 adHocSkillName 與 allowNonActive: true',
+      );
+    }
+
+    const alangSpecSource =
+      handle.packs.length > 0 ? handle.packs.map((p) => p.source).join('\n\n') : undefined;
+    const exported = await exportActiveSkillPackToDir(pack, outDir, {
+      allowNonActive,
+      alangSpecSource,
+      lessons,
+      tools,
+    });
+    return { ok: true, ...exported };
+  }
+
+  private async toolImportSkill(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const actor = defaultActorForConfig(handle.config);
+    if (typeof args.skillDir !== 'string' || !args.skillDir.trim()) {
+      throw new Error('sl_import_skill 必須提供 skillDir');
+    }
+    const skillDir = resolve(workspaceDir, args.skillDir.trim());
+    const result = await importSkillDirAsApprenticeship(handle.kernel, actor, skillDir, {
+      skillPackName: typeof args.skillPackName === 'string' ? args.skillPackName : undefined,
+      sensitiveLiterals: Array.isArray(args.sensitiveLiterals)
+        ? (args.sensitiveLiterals as string[])
+        : undefined,
+    });
+    return { ok: true, ...result };
+  }
+
+  /** 處理單筆 MCP JSON-RPC 2.0 請求；若為 Notification（無 id）則回傳 null */
+  async handleMessage(req: McpJsonRpcRequest): Promise<McpJsonRpcResponse | null> {
+    const hasId = req.id !== undefined && req.id !== null;
+    const id = hasId ? req.id! : null;
+
+    // Notifications require no response
+    if (req.method === 'notifications/initialized' || (!hasId && req.method.startsWith('notifications/'))) {
+      return null;
+    }
+
+    try {
+      if (req.method === 'initialize') {
+        const clientProto =
+          typeof req.params?.protocolVersion === 'string'
+            ? req.params.protocolVersion
+            : DEFAULT_MCP_PROTOCOL_VERSION;
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: clientProto,
+            capabilities: {
+              tools: { listChanged: false },
+            },
+            serverInfo: {
+              name: STATE_LOOP_MCP_SERVER_NAME,
+              version: STATE_LOOP_MCP_SERVER_VERSION,
+            },
+          },
+        };
+      }
+
+      if (req.method === 'ping') {
+        return { jsonrpc: '2.0', id, result: {} };
+      }
+
+      if (req.method === 'tools/list') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            tools: STATE_LOOP_MCP_TOOLS,
+          },
+        };
+      }
+
+      if (req.method === 'tools/call') {
+        const toolName = typeof req.params?.name === 'string' ? req.params.name : '';
+        const toolArgs =
+          req.params?.arguments &&
+          typeof req.params.arguments === 'object' &&
+          !Array.isArray(req.params.arguments)
+            ? (req.params.arguments as Record<string, unknown>)
+            : {};
+        try {
+          const payload = await this.callTool(toolName, toolArgs);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+              isError: false,
+            },
+          };
+        } catch (toolErr) {
+          const message = toolErr instanceof Error ? toolErr.message : String(toolErr);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }],
+              isError: true,
+            },
+          };
+        }
+      }
+
+      if (!hasId) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32601,
+          message: `Method not found: ${req.method}`,
+        },
+      };
+    } catch (err) {
+      if (!hasId) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32603,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+}
+
+export function createStateLoopMcpServer(options?: StateLoopMcpServerOptions): StateLoopMcpServer {
+  return new StateLoopMcpServer(options);
+}

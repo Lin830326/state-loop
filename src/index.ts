@@ -29,6 +29,7 @@ export * from './kernel/external-bridge.ts';
 export * from './kernel/skill-portability.ts';
 export * from './kernel/kernel.ts';
 export * from './runner/server.ts';
+export * from './mcp/server.ts';
 export * from './adapters/narrative-report.ts';
 export * from './adapters/reconciliation-json.ts';
 export * from './sandbox/alang-relay-sandbox.ts';
