@@ -15,6 +15,8 @@
 </p>
 
 <p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"/></a>
+  <a href="https://github.com/Lin830326/state-loop/actions/workflows/ci.yml"><img src="https://github.com/Lin830326/state-loop/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
@@ -41,22 +43,24 @@ Instead of bolting fragile prompt-driven tool loops onto the outside of your app
 
 ## Get started (30 seconds)
 
-Needs **Node >= 24** (plus `alang` on `PATH` for `spec:check` / `spec:build`).
+Needs **Node >= 24** only (zero `npm install` required). Optionally install [`alang`](https://github.com/Lin830326/alang) on `PATH` for Z3 formal proofs (`spec:check` / `spec:build`).
 
 ```bash
-# 1. Verify formal A-Lang Ω v2.2.1 lifecycle & vector/decimal specs (with Z3)
-alang check specs/run_lifecycle.alang --z3 --strict
-alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
-alang cas status --store .alang-cas --compact
+# 1. Instant 10-second AI Security Red-Team Benchmark (0 API keys, pure Node 24)
+npm run demo:security:node   # or `npm run demo:security` with alang + Z3
 
-# 2. Run all 25 test suites (140 tests: SL-AESA v3 SSI/Holdout/Dual-LLM/Causal-Sleep/Closed-Loop/E2E, lifecycle, sandbox, dual-loop, concurrency, security, runner HTTP/UDS, SQLite, Omega chaos, VeteranLesson, blind wind-tunnel & Potao pilot)
+# 2. Run pure Node 24 core test suites (no external binaries required)
+npm run test:node
+
+# 3. Full suite with A-Lang Ω v2.2.1 + Z3 strict proofs (37 suites, 173 tests)
+npm run spec:check
+alang cas status --store .alang-cas --compact
 npm test
 
-# 3. Run embedded apps, Potao Deck pilot, and multi-hop .alang relay / blind wind-tunnel benchmarks
+# 4. Launch zero-dependency stdio MCP Server (10 governance tools) or embedded demos
+npm run mcp
 npm run demo:kernel
-npm run pilot:potao
-npm run pilot:relay
-npm run pilot:blind-bench
+npm run pilot:site
 ```
 
 Optional external sandbox bridge & local DevTools console:
@@ -146,13 +150,22 @@ Core lifecycle invariants declared in [`specs/run_lifecycle.alang`](specs/run_li
 |---|---|
 | `npm run spec:check` | Verify [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) with `alang check --z3 --strict` |
 | `npm run spec:build` | Compile [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) to [`generated/run_lifecycle.ts`](generated/run_lifecycle.ts) + [`generated/run_lifecycle.test.ts`](generated/run_lifecycle.test.ts) |
-| `npm test` | Run all 25 `node:test` suites (140 tests) across SL-AESA v3 closed-loop, lifecycle, security, runner HTTP/UDS, persistence, dual-loop, Omega v2.2.1 chaos & pilots |
+| `npm run test:node` | Run all pure Node 24 core test suites (zero external binaries required, runs in GitHub Actions CI) |
+| `npm test` | Run all 37 `node:test` suites (173 tests) across CaMeL security, SL-AESA v3 closed-loop, MCP server, red-team demo, runner HTTP/UDS, persistence & pilots |
+| `npm run demo:security` | Run the 6-case AI security red-team benchmark with Ed25519 receipts (`npm run demo:security:node` for pure Node 24) |
+| `npm run mcp` | Start the zero-dependency stdio MCP Server (`sl_init_project` .. `sl_import_skill`) |
 | `npm run runner` | Start the stateless `sl-runner` HTTP/UDS execution server |
 | `npm run demo:kernel` | Run the Timeline Editor + Ledger Approval embedded `StateKernel` demo |
-| `npm run pilot:potao` | Run the Potao Deck external pilot demo |
+| `npm run pilot:site` | Run the full closed-loop Site Change Order pilot |
 | `npm run demo` | Run the optional external sandbox bridge demo |
 | `npm run console` | Start the optional local DevTools HTTP console |
 
 - **Runner HTTP/UDS Service & Python SDK**: See [`docs/runner-api.md`](docs/runner-api.md) and [`sdks/python/README.md`](sdks/python/README.md) (`state-loop-runner` v0.3.0, sync `SLRunnerClient` & async `AsyncSLRunnerClient`, safe inside-realm `structuredClone`, and hardened `Dockerfile.runner`).
-- Agent Skill guidance: [`skills/SKILL.md`](skills/SKILL.md)
-- Languages: [English](README.md) | [繁體中文](docs/translations/README.zh-TW.md)
+- **Agent Skill guidance**: [`skills/SKILL.md`](skills/SKILL.md) · **Contributing**: [`CONTRIBUTING.md`](CONTRIBUTING.md) · **Security Policy**: [`SECURITY.md`](SECURITY.md)
+- **Languages**: [English](README.md) | [繁體中文](docs/translations/README.zh-TW.md)
+
+---
+
+## License
+
+State-Loop (including the full CaMeL dual-LLM security kernel, SL-AESA v3 autonomous evolution engine, MCP server, and Python SDK) is 100% open source under the **[Apache License 2.0](LICENSE)**. See [`NOTICE`](NOTICE) for attribution details.

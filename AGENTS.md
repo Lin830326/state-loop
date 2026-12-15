@@ -145,6 +145,7 @@ await pack.dispose();
 - **雙異質內嵌基礎範本**：`examples/embedded-apps/demo-kernel.ts`（執行 `npm run demo:kernel`）
 - **SL-AESA v3 五大閉環與臨摹師承測試**：`tests/aesa_v3_closed_loop.test.ts`、`tests/apprenticeship_loop.test.ts`
 - **接外部 OpenAI / Ollama LLM**：`createOpenAICompatiblePlanner()`（`src/kernel/planner.ts`）
+- **開源授權**：全倉採 **Apache License 2.0**（見 `LICENSE` 與 `NOTICE`），所有核心安全防線（CaMeL 雙域隔離、多模型共識、Ed25519 委派吊銷）與 SL-AESA v3 自主演化引擎皆完整開源。
 - **必跑驗證指令**：
   - `npm run spec:check`（驗證 `specs/run_lifecycle.alang` Z3 `--strict`）
   - `alang cas status --store .alang-cas --compact`（檢視結晶記憶帳本紅線）

@@ -1,7 +1,7 @@
 # State-Loop 架構演進施工藍圖（Next-Session Handoff Roadmap）
 
 > **文件定位**：本文件整理自 469 檔（7.494 GB）異質生醫研究資料庫實戰案例之工程覆盤，專供下一個 Coding Session 直接接續在 `state-loop` 倉庫中分 3 個獨立 PR 落地實作。
-> **實證來源參考**：`D:\研究資料\WISP1_整理工作區\docs\StateLoop_BioResearch_CaseStudy_Paper.md` 與本機常駐技能 `C:\Users\USER\.gemini\config\skills\bio-research-curator\SKILL.md`。
+> **實證來源參考**：基於大規模異質研究資料集之實戰案例工程覆盤與跨領域技能抽象整理。
 
 ---
 

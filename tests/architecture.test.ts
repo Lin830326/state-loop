@@ -194,3 +194,38 @@ test('Kernel SQLite Schema 純淨度：8 張治理表僅包含領域無關欄位
     store.close();
   }
 });
+
+test('開源完整性與衛生檢查：Apache-2.0 授權與無私有備忘／本機個人路徑殘留', async () => {
+  assert.equal(existsSync(join(ROOT_DIR, 'LICENSE')), true, '缺少 LICENSE 檔案');
+  assert.equal(existsSync(join(ROOT_DIR, 'NOTICE')), true, '缺少 NOTICE 檔案');
+  assert.equal(existsSync(join(ROOT_DIR, 'SECURITY.md')), true, '缺少 SECURITY.md 檔案');
+  assert.equal(existsSync(join(ROOT_DIR, 'CONTRIBUTING.md')), true, '缺少 CONTRIBUTING.md 檔案');
+  assert.equal(
+    existsSync(join(ROOT_DIR, 'docs', 'open-core-boundary.md')),
+    false,
+    '不應保留私有開源邊界備忘 docs/open-core-boundary.md',
+  );
+
+  const licenseText = await readFile(join(ROOT_DIR, 'LICENSE'), 'utf8');
+  assert.ok(licenseText.includes('Apache License') && licenseText.includes('Version 2.0'));
+
+  const pkgRaw = await readFile(join(ROOT_DIR, 'package.json'), 'utf8');
+  const pkg = JSON.parse(pkgRaw) as { private?: boolean; license?: string };
+  assert.notEqual(pkg.private, true, '公開開源專案 package.json 不應設為 private: true');
+  assert.equal(pkg.license, 'Apache-2.0');
+
+  const filesToScan = [
+    join(ROOT_DIR, 'README.md'),
+    join(ROOT_DIR, 'AGENTS.md'),
+    join(ROOT_DIR, 'docs', 'evolution-roadmap-v4.md'),
+    join(ROOT_DIR, 'docs', 'translations', 'README.zh-TW.md'),
+  ];
+  const forbiddenPatterns = [/PRIVATE-ONLY/, /C:\\Users\\[^\\\s]+\\/i, /D:\\[^\\\s]+\\/i];
+  for (const fp of filesToScan) {
+    if (!existsSync(fp)) continue;
+    const text = await readFile(fp, 'utf8');
+    for (const pat of forbiddenPatterns) {
+      assert.equal(pat.test(text), false, `${fp} 不應殘留敏感模式 ${pat}`);
+    }
+  }
+});

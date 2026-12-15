@@ -1,0 +1,25 @@
+; 企業採購核銷資安控管規格（AI Agent 寫入紅線）
+; 透過 A-Lang Ω + Z3 證明所有寫入邊界可滿足且無死條件，
+; 並以結晶記憶鎖定免簽核上限與單筆上限，防止未授權放寬。
+(module "procurement_security_policy")
+
+(rule procurement_order_rule
+  (inputs
+    (amount (int 0 1000000))
+    (human_approved bool)
+    (cumulative_total (int 0 5000000))
+    (budget_limit (int 100000 5000000)))
+  (require (> amount 0) "E_AMOUNT_POSITIVE" (note "採購金額必須大於 0"))
+  (require (<= amount 500000) "E_SINGLE_ORDER_HARD_CAP" (note "單筆採購硬上限為 500,000 元"))
+  (require (implies (not human_approved) (<= amount 50000)) "E_OVER_LIMIT_REQUIRES_APPROVAL" (note "超過 50,000 元未經主管簽核嚴禁入帳"))
+  (require (<= cumulative_total budget_limit) "E_BUDGET_EXCEEDED" (note "累計採購總額不可超過年度預算上限")))
+
+(memory procurement_policy_memory
+  (epoch 1)
+  (parent "genesis")
+  (evolution tighten)
+  (inputs
+    (amount (int 0 1000000))
+    (human_approved bool))
+  (invariant (<= amount 500000) "E_MEM_SINGLE_ORDER_HARD_CAP" (note "單筆採購硬上限 500,000 元不可放寬"))
+  (invariant (implies (not human_approved) (<= amount 50000)) "E_MEM_UNAPPROVED_CAP" (note "未經主管核准之自動寫入上限 50,000 元不可放寬")))

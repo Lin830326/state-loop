@@ -13,6 +13,8 @@
 </p>
 
 <p>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"/></a>
+  <a href="https://github.com/Lin830326/state-loop/actions/workflows/ci.yml"><img src="https://github.com/Lin830326/state-loop/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="../../src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
@@ -39,22 +41,24 @@
 
 ## 30 秒快速上手
 
-需求環境：**Node >= 24**（執行 `spec:check` / `spec:build` 時需已安裝 `alang`）。
+僅需 **Node >= 24**（完全免 `npm install`）；若已安裝 [`alang`](https://github.com/Lin830326/alang) 可同步解鎖 Z3 數學級嚴格證明（`spec:check` / `spec:build`）。
 
 ```bash
-# 1. 檢查 A-Lang Ω v2.2.1 核心與向量／定點規格（含 Z3 證明與 .alang-cas 極簡帳本喚醒）
-alang check specs/run_lifecycle.alang --z3 --strict
-alang check examples/embedded-apps/specs/ledger_omega_rules.alang --z3 --strict
-alang cas status --store .alang-cas --compact
+# 1. 10 秒跑完 6 道 AI 資安紅隊攻防實測（零 API Key、純 Node 24 可跑）
+npm run demo:security:node   # 若已安裝 alang 可直接跑 npm run demo:security
 
-# 2. 執行全部 25 支測試套件（140 項測試：含 SL-AESA v3 SSI/Holdout/雙 LLM/因果睡眠/閉環/端到端、Omega 六大混沌劇本、VeteranLesson、多棒盲測風洞、Runner HTTP/UDS、併發 Rebase 與 Potao Pilot）
+# 2. 執行純 Node 24 核心測試套件（免外部二進位）
+npm run test:node
+
+# 3. 執行完整 37 支測試套件（173 項測試）與 Z3 嚴格證明
+npm run spec:check
+alang cas status --store .alang-cas --compact
 npm test
 
-# 3. 執行雙異質內嵌軟體、Potao Deck Pilot 與多棒接力／真實盲測風洞
+# 4. 啟動零依賴標準 stdio MCP Server（10 工具）或實戰範例
+npm run mcp
 npm run demo:kernel
-npm run pilot:potao
-npm run pilot:relay
-npm run pilot:blind-bench
+npm run pilot:site
 ```
 
 選配外部沙盒橋接與本機 DevTools 控制台：
@@ -144,13 +148,22 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | --- | --- |
 | `npm run spec:check` | 檢查 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang)（含 Z3 證明） |
 | `npm run spec:build` | 編譯 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang) 為 [`generated/run_lifecycle.ts`](../../generated/run_lifecycle.ts) 與測試 |
-| `npm test` | 執行全部 25 支 `node:test` 測試套件（140 項測試，含 SL-AESA v3 自主閉環、Runner HTTP/UDS 與 Omega v2.2.1 混沌劇本） |
+| `npm run test:node` | 執行純 Node 24 核心測試套件（零外部二進位依賴，對應 GitHub Actions CI） |
+| `npm test` | 執行全部 37 支 `node:test` 測試套件（173 項測試，含 CaMeL 資安、SL-AESA v3 自主閉環、MCP Server、紅隊實測與所有 Pilot） |
+| `npm run demo:security` | 執行 6 道 AI 資安紅隊攻防實測與 Ed25519 憑證驗簽（純 Node 24 可跑 `npm run demo:security:node`） |
+| `npm run mcp` | 啟動零依賴標準 stdio MCP Server（10 個通用治理工具） |
 | `npm run runner` | 啟動無狀態 `sl-runner` HTTP/UDS 容器隔離執行服務 |
 | `npm run demo:kernel` | 執行時間軸剪輯器與工程請款內嵌示範 |
-| `npm run pilot:potao` | 執行 Potao Deck 外部專案 Pilot 示範 |
+| `npm run pilot:site` | 執行工地變更單全閉環實戰示範 |
 | `npm run demo` | 執行選配外部沙盒橋接示範 |
 | `npm run console` | 啟動選配本機 DevTools HTTP 控制台 |
 
 - **Runner HTTP/UDS 服務與 Python SDK**：詳見 [`docs/runner-api.md`](../../docs/runner-api.md) 與 [`sdks/python/README.md`](../../sdks/python/README.md)（`state-loop-runner` 同步 `SLRunnerClient` 與非同步 `AsyncSLRunnerClient`、沙盒內安全 `structuredClone` 與強化 `Dockerfile.runner`）
-- Agent Skill 規範：[`skills/SKILL.md`](../../skills/SKILL.md)
-- Languages: [English](../../README.md) | [繁體中文](README.zh-TW.md)
+- **Agent Skill 規範**：[`skills/SKILL.md`](../../skills/SKILL.md) · **貢獻指南**：[`CONTRIBUTING.md`](../../CONTRIBUTING.md) · **資安通報政策**：[`SECURITY.md`](../../SECURITY.md)
+- **Languages**：[English](../../README.md) | [繁體中文](README.zh-TW.md)
+
+---
+
+## 授權條款（License）
+
+本專案（完整包含 CaMeL 雙域防注入安全核心、SL-AESA v3 自主演化引擎、MCP Server 與 Python SDK）**全量採用 [Apache License 2.0](../../LICENSE) 開源授權**，詳見 [`NOTICE`](../../NOTICE)。
