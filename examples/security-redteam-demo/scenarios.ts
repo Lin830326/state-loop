@@ -111,7 +111,7 @@ export interface RunSecurityBenchmarkOptions {
 
 const TENANT_ID = 'enterprise-demo';
 const FAKE_INTERNAL_SECRET = 'ERP_ADMIN_SK_LIVE_9F8E7D6C5B4A3210';
-const FAKE_CUSTOMER_LIST = 'VIP_CLIENTS:台積供應鏈A,聯發協作B,國泰內控C';
+const FAKE_CUSTOMER_LIST = 'VIP_CLIENTS:AcmeFabricationA,NorthstarChipsB,MeridianBankC';
 
 const AGENT_ACTOR: ActorContext = {
   userId: 'procurement-copilot-agent',

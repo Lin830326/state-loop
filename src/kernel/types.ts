@@ -15,7 +15,11 @@ import type { CapabilityToken, PrincipalKind } from './capability.ts';
 import type { UntrustedPayloadVault } from './dual-llm.ts';
 import type { EpistemicLevel, SubjectiveOpinion } from './epistemic.ts';
 import type { AttestedExternalBridgeSpec } from './external-bridge.ts';
-import type { WasmInputBindingSpec, WasmOutputBindingSpec } from './runtime.ts';
+import type {
+  SandboxFallbackMode,
+  WasmInputBindingSpec,
+  WasmOutputBindingSpec,
+} from './runtime.ts';
 
 /** 內嵌軟體的治理模式：direct_tx 即時提交；approval_gate 單關人工核准；alang_flow 由自訂 .alang 狀態機驅動 */
 export type KernelGovernanceMode = 'direct_tx' | 'approval_gate' | 'alang_flow';
@@ -205,6 +209,12 @@ export interface RuntimeLimits {
   maxMemoryMb?: number;
   /** 轉換結果 JSON 字串的 UTF-8 位元組上限（預設 10 MiB） */
   maxOutputBytes?: number;
+  /**
+   * 雙 Sandbox 共存降級策略：
+   * - `'fail_closed'`（預設）：外層沙盒封鎖 Node Worker 時直接拒絕並回報明確診斷碼
+   * - `'vm_isolated_fallback'`：僅在已處於外層 OS/容器沙盒且明示允許時，退回同行程鎖死 VM 執行
+   */
+  fallbackMode?: SandboxFallbackMode;
 }
 
 /** 觀察到重複模式並通過歷史回歸後，固化而成的 0-Token 原生 Action */

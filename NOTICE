@@ -1,5 +1,28 @@
 State-Loop
-Copyright 2026 State-Loop Contributors (https://github.com/Lin830326/state-loop)
+Copyright 2026 State-Loop Contributors
 
-This product includes software developed by the State-Loop project.
-Licensed under the Apache License, Version 2.0.
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Dependency & Clean-Room Architecture Notices
+================================================================================
+
+1. Zero Third-Party npm Dependencies
+   The Node.js package (`package.json`) declares zero runtime or development
+   npm dependencies and relies exclusively on Node.js (>= 24) built-in modules.
+
+2. Optional Compile-Time Rule Verification Toolchain (External CLI Only)
+   State-Loop runs standalone on Node.js >= 24 without external binaries.
+   When optional compile-time formal rule verification is enabled, State-Loop
+   invokes external CLI binaries that are NOT bundled or statically linked here:
+   - A-Lang (https://github.com/Lin830326/alang): dual-licensed under MIT and
+     Apache-2.0 with Compiler Output Exception.
+   - Microsoft Z3 Theorem Prover (https://github.com/Z3Prover/z3): licensed
+     under the MIT License.
+
+3. Independent Clean-Room Implementations
+   The dual-domain taint isolation modules (`src/kernel/dual-llm.ts` and
+   `src/kernel/ssi-runtime.ts`) are independent, clean-room TypeScript
+   implementations inspired by published information-flow and capability
+   separation research (including the CaMeL architecture paper, "Defeating
+   Prompt Injections by Design", 2025). No third-party source code is copied.

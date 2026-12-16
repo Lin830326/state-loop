@@ -1,7 +1,14 @@
+.state-loop/
 .state-loop-tmp/
 .alang-cas/bus/
 node_modules/
 *.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+.env.*
+docs/decks/
 sdks/python/.venv/
 sdks/python/dist/
 sdks/python/build/

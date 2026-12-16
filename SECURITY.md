@@ -2,34 +2,35 @@
 
 ## Supported Versions
 
-Security fixes are prioritized for the latest minor release on the `main` branch (`Node.js >= 24`).
+| Version | Supported | Runtime Requirement |
+| :--- | :---: | :--- |
+| `0.7.x` | Yes | Node.js `>= 24` |
+| `< 0.7.0` | No | Upgrade to `0.7.x` |
 
-| Version | Supported |
-| ------- | --------- |
-| `0.7.x` (`main`) | Yes |
-| `< 0.7.0` | No |
+## Security Model & Scope
+
+State-Loop is a **100% user-space Node.js application-layer execution and transaction guard**. It is designed to complement — not replace — OS-level or container-level isolation (such as Docker, gVisor, or Firecracker).
+
+### In-Scope Security Boundaries
+- **Draft-First Transactional Integrity (`StateKernel`)**: Mutations stage into isolated JSON drafts and cannot bypass deterministic validators, RBAC, approval gates, or monotonic fencing tokens.
+- **User-Space Transform Isolation (`ZeroCapabilityRuntime`)**: Generated pure state transforms run inside Node.js `Worker --permission` (zero `fs`/`child`/`worker` capabilities) + locked `vm.createContext` (`codeGeneration: { strings: false, wasm: false }`) with timeout, heap, output-byte, and non-deterministic API (`Date`, `Math.random`) enforcement.
+- **Dual-Sandbox Coexistence (`probeSandboxCoexistence`)**: Defaults strictly to `fail_closed` (`RUNTIME_OUTER_SANDBOX_CONFLICT`) if an outer host sandbox blocks Worker creation. The `vm_isolated_fallback` mode is strictly opt-in for environments that already enforce outer OS/container isolation.
+- **Dual-Domain Taint Isolation (`dual-llm.ts`, `ssi-runtime.ts`)**: Masks `untrusted` fields into an opaque vault and restricts declassification through deterministic schema allowlists (`enum`, `int_range`, `regex_bounded`) plus secret-literal leak scanning.
+- **Supply-Chain CLI Attestation (`external-bridge.ts`)**: External tool bridges execute with `shell: false`, JSON over `stdin`, strict output/timeout limits, executable allowlists, and pre-execution SHA-256 verification (`BRIDGE_DIGEST_MISMATCH`).
+- **Cryptographic Separation of Duties (`capability.ts`)**: Ed25519 principal tokens prevent agents from self-signing human or verifier gates and support millisecond key revocation.
+
+### Out of Scope
+- OS kernel / V8 engine / Node.js runtime CVEs (please report upstream to the Node.js Security Team).
+- Compromised host environment where an attacker already has unrestricted filesystem or root access to modify the SQLite database or host process directly.
+- Misconfigured business rules where an operator explicitly disables validation or grants unrestricted admin/approver permissions to untrusted actors.
 
 ## Reporting a Vulnerability
 
-**Please do not open a public GitHub issue for suspected security vulnerabilities.**
+We welcome responsible disclosure, red-team findings, and sandbox escape reports!
 
-Because State-Loop is an AI execution and security kernel (enforcing sandbox isolation, CaMeL dual-LLM taint boundaries, Ed25519 capability verification, SHA-256 bridge attestation, and Z3 policy gates), we treat bypasses in any of these layers as high-priority findings.
-
-To report a vulnerability privately:
-
-1. Use GitHub's **Private Vulnerability Reporting** ("Report a vulnerability" under the repository's **Security** tab), or
-2. Open a minimal encrypted/out-of-band contact request with the maintainer without disclosing exploit details publicly.
-
-Please include:
-- Affected file(s), module(s), or CLI/MCP entry point
-- Minimal reproduction script or failing `node:test` case
-- Expected security invariant vs. observed behavior
-- Node.js version and OS (`node -v`, `uname -a` / Windows version)
-
-We aim to acknowledge reports within **72 hours** and coordinate disclosure once a verified fix and regression test are in place.
-
-## Security Boundary Notes
-
-- `ZeroCapabilityRuntime` and `ssi-runtime` execute untrusted transform expressions inside Node.js `>= 24` Worker threads with `--permission` and hardened `vm` contexts. Always keep Node.js patched to the latest `24.x` security release.
-- Tier-2 attested CLI bridges (`src/kernel/external-bridge.ts`) enforce `shell: false`, `stdin` JSON transport, executable allowlists, and pre-exec SHA-256 verification. Never pass untrusted user input into `fixedArgs`.
-- When deploying `sl-runner` (`src/runner/`), bind to loopback or Unix domain sockets (`UDS`) behind authenticated internal boundaries, and never expose unauthenticated runner ports to the public internet.
+1. **Please do NOT open a public GitHub issue** for an unpatched security vulnerability.
+2. Use **GitHub Private Vulnerability Reporting (Security Advisories)** on the repository, or contact the maintainer privately with:
+   - Affected module / file path and version (`node -v`, OS)
+   - Minimal reproducible proof-of-concept (PoC) script
+   - Impact assessment (e.g., sandbox escape, taint bypass, gate bypass, SHA-256 bypass)
+3. We aim to acknowledge reports within **72 hours** and provide a fix or mitigation plan promptly once reproduced.

@@ -27,6 +27,7 @@ export * from './kernel/remote.ts';
 export * from './kernel/grounded-verifier.ts';
 export * from './kernel/external-bridge.ts';
 export * from './kernel/skill-portability.ts';
+export * from './kernel/presets.ts';
 export * from './kernel/kernel.ts';
 export * from './runner/server.ts';
 export * from './mcp/server.ts';

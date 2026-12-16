@@ -1,7 +1,44 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
+import vm from 'node:vm';
 import { Worker } from 'node:worker_threads';
 import type { RuntimeLimits } from './types.ts';
+
+/** 雙 Sandbox 共存降級策略：預設 fail_closed，僅於外層已具容器/OS 沙盒且封鎖 Worker 時由呼叫端顯式開啟降級 */
+export type SandboxFallbackMode = 'fail_closed' | 'vm_isolated_fallback';
+
+/** 實際採用的隔離執行層級 */
+export type SandboxExecutionMode = 'worker_permission' | 'vm_isolated_fallback';
+
+/** 雙 Sandbox 環境共存探測報告 */
+export interface SandboxCompatibilityReport {
+  nodeVersion: string;
+  outerPermissionModelActive: boolean;
+  outerAllowsWorker: boolean;
+  outerContainerHints: string[];
+  innerWorkerPermissionSupported: boolean;
+  innerWorkerZeroPrivilegeVerified: boolean;
+  dualSandboxCoexistence:
+    | 'full_dual_isolation'
+    | 'outer_blocks_worker'
+    | 'permission_flag_unavailable';
+  recommendedFallbackMode: SandboxFallbackMode;
+  activeFallbackMode: SandboxFallbackMode;
+  probeDurationMs: number;
+  diagnostics: string[];
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface ProbeSandboxOptions {
+  /** 探測 Worker 逾時上限（預設 3000ms） */
+  timeoutMs?: number;
+  /** 覆寫檢查之目標降級策略（預設讀取 SL_SANDBOX_FALLBACK 或 fail_closed） */
+  fallbackMode?: SandboxFallbackMode;
+  /** 選配（測試與診斷用）：模擬外層沙盒封鎖 Worker 建立 */
+  simulateOuterBlocksWorker?: boolean;
+}
 
 /** 執行隔離圍欄攔截到非法操作、二進位竄改或超時時拋出的錯誤 */
 export class RuntimeSecurityError extends Error {
@@ -22,6 +59,8 @@ export interface IsolatedTransformRequest<TState = unknown> {
   /** 已經過驗證固化的純函式映射，讓 Agent 可以組合呼叫 actions[name](state, params) */
   availableActions?: Record<string, string>;
   limits?: RuntimeLimits;
+  /** 選配（測試與診斷用）：模擬外層沙盒封鎖 Worker 建立以驗證衝突診斷與降級路徑 */
+  simulateOuterBlocksWorker?: boolean;
 }
 
 export const DEFAULT_TIMEOUT_MS = 1000;
@@ -32,6 +71,8 @@ export interface IsolatedTransformResult<TState = unknown> {
   nextState: TState;
   durationMs: number;
   outputBytes: number;
+  /** 本次實際採用的隔離執行層級（預設為 worker_permission） */
+  executionMode?: SandboxExecutionMode;
 }
 
 export interface RuntimePermissionProbe {
@@ -517,6 +558,206 @@ parentPort.postMessage({
 });
 `;
 
+/** 解析生效之雙 Sandbox 降級策略（預設嚴格 fail_closed，僅顯式設定或環境變數明示時啟用降級） */
+export function resolveSandboxFallbackMode(explicit?: SandboxFallbackMode): SandboxFallbackMode {
+  if (explicit === 'vm_isolated_fallback' || explicit === 'fail_closed') {
+    return explicit;
+  }
+  const envVal = process.env.SL_SANDBOX_FALLBACK?.trim().toLowerCase();
+  if (envVal === 'vm_isolated_fallback' || envVal === 'vm_isolated') {
+    return 'vm_isolated_fallback';
+  }
+  return 'fail_closed';
+}
+
+function isOuterSandboxWorkerBlockError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code : '';
+  const msg = typeof e.message === 'string' ? e.message : String(err);
+  if (
+    code === 'ERR_ACCESS_DENIED' ||
+    code === 'ERR_WORKER_INIT_FAILED' ||
+    code === 'ERR_WORKER_INVALID_EXEC_ARGV'
+  ) {
+    return true;
+  }
+  return /Access to this API has been restricted|permission.*worker|not allowed in execArgv|worker_threads/i.test(
+    msg,
+  );
+}
+
+const LOCKED_VM_DETERMINISM_BLOCK_SCRIPT =
+  '(function() {' +
+  '  function deny(api) {' +
+  '    const e = new Error("禁止在確定性純轉換中使用 " + api + "，請改以確定性規則或透過 params 傳入");' +
+  '    e.name = "DeterministicViolationError";' +
+  '    e.code = "RUNTIME_NONDETERMINISTIC_API";' +
+  '    throw e;' +
+  '  }' +
+  '  Object.defineProperty(Math, "random", { value: function() { deny("Math.random()"); }, writable: false, configurable: false });' +
+  '  function BlockedDate() { deny("Date / new Date()"); }' +
+  '  BlockedDate.now = function() { deny("Date.now()"); };' +
+  '  BlockedDate.parse = function() { deny("Date.parse()"); };' +
+  '  BlockedDate.UTC = function() { deny("Date.UTC()"); };' +
+  '  Object.freeze(BlockedDate);' +
+  '  Object.defineProperty(globalThis, "Date", { value: BlockedDate, writable: false, configurable: false });' +
+  '  Object.freeze(Math);' +
+  '})();';
+
+const LOCKED_VM_SAFE_CLONE_SCRIPT =
+  '(function() {' +
+  '  function cloneValue(val, seen) {' +
+  '    if (val === null || typeof val !== "object") {' +
+  '      if (typeof val === "function" || typeof val === "symbol") {' +
+  '        const e = new Error("DataCloneError: function/symbol cannot be cloned");' +
+  '        e.name = "DataCloneError";' +
+  '        throw e;' +
+  '      }' +
+  '      return val;' +
+  '    }' +
+  '    if (seen.has(val)) return seen.get(val);' +
+  '    if (Array.isArray(val)) {' +
+  '      const arr = [];' +
+  '      seen.set(val, arr);' +
+  '      for (let i = 0; i < val.length; i++) {' +
+  '        if (i in val) arr[i] = cloneValue(val[i], seen);' +
+  '      }' +
+  '      return arr;' +
+  '    }' +
+  '    if (val instanceof RegExp) {' +
+  '      const re = new RegExp(val.source, val.flags);' +
+  '      seen.set(val, re);' +
+  '      return re;' +
+  '    }' +
+  '    if (val instanceof Map) {' +
+  '      const m = new Map();' +
+  '      seen.set(val, m);' +
+  '      val.forEach(function(v, k) { m.set(cloneValue(k, seen), cloneValue(v, seen)); });' +
+  '      return m;' +
+  '    }' +
+  '    if (val instanceof Set) {' +
+  '      const s = new Set();' +
+  '      seen.set(val, s);' +
+  '      val.forEach(function(v) { s.add(cloneValue(v, seen)); });' +
+  '      return s;' +
+  '    }' +
+  '    if (typeof ArrayBuffer !== "undefined" && val instanceof ArrayBuffer) {' +
+  '      const copy = val.slice(0);' +
+  '      seen.set(val, copy);' +
+  '      return copy;' +
+  '    }' +
+  '    if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(val)) {' +
+  '      if (typeof DataView !== "undefined" && val instanceof DataView) {' +
+  '        const dv = new DataView(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));' +
+  '        seen.set(val, dv);' +
+  '        return dv;' +
+  '      }' +
+  '      const TypedCtor = val.constructor;' +
+  '      const ta = new TypedCtor(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));' +
+  '      seen.set(val, ta);' +
+  '      return ta;' +
+  '    }' +
+  '    const out = {};' +
+  '    seen.set(val, out);' +
+  '    const keys = Object.keys(val);' +
+  '    for (let i = 0; i < keys.length; i++) {' +
+  '      const k = keys[i];' +
+  '      out[k] = cloneValue(val[k], seen);' +
+  '    }' +
+  '    return out;' +
+  '  }' +
+  '  function safeStructuredClone(value) {' +
+  '    return cloneValue(value, new WeakMap());' +
+  '  }' +
+  '  Object.freeze(safeStructuredClone);' +
+  '  Object.defineProperty(globalThis, "structuredClone", { value: safeStructuredClone, writable: false, configurable: false });' +
+  '})();';
+
+/**
+ * 外層沙盒明確阻擋 Node Worker 建立且呼叫端明示開啟 `vm_isolated_fallback` 時之同行程鎖死 VM 執行路徑：
+ * 維持與 Worker 內部完全一致的無原型上下文、禁止字串動態編譯、禁止非確定性 API、逾時中斷與輸出大小上限。
+ */
+function executeInLockedVmFallback<TState = unknown>(input: {
+  sourceCode: string;
+  stateJson: string;
+  paramsJson: string;
+  availableActions?: Record<string, string>;
+  timeoutMs: number;
+  maxOutputBytes: number;
+}): IsolatedTransformResult<TState> {
+  const started = performance.now();
+  try {
+    const sandbox: Record<string, unknown> = Object.create(null);
+    sandbox.__stateJson = input.stateJson;
+    sandbox.__paramsJson = input.paramsJson;
+
+    const ctx = vm.createContext(sandbox, {
+      codeGeneration: { strings: false, wasm: false },
+    });
+
+    vm.runInContext(LOCKED_VM_DETERMINISM_BLOCK_SCRIPT, ctx, { timeout: input.timeoutMs });
+    vm.runInContext(LOCKED_VM_SAFE_CLONE_SCRIPT, ctx, { timeout: input.timeoutMs });
+    vm.runInContext(
+      'var __state = JSON.parse(__stateJson); var __params = JSON.parse(__paramsJson); delete __stateJson; delete __paramsJson;',
+      ctx,
+      { timeout: input.timeoutMs },
+    );
+
+    const actionEntries: string[] = [];
+    for (const [name, code] of Object.entries(input.availableActions ?? {})) {
+      actionEntries.push(`${JSON.stringify(name)}: (${code})`);
+    }
+    vm.runInContext(`var __actions = Object.freeze({${actionEntries.join(',')}});`, ctx, {
+      timeout: input.timeoutMs,
+    });
+
+    const invokeExpr =
+      'JSON.stringify((function() {' +
+      '  const fn = (' +
+      input.sourceCode +
+      ');' +
+      '  if (typeof fn !== "function") { throw new TypeError("轉換程式必須是一個函式 (state, params, actions) => nextState"); }' +
+      '  const out = fn(__state, __params, __actions);' +
+      '  if (out === undefined || out === null || typeof out !== "object") { throw new TypeError("轉換函式必須回傳新狀態物件"); }' +
+      '  return out;' +
+      '})())';
+
+    const resultJson = vm.runInContext(invokeExpr, ctx, { timeout: input.timeoutMs });
+    if (typeof resultJson !== 'string') {
+      throw new RuntimeSecurityError('RUNTIME_INVALID_OUTPUT', '轉換函式未能序列化為有效 JSON 字串');
+    }
+    const outputBytes = Buffer.byteLength(resultJson, 'utf8');
+    if (outputBytes > input.maxOutputBytes) {
+      throw new RuntimeSecurityError(
+        'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
+        `轉換結果大小 (${outputBytes} bytes) 超過上限 (${input.maxOutputBytes} bytes)`,
+      );
+    }
+
+    return {
+      nextState: JSON.parse(resultJson) as TState,
+      durationMs: performance.now() - started,
+      outputBytes,
+      executionMode: 'vm_isolated_fallback',
+    };
+  } catch (err) {
+    if (err instanceof RuntimeSecurityError) throw err;
+    const e = err as Error & { code?: string };
+    const msg = e?.message ?? String(err);
+    if (e?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || msg.includes('timed out')) {
+      throw new RuntimeSecurityError(
+        'RUNTIME_TIMEOUT',
+        `轉換程式超過執行上限 ${input.timeoutMs}ms，已由隔離沙盒強制中斷`,
+      );
+    }
+    throw new RuntimeSecurityError(
+      typeof e?.code === 'string' && e.code ? e.code : 'RUNTIME_EXECUTION_ERROR',
+      `${e?.name ?? 'Error'}: ${msg}`,
+    );
+  }
+}
+
 /**
  * 探測隔離 Worker 是否確實啟用 Node Permission Model（--permission）且零權限。
  */
@@ -537,6 +778,142 @@ export async function probeRuntimePermissionModel(): Promise<RuntimePermissionPr
     });
   } finally {
     await worker.terminate();
+  }
+}
+
+/**
+ * 雙 Sandbox 共存環境探測（供外層 Docker / 桌面多 CLI 沙盒 / MCP 掛載前即時自檢）：
+ * 驗證外層宿主環境與 State-Loop 內建 Node `--permission` Worker 沙盒是否無衝突共存，
+ * 若外層封鎖 Worker 建立，回傳明確的診斷原因與建議設定（--allow-worker 或 SL_SANDBOX_FALLBACK）。
+ */
+export async function probeSandboxCoexistence(
+  options: ProbeSandboxOptions = {},
+): Promise<SandboxCompatibilityReport> {
+  const started = performance.now();
+  const timeoutMs = options.timeoutMs ?? 3000;
+  const activeFallbackMode = resolveSandboxFallbackMode(options.fallbackMode);
+
+  const procPerm = (process as unknown as { permission?: { has: (scope: string) => boolean } })
+    .permission;
+  const outerPermissionModelActive = Boolean(procPerm);
+  const outerAllowsWorker = procPerm ? Boolean(procPerm.has('worker')) : true;
+
+  const outerContainerHints: string[] = [];
+  const envChecks: Array<[string, string]> = [
+    ['KUBERNETES_SERVICE_HOST', 'env:kubernetes'],
+    ['container', 'env:container'],
+    ['DOCKER_CONTAINER', 'env:docker'],
+    ['SANDBOX', 'env:sandbox'],
+    ['CODEX_SANDBOX', 'env:codex_sandbox'],
+    ['CLAUDE_CODE_SANDBOX', 'env:claude_sandbox'],
+    ['WSL_DISTRO_NAME', 'env:wsl'],
+  ];
+  for (const [envKey, label] of envChecks) {
+    if (process.env[envKey]) {
+      outerContainerHints.push(label);
+    }
+  }
+  try {
+    if (existsSync('/.dockerenv')) {
+      outerContainerHints.push('fs:/.dockerenv');
+    }
+  } catch {
+    // 外層若封鎖 fs.read，略過 /.dockerenv 檔案偵測即可
+  }
+
+  const diagnostics: string[] = [];
+  if (outerPermissionModelActive) {
+    diagnostics.push(
+      `外層 Node 程序已啟用 --permission（worker 權限：${outerAllowsWorker ? '允許' : '封鎖'}）。`,
+    );
+  }
+  if (outerContainerHints.length > 0) {
+    diagnostics.push(`偵測到外層隔離／容器環境提示：${outerContainerHints.join(', ')}。`);
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    if (options.simulateOuterBlocksWorker) {
+      const simErr = new Error('Access to this API has been restricted (permission: worker)') as Error & {
+        code: string;
+      };
+      simErr.code = 'ERR_ACCESS_DENIED';
+      throw simErr;
+    }
+
+    const probe = await Promise.race<RuntimePermissionProbe>([
+      probeRuntimePermissionModel(),
+      new Promise<never>((_, rejectPromise) => {
+        timer = setTimeout(() => {
+          rejectPromise(new Error(`雙 Sandbox 探測逾時（超過 ${timeoutMs}ms）`));
+        }, timeoutMs);
+      }),
+    ]);
+
+    const zeroPriv = Boolean(
+      probe.enforced && !probe.fsRead && !probe.fsWrite && !probe.child && !probe.worker,
+    );
+
+    if (zeroPriv) {
+      diagnostics.push(
+        'State-Loop 內層 Worker --permission 沙盒驗證通過（零 fs/child/worker 權限），可與外層容器／CLI 沙盒無衝突共存。',
+      );
+      return {
+        nodeVersion: process.version,
+        outerPermissionModelActive,
+        outerAllowsWorker,
+        outerContainerHints,
+        innerWorkerPermissionSupported: true,
+        innerWorkerZeroPrivilegeVerified: true,
+        dualSandboxCoexistence: 'full_dual_isolation',
+        recommendedFallbackMode: 'fail_closed',
+        activeFallbackMode,
+        probeDurationMs: performance.now() - started,
+        diagnostics,
+      };
+    }
+
+    diagnostics.push(
+      '內層 Worker 啟動成功，但未能確認零權限旗標完全生效，建議檢查 Node 版本（需 >= 24）與外層啟動參數。',
+    );
+    return {
+      nodeVersion: process.version,
+      outerPermissionModelActive,
+      outerAllowsWorker,
+      outerContainerHints,
+      innerWorkerPermissionSupported: Boolean(probe.enforced),
+      innerWorkerZeroPrivilegeVerified: false,
+      dualSandboxCoexistence: 'permission_flag_unavailable',
+      recommendedFallbackMode: 'fail_closed',
+      activeFallbackMode,
+      probeDurationMs: performance.now() - started,
+      diagnostics,
+    };
+  } catch (err) {
+    const e = err as Error & { code?: string };
+    const blocked = isOuterSandboxWorkerBlockError(err);
+    diagnostics.push(
+      blocked
+        ? '外層沙盒目前封鎖 Node Worker 建立（或限制 --permission 參數）。解法：(1) 外層改為允許 worker_threads；或 (2) 確認外層已有容器／OS 沙盒時，顯式設定 SL_SANDBOX_FALLBACK=vm_isolated_fallback。'
+        : `內層隔離 Worker 探測失敗：${e?.message ?? String(err)}`,
+    );
+    return {
+      nodeVersion: process.version,
+      outerPermissionModelActive,
+      outerAllowsWorker: blocked ? false : outerAllowsWorker,
+      outerContainerHints,
+      innerWorkerPermissionSupported: false,
+      innerWorkerZeroPrivilegeVerified: false,
+      dualSandboxCoexistence: blocked ? 'outer_blocks_worker' : 'permission_flag_unavailable',
+      recommendedFallbackMode: blocked ? 'vm_isolated_fallback' : 'fail_closed',
+      activeFallbackMode,
+      probeDurationMs: performance.now() - started,
+      diagnostics,
+      errorCode: typeof e?.code === 'string' ? e.code : 'SANDBOX_PROBE_FAILED',
+      errorMessage: e?.message ?? String(err),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -629,8 +1006,40 @@ export class ZeroCapabilityWorkerPool {
     const stateJson = JSON.stringify(request.state);
     const paramsJson = JSON.stringify(request.params ?? {});
     const reqId = ++this.reqSeq;
+    const fallbackMode = resolveSandboxFallbackMode(request.limits?.fallbackMode);
 
-    const entry = this.acquire(maxMemoryMb);
+    let entry: PooledWorkerEntry;
+    try {
+      if (request.simulateOuterBlocksWorker) {
+        const simErr = new Error(
+          'Access to this API has been restricted (permission: worker)',
+        ) as Error & { code: string };
+        simErr.code = 'ERR_ACCESS_DENIED';
+        throw simErr;
+      }
+      entry = this.acquire(maxMemoryMb);
+    } catch (spawnErr) {
+      if (isOuterSandboxWorkerBlockError(spawnErr)) {
+        if (fallbackMode === 'vm_isolated_fallback') {
+          return executeInLockedVmFallback<TState>({
+            sourceCode: request.sourceCode,
+            stateJson,
+            paramsJson,
+            availableActions: request.availableActions,
+            timeoutMs,
+            maxOutputBytes,
+          });
+        }
+        const detail = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+        throw new RuntimeSecurityError(
+          'RUNTIME_OUTER_SANDBOX_CONFLICT',
+          `外層沙盒封鎖了 State-Loop 隔離 Worker 建立（${detail}）。` +
+            `請在外層沙盒允許 Node worker_threads，或於確認外層已有隔離保護時顯式設定 fallbackMode="vm_isolated_fallback"（或環境變數 SL_SANDBOX_FALLBACK=vm_isolated_fallback）。`,
+        );
+      }
+      throw spawnErr;
+    }
+
     const { worker } = entry;
 
     let timer: NodeJS.Timeout | undefined;
@@ -661,6 +1070,16 @@ export class ZeroCapabilityWorkerPool {
           const isOom =
             err.code === 'ERR_WORKER_OUT_OF_MEMORY' ||
             /out of memory|heap limit/i.test(err.message);
+          if (isOuterSandboxWorkerBlockError(err)) {
+            rejectPromise(
+              new RuntimeSecurityError(
+                'RUNTIME_OUTER_SANDBOX_CONFLICT',
+                `外層沙盒封鎖了 State-Loop 隔離 Worker 啟動（${err.message}）。` +
+                  `請在外層沙盒允許 Node worker_threads，或於確認外層已有隔離保護時顯式設定 fallbackMode="vm_isolated_fallback"（或環境變數 SL_SANDBOX_FALLBACK=vm_isolated_fallback）。`,
+              ),
+            );
+            return;
+          }
           rejectPromise(
             new RuntimeSecurityError(
               isOom ? 'RUNTIME_MEMORY_LIMIT_EXCEEDED' : 'RUNTIME_WORKER_ERROR',
@@ -742,6 +1161,7 @@ export class ZeroCapabilityWorkerPool {
         nextState,
         durationMs: payload.durationMs ?? 0,
         outputBytes,
+        executionMode: 'worker_permission',
       };
     } finally {
       if (timer) clearTimeout(timer);

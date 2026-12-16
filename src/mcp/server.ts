@@ -11,6 +11,16 @@ import {
 } from '../kernel/external-bridge.ts';
 import { StateKernel } from '../kernel/kernel.ts';
 import {
+  createDeclarativeRuleValidator,
+  inferFieldLabelsFromSampleState,
+  type DeclarativeRuleSpec,
+  type GuardPresetName,
+} from '../kernel/presets.ts';
+import {
+  probeSandboxCoexistence,
+  type SandboxFallbackMode,
+} from '../kernel/runtime.ts';
+import {
   exportActiveSkillPackToDir,
   importSkillDirAsApprenticeship,
 } from '../kernel/skill-portability.ts';
@@ -83,6 +93,16 @@ export interface PersistedMcpProjectConfig {
   listRuleBindings: McpListRuleBinding[];
   initialState: Record<string, unknown>;
   crystallizationThreshold: number;
+  /** 選配：Zero-Config 預設策略 */
+  preset?: GuardPresetName;
+  /** 選配：是否自動掃描初始狀態推導外部不可信欄位 */
+  autoDetectUntrusted?: boolean;
+  /** 選配：顯式指定需隔離之不可信欄位路徑清單 */
+  untrustedPaths?: string[];
+  /** 選配：純 JSON 宣告式規則（免寫 .alang） */
+  declarativeRules?: DeclarativeRuleSpec[];
+  /** 選配：雙 Sandbox 共存降級策略 */
+  sandboxFallbackMode?: SandboxFallbackMode;
   createdAt: string;
   updatedAt: string;
 }
@@ -94,6 +114,7 @@ interface LoadedWorkspaceHandle {
   driver: InMemoryStateDriver<Record<string, unknown>>;
   kernel: StateKernel<Record<string, unknown>>;
   packs: AlangRulePack[];
+  detectedUntrustedPaths: string[];
 }
 
 export interface StateLoopMcpServerOptions {
@@ -285,6 +306,30 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
           type: 'number',
           description: '自動結晶 0-Token Action 所需重複次數（預設 3）',
         },
+        preset: {
+          type: 'string',
+          enum: ['strict_write_guard', 'fast_cache_workflow', 'mcp_readonly_inspector'],
+          description: '選配：Zero-Config 預設策略原型（自動決定不可信欄位偵測與結晶參數）',
+        },
+        autoDetectUntrusted: {
+          type: 'boolean',
+          description: '選配：自動掃描 initialState 偵測外部不可信文字欄位並啟用雙域 Vault 隔離',
+        },
+        untrustedPaths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '選配：顯式指定需鎖入 Vault 隔離之欄位路徑（支援 [*] 陣列萬用字元）',
+        },
+        declarativeRules: {
+          type: 'array',
+          description: '選配：純 JSON 宣告式規則清單（免手寫 .alang，可設範圍、唯一鍵、超額需簽核與累計上限）',
+          items: { type: 'object' },
+        },
+        sandboxFallbackMode: {
+          type: 'string',
+          enum: ['fail_closed', 'vm_isolated_fallback'],
+          description: '選配：外層容器/CLI 沙盒封鎖 Worker 時之處理模式（預設 fail_closed）',
+        },
       },
     },
   },
@@ -475,6 +520,22 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'sl_probe_sandbox',
+    description:
+      '即時探測外層宿主環境（Docker / 桌面多 CLI 沙盒 / Node --permission）與 State-Loop 內建隔離 Worker 沙盒是否無衝突共存，並回傳建議降級設定。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        timeoutMs: { type: 'number', description: '探測逾時毫秒（預設 3000）' },
+        fallbackMode: {
+          type: 'string',
+          enum: ['fail_closed', 'vm_isolated_fallback'],
+          description: '選配：檢視目標降級模式',
+        },
+      },
+    },
+  },
 ];
 
 export class StateLoopMcpServer {
@@ -530,6 +591,20 @@ export class StateLoopMcpServer {
       cfg.alangSpecs ?? [],
       cfg.listRuleBindings ?? [],
     );
+    if (Array.isArray(cfg.declarativeRules) && cfg.declarativeRules.length > 0) {
+      validators.push(createDeclarativeRuleValidator<Record<string, unknown>>(cfg.declarativeRules));
+    }
+
+    const shouldAutoDetect =
+      cfg.autoDetectUntrusted ??
+      (cfg.preset === 'strict_write_guard' || cfg.preset === 'mcp_readonly_inspector');
+    const inferred = inferFieldLabelsFromSampleState(cfg.initialState ?? {}, {
+      tenantId: cfg.tenantId,
+      autoDetect: shouldAutoDetect,
+      untrustedPaths: cfg.untrustedPaths,
+    });
+    const hasUntrusted = inferred.allProtectedPaths.length > 0;
+
     const driver = new InMemoryStateDriver<Record<string, unknown>>({
       domain: cfg.domain,
       initialState: structuredClone(cfg.initialState ?? {}),
@@ -541,10 +616,16 @@ export class StateLoopMcpServer {
       validators,
       dbPath: cfg.dbPath,
       crystallizationMode: 'auto',
-      crystallizationThreshold: cfg.crystallizationThreshold ?? 3,
+      crystallizationThreshold:
+        cfg.crystallizationThreshold ?? (cfg.preset === 'fast_cache_workflow' ? 2 : 3),
       actionMatchStrategy: 'param_keys_unique',
       autoTelemetry: true,
       allowedBridgeExecutables: this.allowedBridgeExecutables,
+      fieldLabels: hasUntrusted ? inferred.fieldLabels : undefined,
+      sanitizeUntrustedInContext: hasUntrusted,
+      runtimeLimits: cfg.sandboxFallbackMode
+        ? { fallbackMode: cfg.sandboxFallbackMode }
+        : undefined,
     });
 
     const handle: LoadedWorkspaceHandle = {
@@ -554,6 +635,7 @@ export class StateLoopMcpServer {
       driver,
       kernel,
       packs,
+      detectedUntrustedPaths: inferred.allProtectedPaths,
     };
     this.handles.set(workspaceDir, handle);
     return handle;
@@ -591,6 +673,8 @@ export class StateLoopMcpServer {
         return this.toolExportSkill(args);
       case 'sl_import_skill':
         return this.toolImportSkill(args);
+      case 'sl_probe_sandbox':
+        return this.toolProbeSandbox(args);
       default:
         throw new Error(`未知的 State-Loop MCP 工具：${name}`);
     }
@@ -623,6 +707,24 @@ export class StateLoopMcpServer {
           typeof args.crystallizationThreshold === 'number'
             ? args.crystallizationThreshold
             : existing.crystallizationThreshold,
+        preset:
+          typeof args.preset === 'string'
+            ? (args.preset as GuardPresetName)
+            : existing.preset,
+        autoDetectUntrusted:
+          typeof args.autoDetectUntrusted === 'boolean'
+            ? args.autoDetectUntrusted
+            : existing.autoDetectUntrusted,
+        untrustedPaths: Array.isArray(args.untrustedPaths)
+          ? (args.untrustedPaths as string[])
+          : existing.untrustedPaths,
+        declarativeRules: Array.isArray(args.declarativeRules)
+          ? (args.declarativeRules as DeclarativeRuleSpec[])
+          : existing.declarativeRules,
+        sandboxFallbackMode:
+          typeof args.sandboxFallbackMode === 'string'
+            ? (args.sandboxFallbackMode as SandboxFallbackMode)
+            : existing.sandboxFallbackMode,
         updatedAt: now,
       };
     } else {
@@ -630,6 +732,8 @@ export class StateLoopMcpServer {
         typeof args.domain === 'string' && args.domain.trim()
           ? args.domain.trim()
           : 'workspace-project';
+      const preset =
+        typeof args.preset === 'string' ? (args.preset as GuardPresetName) : undefined;
       cfg = {
         schemaVersion: 1,
         domain,
@@ -645,7 +749,24 @@ export class StateLoopMcpServer {
             ? (args.initialState as Record<string, unknown>)
             : {},
         crystallizationThreshold:
-          typeof args.crystallizationThreshold === 'number' ? args.crystallizationThreshold : 3,
+          typeof args.crystallizationThreshold === 'number'
+            ? args.crystallizationThreshold
+            : preset === 'fast_cache_workflow'
+              ? 2
+              : 3,
+        preset,
+        autoDetectUntrusted:
+          typeof args.autoDetectUntrusted === 'boolean' ? args.autoDetectUntrusted : undefined,
+        untrustedPaths: Array.isArray(args.untrustedPaths)
+          ? (args.untrustedPaths as string[])
+          : undefined,
+        declarativeRules: Array.isArray(args.declarativeRules)
+          ? (args.declarativeRules as DeclarativeRuleSpec[])
+          : undefined,
+        sandboxFallbackMode:
+          typeof args.sandboxFallbackMode === 'string'
+            ? (args.sandboxFallbackMode as SandboxFallbackMode)
+            : undefined,
         createdAt: now,
         updatedAt: now,
       };
@@ -660,10 +781,27 @@ export class StateLoopMcpServer {
       workspaceDir,
       domain: cfg.domain,
       dbPath: cfg.dbPath,
+      preset: cfg.preset ?? null,
       currentVersion: handle.driver.getCurrentVersion(),
       loadedRulePacks: handle.packs.map((p) => p.name),
+      declarativeRuleCount: (cfg.declarativeRules ?? []).length,
+      detectedUntrustedPaths: handle.detectedUntrustedPaths,
       activeLessonCount: handle.kernel.listLessons(actor.tenantId).length,
       crystallizedActionCount: handle.kernel.listActions(actor.tenantId).length,
+    };
+  }
+
+  private async toolProbeSandbox(args: Record<string, unknown>): Promise<unknown> {
+    const report = await probeSandboxCoexistence({
+      timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+      fallbackMode:
+        typeof args.fallbackMode === 'string'
+          ? (args.fallbackMode as SandboxFallbackMode)
+          : undefined,
+    });
+    return {
+      ok: report.dualSandboxCoexistence === 'full_dual_isolation',
+      ...report,
     };
   }
 
@@ -703,6 +841,7 @@ export class StateLoopMcpServer {
       veteranLessons: ctx.veteranLessons,
       activeSkills: ctx.activeSkills ?? [],
       availableReadOnlyTools: ctx.availableReadOnlyTools ?? [],
+      untrustedRefs: ctx.untrustedRefs ?? [],
       recentObservationsCount: ctx.recentObservationsCount,
     };
   }

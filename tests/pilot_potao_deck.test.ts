@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { StaleTransactionError } from '../src/index.ts';
 import type { ActorContext, KernelPlanner } from '../src/index.ts';
@@ -10,6 +11,13 @@ import {
   loadPotaoSampleDeck,
 } from '../examples/pilots/potao-deck/adapter.ts';
 import type { PotaoStoryState } from '../examples/pilots/potao-deck/adapter.ts';
+
+const HAS_POTAO_SIBLING = existsSync(
+  resolve(import.meta.dirname, '../../potao-deck/src/index.mjs'),
+);
+const SKIP_IF_NO_SIBLING = !HAS_POTAO_SIBLING
+  ? '選配外部鄰近專案 ../potao-deck 未安裝（於獨立公開倉自動略過）'
+  : false;
 
 const TENANT = 'tenant-potao';
 
@@ -46,7 +54,10 @@ const UPDATE_SLIDE_TITLE_CODE = `(state, params) => {
   };
 }`;
 
-test('Potao Pilot 1：A-Lang + validateStory 雙層防線、fulfill() 自癒、Outbox 產出真實簡報與 Undo 補償還原', async () => {
+test(
+  'Potao Pilot 1：A-Lang + validateStory 雙層防線、fulfill() 自癒、Outbox 產出真實簡報與 Undo 補償還原',
+  { skip: SKIP_IF_NO_SIBLING },
+  async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-potao-t1-'));
   const outDir = join(tmpRoot, 'rendered');
   const dbPath = join(tmpRoot, 'pilot1.sqlite');
@@ -160,7 +171,10 @@ test('Potao Pilot 1：A-Lang + validateStory 雙層防線、fulfill() 自癒、O
   }
 });
 
-test('Potao Pilot 2：3 次重複模式自動結晶 + SQLite 跨重啟驗簽恢復 + 0-Token fulfill() 命中', async () => {
+test(
+  'Potao Pilot 2：3 次重複模式自動結晶 + SQLite 跨重啟驗簽恢復 + 0-Token fulfill() 命中',
+  { skip: SKIP_IF_NO_SIBLING },
+  async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-potao-t2-'));
   const dbPath = join(tmpRoot, 'pilot2.sqlite');
   let crystallizedName = '';
@@ -241,7 +255,10 @@ test('Potao Pilot 2：3 次重複模式自動結晶 + SQLite 跨重啟驗簽恢�
   }
 });
 
-test('Potao Pilot 3：approval_gate 多人併發衝突 -> StaleTransactionError -> rebaseTransaction 清空舊簽核重算 -> Outbox 合併輸出', async () => {
+test(
+  'Potao Pilot 3：approval_gate 多人併發衝突 -> StaleTransactionError -> rebaseTransaction 清空舊簽核重算 -> Outbox 合併輸出',
+  { skip: SKIP_IF_NO_SIBLING },
+  async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-potao-t3-'));
   const outDir = join(tmpRoot, 'rendered-collab');
   const dbPath = join(tmpRoot, 'pilot3.sqlite');
