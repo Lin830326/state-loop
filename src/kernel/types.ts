@@ -519,6 +519,17 @@ export interface FulfillResult<TState = unknown> {
   totalTokensUsed: number;
   fallbackReason?: string;
   previousErrors: PlannerFailureFeedback[];
+  /** 若所有驗證錯誤皆屬不可自癒之輸入紅線（nonRetryableErrorCodes），標記為 true 並免重試秒拒 */
+  fastFailed?: boolean;
+  /** 觸發 Fast-Fail 短路拒單的確定性錯誤碼清單 */
+  fastFailCodes?: string[];
+  /** 若開啟 autoSupersedeOnFallback 且新程式碼通過全歷史舊樣本＋新樣本回歸驗證，附帶原地熱升級摘要 */
+  supersededAction?: {
+    previousActionId: string;
+    newActionId: string;
+    name: string;
+    regressionPassedCount: number;
+  };
   /** 若本次執行歷經撞牆自癒或 Action 退回而成功，附帶本次沉澱或強化之老員工經驗 */
   distilledLesson?: VeteranLesson;
   /** 若啟用 autoTelemetry，附帶本次自動寫入之執行軌跡與資產狀態轉移摘要 */

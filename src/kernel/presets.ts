@@ -617,6 +617,10 @@ export interface CreateGuardedKernelOptions<TState> {
   runtimeLimits?: RuntimeLimits;
   /** 選配：直接指定雙 Sandbox 降級模式（會合併進 runtimeLimits） */
   sandboxFallbackMode?: SandboxFallbackMode;
+  /** 選配：不可透過重寫程式碼自癒的純輸入紅線錯誤碼（命中時 0-Token / 毫秒級 Fast-Fail 秒拒） */
+  nonRetryableErrorCodes?: string[];
+  /** 選配：長尾自癒後若通過全部舊樣本回歸驗證，是否自動原地熱升級既有結晶 Action（預設 false） */
+  autoSupersedeOnFallback?: boolean;
   /** 選配：透傳其餘進階 StateKernelOptions */
   kernelOverrides?: Partial<StateKernelOptions<TState>>;
 }
@@ -780,6 +784,10 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
     fieldLabels: hasUntrustedLabels ? mergedFieldLabels : undefined,
     sanitizeUntrustedInContext:
       options.kernelOverrides?.sanitizeUntrustedInContext ?? hasUntrustedLabels,
+    nonRetryableErrorCodes:
+      options.nonRetryableErrorCodes ?? options.kernelOverrides?.nonRetryableErrorCodes,
+    autoSupersedeOnFallback:
+      options.autoSupersedeOnFallback ?? options.kernelOverrides?.autoSupersedeOnFallback,
     runtimeLimits: mergedLimits,
   });
 

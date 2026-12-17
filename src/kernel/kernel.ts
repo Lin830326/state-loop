@@ -199,10 +199,21 @@ export interface StateKernelOptions<TState = unknown> {
   currentModelEpoch?: string;
   /** 當設定 fieldLabels 且含 untrusted 欄位時，是否在 getAgentContext() 自動啟用 CaMeL 雙域淨化（預設 true） */
   sanitizeUntrustedInContext?: boolean;
-  /** fulfill() 未提供自訂 actionMatcher 時的 0-Token Action 比對策略（預設 'exact_name'；設為 'param_keys_unique' 可依唯一參數鍵自動命中） */
-  actionMatchStrategy?: 'exact_name' | 'param_keys_unique';
+  /** fulfill() 未提供自訂 actionMatcher 時的 0-Token Action 比對策略（預設 'exact_name'；支援 'param_keys_unique' 與多動作同參數鍵分流 'intent_and_param_keys'） */
+  actionMatchStrategy?: 'exact_name' | 'param_keys_unique' | 'intent_and_param_keys';
+  /**
+   * 選配：當已結晶 Action 因長尾輸入格式退回慢路徑自癒成功後，若新程式碼通過「全部舊歷史樣本＋本次新樣本」
+   * 嚴格回歸驗證（不破壞任何既有案例），是否自動原地熱升級該 Action（預設 false）。
+   */
+  autoSupersedeOnFallback?: boolean;
   /** 選配：Tier-2 外部確定性 CLI 橋接器允許執行的主程式白名單 */
   allowedBridgeExecutables?: string[];
+  /**
+   * 選配：不可透過重寫轉換程式碼自癒的「純輸入紅線」驗證錯誤碼清單。
+   * 當結晶快路徑或慢路徑驗證失敗，且所有 error 級問題碼皆落於此清單時，
+   * fulfill() 將直接 Fast-Fail 拒單（快路徑 0-Token / 毫秒級秒拒），不再徒勞退回模型重試。
+   */
+  nonRetryableErrorCodes?: string[];
 }
 
 export interface EvolveStateOptions {
@@ -258,8 +269,12 @@ export interface FulfillOptions<TState = unknown> {
   canaryTrafficRatio?: number;
   /** 選配：覆寫本次是否對上下文中 untrusted 欄位執行 CaMeL 淨化 */
   sanitizeUntrusted?: boolean;
-  /** 選配：覆寫本次 0-Token Action 比對策略（'exact_name' 或 'param_keys_unique'） */
-  actionMatchStrategy?: 'exact_name' | 'param_keys_unique';
+  /** 選配：覆寫本次 0-Token Action 比對策略（'exact_name'、'param_keys_unique' 或 'intent_and_param_keys'） */
+  actionMatchStrategy?: 'exact_name' | 'param_keys_unique' | 'intent_and_param_keys';
+  /** 選配：覆寫本次退回自癒成功後是否執行嚴格超集回歸原地升級 */
+  autoSupersedeOnFallback?: boolean;
+  /** 選配：覆寫本次呼叫的不可重試輸入紅線錯誤碼清單（傳空陣列 [] 可暫停 Fast-Fail） */
+  nonRetryableErrorCodes?: string[];
 }
 
 function setValueAtDotPath(root: unknown, dotPath: string, value: unknown): void {
@@ -313,6 +328,157 @@ function extractGoalKeywords(goal: string): string[] {
     .filter(Boolean);
 }
 
+const INTENT_STOPWORDS = new Set([
+  'the',
+  'a',
+  'an',
+  'to',
+  'of',
+  'in',
+  'on',
+  'for',
+  'by',
+  'with',
+  'from',
+  'and',
+  'or',
+  'is',
+  'are',
+  'this',
+  'that',
+  'action',
+  'auto',
+  'token',
+  '0',
+]);
+
+/** 確定性中英意圖分詞（支援 snake_case / camelCase / 英文詞與中文 2-gram，供多動作同參數鍵安全路由） */
+function tokenizeIntentText(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const spaced = text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
+  const latinParts = spaced.match(/[a-z0-9]+/g) ?? [];
+  for (const part of latinParts) {
+    if (part.length >= 2 && !INTENT_STOPWORDS.has(part)) {
+      tokens.add(part);
+    }
+  }
+  const cjkRuns = text.match(/[\u4e00-\u9fff]+/g) ?? [];
+  for (const run of cjkRuns) {
+    if (run.length === 1) {
+      tokens.add(run);
+    } else {
+      for (let i = 0; i < run.length - 1; i += 1) {
+        tokens.add(run.slice(i, i + 2));
+      }
+    }
+  }
+  return tokens;
+}
+
+const ANTONYM_VERB_PAIRS: ReadonlyArray<[string, string]> = [
+  ['add', 'remove'],
+  ['add', 'delete'],
+  ['create', 'delete'],
+  ['create', 'remove'],
+  ['insert', 'delete'],
+  ['insert', 'remove'],
+  ['grant', 'revoke'],
+  ['allow', 'deny'],
+  ['enable', 'disable'],
+  ['lock', 'unlock'],
+  ['open', 'close'],
+  ['approve', 'reject'],
+  ['attach', 'detach'],
+  ['link', 'unlink'],
+  ['start', 'stop'],
+  ['push', 'pull'],
+  ['increase', 'decrease'],
+  ['新增', '移除'],
+  ['新增', '刪除'],
+  ['建立', '刪除'],
+  ['授權', '撤銷'],
+  ['開啟', '關閉'],
+  ['啟用', '停用'],
+  ['允許', '拒絕'],
+];
+
+function hasAntonymVerbConflict(goalTokens: Set<string>, candTokens: Set<string>): boolean {
+  for (const [a, b] of ANTONYM_VERB_PAIRS) {
+    if (goalTokens.has(a) && candTokens.has(b) && !candTokens.has(a)) return true;
+    if (goalTokens.has(b) && candTokens.has(a) && !candTokens.has(b)) return true;
+  }
+  return false;
+}
+
+/** 萃取 Action 的真實意圖文字（排除自動結晶樣板詞，保留名稱與目標記錄） */
+function extractActionIntentText(cand: CrystallizedAction): string {
+  const goalMatch = /（目標：([^）]+)）/.exec(cand.description);
+  if (goalMatch) {
+    return `${cand.name} ${goalMatch[1]}`;
+  }
+  const cleanedDesc = cand.description.replace(
+    /自動觀察重複\s*\d+\s*次並通過回歸驗證固化之\s*0-Token\s*Action/g,
+    '',
+  );
+  return `${cand.name} ${cleanedDesc}`;
+}
+
+/**
+ * 當啟用 `intent_and_param_keys` 策略時，以確定性詞元重疊＋反義動詞硬否決選出「唯一嚴格最高分」的候選；
+ * - 若 goal 與候選存在相反動詞（如 remove vs add、revoke vs grant），直接硬否決（絕不誤觸反動作！）
+ * - 若平手或無重疊（0 分），回傳 undefined 安全退回慢路徑，絕不張冠李戴。
+ */
+function selectActionByIntent(
+  goal: string,
+  candidates: CrystallizedAction[],
+): CrystallizedAction | undefined {
+  const goalTokens = tokenizeIntentText(goal);
+  if (goalTokens.size === 0 || candidates.length === 0) return undefined;
+
+  let best: CrystallizedAction | undefined;
+  let bestScore = 0;
+  let tied = false;
+
+  for (const cand of candidates) {
+    const candTokens = tokenizeIntentText(extractActionIntentText(cand));
+    if (hasAntonymVerbConflict(goalTokens, candTokens)) {
+      continue;
+    }
+    let overlap = 0;
+    for (const tok of goalTokens) {
+      if (candTokens.has(tok)) overlap += 1;
+    }
+    if (overlap > bestScore) {
+      bestScore = overlap;
+      best = cand;
+      tied = false;
+    } else if (overlap > 0 && overlap === bestScore) {
+      tied = true;
+    }
+  }
+
+  return bestScore >= 1 && !tied ? best : undefined;
+}
+
+/**
+ * 判斷驗證失敗是否「100% 由不可自癒的純輸入紅線錯誤碼構成」。
+ * 唯有存在至少一筆 error 級 issue，且所有 error 級 code 皆落於 nonRetryableSet 時，才允許 Fast-Fail 短路。
+ */
+function matchAllNonRetryableErrorCodes(
+  issues: ValidationIssue[] | undefined,
+  nonRetryableSet: ReadonlySet<string>,
+): string[] | null {
+  if (nonRetryableSet.size === 0 || !issues || issues.length === 0) return null;
+  const errorCodes = issues
+    .filter((issue) => issue.severity === 'error')
+    .map((issue) => issue.code);
+  if (errorCodes.length === 0) return null;
+  if (errorCodes.every((code) => nonRetryableSet.has(code))) {
+    return Array.from(new Set(errorCodes));
+  }
+  return null;
+}
+
 /**
  * 內嵌式未來軟體核心引擎（StateKernel）：
  *   - 邏輯安全 4 柱：RBAC/RLS 權限、事務隔離（Draft + 樂觀鎖/Rebase）、alang 規則與自訂流、版本撤銷
@@ -336,8 +502,10 @@ export class StateKernel<TState = unknown> {
   readonly canaryTrafficRatio: number;
   readonly autoTelemetry: boolean;
   readonly sanitizeUntrustedInContext: boolean;
-  readonly actionMatchStrategy: 'exact_name' | 'param_keys_unique';
+  readonly actionMatchStrategy: 'exact_name' | 'param_keys_unique' | 'intent_and_param_keys';
+  readonly autoSupersedeOnFallback: boolean;
   readonly allowedBridgeExecutables?: string[];
+  readonly nonRetryableErrorCodes: ReadonlySet<string>;
   readonly runtimeLimits?: RuntimeLimits;
   readonly store: KernelStore;
   readonly flowPolicy?: AlangFlowPolicy<TState>;
@@ -387,9 +555,13 @@ export class StateKernel<TState = unknown> {
     this.autoTelemetry = options.autoTelemetry ?? true;
     this.sanitizeUntrustedInContext = options.sanitizeUntrustedInContext ?? true;
     this.actionMatchStrategy = options.actionMatchStrategy ?? 'exact_name';
+    this.autoSupersedeOnFallback = options.autoSupersedeOnFallback ?? false;
     this.allowedBridgeExecutables = options.allowedBridgeExecutables
       ? [...options.allowedBridgeExecutables]
       : undefined;
+    this.nonRetryableErrorCodes = new Set(
+      (options.nonRetryableErrorCodes ?? []).map((code) => code.trim()).filter(Boolean),
+    );
     this.currentModelEpochData = options.currentModelEpoch ?? 'epoch-default';
     this.runtimeLimits = options.runtimeLimits;
     this.store =
@@ -1024,6 +1196,10 @@ export class StateKernel<TState = unknown> {
         .digest('hex')
         .slice(0, 8)}`;
     const activeActions = this.listActions(options.actor.tenantId, false);
+    const nonRetryableSet: ReadonlySet<string> =
+      options.nonRetryableErrorCodes !== undefined
+        ? new Set(options.nonRetryableErrorCodes.map((code) => code.trim()).filter(Boolean))
+        : this.nonRetryableErrorCodes;
 
     let matchedAction: CrystallizedAction | undefined;
     if (options.preferredAction) {
@@ -1037,14 +1213,21 @@ export class StateKernel<TState = unknown> {
     } else {
       matchedAction = activeActions.find((a) => a.name === options.goal.trim());
       const strategy = options.actionMatchStrategy ?? this.actionMatchStrategy;
-      if (!matchedAction && strategy === 'param_keys_unique') {
+      if (
+        !matchedAction &&
+        (strategy === 'param_keys_unique' || strategy === 'intent_and_param_keys')
+      ) {
         const incomingKeys = Object.keys(params).sort().join(',');
         if (incomingKeys.length > 0) {
           const sameKeyActions = activeActions.filter(
             (a) => [...a.paramKeys].sort().join(',') === incomingKeys,
           );
-          if (sameKeyActions.length === 1) {
-            matchedAction = sameKeyActions[0];
+          if (strategy === 'param_keys_unique') {
+            if (sameKeyActions.length === 1) {
+              matchedAction = sameKeyActions[0];
+            }
+          } else if (sameKeyActions.length >= 1) {
+            matchedAction = selectActionByIntent(options.goal, sameKeyActions);
           }
         }
       }
@@ -1085,6 +1268,31 @@ export class StateKernel<TState = unknown> {
         }
         lastFailedActionTx = tx;
         fallbackReason = tx.error ?? `Action "${matchedAction.name}" 未通過確定性驗證`;
+
+        const fastFailCodes = matchAllNonRetryableErrorCodes(tx.validation.issues, nonRetryableSet);
+        if (fastFailCodes) {
+          const telemetry = this.emitFulfillTelemetry({
+            options,
+            sessionId,
+            success: false,
+            stepsUsed: 1,
+            latencyMs: Math.max(0, Math.round(performance.now() - startedAtMs)),
+            usedActionIds: [],
+            usedToolIds: options.usedToolIds ?? [],
+            usedSkillIds: [],
+            usedLessonFingerprints: [],
+          });
+          return {
+            tx,
+            route: 'crystallized_action',
+            attempts: 1,
+            totalTokensUsed: 0,
+            fastFailed: true,
+            fastFailCodes,
+            previousErrors: [],
+            ...(telemetry ? { telemetry } : {}),
+          };
+        }
       } catch (err) {
         fallbackReason = err instanceof Error ? err.message : String(err);
       }
@@ -1124,8 +1332,11 @@ export class StateKernel<TState = unknown> {
     const collectedLessonFingerprints = new Set<string>();
     let lastInjectedSkillIds: string[] = [];
     let lastInjectedLessonIds: string[] = [];
+    let attemptsExecuted = 0;
+    let slowPathFastFailCodes: string[] | undefined;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      attemptsExecuted = attempt;
       const kernelContext = await this.getAgentContext(options.actor, {
         goal: options.goal,
         params,
@@ -1209,6 +1420,30 @@ export class StateKernel<TState = unknown> {
             }
           }
 
+          let supersededAction: FulfillResult<TState>['supersededAction'];
+          const allowSupersede =
+            options.autoSupersedeOnFallback ?? this.autoSupersedeOnFallback;
+          if (
+            allowSupersede &&
+            fallbackReason &&
+            matchedAction &&
+            matchedAction.tier !== 'tier0_wasm' &&
+            tx.status === 'committed' &&
+            tx.afterState !== undefined &&
+            normalizeTransformCode(plan.transformCode).normalizedHash !==
+              matchedAction.normalizedHash
+          ) {
+            supersededAction = await this.trySupersedeFallbackAction({
+              previousAction: matchedAction,
+              newSourceCode: plan.transformCode,
+              newBeforeState: tx.beforeState,
+              newParams: params,
+              newAfterState: tx.afterState,
+              goal: options.goal,
+              actor: options.actor,
+            });
+          }
+
           const resolvedSkillIds =
             collectedSkillIds.size > 0 ? Array.from(collectedSkillIds) : lastInjectedSkillIds;
           const resolvedLessonFingerprints =
@@ -1235,6 +1470,7 @@ export class StateKernel<TState = unknown> {
             totalTokensUsed,
             fallbackReason,
             previousErrors,
+            ...(supersededAction ? { supersededAction } : {}),
             ...(distilledLesson ? { distilledLesson } : {}),
             ...(telemetry ? { telemetry } : {}),
           };
@@ -1246,6 +1482,12 @@ export class StateKernel<TState = unknown> {
           error: tx.error ?? '確定性驗證未通過',
           issues: tx.validation.issues,
         });
+
+        const slowFastFail = matchAllNonRetryableErrorCodes(tx.validation.issues, nonRetryableSet);
+        if (slowFastFail) {
+          slowPathFastFailCodes = slowFastFail;
+          break;
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         previousErrors.push({
@@ -1270,11 +1512,12 @@ export class StateKernel<TState = unknown> {
         ? Array.from(collectedLessonFingerprints)
         : this.resolveLessonFingerprintsByIds(options.actor.tenantId, lastInjectedLessonIds);
 
+    const finalAttempts = Math.max(1, attemptsExecuted);
     const failureTelemetry = this.emitFulfillTelemetry({
       options,
       sessionId,
       success: false,
-      stepsUsed: maxAttempts,
+      stepsUsed: finalAttempts,
       latencyMs: Math.max(0, Math.round(performance.now() - startedAtMs)),
       usedActionIds: [],
       usedToolIds: Array.from(collectedToolIds),
@@ -1286,10 +1529,13 @@ export class StateKernel<TState = unknown> {
       return {
         tx: lastTx,
         route: fallbackReason ? 'agent_fallback' : 'agent_emergent',
-        attempts: maxAttempts,
+        attempts: finalAttempts,
         totalTokensUsed,
         fallbackReason,
         previousErrors,
+        ...(slowPathFastFailCodes
+          ? { fastFailed: true, fastFailCodes: slowPathFastFailCodes }
+          : {}),
         ...(failureTelemetry ? { telemetry: failureTelemetry } : {}),
       };
     }
@@ -2936,12 +3182,128 @@ export class StateKernel<TState = unknown> {
     }
 
     if (candidate && this.observer.mode === 'auto') {
+      const sampleGoals = Array.from(
+        new Set(
+          candidate.observationIds
+            .map((id) => this.observer.getObservation(id)?.goal?.trim())
+            .filter((g): g is string => Boolean(g)),
+        ),
+      ).slice(0, 3);
+      const goalHint = sampleGoals.length > 0 ? `（目標：${sampleGoals.join(' / ')}）` : '';
       await this.crystallizeCandidate(candidate, actor, {
         name: candidate.suggestedName,
-        description: `自動觀察重複 ${candidate.occurrences} 次並通過回歸驗證固化之 0-Token Action`,
+        description: `自動觀察重複 ${candidate.occurrences} 次並通過回歸驗證固化之 0-Token Action${goalHint}`,
         autoCrystallized: true,
       });
     }
+  }
+
+  /**
+   * 長尾退回自癒原地熱升級（Action Supersede）：
+   * 拿新程式碼重跑舊 Action 的「全部歷史樣本 ＋ 本次新樣本」嚴格回歸驗證。
+   * 唯有 100% 相容所有舊樣本且通過全部確定性規則驗證器，才允許原地取代舊 Action；
+   * 若破壞任何一筆舊樣本則直接拒絕升級，確保絕不退化。
+   */
+  private async trySupersedeFallbackAction(input: {
+    previousAction: CrystallizedAction;
+    newSourceCode: string;
+    newBeforeState: TState;
+    newParams: Record<string, unknown>;
+    newAfterState: TState;
+    goal: string;
+    actor: ActorContext;
+  }): Promise<FulfillResult<TState>['supersededAction']> {
+    const prev = input.previousAction;
+    const oldObs = prev.observationIds
+      .map((id) => this.observer.getObservation(id) as ExecutionObservation<TState> | undefined)
+      .filter((o): o is ExecutionObservation<TState> => Boolean(o));
+
+    const allObs = this.observer.listObservations(this.driver.domain, input.actor.tenantId) as ExecutionObservation<TState>[];
+    const latestObs = allObs[allObs.length - 1];
+    const syntheticNewObs: ExecutionObservation<TState> =
+      latestObs && latestObs.goal === input.goal
+        ? latestObs
+        : {
+            observationId: `obs-supersede-${Date.now()}`,
+            domain: this.driver.domain,
+            tenantId: input.actor.tenantId,
+            actorUserId: input.actor.userId,
+            goal: input.goal,
+            sourceCode: input.newSourceCode,
+            normalizedHash: normalizeTransformCode(input.newSourceCode).normalizedHash,
+            diffSignature: prev.diffSignature,
+            paramKeys: Object.keys(input.newParams).sort(),
+            beforeState: structuredClone(input.newBeforeState),
+            params: structuredClone(input.newParams),
+            afterState: structuredClone(input.newAfterState),
+            committedAt: new Date().toISOString(),
+          };
+
+    const combinedMap = new Map<string, ExecutionObservation<TState>>();
+    for (const o of oldObs) combinedMap.set(o.observationId, o);
+    combinedMap.set(syntheticNewObs.observationId, syntheticNewObs);
+    const combinedObservations = Array.from(combinedMap.values());
+
+    if (combinedObservations.length === 0) return undefined;
+
+    const regression = await verifyRegressionSuite<TState>({
+      sourceCode: input.newSourceCode,
+      observations: combinedObservations,
+      availableActions: this.actionRegistry.getSourceMap(
+        this.driver.domain,
+        input.actor.tenantId,
+      ),
+      limits: this.runtimeLimits,
+      validators: this.validatorsData,
+      actor: input.actor,
+    });
+
+    if (!regression.ok) {
+      return undefined;
+    }
+
+    const invalidated = this.actionRegistry.invalidate(
+      this.driver.domain,
+      input.actor.tenantId,
+      prev.name,
+      'superseded_by_fallback_evolution',
+    );
+    if (invalidated) {
+      this.store.saveAction(invalidated);
+    }
+    this.observer.unmarkCrystallized(
+      this.driver.domain,
+      input.actor.tenantId,
+      prev.diffSignature,
+      prev.paramKeys,
+      prev.normalizedHash,
+    );
+
+    const { normalizedHash } = normalizeTransformCode(input.newSourceCode);
+    const ruleDigest = computeRulePacksDigest(this.rulePacksData);
+    const upgraded = this.actionRegistry.register({
+      domain: this.driver.domain,
+      tenantId: input.actor.tenantId,
+      name: prev.name,
+      description: prev.description,
+      sourceCode: input.newSourceCode,
+      normalizedHash,
+      diffSignature: prev.diffSignature,
+      paramKeys: [...prev.paramKeys],
+      observationIds: combinedObservations.map((o) => o.observationId),
+      validatedRuleDigest: ruleDigest,
+      promotedBy: input.actor.userId,
+      autoCrystallized: true,
+      regressionCount: regression.passedCount,
+    });
+    this.store.saveAction(upgraded);
+
+    return {
+      previousActionId: prev.actionId,
+      newActionId: upgraded.actionId,
+      name: upgraded.name,
+      regressionPassedCount: regression.passedCount,
+    };
   }
 
   private async crystallizeCandidate(

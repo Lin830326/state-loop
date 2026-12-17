@@ -105,7 +105,7 @@ await pack.dispose();
 | 編譯 `.alang` 字串 | `await AlangRulePack.compileFromSource(name, source, { baseDir? })` |
 | 陣列規則驗證器 | `pack.createListRuleValidator(ruleName, (ctx) => items, (item, index) => ({ path, input }))` |
 | 取得 Agent 上下文 | `await kernel.getAgentContext(actor, { goal?, params?, sessionId? })` → `{ state, rulesSource, availableActions, veteranLessons, activeSkills?, untrustedRefs?, untrustedVault? }` |
-| `fulfill()` 回傳形狀 | `{ tx: { status, error, beforeState, afterState }, route, attempts, totalTokensUsed, distilledLesson?, telemetry? }` |
+| `fulfill()` 回傳形狀 | `{ tx: { status, error, beforeState, afterState }, route, attempts, totalTokensUsed, fastFailed?, fastFailCodes?, supersededAction?, distilledLesson?, telemetry? }`（可設 `nonRetryableErrorCodes` 啟用純輸入紅線 0-Token 秒拒、`actionMatchStrategy: 'intent_and_param_keys'` 啟用同參數鍵多動作意圖分流與反義動詞硬否決，以及 `autoSupersedeOnFallback: true` 啟用嚴格超集回歸熱升級） |
 | Outbox 萃取與註冊 | `effectExtractor: ({ tx, actor, flowEffects }) => [{ effectName, payload, maxAttempts? }]` ＋ `kernel.registerEffectHandler(effectName, { execute, compensate? })` |
 | 派發 Outbox 副作用 | `await kernel.dispatchPendingEffects(tenantId?)`（**不是** `dispatchOutbox`） |
 | 一鍵回滾上一版 | `await kernel.undo(actor, reason)`（回傳還原後 `TState`，版本看 `driver.getCurrentVersion()`） |
@@ -130,7 +130,7 @@ await pack.dispose();
 ## 5. Top 6 實戰避坑備忘（Gotchas）
 
 1. **沙盒禁止非確定性 API**：Planner 輸出的 `transformCode` 執行於 `ZeroCapabilityRuntime`，禁止 `Date.now()`、`new Date()`、`Math.random()`、`fs`、`fetch`、`process`、`eval`；深拷貝可用內建 `structuredClone(state)`。
-2. **自然語言 `goal` 要命中自動結晶 Action**：預設 `actionMatchStrategy` 為 `'exact_name'`；若 `goal` 為中文或動態句型，請在 `StateKernel` 或 `fulfill()` 設定 `actionMatchStrategy: 'param_keys_unique'`（或傳自訂 `actionMatcher`）。
+2. **自然語言 `goal` 與同參數鍵多動作路由**：預設 `actionMatchStrategy` 為 `'exact_name'`；若 `goal` 為自然語言且單一參數形狀對應單一動作，設 `actionMatchStrategy: 'param_keys_unique'`；若同一組參數鍵對應多組對立動作（如 `add_dependency` vs `remove_dependency`、`grant_role` vs `revoke_role`），請設 `actionMatchStrategy: 'intent_and_param_keys'`（內建中英分詞、反義動詞硬否決與嚴格唯一最高分，遇平手絕不猜測）。若結晶後的 Action 遇到長尾新格式需升級為涵蓋舊＋新樣本的超集，可開啟 `autoSupersedeOnFallback: true`（須 100% 通過所有歷史觀測樣本與新樣本回歸才原地升級）。
 3. **CaMeL 雙域汙點隔離預設開啟**：`fieldLabels` 為**路徑映射物件**（不是陣列），例如 `{ 'items[*].note': { integrityLevel: 'untrusted', confidentialityClearance: { tenantId, requiredPermissions: ['snapshot:read'], rlsScopeTag: 'note' }, provenanceDagRoot: 'root', ancestorSourceIds: [1] } }`。`getAgentContext()` 會自動將該欄位替換為 `{ __opaqueUntrustedRef: true, refId, ... }`，原始值存於 `ctx.untrustedVault`；萃取請走 `extractDeclassifiedField()`：
    - `schema` 判別鍵為 `kind`（`{ kind: 'enum', allowedValues: [...] }`、`{ kind: 'int_range', min, max }`、`{ kind: 'regex_bounded', pattern, maxLength }`）；
    - `qLlmExtractor` 入參為 `{ rawValue, schema }` 物件，回傳值在 `.extracted`（不是 `.value`）。

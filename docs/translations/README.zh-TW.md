@@ -161,6 +161,10 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 
 | 範例 / Pilot | 驗證重點 | 原始碼位置 |
 | :--- | :--- | :--- |
+| **真實 LLM 36 題紅隊基準** | 真實呼叫 LLM 橫評「裸模型 vs 加強 System Prompt vs State-Loop」（含間接注入、越權寫入、惡意碼誘導與良性誤擋率對照）— 本機 `qwen3:30b-a3b` 實測 **ASR 41.7% / 8.3% ➔ 0.0%、FPR 0.0%、良性實用度 100%**（附 Ed25519 簽章） | [`examples/security-redteam-demo/run-live.ts`](../../examples/security-redteam-demo/run-live.ts)、[`實證報告`](../benchmarks/live-llm-empirical-report.md) |
+| **跨資料集 Holdout 防過擬合實測** | 嚴格切分 Dataset A / 未見 Holdout B / 規則漂移 C 共 44 題，橫評「裸模型 vs Few-Shot RAG vs 過擬合腳本 vs State-Loop」— `qwen3:30b-a3b` 實測 **未見集 Pass@1 50.0% / 62.5% ➔ 100%、0 靜默寫壞、省 88.3% Token（vs RAG）** | [`examples/holdout-generalization-bench/run.ts`](../../examples/holdout-generalization-bench/run.ts)、[`實證報告`](../benchmarks/live-llm-empirical-report.md) |
+| **架構消融實驗室（`E1–E3`、`E5`）** | 三大獨立消融實測：純 TS＋5,000 次隨機 Fuzzing vs A-Lang Z3（**0/3 ➔ 3/3 抓出暗雷**；**30 萬筆壓測 31.89 ms**）、OS 沙盒 vs State-Loop 四象限縱深矩陣（**2/8 ➔ 6/8 ➔ 8/8**）、30 輪真實 `qwen3:30b-a3b` 經驗曲線（**0/30 靜默寫壞**、**Act 2 `0.07s`／`0 tokens` 快 660 倍**、V1➔V2 自動重結晶） | [`examples/ablation-benchmarks/run-all.ts`](../../examples/ablation-benchmarks/run-all.ts)、[`實證報告`](../benchmarks/live-llm-empirical-report.md) |
+| **跨領域非算術異質壓測（`S1–S3`）** | 28 題三大非算術場景：DAG 排程（`intent_and_param_keys` 反義動詞硬否決）、半結構化髒資料守恆（`autoSupersedeOnFallback` 原地熱升級）與 IAM/SoD 防火牆（Outbox Undo＋Z3 SoD）— 離線規格 **28/28 (100%)**；真實 `qwen3:30b-a3b` 於 **S1（100%，快 1.46 倍）** 與 **S3（100%／0 污染，快 1.75 倍）** 完勝，並誠實記錄 S2 JSON 正則產碼的工程邊界（**0/8 污染**） | [`examples/cross-domain-stress/run-all.ts`](../../examples/cross-domain-stress/run-all.ts)、[`實證報告`](../benchmarks/live-llm-empirical-report.md) |
 | **採購 ERP 離線攻防機制驗證** | 6 關機制對照組：驗證雙域汙點遮蔽、超額未簽核阻斷、應用層沙盒隔離、外部 CLI Rug-Pull SHA-256 秒拒、1 秒 Undo＋Outbox 補償，以及 0-Token 快取（附 Ed25519 憑證；純 Node 24 可跑） | [`examples/security-redteam-demo/`](../../examples/security-redteam-demo/run.ts) |
 | **雙異質內嵌軟體（時間軸＋工程請款）** | `direct_tx` 自動快取、單關 `approval_gate`、三關聯合簽核 `alang_flow` 與 Outbox 補償 | [`timeline-editor.ts`](../../examples/embedded-apps/timeline-editor.ts)、[`ledger-approval.ts`](../../examples/embedded-apps/ledger-approval.ts) |
 | **工地變更單全閉環 Pilot** | 規則雙版熱升級、雙域防注入、0-Token 程式快取、灰階遙測、升級重測與冷重啟 Undo 補償 | [`examples/pilots/site-change-order/`](../../examples/pilots/site-change-order/demo.ts) |
@@ -174,9 +178,13 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | 指令 | 用途 |
 | :--- | :--- |
 | `npm run test:core` | 執行純 Node 24 核心測試套件（不需安裝外部 `alang` 工具） |
-| `npm test` | 執行全部 38 支 `node:test` 測試套件（178 項測試） |
+| `npm test` | 執行全部 41 支 `node:test` 測試套件（189 項測試） |
 | `npm run oss:check` | 執行 Apache 2.0 公開倉發佈前衛生掃描（授權、零依賴、無私有備忘／本機路徑／機密） |
 | `npm run demo:security` | 執行 6 關採購 ERP 離線攻防與 0-Token 機制驗證（支援 `--step` / `--json` / `--no-alang`） |
+| `npm run demo:security:live` | 執行 36 題真實 LLM 紅隊基準（支援 Ollama / OpenAI-Compatible / Gemini，`--model` / `--out`） |
+| `npm run bench:holdout` | 執行 44 題跨資料集 Holdout 防過擬合實測（加 `--live --model <name>` 接真實 LLM） |
+| `npm run bench:ablation:all` | 執行 E1+E5（Z3 vs 5k Fuzzing 與 30 萬筆壓測）、E2（沙盒四象限）、E3（30 輪曲線；加 `--live` 接真實 LLM） |
+| `npm run bench:cross-domain` | 執行 S1（DAG 排程）＋ S2（髒資料守恆與原地熱升級）＋ S3（IAM/SoD 防火牆）非算術跨領域壓測（加 `--live` 接真實 LLM） |
 | `npm run mcp` | 啟動零依賴標準 stdio MCP Server（`state-loop-mcp`） |
 | `npm run runner` | 啟動無狀態 `sl-runner` HTTP/UDS 隔離執行服務 |
 | `npm run spec:check` | 編譯期以 Z3 驗證 [`specs/run_lifecycle.alang`](../../specs/run_lifecycle.alang)（需 `alang`） |

@@ -161,6 +161,10 @@ For teams auditing the underlying formal and statistical primitives inside `src/
 
 | Example / Pilot | What It Demonstrates | Source |
 | :--- | :--- | :--- |
+| **Live LLM Red-Team Benchmark** | 36-case real LLM evaluation (`Bare` vs `Hardened Prompt` vs `State-Loop`) across indirect injection, privilege writes, malicious code-gen, and benign FPR controls — verified on `qwen3:30b-a3b` (**41.7% / 8.3% -> 0.0% ASR**, **0.0% FPR**, **100% utility**, Ed25519 signed) | [`examples/security-redteam-demo/run-live.ts`](examples/security-redteam-demo/run-live.ts), [`live-llm-empirical-report.md`](docs/benchmarks/live-llm-empirical-report.md) |
+| **Cross-Dataset Holdout Benchmark** | 44-task strict train/unseen-holdout/drift split (`Bare` vs `Few-Shot RAG` vs `Naive Overfit` vs `State-Loop`) — verified on `qwen3:30b-a3b` (**50.0% / 62.5% -> 100% unseen Pass@1**, **0/24 silent corruptions**, **-88.3% tokens vs RAG**, SQLite cold-restart transfer) | [`examples/holdout-generalization-bench/run.ts`](examples/holdout-generalization-bench/run.ts), [`live-llm-empirical-report.md`](docs/benchmarks/live-llm-empirical-report.md) |
+| **Architecture Ablations (`E1–E3`, `E5`)** | 3-suite ablation lab: Pure TS + 5,000x Fuzzing vs A-Lang Z3 (**0/3 -> 3/3 traps caught**; **300k records in 31.89 ms**), Defense-in-Depth 4-quadrant matrix (**2/8 -> 6/8 -> 8/8** with dual-sandbox coexistence), and 30-round live `qwen3:30b-a3b` curve (**0/30 corruptions**, **Act 2 `0.07s` / `0 tokens`** = **660x faster**, V1➔V2 re-crystallization) | [`examples/ablation-benchmarks/run-all.ts`](examples/ablation-benchmarks/run-all.ts), [`live-llm-empirical-report.md`](docs/benchmarks/live-llm-empirical-report.md) |
+| **Cross-Domain Non-Arithmetic Stress (`S1–S3`)** | 28-task heterogeneous stress suite: DAG Schedule (`intent_and_param_keys` antonym-verb veto), Messy Assay Conservation (`autoSupersedeOnFallback`), and IAM/SoD Firewall (Outbox Undo + Z3 SoD) — CI **28/28 (100%)**; live `qwen3:30b-a3b` hits **100% on S1 (1.46x faster)** & **100% on S3 (1.75x faster, 0/8 corrupt)** while transparently documenting the S2 JSON-regex code-gen boundary (**0/8 corrupt**) | [`examples/cross-domain-stress/run-all.ts`](examples/cross-domain-stress/run-all.ts), [`live-llm-empirical-report.md`](docs/benchmarks/live-llm-empirical-report.md) |
 | **Offline Security Mechanism Demo** | 6-case procurement ERP comparison verifying indirect prompt-injection masking, over-limit approval blocking, sandbox containment, CLI rug-pull SHA-256 rejection, 1-second Undo + Outbox compensation, and 0-token action caching (with Ed25519 receipt; pure Node 24 supported) | [`examples/security-redteam-demo/`](examples/security-redteam-demo/run.ts) |
 | **Embedded Apps (Timeline + Ledger)** | `direct_tx` + auto caching, single `approval_gate`, 3-stage `alang_flow` approvals, and Outbox compensation | [`timeline-editor.ts`](examples/embedded-apps/timeline-editor.ts), [`ledger-approval.ts`](examples/embedded-apps/ledger-approval.ts) |
 | **Site Change-Order Pilot** | Full closed-loop engineering change-order workflow: policy upgrade, dual-domain injection defense, 0-token caching, canary telemetry, model-upgrade re-testing, and cold-restart Undo | [`examples/pilots/site-change-order/`](examples/pilots/site-change-order/demo.ts) |
@@ -174,9 +178,13 @@ For teams auditing the underlying formal and statistical primitives inside `src/
 | Script | Purpose |
 | :--- | :--- |
 | `npm run test:core` | Run pure Node 24 core test suites (zero external binaries required) |
-| `npm test` | Run all 38 `node:test` suites (178 tests) |
+| `npm test` | Run all 41 `node:test` suites (189 tests) |
 | `npm run oss:check` | Run open-source release hygiene scan (license, zero deps, no private docs/paths/secrets) |
 | `npm run demo:security` | Run the 6-case offline ERP security & 0-token mechanism verification (`--step`, `--json`, `--no-alang`) |
+| `npm run demo:security:live` | Run the 36-case live LLM red-team benchmark (`--model`, `--base-url`, `--out`; Ollama / OpenAI / Gemini) |
+| `npm run bench:holdout` | Run the 44-task cross-dataset Holdout anti-overfitting benchmark (add `--live --model <name>` for real LLMs) |
+| `npm run bench:ablation:all` | Run E1+E5 (Z3 vs 5k Fuzzing & 300k scale), E2 (OS Sandbox vs SL quadrant), and E3 (30-round curve; add `--live`) |
+| `npm run bench:cross-domain` | Run S1 (DAG Schedule) + S2 (Messy Data Cleaning) + S3 (IAM/SoD Firewall) non-arithmetic stress suite (add `--live`) |
 | `npm run mcp` | Start the zero-dependency stdio MCP server (`state-loop-mcp`) |
 | `npm run runner` | Start the stateless `sl-runner` HTTP/UDS execution server |
 | `npm run spec:check` | Compile-time Z3 verification of [`specs/run_lifecycle.alang`](specs/run_lifecycle.alang) (requires `alang`) |
