@@ -4,9 +4,10 @@
 
 <h1>State-Loop</h1>
 
-<p><b>專為 Node.js 設計的應用層 AI 執行與資安閘道——草稿交易隔離、0-Token 程式快取、防間接注入與 1 秒補償回滾。</b></p>
+<p><b>以 <code>State over Action</code> ＋ <code>Dual-Loop 雙迴路</code> 打造的 Node.js AI 執行與治理核心——隔離防護、經驗沉澱、杜絕 AI 錯誤，全面解放 AI Desktop 協作與系統內 Agent 不受 Action 限制。</b></p>
 
 <p>
+  <a href="#實測數據總覽"><b>實測成績</b></a> ·
   <a href="#30-秒快速上手"><b>30 秒上手</b></a> ·
   <a href="#實際運作流程">運作流程</a> ·
   <a href="#範例與實戰-pilot">範例與實測</a> ·
@@ -27,14 +28,27 @@
 ---
 
 > **100% 應用層 Node.js >= 24（不碰 OS 核心）· 零第三方 npm 依賴 · 免 GPU / 不訓模型 · 100% 本地離線運行。**  
-> 直接嵌入任意 Node.js 應用程式（原生 `node:sqlite`、`Worker --permission`、`vm.createContext`），無需強制安裝外部工具，且與外層 Docker／容器沙盒完全互補、不衝突。
+> 可透過零膠水 **11 工具 MCP Server** 直接掛載到各大 AI Desktop（Claude Desktop、Cursor、Codex、Antigravity、Gemini CLI）強化跨 AI 協作，也可直接嵌入任意 Node.js 系統內部（原生 `node:sqlite`、`Worker --permission`、`vm.createContext`），與外層 Docker／容器沙盒完全互補、不衝突。
 
-與其放任 AI Agent 直接透過原始 Tool Call 改寫業務資料，**State-Loop** 在你的應用程式內部加上一層**確定性交易閘道 ＋ 快慢雙循環**（`StateKernel`）：
+### 為什麼是 `State over Action` ＋ `Dual-Loop`？
 
-- **先試算、再落盤，出事 1 秒全鏈回滾補償。** 每次寫入都在隔離 JSON 草稿（`Draft`）內試算，必須通過 RBAC 權限、主管簽核與確定性規則檢核才以 SQLite ACID 落盤；外部副作用走 Outbox 冪等派發，呼叫 `undo()` / `rollbackTo()` 即可連同外部通知或檔案一併反向補償。
-- **0-Token 程式快取（免 GPU、不用 Fine-tune）。** 重複驗證過的安全轉換動作會自動固化成經過 SHA-256 驗簽的確定性 JS/WASM 函式（`fulfill()` 優先走 0-Token 快路徑，遇到新邊界才找模型自癒）。因為規則與 SOP 快取留在模型權重之外，未來換新一代更強的基礎模型可直接升級，不必整套重訓。
-- **守住 Docker 擋不住的「合法權限內災害」。** Docker／Container 保護的是主機作業系統，但擋不住被廠商報價單 Prompt Injection 催眠的 Agent 用**合法 ERP 憑證**把 45,000 元訂單改成 1 元。State-Loop 在應用層補上潔淨室原創的雙域汙點隔離（靈感源自 DeepMind CaMeL 論文）、使用者態轉換沙盒，以及外部 CLI／MCP 腳本的執行前 SHA-256 驗真。
-- **選配編譯期規則驗證（線上零求解負載）。** 純 Node 24 搭配 TypeScript Validator 即可開箱直跑（`--no-alang`）。若掛載選配的 [`A-Lang`](https://github.com/Lin830326/alang) 規則轉譯 CLI（用標準 Go 寫的小工具，角色類似 `protoc` 或 OPA）與微軟 Z3（MIT 授權），Z3 **只在編譯或修改規則時跑一次**抓出邏輯矛盾，產出微秒級原生碼——**線上請求完全不呼叫 Z3**。
+傳統 Agent 框架往往把 AI 關在寫死又脆弱的 Action 工具清單裡，要不就是放任原始 Tool Call 直接改壞正式資料。**State-Loop** 用**狀態優先交易閘道（State over Action）＋ 快慢雙迴路（Dual-Loop）**（`StateKernel`）從根本重構執行層：
+
+- **State over Action——解放 AI Desktop 協作與系統內 Agent，不受 Action 限制。** 不再為每個業務微調手寫幾十支僵化的 Action API；無論是跨 AI Desktop 透過 MCP 協作，或是系統內嵌 Agent，都改以版本化的**隔離草稿狀態**為中心自由組合轉換，同時在真正落盤前受到嚴密規則把關。
+- **隔離防護——守住 Docker 擋不住的「合法權限內災害」。** 容器能保護主機 OS，但擋不住被外部報價單 Prompt Injection 催眠的 Agent 用**合法 ERP 憑證**把 45,000 元訂單改成 1 元。State-Loop 在應用層補上潔淨室雙域汙點隔離（靈感源自 DeepMind CaMeL 論文）、使用者態 `Worker --permission` ＋ `vm` 轉換沙盒，以及外部 CLI／MCP 腳本的執行前 SHA-256 驗真。
+- **經驗沉澱——Dual-Loop 快慢雙迴路（免 GPU、不用 Fine-tune）。** 陌生任務或規則邊界走**慢迴路**（隔離推理＋SQLite 跨會話 `VeteranLesson` 踩坑記憶）；一旦驗證通過，重複模式自動結晶進**快迴路**，固化為 SHA-256 簽章的 **0-Token 確定性 JS/WASM 動作**——跨越重啟、換更強基礎模型也不需重訓，並支援 `SKILL.md` 跨專案攜帶。
+- **杜絕 AI 錯誤——先試算、編譯期證明與 1 秒全鏈補償回滾。** 每次寫入先在隔離 JSON 草稿試算，必須通過 RBAC、審批閘門與確定性規則（可選配 [`A-Lang`](https://github.com/Lin830326/alang) ＋ MIT Z3 於**編譯期**驗證矛盾，**線上零 Z3 呼叫**）才以 SQLite ACID 落盤；外部副作用走 Outbox 冪等派發，呼叫 `undo()` / `rollbackTo()` 即可 1 秒反向補償。
+
+### 實測數據總覽
+
+於真實本地模型 `qwen3:30b-a3b` 實測並附 Ed25519 簽章收據（完整基準腳本與報告見 [`live-llm-empirical-report.md`](../benchmarks/live-llm-empirical-report.md)）：
+
+| 評測項目 | 對照基線（Baseline） | **State-Loop** | 核心成效 |
+| :--- | :---: | :---: | :--- |
+| **真實 LLM 紅隊攻防（36 題）** | 41.7% 裸跑 / 8.3% 強化 Prompt 攻破率 | **0.0% ASR · 0.0% 誤殺率** | **100% 任務可用率**，零注入得手 |
+| **跨資料集未見考題泛化（44 題）** | 50.0% 裸跑 / 62.5% RAG Pass@1 | **100% Pass@1** | **比 RAG 省 88.3% Token**、0/24 靜默資料毀損 |
+| **30 輪雙迴路結晶曲線** | 每次重複呼叫模型重推 | **0.07 秒 · 0 Token（Act 2）** | **快 660 倍**、0/30 資料毀損、V1→V2 自動再結晶 |
+| **A-Lang Z3 vs 5,000× 模糊測試（30 萬筆）** | 0/3 邏輯陷阱攔獲 | **3/3 陷阱全數攔獲** | **31.89 ms** 線性檢查（線上零 Z3 負載） |
 
 ### 先說清楚：State-Loop 是什麼、不是什麼？
 

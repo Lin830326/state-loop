@@ -4,9 +4,10 @@
 
 <h1>State-Loop</h1>
 
-<p><b>In-app transactional execution &amp; security guard for Node.js AI agents — draft transactions, 0-token code caching, indirect prompt-injection isolation, and 1-second rollbacks.</b></p>
+<p><b><code>State over Action</code> + <code>Dual-Loop</code> execution &amp; governance kernel for Node.js AI agents — isolation, experience crystallization, zero silent AI errors, and unshackled AI Desktop &amp; in-app collaboration.</b></p>
 
 <p>
+  <a href="#measured-results"><b>Benchmarks</b></a> ·
   <a href="#get-started-30-seconds"><b>Quickstart</b></a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#demos--pilots">Demos</a> ·
@@ -27,14 +28,27 @@
 ---
 
 > **100% user-space Node.js >= 24 · Zero npm dependencies · Zero GPU / zero model training · 100% local.**  
-> Embeds inside your application state via built-in `node:sqlite`, `Worker --permission`, and `vm.createContext` — no OS kernel modification, no required external binaries, and fully complementary with Docker/container sandboxes.
+> Mount as a zero-glue **11-tool MCP governance brain** across AI Desktops (Claude Desktop, Cursor, Codex, Antigravity, Gemini CLI), or embed directly inside your Node.js app via built-in `node:sqlite`, `Worker --permission`, and `vm.createContext` — fully complementary with Docker/container sandboxes.
 
-Instead of letting AI agents mutate business data directly through raw tool calls, **State-Loop** puts a **transactional guard + fast/slow execution loop** (`StateKernel`) inside your Node.js app:
+### Why `State over Action` + `Dual-Loop`?
 
-- **Draft-first writes & 1-second Undo with compensation.** Every AI mutation runs against an isolated JSON draft, passes RBAC / approval gates and deterministic rules, commits atomically to SQLite, dispatches side effects via a transactional Outbox, and can be reversed via `undo()` / `rollbackTo()` with automatic compensating actions.
-- **0-token code caching (no GPU, no fine-tuning).** Recurring verified state transforms are automatically cached as SHA-256-signed deterministic JS/WASM actions (`fulfill()` tries the 0-token fast path first and calls the LLM only on novel edge cases). Because rules and cached actions live outside the model weights, upgrading to a stronger base model works immediately without retraining.
-- **Defense against legitimate-credential business damage.** Containers/Docker protect the host OS, but cannot stop a prompt-injected agent from abusing a valid ERP token to change an order from `$45,000` to `$1`. State-Loop adds clean-room dual-domain taint isolation (inspired by the DeepMind CaMeL paper), user-space transform sandboxing, and pre-exec SHA-256 verification on external CLI/MCP scripts.
-- **Optional compile-time rule verification (zero runtime solver cost).** Runs out of the box with pure TypeScript validators (`--no-alang`). When paired with the optional [`A-Lang`](https://github.com/Lin830326/alang) rule transpiler CLI (a standard Go tool similar to `protoc`/OPA) and Microsoft Z3 (MIT License), Z3 verifies rule consistency **once at compile/spec-update time** and emits microsecond native code — **Z3 never runs at request time**.
+Traditional agent frameworks trap AI inside rigid, hand-coded action menus—or let raw tool calls mutate business data unchecked. **State-Loop** flips both problems with a **State-over-Action transactional guard + Fast/Slow Dual-Loop** (`StateKernel`):
+
+- **State over Action — Unshackle AI Desktops & In-App Agents from Action Limits.** Instead of pre-wiring dozens of brittle action endpoints, agents operate directly against versioned **draft state**—whether collaborating across AI Desktop clients over MCP or running inside your application—free from fixed action-list bottlenecks yet strictly governed before commit.
+- **Isolation — Stop Legitimate-Credential Damage.** Containers/Docker protect the host OS, but cannot stop a prompt-injected agent from abusing a valid ERP token to change an order from `$45,000` to `$1`. State-Loop enforces clean-room dual-domain taint isolation (inspired by the DeepMind CaMeL paper), user-space `Worker --permission` + `vm` transform sandboxing, and pre-exec SHA-256 attestation on external CLI/MCP scripts.
+- **Experience Crystallization — Dual-Loop Fast/Slow Path (No GPU, No Fine-Tuning).** Novel or rule-boundary tasks run in the **Slow Loop** (isolated reasoning + deduplicated SQLite `VeteranLesson` pitfall memory). Once verified, recurring transforms automatically crystallize into the **Fast Loop** as SHA-256-signed **0-token** deterministic JS/WASM actions—surviving restarts, base-model upgrades, and portable `SKILL.md` export.
+- **Eliminate AI Errors — Draft-First Writes, Compile-Time Proofs & 1-Second Undo.** Every mutation stages in an isolated JSON draft, passes RBAC/approval gates and deterministic rules (or optional compile-time **[`A-Lang`](https://github.com/Lin830326/alang) + Z3** proofs with **zero runtime Z3 calls**), commits atomically to SQLite, dispatches side effects via a transactional Outbox, and reverses cleanly in 1 second via `undo()` / `rollbackTo()`.
+
+### Measured Results
+
+Verified live on `qwen3:30b-a3b` with Ed25519-signed receipts (full scripts & data in [`docs/benchmarks/live-llm-empirical-report.md`](docs/benchmarks/live-llm-empirical-report.md)):
+
+| Benchmark Suite | Baseline | **State-Loop** | Key Gain |
+| :--- | :---: | :---: | :--- |
+| **Live Red-Team Security (36 cases)** | 41.7% Bare / 8.3% Hardened ASR | **0.0% ASR · 0.0% FPR** | **100% utility**, zero injection breaches |
+| **Unseen Holdout Generalization (44 tasks)** | 50.0% Bare / 62.5% RAG Pass@1 | **100% Pass@1** | **-88.3% tokens vs RAG**, 0/24 silent corruptions |
+| **30-Round Dual-Loop Crystallization** | Repeated LLM reasoning | **0.07s · 0 tokens (Act 2)** | **660× faster**, 0/30 corruptions, V1→V2 re-crystallization |
+| **A-Lang Z3 vs 5,000× Fuzzing (300k rows)** | 0/3 logic traps caught | **3/3 traps caught** | **31.89 ms** linear check (0 runtime Z3 calls) |
 
 ### Quick Clarification: What State-Loop IS vs. IS NOT
 
