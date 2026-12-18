@@ -19,7 +19,11 @@ import type {
   VerifiedExecutionEnvelope,
 } from './aesa-types.ts';
 import { AlangCASClient } from './alang-pack.ts';
-import type { AlangMemoryEvolutionReport, AlangRulePack } from './alang-pack.ts';
+import type {
+  AlangMemoryEvolutionReport,
+  AlangRulePack,
+  AlangWorldEvolutionReport,
+} from './alang-pack.ts';
 import { distillExemplarsPipeline } from './apprenticeship.ts';
 import type { LearnFromExemplarsOptions, LearnFromExemplarsReport } from './apprenticeship.ts';
 import {
@@ -304,7 +308,20 @@ function setValueAtDotPath(root: unknown, dotPath: string, value: unknown): void
   cursor[leaf] = value;
 }
 
+/**
+ * 分層契約雜湊：僅對非 `(world ...)` 的數值／狀態機／規則／記憶契約正規化求雜湊，
+ * 避免單純推進 `world` 敘事與伏筆時把已結晶 Tool/Skill 全數打入 probation。
+ */
 function computeRulePacksDigest(rulePacks: AlangRulePack[]): string {
+  const hash = createHash('sha256');
+  for (const pack of rulePacks) {
+    hash.update(pack.name).update('\0').update(pack.getContractDigestSource()).update('\0');
+  }
+  return hash.digest('hex');
+}
+
+/** 完整規格雜湊（含 `(world ...)` 與所有單元原文） */
+function computeFullRulePacksDigest(rulePacks: AlangRulePack[]): string {
   const hash = createHash('sha256');
   for (const pack of rulePacks) {
     hash.update(pack.name).update('\0').update(pack.source).update('\0');
@@ -1996,12 +2013,74 @@ export class StateKernel<TState = unknown> {
       author?: string;
       /** 規格熱升級時是否自動歸檔舊規格下產生的自動踩坑經驗（保留 manual_note，預設 true） */
       archiveStaleLessons?: boolean;
+      /** 升級模式：replace（全量替換，預設）或 patch（僅依 pack.name 局部覆蓋，保留其他未提及規格包） */
+      mode?: 'replace' | 'patch';
+      /** 顯式允許移除或重構替換的舊結晶記憶名稱清單（未授權且未列入時禁止靜默省略/改名） */
+      allowedRemovedMemories?: string[];
     },
   ): Promise<EvolveRulePacksReport> {
     assertPermission(actor, 'state:approve');
 
+    const mode = options?.mode ?? 'replace';
+    const allowedRemoved = new Set(options?.allowedRemovedMemories ?? []);
+    if (allowedRemoved.size > 0 && options?.humanAuthorized !== true) {
+      throw new Error(
+        `E_MEMORY_ILLEGAL_DELETION: 指定 allowedRemovedMemories (${[...allowedRemoved].join(', ')}) 必須搭配 humanAuthorized: true 才可移除或重構替換既有結晶記憶`,
+      );
+    }
+    const effectiveNextPacks: AlangRulePack[] =
+      mode === 'patch'
+        ? [
+            ...this.rulePacksData.filter(
+              (oldPack) => !nextPacks.some((np) => np.name === oldPack.name),
+            ),
+            ...nextPacks,
+          ]
+        : [...nextPacks];
+
+    const nextMemoryNames = new Set<string>();
+    const nextRuleNames = new Set<string>();
+    const nextWorldNames = new Set<string>();
+    for (const pack of effectiveNextPacks) {
+      for (const m of pack.catalog.memories) nextMemoryNames.add(m);
+      for (const r of pack.catalog.rules) nextRuleNames.add(r);
+      for (const w of pack.catalog.worlds) nextWorldNames.add(w);
+    }
+
+    // 1a. 反改名／反靜默省略防線（V2 + S4）：未授權不可靜默省略既有 memory、world 或 rule
+    if (options?.humanAuthorized !== true) {
+      for (const oldPack of this.rulePacksData) {
+        for (const oldMem of oldPack.catalog.memories) {
+          if (!nextMemoryNames.has(oldMem)) {
+            throw new Error(
+              `E_MEMORY_ILLEGAL_DELETION: 結晶記憶 "${oldMem}" 在未授權情況下遭到省略或改名刪除（防規則漂白；需 humanAuthorized: true 方可移除或重構替換）`,
+            );
+          }
+        }
+        for (const oldWorld of oldPack.catalog.worlds) {
+          if (!nextWorldNames.has(oldWorld)) {
+            throw new Error(
+              `E_WORLD_ILLEGAL_DELETION: 語意世界 "${oldWorld}" 在未授權情況下遭到省略或刪除（需 humanAuthorized: true 方可移除）`,
+            );
+          }
+        }
+      }
+    } else if (allowedRemoved.size > 0) {
+      // 即使 humanAuthorized: true，若顯式提供 allowedRemovedMemories 則只允許刪除清單內項目
+      for (const oldPack of this.rulePacksData) {
+        for (const oldMem of oldPack.catalog.memories) {
+          if (!nextMemoryNames.has(oldMem) && !allowedRemoved.has(oldMem)) {
+            throw new Error(
+              `E_MEMORY_ILLEGAL_DELETION: 結晶記憶 "${oldMem}" 未列於 allowedRemovedMemories，拒絕刪除`,
+            );
+          }
+        }
+      }
+    }
+
+    // 1b. 同名 memory Z3 四態演化驗證（防未授權放寬與 SELF_UNSAT）
     const evolutionReports: AlangMemoryEvolutionReport[] = [];
-    for (const nextPack of nextPacks) {
+    for (const nextPack of effectiveNextPacks) {
       if (nextPack.catalog.memories.length === 0) continue;
       const sameNameOldPack = this.rulePacksData.find((p) => p.name === nextPack.name);
 
@@ -2010,7 +2089,7 @@ export class StateKernel<TState = unknown> {
           sameNameOldPack && sameNameOldPack.catalog.memories.includes(memName)
             ? sameNameOldPack
             : this.rulePacksData.find((p) => p.catalog.memories.includes(memName));
-        if (!oldPack) continue;
+        if (!oldPack || oldPack === nextPack) continue;
         const rep = await oldPack.evolveMemory(nextPack, {
           unit: memName,
           humanAuthorized: options?.humanAuthorized,
@@ -2029,11 +2108,72 @@ export class StateKernel<TState = unknown> {
       }
     }
 
+    // 1b-2. 同名 rule Z3 四態反放寬驗證（S5：防止 memory 不動卻偷放寬綁定 sl_commit 的 rule）
+    if (options?.humanAuthorized !== true) {
+      for (const nextPack of effectiveNextPacks) {
+        if (nextPack.catalog.rules.length === 0) continue;
+        const sameNameOldPack = this.rulePacksData.find((p) => p.name === nextPack.name);
+        for (const ruleName of nextPack.catalog.rules) {
+          const oldPack =
+            sameNameOldPack && sameNameOldPack.catalog.rules.includes(ruleName)
+              ? sameNameOldPack
+              : this.rulePacksData.find((p) => p.catalog.rules.includes(ruleName));
+          if (!oldPack || oldPack === nextPack) continue;
+          const ruleRep = await oldPack.evolveRule(nextPack, {
+            unit: ruleName,
+            humanAuthorized: false,
+          });
+          if (!ruleRep.ok) {
+            const isRelax =
+              ruleRep.error_code === 'E_MEMORY_ILLEGAL_RELAXATION' ||
+              ruleRep.classification === 'CONTROLLED_RELAXATION';
+            const code = isRelax
+              ? 'E_RULE_ILLEGAL_RELAXATION'
+              : ruleRep.error_code ?? 'E_RULE_EVOLUTION_DENIED';
+            throw new Error(
+              `${code}: 規則 "${ruleName}" 在未授權情況下遭放寬或演化檢核未通過（${ruleRep.message ?? ruleRep.classification ?? 'rejected'}）`,
+            );
+          }
+        }
+      }
+    }
+
+    // 1c. 同名 world 跨代語意連續性驗證（必須在 CAS 提交與記憶體切換前完成，確保失敗時原子無殘留）
+    const worldEvolutionReports: AlangWorldEvolutionReport[] = [];
+    for (const nextPack of effectiveNextPacks) {
+      if (nextPack.catalog.worlds.length === 0) continue;
+      const sameNameOldPack = this.rulePacksData.find((p) => p.name === nextPack.name);
+      for (const worldName of nextPack.catalog.worlds) {
+        const oldPack =
+          sameNameOldPack && sameNameOldPack.catalog.worlds.includes(worldName)
+            ? sameNameOldPack
+            : this.rulePacksData.find((p) => p.catalog.worlds.includes(worldName));
+        if (!oldPack || oldPack === nextPack) continue;
+        const wRep = await oldPack.evolveWorld(nextPack, {
+          world: worldName,
+          humanAuthorized: options?.humanAuthorized,
+        });
+        worldEvolutionReports.push(wRep);
+        if (!wRep.ok) {
+          const primaryCode = wRep.violations?.[0]?.code ?? 'E_WORLD_EVOLUTION_DENIED';
+          const detail =
+            wRep.violations && wRep.violations.length > 0
+              ? wRep.violations.map((v) => `${v.code}: ${v.message}`).join('; ')
+              : 'rejected';
+          throw new Error(
+            `${primaryCode}: 語意世界 "${worldName}" 跨代演化檢核未通過（${detail}）`,
+          );
+        }
+      }
+    }
+
+    // 2. CAS 提交（僅於 memory 與 world 全部過關後落盤，避免前半失敗仍汙染稽核樹）
     const targetCasDir = options?.casStoreDir ?? this.casStoreDir;
     let casMerkleRoot: string | undefined;
     if (targetCasDir) {
       const cas = new AlangCASClient(targetCasDir);
-      for (const pack of nextPacks) {
+      const packsToCommit = mode === 'patch' ? nextPacks : effectiveNextPacks;
+      for (const pack of packsToCommit) {
         const receipt = await cas.commit(pack, {
           author: options?.author ?? actor.userId,
           humanAuthorized: options?.humanAuthorized,
@@ -2050,25 +2190,29 @@ export class StateKernel<TState = unknown> {
       }
     }
 
-    this.updateRules(nextPacks, nextValidators);
+    // 3. 分層雜湊判斷：若僅 world 敘事演進而契約雜湊未變，避免把現役 Tool/Skill 誤打入 probation
+    const prevContractDigest = computeRulePacksDigest(this.rulePacksData);
+    const nextContractDigest = computeRulePacksDigest(effectiveNextPacks);
+    const contractChanged = prevContractDigest !== nextContractDigest;
+    const fullSpecHash = computeFullRulePacksDigest(effectiveNextPacks);
+
+    this.updateRules(effectiveNextPacks, nextValidators);
     const revalidation = await this.revalidateActions(actor, {
-      archiveStaleLessons: options?.archiveStaleLessons ?? true,
+      archiveStaleLessons: contractChanged ? (options?.archiveStaleLessons ?? true) : false,
     });
 
     const activeSpecHash = revalidation.rulePackDigest;
-    const probationToolIds = this.toolRegistry.onRulePackEvolved(
-      this.driver.domain,
-      activeSpecHash,
-    );
+    const probationToolIds = contractChanged
+      ? this.toolRegistry.onRulePackEvolved(this.driver.domain, activeSpecHash)
+      : [];
     for (const toolId of probationToolIds) {
       const updated = this.toolRegistry.getTool(toolId);
       if (updated) this.store.saveTool?.(updated);
     }
 
-    const probationSkillIds = this.skillRegistry.onRulePackEvolved(
-      this.driver.domain,
-      activeSpecHash,
-    );
+    const probationSkillIds = contractChanged
+      ? this.skillRegistry.onRulePackEvolved(this.driver.domain, activeSpecHash)
+      : [];
     for (const skillId of probationSkillIds) {
       const updated = this.skillRegistry.getSkill(skillId);
       if (updated) this.store.saveSkill?.(updated);
@@ -2087,8 +2231,10 @@ export class StateKernel<TState = unknown> {
 
     return {
       evolutionReports,
+      ...(worldEvolutionReports.length > 0 ? { worldEvolutionReports } : {}),
       casMerkleRoot,
       activeSpecHash,
+      fullSpecHash,
       revalidation,
       probationToolIds,
       probationSkillIds,

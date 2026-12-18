@@ -22,6 +22,7 @@ export * from './kernel/bus-bridge.ts';
 export * from './kernel/store.ts';
 export * from './kernel/observer.ts';
 export * from './kernel/lessons.ts';
+export * from './kernel/lesson-distiller.ts';
 export * from './kernel/planner.ts';
 export * from './kernel/remote.ts';
 export * from './kernel/grounded-verifier.ts';

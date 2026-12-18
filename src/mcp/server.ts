@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -20,6 +21,10 @@ import {
   probeSandboxCoexistence,
   type SandboxFallbackMode,
 } from '../kernel/runtime.ts';
+import {
+  distillLessonsToAlang,
+  type DistilledHardeningCandidate,
+} from '../kernel/lesson-distiller.ts';
 import {
   exportActiveSkillPackToDir,
   importSkillDirAsApprenticeship,
@@ -184,10 +189,14 @@ async function compilePacksAndValidators(
       ? packs.find((p) => p.name === binding.packName)
       : packs.length === 1
         ? packs[0]
-        : packs.find((p) => p.source.includes(`(rule ${binding.ruleName}`));
+        : packs.find(
+            (p) =>
+              p.catalog.rules.includes(binding.ruleName) ||
+              p.catalog.memories.includes(binding.ruleName),
+          );
     if (!targetPack) {
       throw new Error(
-        `找不到規則 "${binding.ruleName}" 所屬之 A-Lang 規格包（packName=${binding.packName ?? 'auto'}）`,
+        `找不到規則或結晶記憶 "${binding.ruleName}" 所屬之 A-Lang 規格包（packName=${binding.packName ?? 'auto'}）`,
       );
     }
     const idField = binding.idField ?? 'id';
@@ -456,9 +465,23 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
         },
         humanAuthorized: {
           type: 'boolean',
-          description: '當規格涉及放寬（loosen）時，須明確經人工授權為 true',
+          description: '當規格涉及放寬（loosen）或移除既有 memory/world 時，須明確經人工授權為 true',
         },
         archiveStaleLessons: { type: 'boolean' },
+        mode: {
+          type: 'string',
+          enum: ['replace', 'patch'],
+          description: 'replace=全量替換（預設）；patch=僅覆蓋同名規格包並保留其餘規格包',
+        },
+        casStoreDir: {
+          type: 'string',
+          description: '選配：將通過驗證的規格原子寫入指定 .alang-cas 稽核樹目錄',
+        },
+        allowedRemovedMemories: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '選配：顯式允許重構移除的舊結晶記憶名稱清單',
+        },
       },
     },
   },
@@ -517,6 +540,37 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
         skillDir: { type: 'string', description: '外部 SKILL.md 技能目錄路徑' },
         skillPackName: { type: 'string' },
         sensitiveLiterals: { type: 'array', items: { type: 'string' } },
+        activateSpec: {
+          type: 'boolean',
+          description: '選配：是否於 SHA-256 驗真通過後顯式啟用附帶的 resources/spec.alang 成為現役硬護欄（預設 false，僅回傳 pendingSpecPath）',
+        },
+        allowUnpinnedSpec: {
+          type: 'boolean',
+          description: '搭配 activateSpec: true 時，若 manifest.json 未釘選 specSha256 預設拒絕，設為 true 方放行',
+        },
+        casStoreDir: {
+          type: 'string',
+          description: '搭配 activateSpec: true 時選配指定 .alang-cas 稽核樹目錄（省略時若工作區已有 .alang-cas 則自動寫入）',
+        },
+        humanAuthorized: {
+          type: 'boolean',
+          description: '搭配 activateSpec: true 時，若涉及放寬／重構需明確人工授權',
+        },
+        listRuleBindings: {
+          type: 'array',
+          description: '搭配 activateSpec: true 時選配附加之陣列驗證綁定',
+          items: {
+            type: 'object',
+            required: ['ruleName', 'arrayPath'],
+            properties: {
+              packName: { type: 'string' },
+              ruleName: { type: 'string' },
+              arrayPath: { type: 'string' },
+              idField: { type: 'string' },
+              fieldMap: { type: 'object' },
+            },
+          },
+        },
       },
     },
   },
@@ -532,6 +586,51 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
           type: 'string',
           enum: ['fail_closed', 'vm_isolated_fallback'],
           description: '選配：檢視目標降級模式',
+        },
+      },
+    },
+  },
+  {
+    name: 'sl_propose_hardening',
+    description:
+      '將工作區高命中率之 VeteranLesson 軟記憶確定性蒸餾為 .alang 硬契約（memory invariant / world forbid），先跑 Z3 編譯與四態演化預演（自動過濾 EQUIVALENT_NOOP 與攔截矛盾／放寬）；預設 dry-run（apply=false），僅於顯式 apply=true 時套用並可同步落盤 .alang-cas。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceDir: { type: 'string' },
+        minHits: {
+          type: 'number',
+          description: '最低命中次數門檻（省略時 manual_note=1、其餘經驗=2）',
+        },
+        targetPackName: {
+          type: 'string',
+          description: '選配：指定要在其上收緊的既有規格包名稱（省略時自動取第一份現役規格包）',
+        },
+        targetMemoryName: {
+          type: 'string',
+          description: '選配：指定要收緊或新建的 memory 單元名稱',
+        },
+        targetWorldName: {
+          type: 'string',
+          description: '選配：指定要附加 forbid 或新建的 world 單元名稱',
+        },
+        syncRuleNames: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '選配：同步收緊指定名稱之 (rule ...)',
+        },
+        explicitCandidates: {
+          type: 'array',
+          description: '選配：額外提供結構化候選規則（numeric_bound / world_forbid）',
+          items: { type: 'object' },
+        },
+        apply: {
+          type: 'boolean',
+          description: '是否實際套用通過 Z3 預演之推薦提案（預設 false 僅回傳預演草案）',
+        },
+        casStoreDir: {
+          type: 'string',
+          description: '搭配 apply=true 時寫入之 .alang-cas 稽核樹目錄（省略時若工作區已有 .alang-cas 則自動寫入）',
         },
       },
     },
@@ -675,6 +774,8 @@ export class StateLoopMcpServer {
         return this.toolImportSkill(args);
       case 'sl_probe_sandbox':
         return this.toolProbeSandbox(args);
+      case 'sl_propose_hardening':
+        return this.toolProposeHardening(args);
       default:
         throw new Error(`未知的 State-Loop MCP 工具：${name}`);
     }
@@ -973,28 +1074,69 @@ export class StateLoopMcpServer {
     if (!Array.isArray(args.alangSpecs) || args.alangSpecs.length === 0) {
       throw new Error('sl_evolve_rules 必須提供非空 alangSpecs');
     }
-    const nextSpecs = args.alangSpecs as McpAlangSpecInput[];
+    const mode = args.mode === 'patch' ? 'patch' : 'replace';
+    const incomingSpecs = args.alangSpecs as McpAlangSpecInput[];
+
+    // S7a：在 patch 模式下同時比對「宣告 name / path」與「實際編譯後的 pack.name（來自 module 名稱）」，
+    // 避免舊規格只填 path 而新規格只填 name+source 時產生雙份並存未覆蓋。
+    let mergedSpecs: McpAlangSpecInput[];
+    if (mode === 'patch') {
+      const incomingCompiled = await compilePacksAndValidators(workspaceDir, incomingSpecs, []);
+      const incomingKeys = new Set<string>();
+      for (let i = 0; i < incomingSpecs.length; i += 1) {
+        const inc = incomingSpecs[i];
+        if (inc.name?.trim()) incomingKeys.add(inc.name.trim());
+        if (inc.path?.trim()) incomingKeys.add(resolve(workspaceDir, inc.path.trim()));
+        if (incomingCompiled.packs[i]?.name) incomingKeys.add(incomingCompiled.packs[i].name);
+      }
+      for (const p of incomingCompiled.packs) await p.dispose();
+
+      mergedSpecs = [
+        ...handle.config.alangSpecs.filter((existing, idx) => {
+          const exKeys: string[] = [];
+          if (existing.name?.trim()) exKeys.push(existing.name.trim());
+          if (existing.path?.trim()) exKeys.push(resolve(workspaceDir, existing.path.trim()));
+          if (handle.packs[idx]?.name) exKeys.push(handle.packs[idx].name);
+          return !exKeys.some((k) => incomingKeys.has(k));
+        }),
+        ...incomingSpecs,
+      ];
+    } else {
+      mergedSpecs = incomingSpecs;
+    }
+
     const nextBindings = Array.isArray(args.listRuleBindings)
       ? (args.listRuleBindings as McpListRuleBinding[])
       : handle.config.listRuleBindings;
 
     const { packs: nextPacks, validators: nextValidators } = await compilePacksAndValidators(
       workspaceDir,
-      nextSpecs,
+      mergedSpecs,
       nextBindings,
     );
+
+    const casStoreDir =
+      typeof args.casStoreDir === 'string' && args.casStoreDir.trim()
+        ? resolve(workspaceDir, args.casStoreDir.trim())
+        : undefined;
+    const allowedRemovedMemories = Array.isArray(args.allowedRemovedMemories)
+      ? (args.allowedRemovedMemories as string[])
+      : undefined;
 
     try {
       const report = await handle.kernel.evolveRulePacks(nextPacks, nextValidators, actor, {
         humanAuthorized: args.humanAuthorized === true,
         archiveStaleLessons: args.archiveStaleLessons !== false,
+        mode: 'replace',
+        casStoreDir,
+        allowedRemovedMemories,
       });
 
       const oldPacks = handle.packs;
       handle.packs = nextPacks;
       handle.config = {
         ...handle.config,
-        alangSpecs: nextSpecs,
+        alangSpecs: mergedSpecs,
         listRuleBindings: nextBindings,
         updatedAt: new Date().toISOString(),
       };
@@ -1003,8 +1145,14 @@ export class StateLoopMcpServer {
 
       return {
         ok: true,
+        mode,
         activeSpecHash: report.activeSpecHash,
+        fullSpecHash: report.fullSpecHash,
+        ...(report.casMerkleRoot ? { casMerkleRoot: report.casMerkleRoot } : {}),
         evolutionReports: report.evolutionReports,
+        ...(report.worldEvolutionReports
+          ? { worldEvolutionReports: report.worldEvolutionReports }
+          : {}),
         revalidation: report.revalidation,
         archivedLessonIds: report.archivedLessonIds ?? [],
         probationToolIds: report.probationToolIds ?? [],
@@ -1079,8 +1227,16 @@ export class StateLoopMcpServer {
       pack = skills.find((s) => s.state === 'active') ?? skills[0];
     }
 
+    const alangSpecSource =
+      handle.packs.length > 0 ? handle.packs.map((p) => p.source).join('\n\n') : undefined;
+
     if (!pack && typeof args.adHocSkillName === 'string' && args.adHocSkillName.trim()) {
       const now = new Date().toISOString();
+      const computedRuleDigest = alangSpecSource
+        ? createHash('sha256').update(alangSpecSource, 'utf8').digest('hex')
+        : createHash('sha256')
+            .update(`${handle.config.domain}:${lessons.map((l) => l.fingerprint).join(',')}`, 'utf8')
+            .digest('hex');
       pack = {
         skillId: `adhoc_${Date.now()}`,
         tenantId: actor.tenantId,
@@ -1120,7 +1276,7 @@ export class StateLoopMcpServer {
           observations: 0,
           alarmed: false,
         },
-        validatedRuleDigest: 'mcp-export',
+        validatedRuleDigest: computedRuleDigest,
         state: 'candidate',
         createdAt: now,
         updatedAt: now,
@@ -1133,8 +1289,6 @@ export class StateLoopMcpServer {
       );
     }
 
-    const alangSpecSource =
-      handle.packs.length > 0 ? handle.packs.map((p) => p.source).join('\n\n') : undefined;
     const exported = await exportActiveSkillPackToDir(pack, outDir, {
       allowNonActive,
       alangSpecSource,
@@ -1158,7 +1312,146 @@ export class StateLoopMcpServer {
         ? (args.sensitiveLiterals as string[])
         : undefined,
     });
-    return { ok: true, ...result };
+
+    const activateSpec = args.activateSpec === true;
+    let specActivated = false;
+    let activatedSpecHash: string | undefined;
+    let casMerkleRoot: string | undefined;
+
+    if (activateSpec && result.pendingSpecPath) {
+      if (result.pendingSpecPinned === false && args.allowUnpinnedSpec !== true) {
+        throw new Error(
+          'SKILL_SPEC_UNPINNED: manifest.json 未釘選 specSha256，拒絕未驗真啟用 resources/spec.alang（如需強制啟用請顯式設定 allowUnpinnedSpec: true）',
+        );
+      }
+      const specSource = await readFile(result.pendingSpecPath, 'utf8');
+      const importedPackName =
+        typeof args.skillPackName === 'string' && args.skillPackName.trim()
+          ? args.skillPackName.trim()
+          : result.manifest?.name
+            ? `imported_${result.manifest.name.replace(/[^a-zA-Z0-9_]+/g, '_')}`
+            : 'imported_skill_spec';
+      const incomingSpec: McpAlangSpecInput = { name: importedPackName, source: specSource };
+      const mergedSpecs: McpAlangSpecInput[] = [
+        ...handle.config.alangSpecs.filter((s) => (s.name?.trim() || '') !== importedPackName),
+        incomingSpec,
+      ];
+      const extraBindings = Array.isArray(args.listRuleBindings)
+        ? (args.listRuleBindings as McpListRuleBinding[])
+        : [];
+      const mergedBindings = [...handle.config.listRuleBindings, ...extraBindings];
+      const { packs: nextPacks, validators: nextValidators } = await compilePacksAndValidators(
+        workspaceDir,
+        mergedSpecs,
+        mergedBindings,
+      );
+      const defaultCasDir = join(workspaceDir, '.alang-cas');
+      const casStoreDir =
+        typeof args.casStoreDir === 'string' && args.casStoreDir.trim()
+          ? resolve(workspaceDir, args.casStoreDir.trim())
+          : existsSync(defaultCasDir)
+            ? defaultCasDir
+            : undefined;
+      try {
+        const evo = await handle.kernel.evolveRulePacks(nextPacks, nextValidators, actor, {
+          humanAuthorized: args.humanAuthorized === true,
+          archiveStaleLessons: false,
+          casStoreDir,
+        });
+        const oldPacks = handle.packs;
+        handle.packs = nextPacks;
+        handle.config = {
+          ...handle.config,
+          alangSpecs: mergedSpecs,
+          listRuleBindings: mergedBindings,
+          updatedAt: new Date().toISOString(),
+        };
+        await writeFile(handle.configPath, JSON.stringify(handle.config, null, 2), 'utf8');
+        for (const p of oldPacks) await p.dispose();
+        specActivated = true;
+        activatedSpecHash = evo.activeSpecHash;
+        casMerkleRoot = evo.casMerkleRoot;
+      } catch (err) {
+        for (const p of nextPacks) await p.dispose();
+        throw err;
+      }
+    }
+
+    return {
+      ok: true,
+      ...result,
+      specActivated,
+      ...(activatedSpecHash ? { activeSpecHash: activatedSpecHash } : {}),
+      ...(casMerkleRoot ? { casMerkleRoot } : {}),
+    };
+  }
+
+  private async toolProposeHardening(args: Record<string, unknown>): Promise<unknown> {
+    const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const actor = defaultActorForConfig(handle.config);
+    const lessons = handle.kernel.listLessons(actor.tenantId, false);
+
+    const targetPackName =
+      typeof args.targetPackName === 'string' && args.targetPackName.trim()
+        ? args.targetPackName.trim()
+        : undefined;
+    const basePack = targetPackName
+      ? handle.packs.find((p) => p.name === targetPackName)
+      : handle.packs[0];
+
+    const proposal = await distillLessonsToAlang({
+      lessons,
+      basePack,
+      minHits: typeof args.minHits === 'number' ? args.minHits : undefined,
+      targetMemoryName:
+        typeof args.targetMemoryName === 'string' && args.targetMemoryName.trim()
+          ? args.targetMemoryName.trim()
+          : undefined,
+      targetWorldName:
+        typeof args.targetWorldName === 'string' && args.targetWorldName.trim()
+          ? args.targetWorldName.trim()
+          : undefined,
+      moduleName: basePack?.name ?? `${handle.config.domain.replace(/[^a-zA-Z0-9_]+/g, '_')}_hardened`,
+      syncRuleNames: Array.isArray(args.syncRuleNames)
+        ? (args.syncRuleNames as string[])
+        : undefined,
+      explicitCandidates: Array.isArray(args.explicitCandidates)
+        ? (args.explicitCandidates as DistilledHardeningCandidate[])
+        : undefined,
+    });
+
+    const shouldApply = args.apply === true;
+    if (!shouldApply || !proposal.recommended || !proposal.proposedAlangSource) {
+      return {
+        ...proposal,
+        applied: false,
+      };
+    }
+
+    const packName = basePack?.name ?? `${handle.config.domain.replace(/[^a-zA-Z0-9_]+/g, '_')}_hardened`;
+    const defaultCasDir = join(workspaceDir, '.alang-cas');
+    const casStoreDir =
+      typeof args.casStoreDir === 'string' && args.casStoreDir.trim()
+        ? resolve(workspaceDir, args.casStoreDir.trim())
+        : existsSync(defaultCasDir)
+          ? defaultCasDir
+          : undefined;
+
+    const evoRes = (await this.toolEvolveRules({
+      workspaceDir,
+      mode: 'patch',
+      alangSpecs: [{ name: packName, source: proposal.proposedAlangSource }],
+      humanAuthorized: false,
+      archiveStaleLessons: false,
+      ...(casStoreDir ? { casStoreDir } : {}),
+    })) as Record<string, unknown>;
+
+    return {
+      ...proposal,
+      applied: true,
+      evolution: evoRes,
+    };
   }
 
   /** 處理單筆 MCP JSON-RPC 2.0 請求；若為 Notification（無 id）則回傳 null */

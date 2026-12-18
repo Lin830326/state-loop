@@ -149,7 +149,7 @@ function assertCleanTextField(
       `拆解輸出欄位 "${fieldName}" 外洩敏感字面量：${leak.leakedLiterals.join(', ')}`,
     );
   }
-  return compactSingleLine(value, 220);
+  return compactSingleLine(value, 1200);
 }
 
 /**
@@ -285,10 +285,11 @@ export async function distillExemplarsPipeline(input: {
         ),
       ).sort();
 
-      const guidance = compactSingleLine(
-        `[EXEMPLAR ${declassifiedCode.extracted}] ${distilledPrinciple} (mechanism: ${deconstructedMechanism})`,
-        240,
-      );
+      const guidanceRaw =
+        deconstructedMechanism === distilledPrinciple || !deconstructedMechanism
+          ? `[EXEMPLAR ${declassifiedCode.extracted}] ${distilledPrinciple}`
+          : `[EXEMPLAR ${declassifiedCode.extracted}] ${distilledPrinciple} (mechanism: ${deconstructedMechanism})`;
+      const guidance = compactSingleLine(guidanceRaw, 1200);
       const fingerprint = computeLessonFingerprint({
         domain: input.domain,
         tenantId: input.tenantId,

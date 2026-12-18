@@ -25,7 +25,9 @@ export type SkillPortabilityErrorCode =
   | 'SKILL_MD_NOT_FOUND'
   | 'SKILL_MANIFEST_INVALID'
   | 'SKILL_SCRIPT_PATH_TRAVERSAL'
-  | 'SKILL_SCRIPT_DIGEST_MISMATCH';
+  | 'SKILL_SCRIPT_DIGEST_MISMATCH'
+  | 'SKILL_SPEC_DIGEST_MISMATCH'
+  | 'SKILL_SPEC_UNPINNED';
 
 export class SkillPortabilityError extends Error {
   readonly code: SkillPortabilityErrorCode;
@@ -57,6 +59,9 @@ export interface PortableSkillManifest {
   eProcessWealth: number;
   validatedRuleDigest: string;
   boundLessonCount: number;
+  /** 若附帶匯出 `.alang` 規格檔，記錄相對路徑與真實 SHA-256 摘要 */
+  specRelativePath?: string;
+  specSha256?: string;
   scripts: Array<{
     bridgeId: string;
     relativePath: string;
@@ -84,6 +89,11 @@ export interface ImportSkillDirResult {
   candidateSkillId?: string;
   manifest?: PortableSkillManifest;
   rejectedExemplars: RejectedExemplarRecord[];
+  /** 若技能包附帶經 SHA-256 驗真之 `.alang` 規格檔，回傳待核准掛載路徑（絕不未經核准自動啟用） */
+  pendingSpecPath?: string;
+  pendingSpecSha256?: string;
+  /** pendingSpecPath 是否已經過 manifest.specSha256 釘選驗真（false 代表 manifest 未釘選雜湊） */
+  pendingSpecPinned?: boolean;
 }
 
 function escapeYamlDoubleQuoted(value: string): string {
@@ -200,12 +210,19 @@ export async function exportActiveSkillPackToDir(
   }
 
   let specPath: string | undefined;
+  let specSha256: string | undefined;
   if (options?.alangSpecSource !== undefined && options.alangSpecSource.trim().length > 0) {
     const resourcesDir = join(targetDir, 'resources');
     await mkdir(resourcesDir, { recursive: true });
     specPath = join(resourcesDir, 'spec.alang');
     await writeFile(specPath, options.alangSpecSource, 'utf8');
+    specSha256 = await computeFileSha256(specPath);
   }
+
+  const effectiveRuleDigest =
+    specSha256 && (!pack.validatedRuleDigest || pack.validatedRuleDigest === 'mcp-export')
+      ? specSha256
+      : pack.validatedRuleDigest;
 
   const exportedAt = new Date().toISOString();
   const manifest: PortableSkillManifest = {
@@ -215,11 +232,14 @@ export async function exportActiveSkillPackToDir(
     sourceDomain: pack.domain,
     exportedAt,
     eProcessWealth: pack.eProcess.wealth,
-    validatedRuleDigest: pack.validatedRuleDigest,
+    validatedRuleDigest: effectiveRuleDigest,
     boundLessonCount: Math.max(
       pack.boundLessonFingerprints.length,
       options?.lessons?.length ?? 0,
     ),
+    ...(specPath && specSha256
+      ? { specRelativePath: 'resources/spec.alang', specSha256 }
+      : {}),
     scripts: exportedScripts,
   };
 
@@ -237,7 +257,7 @@ export async function exportActiveSkillPackToDir(
     `skill_id: "${escapeYamlDoubleQuoted(pack.skillId)}"`,
     `source_domain: "${escapeYamlDoubleQuoted(pack.domain)}"`,
     `sovereignty_class: "${escapeYamlDoubleQuoted(pack.sovereigntyClass)}"`,
-    `validated_rule_digest: "${escapeYamlDoubleQuoted(pack.validatedRuleDigest)}"`,
+    `validated_rule_digest: "${escapeYamlDoubleQuoted(effectiveRuleDigest)}"`,
     `e_process_wealth: ${Number(pack.eProcess.wealth.toFixed(4))}`,
     '---',
     '',
@@ -593,10 +613,45 @@ export async function importSkillDirAsApprenticeship<TState>(
     goalPattern: defaultKeywords.join(' ') || skillName,
   });
 
+  // 檢查附帶之 resources/spec.alang（驗證 SHA-256，但不未經核准自動寫入現役核心規則）
+  let pendingSpecPath: string | undefined;
+  let pendingSpecSha256: string | undefined;
+  let pendingSpecPinned: boolean | undefined;
+  const declaredSpecRel = manifest?.specRelativePath ?? 'resources/spec.alang';
+  if (manifest?.specRelativePath && !isPathInsideDir(resolvedDir, declaredSpecRel)) {
+    throw new SkillPortabilityError(
+      'SKILL_SCRIPT_PATH_TRAVERSAL',
+      `規格路徑 "${declaredSpecRel}" 嘗試跳出技能目錄邊界`,
+    );
+  }
+  const candidateSpecPath = resolve(resolvedDir, declaredSpecRel);
+  if (existsSync(candidateSpecPath)) {
+    const actualSpecSha = await computeFileSha256(candidateSpecPath);
+    if (manifest?.specSha256) {
+      if (actualSpecSha !== manifest.specSha256.trim().toLowerCase()) {
+        throw new SkillPortabilityError(
+          'SKILL_SPEC_DIGEST_MISMATCH',
+          `規格檔 "${declaredSpecRel}" SHA-256 驗真失敗（預期 ${manifest.specSha256}，實際 ${actualSpecSha}）`,
+        );
+      }
+      pendingSpecPinned = true;
+    } else {
+      pendingSpecPinned = false;
+    }
+    pendingSpecPath = candidateSpecPath;
+    pendingSpecSha256 = actualSpecSha;
+  } else if (manifest?.specSha256) {
+    throw new SkillPortabilityError(
+      'SKILL_SPEC_DIGEST_MISMATCH',
+      `manifest 宣告的規格檔不存在：${declaredSpecRel}`,
+    );
+  }
+
   return {
     importedLessonIds: report.distilledLessons.map((l) => l.lessonId),
     ...(report.candidateSkillPack ? { candidateSkillId: report.candidateSkillPack.skillId } : {}),
     ...(manifest ? { manifest } : {}),
     rejectedExemplars: report.rejectedExemplars,
+    ...(pendingSpecPath ? { pendingSpecPath, pendingSpecSha256, pendingSpecPinned } : {}),
   };
 }

@@ -254,6 +254,113 @@ function unquoteAtom(atom: SExprNode | undefined): string {
   return atom;
 }
 
+function serializeSExprNode(node: SExprNode): string {
+  if (typeof node === 'string') return node;
+  return `(${node.map(serializeSExprNode).join(' ')})`;
+}
+
+/**
+ * 萃取 `(world ...)` 內的安全紅線契約子句：
+ * 剝除純敘事進度（`epoch`、`parent`、`thread`，以及 `handoff` 內的 `target`/`goal`/`must_advance`），
+ * 完整保留 `entity`、`fact`、`lens`、`forbid`、`forbid_leak`、`must_keep` 等安全紅線，
+ * 讓正常推進章節/伏筆不誤觸 probation，同時刪改視角盲區或禁令仍會改變契約雜湊。
+ */
+function sanitizeWorldFormForContractDigest(worldForm: SExprNode[]): SExprNode[] | null {
+  const kept: SExprNode[] = [worldForm[0], worldForm[1]];
+  for (let i = 2; i < worldForm.length; i += 1) {
+    const clause = worldForm[i];
+    if (!Array.isArray(clause) || clause.length === 0 || typeof clause[0] !== 'string') continue;
+    const head = clause[0];
+    if (head === 'epoch' || head === 'parent' || head === 'thread') continue;
+    if (head === 'handoff') {
+      const keptHandoff: SExprNode[] = [clause[0]];
+      for (let j = 2; j < clause.length; j += 1) {
+        const sub = clause[j];
+        if (!Array.isArray(sub) || sub.length === 0 || typeof sub[0] !== 'string') continue;
+        if (sub[0] === 'forbid' || sub[0] === 'forbid_leak' || sub[0] === 'must_keep') {
+          keptHandoff.push(sub);
+        }
+      }
+      if (keptHandoff.length > 1) kept.push(keptHandoff);
+      continue;
+    }
+    kept.push(clause);
+  }
+  return kept.length > 2 ? kept : null;
+}
+
+/**
+ * 分層雜湊正規化：剝除 `(module ...)` 標頭與 `(world ...)` 中的純敘事進度子句，
+ * 保留所有數值規則／記憶與 `world` 內的安全紅線（`lens`、`forbid`、`forbid_leak`、`must_keep` 等）。
+ */
+export function extractContractSourceWithoutWorld(source: string): string {
+  const forms = parseSExpressions(source);
+  const contractForms: SExprNode[] = [];
+  for (const form of forms) {
+    if (!Array.isArray(form) || form.length === 0 || typeof form[0] !== 'string') {
+      contractForms.push(form);
+      continue;
+    }
+    if (form[0] === 'module') continue;
+    if (form[0] === 'world') {
+      const sanitized = sanitizeWorldFormForContractDigest(form);
+      if (sanitized) contractForms.push(sanitized);
+      continue;
+    }
+    contractForms.push(form);
+  }
+  if (contractForms.length === 0) {
+    return forms.map(serializeSExprNode).join('\n');
+  }
+  return contractForms.map(serializeSExprNode).join('\n');
+}
+
+/** 將指定 `(rule <unit> ...)` 與同模組 `(type ...)` 投影為等價 `(memory ...)` 以供 Z3 四態反放寬證明 */
+function projectRuleAsMemorySource(
+  source: string,
+  ruleName: string,
+  epoch: number,
+  parentHash: string,
+  evolution: 'tighten' | 'relax',
+): string | null {
+  const forms = parseSExpressions(source);
+  const typeForms: SExprNode[] = [];
+  let targetRule: SExprNode[] | null = null;
+  for (const form of forms) {
+    if (!Array.isArray(form) || form.length < 2 || typeof form[0] !== 'string') continue;
+    if (form[0] === 'type') {
+      typeForms.push(form);
+    } else if (form[0] === 'rule' && unquoteAtom(form[1]) === ruleName) {
+      targetRule = form;
+    }
+  }
+  if (!targetRule) return null;
+
+  const memClauses: SExprNode[] = [
+    'memory',
+    ruleName,
+    ['epoch', String(epoch)],
+    ['parent_hash', JSON.stringify(parentHash)],
+    ['evolution', evolution],
+  ];
+  for (let i = 2; i < targetRule.length; i += 1) {
+    const clause = targetRule[i];
+    if (!Array.isArray(clause) || clause.length === 0 || typeof clause[0] !== 'string') continue;
+    const h = clause[0];
+    if (h === 'inputs' || h === 'in') {
+      memClauses.push(['inputs', ...clause.slice(1)]);
+    } else if (h === 'require' || h === 'assert' || h === 'check') {
+      memClauses.push(['invariant', ...clause.slice(1)]);
+    }
+  }
+  const outForms: SExprNode[] = [
+    ['module', JSON.stringify(`rule_evo_${ruleName}_e${epoch}`)],
+    ...typeForms,
+    memClauses,
+  ];
+  return outForms.map(serializeSExprNode).join('\n');
+}
+
 function extractSpecMetadata(source: string): {
   catalog: AlangUnitCatalog;
   flowGatePrincipals: Map<string, Record<string, PrincipalKind>>;
@@ -893,6 +1000,48 @@ export class AlangRulePack {
     });
   }
 
+  /**
+   * 針對同名 `(rule ...)` 進行 Z3 四態演化驗證（投影為等價 `memory` 呼叫 `alang memory evolve`），
+   * 封堵「`memory` 不變卻偷放寬 `(rule ...)`」的雙頭馬車繞過（S5）。
+   */
+  async evolveRule(
+    nextPack: AlangRulePack,
+    options: { unit: string; humanAuthorized?: boolean },
+  ): Promise<AlangMemoryEvolutionReport> {
+    const evolution = options.humanAuthorized ? 'relax' : 'tighten';
+    const oldProj = projectRuleAsMemorySource(this.source, options.unit, 1, 'genesis', 'tighten');
+    const nextProj = projectRuleAsMemorySource(nextPack.source, options.unit, 2, 'e1', evolution);
+    if (!oldProj || !nextProj) {
+      return { ok: true, unit: options.unit, classification: 'SKIPPED_NON_RULE' };
+    }
+    const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-rule-evo-'));
+    try {
+      const oldPath = join(tempDir, 'old.alang');
+      const newPath = join(tempDir, 'new.alang');
+      await writeFile(oldPath, oldProj, 'utf8');
+      await writeFile(newPath, nextProj, 'utf8');
+      const args = ['memory', 'evolve', oldPath, newPath, '--unit', options.unit];
+      if (options.humanAuthorized) args.push('--human-authorized');
+      const res = await execAlangCli(this.alangBinary, args);
+      if (res.stdout.trim()) {
+        try {
+          const parsed = JSON.parse(res.stdout) as AlangMemoryEvolutionReport;
+          if (typeof parsed.ok === 'boolean') return parsed;
+        } catch {
+          // fall through to structured error
+        }
+      }
+      return {
+        ok: res.exitCode === 0,
+        unit: options.unit,
+        error_code: res.exitCode === 0 ? undefined : 'E_RULE_EVOLUTION_DENIED',
+        message: (res.stdout || res.stderr || 'rule evolution check failed').trim(),
+      };
+    } finally {
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+    }
+  }
+
   /** 檢查相鄰兩代 `(world ...)` 的語意連續性（防伏筆遺忘、屬性吃書、blind_to 洩漏） */
   async evolveWorld(
     nextPackOrSource: AlangRulePack | string,
@@ -1324,7 +1473,26 @@ export class AlangRulePack {
     };
   }
 
-  /** 將 `.alang` rule 批次套用到狀態內的陣列集合 */
+  /** 取得分層契約雜湊用之正規化規格字串（忽略純 world 敘事變動，避免 probation 雪崩） */
+  getContractDigestSource(): string {
+    return extractContractSourceWithoutWorld(this.source);
+  }
+
+  /** 執行 rule 或 memory 檢核（優先查 rule，其次查 memory，避免雙寫規則） */
+  checkRuleOrMemory(
+    unitName: string,
+    input: Record<string, unknown>,
+  ): { ok: boolean; errors: string[] } {
+    if (this.catalog.rules.includes(unitName)) {
+      return this.checkRule(unitName, input);
+    }
+    if (this.catalog.memories.includes(unitName)) {
+      return this.checkMemory(unitName, input);
+    }
+    return this.checkRule(unitName, input);
+  }
+
+  /** 將 `.alang` rule 或 memory 批次套用到狀態內的陣列集合 */
   createListRuleValidator<TState, TItem>(
     ruleName: string,
     itemsExtractor: (ctx: {
@@ -1338,16 +1506,19 @@ export class AlangRulePack {
       input: Record<string, unknown>;
     },
   ): StateValidator<TState> {
+    const isMemoryOnly =
+      !this.catalog.rules.includes(ruleName) && this.catalog.memories.includes(ruleName);
+    const codePrefix = isMemoryOnly ? 'ALANG_MEMORY' : 'ALANG';
     return (ctx): ValidationReport => {
       const items = itemsExtractor(ctx);
       const issues: ValidationIssue[] = [];
       for (let i = 0; i < items.length; i += 1) {
         const mapped = itemMapper(items[i], i);
-        const res = this.checkRule(ruleName, mapped.input);
+        const res = this.checkRuleOrMemory(ruleName, mapped.input);
         if (!res.ok) {
           for (const errCode of res.errors) {
             issues.push({
-              code: `ALANG:${ruleName}:${errCode}`,
+              code: `${codePrefix}:${ruleName}:${errCode}`,
               message: `項目 ${mapped.path ?? `#${i}`} 違反 A-Lang 規格 (${ruleName})：${errCode}`,
               severity: 'error',
               path: mapped.path,

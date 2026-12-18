@@ -10,7 +10,12 @@ import type {
   EProcessState,
   OpaqueUntrustedRef,
 } from './aesa-types.ts';
-import type { AlangMemoryEvolutionReport, AlangProofCertificate, AlangRulePack } from './alang-pack.ts';
+import type {
+  AlangMemoryEvolutionReport,
+  AlangProofCertificate,
+  AlangRulePack,
+  AlangWorldEvolutionReport,
+} from './alang-pack.ts';
 import type { CapabilityToken, PrincipalKind } from './capability.ts';
 import type { UntrustedPayloadVault } from './dual-llm.ts';
 import type { EpistemicLevel, SubjectiveOpinion } from './epistemic.ts';
@@ -299,8 +304,13 @@ export interface WasmReflexRegistrationOptions {
 /** 四腦區規則演化熱升級報告 */
 export interface EvolveRulePacksReport {
   evolutionReports: AlangMemoryEvolutionReport[];
+  /** 跨代語意世界 `(world ...)` 連續性演化檢核報告 */
+  worldEvolutionReports?: AlangWorldEvolutionReport[];
   casMerkleRoot?: string;
+  /** 分層契約雜湊（排除純 world 敘事變動，供 probation 與 Action 重驗比對） */
   activeSpecHash: string;
+  /** 完整規格雜湊（含 world 與所有單元） */
+  fullSpecHash?: string;
   revalidation: RevalidationReport;
   /** 規則熱升級後自動進入 probation 重驗之唯讀工具 ID 清單 */
   probationToolIds?: string[];
