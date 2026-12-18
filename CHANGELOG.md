@@ -4,6 +4,15 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [0.8.0] - 2026-12-18
+
+### Highlights
+- **Soft-to-Hard Memory Distillation Loop (`lesson-distiller.ts` + MCP `sl_propose_hardening`)** — Deterministically compiles high-hit `VeteranLesson` records into `.alang` invariants and `world` `forbid` rules, previews Z3 evolution (`STRICT_TIGHTENING` vs `EQUIVALENT_NOOP_REDUNDANT` / `SELF_UNSAT`), and persists verified tightenings into `.alang-cas`.
+- **Memory, Rule & Skill-Portability Anti-Laundering Hardening (V1/V2/V10 & S4–S7)** — Enforces anti-rename/anti-omission guards across `memory`, `rule`, and `world` redlines, `allowedRemovedMemories` authorization checks, atomic `evolveWorld` rollback before `cas.commit`, layered contract hashing (preventing `probation` thrashing on pure `world` progress updates), real SHA-256 `manifest.json` pinning with explicit `activateSpec`, and `sl_evolve_rules(mode: 'patch')` path matching.
+- **196/196 Passing Tests** — Includes `tests/lesson_distillation.test.ts` and `tests/redteam-v1-v11-regression.test.ts` (covering V1–V11, S4–S7, P3-1, P3-2 `AncestryMask`, and P3-3 `world` normalization + `protocol`/`world` certificates).
+
+---
+
 ## [0.7.0] - 2026-12-14
 
 ### Highlights
