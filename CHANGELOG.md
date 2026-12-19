@@ -4,6 +4,15 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [0.8.1] - 2026-12-19
+
+### Security & Hardening
+- **MCP Control Plane & Runner Hardening (`src/mcp/server.ts`, `src/mcp/cli.ts`, `src/runner/server.ts`, `src/runner/cli.ts`)** — Harden workspace confinement, request validation, bearer/auth enforcement, and cross-boundary error handling.
+- **VM / SSI Sandbox, External Bridge & Capability Hardening (`src/kernel/runtime.ts`, `src/kernel/ssi-runtime.ts`, `src/kernel/external-bridge.ts`, `src/kernel/capability.ts`, `src/kernel/alang-pack.ts`, `src/kernel/kernel.ts`, `src/kernel/store.ts`, `src/core/sandbox.ts`)** — Tighten zero-capability VM & SSI isolation, attested CLI bridge verification, capability token validation, grounded verification, and A-Lang cross-boundary checks.
+- **211/211 Passing Tests (`tests/security_hardening_regression.test.ts`, `tests/cross_boundary_hardening_regression.test.ts`)** — Add comprehensive security and cross-boundary hardening regression coverage across all kernel, sandbox, bridge, and MCP surfaces.
+
+---
+
 ## [0.8.0] - 2026-12-18
 
 ### Highlights
