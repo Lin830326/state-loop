@@ -14,9 +14,27 @@ const allowedBridgeExecutables = allowedExecsEnv
       .filter(Boolean)
   : undefined;
 
+const allowedRootsEnv = process.env.SL_MCP_ALLOWED_ROOTS?.trim();
+const allowedRootDirs = allowedRootsEnv
+  ? allowedRootsEnv
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  : undefined;
+
+const trustedHumanKeysEnv = process.env.SL_MCP_TRUSTED_HUMAN_PUBKEYS?.trim();
+const trustedHumanPublicKeys = trustedHumanKeysEnv
+  ? trustedHumanKeysEnv
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  : undefined;
+
 const server = createStateLoopMcpServer({
   defaultWorkspaceDir: process.env.SL_MCP_WORKSPACE?.trim() || process.cwd(),
+  allowedRootDirs,
   allowedBridgeExecutables,
+  trustedHumanPublicKeys,
   defaultTenantId: process.env.SL_MCP_TENANT_ID?.trim() || 'local',
   defaultUserId: process.env.SL_MCP_USER_ID?.trim() || 'desktop-user',
 });

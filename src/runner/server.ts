@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { unlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
@@ -39,6 +40,14 @@ export interface TransformRunnerOptions {
   maxOutputBytes?: number;
   /** /v1/regress 單次最多允許的回歸樣本數 */
   maxRegressionCases?: number;
+  /** 選配 Bearer Token（非迴環 host 綁定時強制要求，除非 allowInsecureNoAuth=true） */
+  authToken?: string;
+  /** 是否允許非迴環位址在無 authToken 下啟動（預設 false） */
+  allowInsecureNoAuth?: boolean;
+  /** 允許的 HTTP Host 標頭主機名稱白名單（未設時於迴環監聽僅允許 localhost/127.0.0.1/[::1]） */
+  allowedHosts?: string[];
+  /** /v1/regress 單次請求總耗時預算上限（ms） */
+  maxRegressDurationMs?: number;
 }
 
 export interface TransformRunnerServer {
@@ -139,6 +148,9 @@ async function readJsonBody(
   return parsed;
 }
 
+const MAX_AVAILABLE_ACTIONS = 64;
+const MAX_AVAILABLE_ACTIONS_BYTES = 512 * 1024;
+
 function parseAvailableActions(raw: unknown): Record<string, string> {
   if (raw === undefined) return {};
   if (!isPlainRecord(raw)) {
@@ -148,13 +160,30 @@ function parseAvailableActions(raw: unknown): Record<string, string> {
       'availableActions 必須為字串對字串的物件映射',
     );
   }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_AVAILABLE_ACTIONS) {
+    throw new RunnerHttpError(
+      400,
+      'RUNNER_INVALID_REQUEST',
+      `availableActions 數量 (${entries.length}) 超過上限 (${MAX_AVAILABLE_ACTIONS})`,
+    );
+  }
   const actions: Record<string, string> = {};
-  for (const [key, val] of Object.entries(raw)) {
+  let totalBytes = 0;
+  for (const [key, val] of entries) {
     if (typeof val !== 'string' || !val.trim()) {
       throw new RunnerHttpError(
         400,
         'RUNNER_INVALID_REQUEST',
         `availableActions["${key}"] 必須為非空字串`,
+      );
+    }
+    totalBytes += Buffer.byteLength(val, 'utf8');
+    if (totalBytes > MAX_AVAILABLE_ACTIONS_BYTES) {
+      throw new RunnerHttpError(
+        413,
+        'RUNNER_BODY_TOO_LARGE',
+        `availableActions 總程式碼大小超過上限 (${MAX_AVAILABLE_ACTIONS_BYTES} bytes)`,
       );
     }
     actions[key] = val;
@@ -284,6 +313,36 @@ function parseRegressPayload(
   };
 }
 
+function isLoopbackRunnerHost(host: string): boolean {
+  const normalized = host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    /^127\.\d+\.\d+\.\d+$/.test(normalized)
+  );
+}
+
+function extractHostHeaderName(hostHeader: string | undefined): string | null {
+  if (!hostHeader || typeof hostHeader !== 'string') return null;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('[')) {
+    const endIdx = trimmed.indexOf(']');
+    if (endIdx < 0) return null;
+    return trimmed.slice(1, endIdx);
+  }
+  const colonIdx = trimmed.indexOf(':');
+  return colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+}
+
+function constantTimeTokenMatch(actual: string, expected: string): boolean {
+  const a = Buffer.from(actual, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
 /**
  * 建立無狀態、零依賴的 State-Loop 隔離執行 Runner（HTTP 或 Unix Domain Socket）。
  * 專供跨語言宿主（Python / Go / Java 等）在獨立容器內安全執行 AI 轉換函式與回歸驗證。
@@ -305,11 +364,60 @@ export function createTransformRunnerServer(
     maxMemoryMb: Math.max(16, options.maxMemoryMb ?? DEFAULT_RUNNER_MAX_MEMORY_MB),
     maxOutputBytes: Math.max(256, options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES),
   };
+  const authToken = options.authToken?.trim() || undefined;
+  const allowInsecureNoAuth = options.allowInsecureNoAuth ?? false;
+  const maxRegressDurationMs = Math.max(
+    10,
+    options.maxRegressDurationMs ?? Math.min(ceilings.timeoutMs * 6, 25_000),
+  );
+  const allowedHostSet = new Set<string>(
+    (options.allowedHosts ?? ['localhost', '127.0.0.1', '::1', host])
+      .map((h) => h.trim().replace(/^\[|\]$/g, '').toLowerCase())
+      .filter(Boolean),
+  );
 
   let activeExecutions = 0;
   let cachedPermissionProbe: RuntimePermissionProbe | null = null;
   let boundPort: number | null = null;
   let boundAddress = socketPath ? `unix://${socketPath}` : `http://${host}:${requestedPort}`;
+
+  const assertRequestSecurity = (req: IncomingMessage, isMutation: boolean): void => {
+    if (authToken) {
+      const authHdr = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+      const altHdr = typeof req.headers['x-runner-token'] === 'string' ? req.headers['x-runner-token'].trim() : '';
+      let got = '';
+      if (authHdr.toLowerCase().startsWith('bearer ')) {
+        got = authHdr.slice(7).trim();
+      } else if (altHdr) {
+        got = altHdr;
+      }
+      if (!got || !constantTimeTokenMatch(got, authToken)) {
+        throw new RunnerHttpError(401, 'RUNNER_UNAUTHORIZED', '缺少或無效的 Runner Bearer Token');
+      }
+    }
+    if (!socketPath && isMutation) {
+      const hostName = extractHostHeaderName(
+        typeof req.headers.host === 'string' ? req.headers.host : undefined,
+      );
+      if (!hostName || (!allowedHostSet.has(hostName) && !isLoopbackRunnerHost(hostName))) {
+        throw new RunnerHttpError(
+          403,
+          'RUNNER_FORBIDDEN_HOST',
+          `拒絕未授權的 Host 標頭 "${String(req.headers.host ?? '')}"`,
+        );
+      }
+      const rawCt =
+        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+      const mimeType = rawCt.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+      if (mimeType !== 'application/json') {
+        throw new RunnerHttpError(
+          415,
+          'RUNNER_UNSUPPORTED_MEDIA_TYPE',
+          'Content-Type 必須為 application/json（禁止簡單表單／純文字跨站請求）',
+        );
+      }
+    }
+  };
 
   const acquireSlot = (): void => {
     if (activeExecutions >= maxConcurrency) {
@@ -361,6 +469,7 @@ export function createTransformRunnerServer(
       }
 
       if (method === 'POST' && url === '/v1/execute') {
+        assertRequestSecurity(req, true);
         const body = await readJsonBody(req, maxBodyBytes);
         const payload = parseExecutePayload(body, ceilings);
 
@@ -396,11 +505,13 @@ export function createTransformRunnerServer(
       }
 
       if (method === 'POST' && url === '/v1/regress') {
+        assertRequestSecurity(req, true);
         const body = await readJsonBody(req, maxBodyBytes);
         const payload = parseRegressPayload(body, ceilings, maxRegressionCases);
 
         acquireSlot();
         try {
+          const regressStartedAt = Date.now();
           const { normalizedHash } = normalizeTransformCode(payload.sourceCode);
           const codeDigest = computeCodeDigest(payload.sourceCode);
           const results: Array<{
@@ -419,6 +530,18 @@ export function createTransformRunnerServer(
           let failureReason: string | undefined;
 
           for (const item of payload.cases) {
+            if (Date.now() - regressStartedAt > maxRegressDurationMs) {
+              results.push({
+                caseId: item.caseId,
+                matched: false,
+                errorCode: 'REGRESSION_BUDGET_EXCEEDED',
+                errorMessage: `回歸批次總耗時超過預算上限 (${maxRegressDurationMs}ms)`,
+              });
+              failureCaseId = item.caseId;
+              failureCode = 'REGRESSION_BUDGET_EXCEEDED';
+              failureReason = `樣本 ${item.caseId} 因總回歸預算 (${maxRegressDurationMs}ms) 耗盡而中止`;
+              break;
+            }
             try {
               const execRes = await executeIsolatedTransform({
                 sourceCode: payload.sourceCode,
@@ -553,6 +676,14 @@ export function createTransformRunnerServer(
         throw new RuntimeSecurityError(
           'RUNTIME_PERMISSION_NOT_ENFORCED',
           '無法啟動 sl-runner：Node Worker --permission 權限模型未生效',
+        );
+      }
+
+      if (!socketPath && !isLoopbackRunnerHost(host) && !authToken && !allowInsecureNoAuth) {
+        throw new RunnerHttpError(
+          403,
+          'RUNNER_AUTH_REQUIRED',
+          `拒絕在非迴環位址 (${host}) 無 Bearer Token 啟動 sl-runner（請設定 SL_RUNNER_AUTH_TOKEN / authToken）`,
         );
       }
 

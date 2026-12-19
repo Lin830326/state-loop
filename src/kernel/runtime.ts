@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import vm from 'node:vm';
+import { types as utilTypes } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import type { RuntimeLimits } from './types.ts';
 
@@ -368,11 +369,36 @@ export class WasmReflexPool {
 const POOLED_ISOLATED_WORKER_SCRIPT = `
 'use strict';
 const { parentPort } = require('node:worker_threads');
+const { types: utilTypes } = require('node:util');
 const vm = require('node:vm');
+
+function readSafeOwnStringProp(obj, prop) {
+  const desc = Object.getOwnPropertyDescriptor(obj, prop);
+  return desc && 'value' in desc && typeof desc.value === 'string' ? desc.value : undefined;
+}
+
+function extractSafeHostError(err) {
+  if (utilTypes.isNativeError(err)) {
+    const code = readSafeOwnStringProp(err, 'code');
+    const name = readSafeOwnStringProp(err, 'name') || (err instanceof Error ? err.name : 'Error');
+    const message = readSafeOwnStringProp(err, 'message') || 'Execution error';
+    return {
+      errorName: name || 'Error',
+      errorCode: code || 'RUNTIME_EXECUTION_ERROR',
+      errorMessage: message,
+    };
+  }
+  return {
+    errorName: 'Error',
+    errorCode: 'RUNTIME_EXECUTION_ERROR',
+    errorMessage: 'Guest threw a non-Error value',
+  };
+}
 
 parentPort.on('message', (req) => {
   const { id, sourceCode, stateJson, paramsJson, actionSources, timeoutMs, maxOutputBytes } = req;
   const started = performance.now();
+  let ctx = null;
   try {
     if (
       !process.permission ||
@@ -387,14 +413,12 @@ parentPort.on('message', (req) => {
     }
 
     const sandbox = Object.create(null);
-    sandbox.__stateJson = stateJson;
-    sandbox.__paramsJson = paramsJson;
-
-    const ctx = vm.createContext(sandbox, {
+    ctx = vm.createContext(sandbox, {
       codeGeneration: { strings: false, wasm: false },
+      microtaskMode: 'afterEvaluate',
     });
 
-    // 封鎖非確定性內建 API（Math.random / Date），確保純轉換 100% 可重跑與回歸驗證
+    // 封鎖非確定性與非同步逃逸 API（Math.random / Date / FinalizationRegistry）
     vm.runInContext(
       '(function() {' +
       '  function deny(api) {' +
@@ -410,6 +434,31 @@ parentPort.on('message', (req) => {
       '  BlockedDate.UTC = function() { deny("Date.UTC()"); };' +
       '  Object.freeze(BlockedDate);' +
       '  Object.defineProperty(globalThis, "Date", { value: BlockedDate, writable: false, configurable: false });' +
+      '  if (typeof FinalizationRegistry !== "undefined") {' +
+      '    function BlockedFR() { deny("FinalizationRegistry"); }' +
+      '    Object.freeze(BlockedFR);' +
+      '    Object.defineProperty(globalThis, "FinalizationRegistry", { value: BlockedFR, writable: false, configurable: false });' +
+      '  }' +
+      '  if (typeof Promise !== "undefined") {' +
+      '    if (Promise.prototype) {' +
+      '      Object.defineProperty(Promise.prototype, "then", { value: function() { deny("Promise.prototype.then"); }, writable: false, configurable: false });' +
+      '      Object.defineProperty(Promise.prototype, "catch", { value: function() { deny("Promise.prototype.catch"); }, writable: false, configurable: false });' +
+      '      Object.defineProperty(Promise.prototype, "finally", { value: function() { deny("Promise.prototype.finally"); }, writable: false, configurable: false });' +
+      '    }' +
+      '    function BlockedPromise() { deny("Promise"); }' +
+      '    BlockedPromise.resolve = function() { deny("Promise.resolve()"); };' +
+      '    BlockedPromise.reject = function() { deny("Promise.reject()"); };' +
+      '    BlockedPromise.all = function() { deny("Promise.all()"); };' +
+      '    BlockedPromise.race = function() { deny("Promise.race()"); };' +
+      '    BlockedPromise.any = function() { deny("Promise.any()"); };' +
+      '    BlockedPromise.allSettled = function() { deny("Promise.allSettled()"); };' +
+      '    BlockedPromise.withResolvers = function() { deny("Promise.withResolvers()"); };' +
+      '    Object.freeze(BlockedPromise);' +
+      '    Object.defineProperty(globalThis, "Promise", { value: BlockedPromise, writable: false, configurable: false });' +
+      '  }' +
+      '  if (typeof queueMicrotask !== "undefined") {' +
+      '    Object.defineProperty(globalThis, "queueMicrotask", { value: function() { deny("queueMicrotask()"); }, writable: false, configurable: false });' +
+      '  }' +
       '  Object.freeze(Math);' +
       '})();',
       ctx,
@@ -489,29 +538,135 @@ parentPort.on('message', (req) => {
       { timeout: timeoutMs },
     );
 
-    vm.runInContext(
-      'var __state = JSON.parse(__stateJson); var __params = JSON.parse(__paramsJson); delete __stateJson; delete __paramsJson;',
+    // 預先在可信閉包內捕獲核心 intrinsics 與一次性執行器，避免 guest 竄改全域或拋出惡意 getter 逃出 timeout
+    const harness = vm.runInContext(
+      '(function() {' +
+      '  const _JSONParse = JSON.parse;' +
+      '  const _JSONStringify = JSON.stringify;' +
+      '  const _ObjectCreate = Object.create;' +
+      '  const _ObjectFreeze = Object.freeze;' +
+      '  const _String = String;' +
+      '  const _TypeError = TypeError;' +
+      '  let armedJob = null;' +
+      '  function serializeErr(err) {' +
+      '    let errorName = "Error";' +
+      '    let errorCode = "RUNTIME_EXECUTION_ERROR";' +
+      '    let errorMessage = "Execution error";' +
+      '    try {' +
+      '      if (err && typeof err.name === "string" && err.name) errorName = err.name;' +
+      '      else if (err && err.name !== undefined) errorName = _String(err.name);' +
+      '    } catch (_) {}' +
+      '    try {' +
+      '      if (err && typeof err.code === "string" && err.code) errorCode = err.code;' +
+      '      else if (err && err.code !== undefined) errorCode = _String(err.code);' +
+      '    } catch (_) {}' +
+      '    try {' +
+      '      if (err && typeof err.message === "string") errorMessage = err.message;' +
+      '      else if (err && err.message !== undefined) errorMessage = _String(err.message);' +
+      '      else errorMessage = _String(err);' +
+      '    } catch (_) { errorMessage = "Unserializable guest exception"; }' +
+      '    const env = _ObjectCreate(null);' +
+      '    env.ok = false;' +
+      '    env.errorName = errorName;' +
+      '    env.errorCode = errorCode;' +
+      '    env.errorMessage = errorMessage;' +
+      '    return _JSONStringify(env);' +
+      '  }' +
+      '  const trampolineKey = "__sl_exec_" + _String(Math.floor(1000000));' +
+      '  Object.defineProperty(globalThis, trampolineKey, {' +
+      '    value: function() {' +
+      '      const job = armedJob;' +
+      '      armedJob = null;' +
+      '      if (!job) throw new _TypeError("NOT_ARMED");' +
+      '      try {' +
+      '        const out = job();' +
+      '        if (out === undefined || out === null || typeof out !== "object") {' +
+      '          throw new _TypeError("轉換函式必須回傳新狀態物件");' +
+      '        }' +
+      '        const resultJson = _JSONStringify(out);' +
+      '        if (typeof resultJson !== "string") {' +
+      '          const e = new Error("轉換函式未能序列化為有效 JSON 字串");' +
+      '          e.code = "RUNTIME_INVALID_OUTPUT";' +
+      '          throw e;' +
+      '        }' +
+      '        const env = _ObjectCreate(null);' +
+      '        env.ok = true;' +
+      '        env.resultJson = resultJson;' +
+      '        return _JSONStringify(env);' +
+      '      } catch (err) {' +
+      '        return serializeErr(err);' +
+      '      }' +
+      '    },' +
+      '    writable: false,' +
+      '    configurable: false,' +
+      '    enumerable: false,' +
+      '  });' +
+      '  return {' +
+      '    trampolineKey: trampolineKey,' +
+      '    arm: function(fn, sJson, pJson, actionsObj) {' +
+      '      const st = _JSONParse(sJson);' +
+      '      const prm = _JSONParse(pJson);' +
+      '      const frozenActions = _ObjectFreeze(actionsObj);' +
+      '      armedJob = function() {' +
+      '        if (typeof fn !== "function") {' +
+      '          throw new _TypeError("轉換程式必須是一個函式 (state, params, actions) => nextState");' +
+      '        }' +
+      '        return fn(st, prm, frozenActions);' +
+      '      };' +
+      '    },' +
+      '    armError: function(errVal) {' +
+      '      armedJob = function() { throw errVal; };' +
+      '    },' +
+      '  };' +
+      '})();',
       ctx,
       { timeout: timeoutMs },
     );
 
-    const actionEntries = [];
+    const actionsObj = vm.runInContext('Object.create(null)', ctx, { timeout: timeoutMs });
     for (const [name, code] of Object.entries(actionSources || {})) {
-      actionEntries.push(JSON.stringify(name) + ': (' + code + ')');
+      const actScript = new vm.Script('"use strict"; (\\n' + code + '\\n)');
+      actionsObj[name] = actScript.runInContext(ctx, { timeout: timeoutMs });
     }
-    const actionsLiteral = 'Object.freeze({' + actionEntries.join(',') + '})';
-    vm.runInContext('var __actions = ' + actionsLiteral + ';', ctx, { timeout: timeoutMs });
 
-    const invokeExpr =
-      'JSON.stringify((function() {' +
-      '  const fn = (' + sourceCode + ');' +
-      '  if (typeof fn !== "function") { throw new TypeError("轉換程式必須是一個函式 (state, params, actions) => nextState"); }' +
-      '  const out = fn(__state, __params, __actions);' +
-      '  if (out === undefined || out === null || typeof out !== "object") { throw new TypeError("轉換函式必須回傳新狀態物件"); }' +
-      '  return out;' +
-      '})())';
+    const userScript = new vm.Script('"use strict"; (\\n' + sourceCode + '\\n)');
+    let userFn;
+    try {
+      userFn = userScript.runInContext(ctx, { timeout: timeoutMs });
+    } catch (compileRunErr) {
+      if (utilTypes.isNativeError(compileRunErr)) throw compileRunErr;
+      harness.armError(compileRunErr);
+      const errJson = vm.runInContext('globalThis[' + JSON.stringify(harness.trampolineKey) + ']()', ctx, {
+        timeout: Math.min(timeoutMs, 50),
+      });
+      const parsedErr = JSON.parse(errJson);
+      parentPort.postMessage({
+        id,
+        ok: false,
+        errorName: parsedErr.errorName,
+        errorCode: parsedErr.errorCode,
+        errorMessage: parsedErr.errorMessage,
+      });
+      return;
+    }
 
-    const resultJson = vm.runInContext(invokeExpr, ctx, { timeout: timeoutMs });
+    harness.arm(userFn, stateJson, paramsJson, actionsObj);
+    const envelopeJson = vm.runInContext('globalThis[' + JSON.stringify(harness.trampolineKey) + ']()', ctx, {
+      timeout: timeoutMs,
+    });
+    const envelope = JSON.parse(envelopeJson);
+    if (!envelope.ok) {
+      parentPort.postMessage({
+        id,
+        ok: false,
+        errorName: envelope.errorName,
+        errorCode: envelope.errorCode,
+        errorMessage: envelope.errorMessage,
+      });
+      return;
+    }
+
+    const resultJson = envelope.resultJson;
     if (typeof resultJson !== 'string') {
       const err = new Error('轉換函式未能序列化為有效 JSON 字串');
       err.code = 'RUNTIME_INVALID_OUTPUT';
@@ -534,12 +689,13 @@ parentPort.on('message', (req) => {
       durationMs: performance.now() - started,
     });
   } catch (err) {
+    const safe = extractSafeHostError(err);
     parentPort.postMessage({
       id,
       ok: false,
-      errorName: err && err.name ? String(err.name) : 'Error',
-      errorCode: err && err.code ? String(err.code) : 'RUNTIME_EXECUTION_ERROR',
-      errorMessage: err && err.message ? String(err.message) : String(err),
+      errorName: safe.errorName,
+      errorCode: safe.errorCode,
+      errorMessage: safe.errorMessage,
     });
   }
 });
@@ -602,6 +758,31 @@ const LOCKED_VM_DETERMINISM_BLOCK_SCRIPT =
   '  BlockedDate.UTC = function() { deny("Date.UTC()"); };' +
   '  Object.freeze(BlockedDate);' +
   '  Object.defineProperty(globalThis, "Date", { value: BlockedDate, writable: false, configurable: false });' +
+  '  if (typeof FinalizationRegistry !== "undefined") {' +
+  '    function BlockedFR() { deny("FinalizationRegistry"); }' +
+  '    Object.freeze(BlockedFR);' +
+  '    Object.defineProperty(globalThis, "FinalizationRegistry", { value: BlockedFR, writable: false, configurable: false });' +
+  '  }' +
+  '  if (typeof Promise !== "undefined") {' +
+  '    if (Promise.prototype) {' +
+  '      Object.defineProperty(Promise.prototype, "then", { value: function() { deny("Promise.prototype.then"); }, writable: false, configurable: false });' +
+  '      Object.defineProperty(Promise.prototype, "catch", { value: function() { deny("Promise.prototype.catch"); }, writable: false, configurable: false });' +
+  '      Object.defineProperty(Promise.prototype, "finally", { value: function() { deny("Promise.prototype.finally"); }, writable: false, configurable: false });' +
+  '    }' +
+  '    function BlockedPromise() { deny("Promise"); }' +
+  '    BlockedPromise.resolve = function() { deny("Promise.resolve()"); };' +
+  '    BlockedPromise.reject = function() { deny("Promise.reject()"); };' +
+  '    BlockedPromise.all = function() { deny("Promise.all()"); };' +
+  '    BlockedPromise.race = function() { deny("Promise.race()"); };' +
+  '    BlockedPromise.any = function() { deny("Promise.any()"); };' +
+  '    BlockedPromise.allSettled = function() { deny("Promise.allSettled()"); };' +
+  '    BlockedPromise.withResolvers = function() { deny("Promise.withResolvers()"); };' +
+  '    Object.freeze(BlockedPromise);' +
+  '    Object.defineProperty(globalThis, "Promise", { value: BlockedPromise, writable: false, configurable: false });' +
+  '  }' +
+  '  if (typeof queueMicrotask !== "undefined") {' +
+  '    Object.defineProperty(globalThis, "queueMicrotask", { value: function() { deny("queueMicrotask()"); }, writable: false, configurable: false });' +
+  '  }' +
   '  Object.freeze(Math);' +
   '})();';
 
@@ -689,41 +870,155 @@ function executeInLockedVmFallback<TState = unknown>(input: {
   const started = performance.now();
   try {
     const sandbox: Record<string, unknown> = Object.create(null);
-    sandbox.__stateJson = input.stateJson;
-    sandbox.__paramsJson = input.paramsJson;
 
     const ctx = vm.createContext(sandbox, {
       codeGeneration: { strings: false, wasm: false },
+      microtaskMode: 'afterEvaluate',
     });
 
     vm.runInContext(LOCKED_VM_DETERMINISM_BLOCK_SCRIPT, ctx, { timeout: input.timeoutMs });
     vm.runInContext(LOCKED_VM_SAFE_CLONE_SCRIPT, ctx, { timeout: input.timeoutMs });
-    vm.runInContext(
-      'var __state = JSON.parse(__stateJson); var __params = JSON.parse(__paramsJson); delete __stateJson; delete __paramsJson;',
+
+    const harness = vm.runInContext(
+      '(function() {' +
+        '  const _JSONParse = JSON.parse;' +
+        '  const _JSONStringify = JSON.stringify;' +
+        '  const _ObjectCreate = Object.create;' +
+        '  const _ObjectFreeze = Object.freeze;' +
+        '  const _String = String;' +
+        '  const _TypeError = TypeError;' +
+        '  let armedJob = null;' +
+        '  function serializeErr(err) {' +
+        '    let errorName = "Error";' +
+        '    let errorCode = "RUNTIME_EXECUTION_ERROR";' +
+        '    let errorMessage = "Execution error";' +
+        '    try {' +
+        '      if (err && typeof err.name === "string" && err.name) errorName = err.name;' +
+        '      else if (err && err.name !== undefined) errorName = _String(err.name);' +
+        '    } catch (_) {}' +
+        '    try {' +
+        '      if (err && typeof err.code === "string" && err.code) errorCode = err.code;' +
+        '      else if (err && err.code !== undefined) errorCode = _String(err.code);' +
+        '    } catch (_) {}' +
+        '    try {' +
+        '      if (err && typeof err.message === "string") errorMessage = err.message;' +
+        '      else if (err && err.message !== undefined) errorMessage = _String(err.message);' +
+        '      else errorMessage = _String(err);' +
+        '    } catch (_) { errorMessage = "Unserializable guest exception"; }' +
+        '    const env = _ObjectCreate(null);' +
+        '    env.ok = false;' +
+        '    env.errorName = errorName;' +
+        '    env.errorCode = errorCode;' +
+        '    env.errorMessage = errorMessage;' +
+        '    return _JSONStringify(env);' +
+        '  }' +
+        '  const trampolineKey = "__sl_exec_fb";' +
+        '  Object.defineProperty(globalThis, trampolineKey, {' +
+        '    value: function() {' +
+        '      const job = armedJob;' +
+        '      armedJob = null;' +
+        '      if (!job) throw new _TypeError("NOT_ARMED");' +
+        '      try {' +
+        '        const out = job();' +
+        '        if (out === undefined || out === null || typeof out !== "object") {' +
+        '          throw new _TypeError("轉換函式必須回傳新狀態物件");' +
+        '        }' +
+        '        const resultJson = _JSONStringify(out);' +
+        '        if (typeof resultJson !== "string") {' +
+        '          const e = new Error("轉換函式未能序列化為有效 JSON 字串");' +
+        '          e.code = "RUNTIME_INVALID_OUTPUT";' +
+        '          throw e;' +
+        '        }' +
+        '        const env = _ObjectCreate(null);' +
+        '        env.ok = true;' +
+        '        env.resultJson = resultJson;' +
+        '        return _JSONStringify(env);' +
+        '      } catch (err) {' +
+        '        return serializeErr(err);' +
+        '      }' +
+        '    },' +
+        '    writable: false,' +
+        '    configurable: false,' +
+        '    enumerable: false,' +
+        '  });' +
+        '  return {' +
+        '    trampolineKey: trampolineKey,' +
+        '    arm: function(fn, sJson, pJson, actionsObj) {' +
+        '      const st = _JSONParse(sJson);' +
+        '      const prm = _JSONParse(pJson);' +
+        '      const frozenActions = _ObjectFreeze(actionsObj);' +
+        '      armedJob = function() {' +
+        '        if (typeof fn !== "function") {' +
+        '          throw new _TypeError("轉換程式必須是一個函式 (state, params, actions) => nextState");' +
+        '        }' +
+        '        return fn(st, prm, frozenActions);' +
+        '      };' +
+        '    },' +
+        '    armError: function(errVal) {' +
+        '      armedJob = function() { throw errVal; };' +
+        '    },' +
+        '  };' +
+        '})();',
       ctx,
       { timeout: input.timeoutMs },
-    );
+    ) as {
+      trampolineKey: string;
+      arm: (fn: unknown, sJson: string, pJson: string, actionsObj: unknown) => void;
+      armError: (errVal: unknown) => void;
+    };
 
-    const actionEntries: string[] = [];
-    for (const [name, code] of Object.entries(input.availableActions ?? {})) {
-      actionEntries.push(`${JSON.stringify(name)}: (${code})`);
-    }
-    vm.runInContext(`var __actions = Object.freeze({${actionEntries.join(',')}});`, ctx, {
+    const actionsObj = vm.runInContext('Object.create(null)', ctx, {
       timeout: input.timeoutMs,
-    });
+    }) as Record<string, unknown>;
+    for (const [name, code] of Object.entries(input.availableActions ?? {})) {
+      const actScript = new vm.Script(`"use strict"; (\n${code}\n)`);
+      actionsObj[name] = actScript.runInContext(ctx, { timeout: input.timeoutMs });
+    }
 
-    const invokeExpr =
-      'JSON.stringify((function() {' +
-      '  const fn = (' +
-      input.sourceCode +
-      ');' +
-      '  if (typeof fn !== "function") { throw new TypeError("轉換程式必須是一個函式 (state, params, actions) => nextState"); }' +
-      '  const out = fn(__state, __params, __actions);' +
-      '  if (out === undefined || out === null || typeof out !== "object") { throw new TypeError("轉換函式必須回傳新狀態物件"); }' +
-      '  return out;' +
-      '})())';
+    const userScript = new vm.Script(`"use strict"; (\n${input.sourceCode}\n)`);
+    let userFn: unknown;
+    try {
+      userFn = userScript.runInContext(ctx, { timeout: input.timeoutMs });
+    } catch (compileRunErr) {
+      if (utilTypes.isNativeError(compileRunErr)) throw compileRunErr;
+      harness.armError(compileRunErr);
+      const errJson = vm.runInContext(
+        `globalThis[${JSON.stringify(harness.trampolineKey)}]()`,
+        ctx,
+        { timeout: Math.min(input.timeoutMs, 50) },
+      ) as string;
+      const parsedErr = JSON.parse(errJson) as {
+        errorName?: string;
+        errorCode?: string;
+        errorMessage?: string;
+      };
+      throw new RuntimeSecurityError(
+        parsedErr.errorCode || 'RUNTIME_EXECUTION_ERROR',
+        `${parsedErr.errorName || 'Error'}: ${parsedErr.errorMessage || 'Execution error'}`,
+      );
+    }
 
-    const resultJson = vm.runInContext(invokeExpr, ctx, { timeout: input.timeoutMs });
+    harness.arm(userFn, input.stateJson, input.paramsJson, actionsObj);
+    const envelopeJson = vm.runInContext(
+      `globalThis[${JSON.stringify(harness.trampolineKey)}]()`,
+      ctx,
+      { timeout: input.timeoutMs },
+    ) as string;
+    const envelope = JSON.parse(envelopeJson) as {
+      ok: boolean;
+      resultJson?: string;
+      errorName?: string;
+      errorCode?: string;
+      errorMessage?: string;
+    };
+    if (!envelope.ok) {
+      throw new RuntimeSecurityError(
+        envelope.errorCode || 'RUNTIME_EXECUTION_ERROR',
+        `${envelope.errorName || 'Error'}: ${envelope.errorMessage || 'Execution error'}`,
+      );
+    }
+
+    const resultJson = envelope.resultJson;
     if (typeof resultJson !== 'string') {
       throw new RuntimeSecurityError('RUNTIME_INVALID_OUTPUT', '轉換函式未能序列化為有效 JSON 字串');
     }
@@ -743,18 +1038,33 @@ function executeInLockedVmFallback<TState = unknown>(input: {
     };
   } catch (err) {
     if (err instanceof RuntimeSecurityError) throw err;
-    const e = err as Error & { code?: string };
-    const msg = e?.message ?? String(err);
-    if (e?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || msg.includes('timed out')) {
-      throw new RuntimeSecurityError(
-        'RUNTIME_TIMEOUT',
-        `轉換程式超過執行上限 ${input.timeoutMs}ms，已由隔離沙盒強制中斷`,
-      );
+    if (utilTypes.isNativeError(err)) {
+      const codeDesc = Object.getOwnPropertyDescriptor(err, 'code');
+      const msgDesc = Object.getOwnPropertyDescriptor(err, 'message');
+      const nameDesc = Object.getOwnPropertyDescriptor(err, 'name');
+      const code =
+        codeDesc && 'value' in codeDesc && typeof codeDesc.value === 'string'
+          ? codeDesc.value
+          : undefined;
+      const msg =
+        msgDesc && 'value' in msgDesc && typeof msgDesc.value === 'string'
+          ? msgDesc.value
+          : 'Execution error';
+      const name =
+        nameDesc && 'value' in nameDesc && typeof nameDesc.value === 'string'
+          ? nameDesc.value
+          : err instanceof Error
+            ? err.name
+            : 'Error';
+      if (code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || msg.includes('timed out')) {
+        throw new RuntimeSecurityError(
+          'RUNTIME_TIMEOUT',
+          `轉換程式超過執行上限 ${input.timeoutMs}ms，已由隔離沙盒強制中斷`,
+        );
+      }
+      throw new RuntimeSecurityError(code || 'RUNTIME_EXECUTION_ERROR', `${name}: ${msg}`);
     }
-    throw new RuntimeSecurityError(
-      typeof e?.code === 'string' && e.code ? e.code : 'RUNTIME_EXECUTION_ERROR',
-      `${e?.name ?? 'Error'}: ${msg}`,
-    );
+    throw new RuntimeSecurityError('RUNTIME_EXECUTION_ERROR', 'Guest threw a non-Error value');
   }
 }
 
@@ -1193,6 +1503,28 @@ export async function shutdownZeroCapabilityPool(): Promise<void> {
 }
 
 /**
+ * 移除 JS 字串／模板／註解內容，僅保留程式碼骨架供靜態阻斷 `async` 非同步語法（避免在字串值如 `"async"` 誤報）。
+ */
+function stripJsLiteralsAndComments(code: string): string {
+  return code
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, ' ')
+    .replace(/'(?:\\.|[^'\\])*'/g, '""')
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/`(?:\\.|[^`\\])*`/g, '""');
+}
+
+function assertSyncPureSourceCode(sourceCode: string): void {
+  const skeleton = stripJsLiteralsAndComments(sourceCode);
+  if (/(?:^|[^\w$.])async\s*(?:\*|\bfunction\b|\(|[A-Za-z_$][\w$]*\s*(?:=>|\())/.test(skeleton)) {
+    throw new RuntimeSecurityError(
+      'RUNTIME_NONDETERMINISTIC_API',
+      '禁止在確定性同步沙盒中使用 async 非同步函式或微任務排程',
+    );
+  }
+}
+
+/**
  * 零能力隔離執行引擎（ZeroCapabilityRuntime）：
  * 透過常駐預熱的 `--permission` Worker 池與每次全新鎖死的 `vm.createContext` Realm，
  * 封鎖非確定性 API、提供安全循環參照 structuredClone、嚴格限制記憶體與輸出大小，
@@ -1201,5 +1533,9 @@ export async function shutdownZeroCapabilityPool(): Promise<void> {
 export async function executeIsolatedTransform<TState = unknown>(
   request: IsolatedTransformRequest<TState>,
 ): Promise<IsolatedTransformResult<TState>> {
+  assertSyncPureSourceCode(request.sourceCode);
+  for (const actCode of Object.values(request.availableActions ?? {})) {
+    assertSyncPureSourceCode(actCode);
+  }
   return DEFAULT_WORKER_POOL.execute(request);
 }

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { DeclassifierSchema } from './aesa-types.ts';
@@ -130,36 +130,89 @@ export async function verifyBridgeScriptAttestation(
   return actualSha256;
 }
 
-function buildBridgeArgs(spec: AttestedExternalBridgeSpec): string[] {
-  const args = [...spec.fixedArgs];
-  if (!spec.scriptPath) return args;
+function buildMinimalBridgeEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  const allowKeys = [
+    'PATH',
+    'Path',
+    'PATHEXT',
+    'SystemRoot',
+    'WINDIR',
+    'COMSPEC',
+    'ComSpec',
+    'TEMP',
+    'TMP',
+    'HOME',
+    'USERPROFILE',
+    'LANG',
+    'LC_ALL',
+  ];
+  for (const key of allowKeys) {
+    const val = process.env[key];
+    if (val !== undefined) env[key] = val;
+  }
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
 
-  const resolvedScript = normalizeExecPath(spec.scriptPath);
-  const alreadyIncluded = args.some(
-    (arg) => arg === spec.scriptPath || normalizeExecPath(arg) === resolvedScript,
-  );
-  if (!alreadyIncluded) {
-    args.push(spec.scriptPath);
+function buildBridgeArgs(spec: AttestedExternalBridgeSpec, canonicalScriptPath?: string): string[] {
+  const effectiveScriptPath = canonicalScriptPath ?? spec.scriptPath;
+  if (!effectiveScriptPath) return [...spec.fixedArgs];
+
+  const origNormalized = spec.scriptPath ? normalizeExecPath(spec.scriptPath) : '';
+  const canonicalNormalized = normalizeExecPath(effectiveScriptPath);
+  let replaced = false;
+  const args = spec.fixedArgs.map((arg) => {
+    if (
+      (spec.scriptPath && arg === spec.scriptPath) ||
+      (origNormalized && normalizeExecPath(arg) === origNormalized) ||
+      normalizeExecPath(arg) === canonicalNormalized
+    ) {
+      replaced = true;
+      return effectiveScriptPath;
+    }
+    return arg;
+  });
+  if (!replaced) {
+    args.push(effectiveScriptPath);
   }
   return args;
 }
 
 /**
  * 執行經雜湊驗真之外部確定性 CLI 子行程：
- *   1. 若指定 `options.allowedExecutables`，先過宿主可執行檔白名單
- *   2. 執行前重算 `scriptPath` SHA-256 核對防竄改（不符即拋 `BRIDGE_DIGEST_MISMATCH`）
- *   3. 強制 `shell: false`、`windowsHide: true`，動態輸入僅透過 `stdin` JSON 傳入防命令注入
+ *   1. 若指定 `options.allowedExecutables`（包含空陣列 fail-closed）或 `requireAllowedExecutables`，先過宿主可執行檔白名單
+ *   2. 執行前解析實體路徑（防 symlink 逃逸）並重算 `scriptPath` SHA-256 核對防竄改（不符即拋 `BRIDGE_DIGEST_MISMATCH`）
+ *   3. 強制 `shell: false`、`windowsHide: true` 與最小化環境變數白名單，動態輸入僅透過 `stdin` JSON 傳入防命令注入
  *   4. 逾時與超出 `maxOutputBytes` 立即強制終止子行程，防範殭屍行程與記憶體膨脹
  *   5. 若設定 `outputDeclassifier`，強制通過 CaMeL 確定性去汙點閘口
  */
 export async function invokeAttestedBridge(
   spec: AttestedExternalBridgeSpec,
   stdinPayload: Record<string, unknown>,
-  options?: { allowedExecutables?: string[] },
+  options?: {
+    allowedExecutables?: string[];
+    requireAllowedExecutables?: boolean;
+    requireScriptPinning?: boolean;
+    env?: Record<string, string>;
+  },
 ): Promise<ExternalBridgeResult> {
   if (
-    options?.allowedExecutables &&
-    options.allowedExecutables.length > 0 &&
+    options?.requireAllowedExecutables &&
+    (!options.allowedExecutables || options.allowedExecutables.length === 0)
+  ) {
+    throw new ExternalBridgeError(
+      'BRIDGE_EXECUTABLE_DENIED',
+      spec.bridgeId,
+      '宿主未配置允許之外部橋接可執行檔白名單（fail-closed）',
+    );
+  }
+  if (
+    options?.allowedExecutables !== undefined &&
     !isExecutableAllowed(spec.executable, options.allowedExecutables)
   ) {
     throw new ExternalBridgeError(
@@ -169,9 +222,34 @@ export async function invokeAttestedBridge(
     );
   }
 
+  if (options?.requireScriptPinning && (!spec.scriptPath || !spec.expectedScriptSha256)) {
+    throw new ExternalBridgeError(
+      'BRIDGE_DIGEST_MISMATCH',
+      spec.bridgeId,
+      '此呼叫強制要求提供 scriptPath 與 expectedScriptSha256 進行雜湊釘選驗真',
+    );
+  }
+
+  let canonicalScriptPath: string | undefined;
+  if (spec.scriptPath) {
+    try {
+      canonicalScriptPath = await realpath(resolve(spec.scriptPath));
+      const info = await stat(canonicalScriptPath);
+      if (!info.isFile()) {
+        throw new Error('目標不是一般檔案');
+      }
+    } catch (err) {
+      throw new ExternalBridgeError(
+        'BRIDGE_DIGEST_MISMATCH',
+        spec.bridgeId,
+        `無法解析待驗真腳本 "${spec.scriptPath}"：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   const verifiedScriptSha256 = await verifyBridgeScriptAttestation(
     spec.bridgeId,
-    spec.scriptPath,
+    canonicalScriptPath ?? spec.scriptPath,
     spec.expectedScriptSha256,
   );
 
@@ -180,7 +258,7 @@ export async function invokeAttestedBridge(
     1,
     Math.floor(spec.maxOutputBytes ?? DEFAULT_BRIDGE_MAX_OUTPUT_BYTES),
   );
-  const args = buildBridgeArgs(spec);
+  const args = buildBridgeArgs(spec, canonicalScriptPath);
   const startedAtMs = performance.now();
 
   const rawRun = await new Promise<{
@@ -204,6 +282,7 @@ export async function invokeAttestedBridge(
       shell: false,
       windowsHide: true,
       cwd: spec.cwd,
+      env: buildMinimalBridgeEnv(options?.env),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 

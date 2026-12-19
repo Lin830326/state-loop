@@ -21,11 +21,15 @@ function readIntEnv(name: string, fallback: number): number {
 const socketPath = process.env.SL_RUNNER_SOCKET_PATH?.trim() || undefined;
 const host = process.env.SL_RUNNER_HOST?.trim() || '127.0.0.1';
 const port = readIntEnv('SL_RUNNER_PORT', 8787);
+const authToken = process.env.SL_RUNNER_AUTH_TOKEN?.trim() || undefined;
+const allowInsecureNoAuth = process.env.SL_RUNNER_ALLOW_INSECURE_NO_AUTH === '1';
 
 const runner = createTransformRunnerServer({
   host,
   port,
   socketPath,
+  authToken,
+  allowInsecureNoAuth,
   maxBodyBytes: readIntEnv('SL_RUNNER_MAX_BODY_BYTES', DEFAULT_RUNNER_MAX_BODY_BYTES),
   maxConcurrency: readIntEnv('SL_RUNNER_MAX_CONCURRENCY', DEFAULT_RUNNER_MAX_CONCURRENCY),
   maxTimeoutMs: readIntEnv('SL_RUNNER_MAX_TIMEOUT_MS', DEFAULT_RUNNER_MAX_TIMEOUT_MS),

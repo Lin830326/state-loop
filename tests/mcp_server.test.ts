@@ -158,9 +158,11 @@ test('StateLoopMcpServer：全閉環（初始化、A-Lang 攔截、結晶、重�
     assert.equal(lessonRes.ok, true);
     assert.equal(lessonRes.kind, 'manual_note');
 
-    // 6. 模擬 AI Desktop 重啟：關閉 server1，啟動全新 server2 直接讀取 workA
+    // 6. 模擬 AI Desktop 重啟：關閉 server1，啟動全新 server2 直接讀取 workA（顯式授權 process.execPath 供橋接測試）
     await server1.closeAll();
-    const server2 = createStateLoopMcpServer();
+    const server2 = createStateLoopMcpServer({
+      allowedBridgeExecutables: [process.execPath],
+    });
     try {
       const ctxRes = parseToolText(
         await server2.handleMessage({

@@ -159,7 +159,7 @@ export class AlangBusBridge {
       '--protocol',
       options.protocolName,
     ];
-    if (options.requireSigned) {
+    if (options.requireSigned ?? true) {
       args.push('--require-signed');
     }
     if (options.rolePubKeys) {
@@ -221,7 +221,15 @@ export class AlangBusBridge {
       await attachJsonAtFile('--farkas', 'farkas', options.farkasProof);
       await attachJsonAtFile('--rule-inputs', 'rule_inputs', options.ruleInputs);
 
-      if (options.privKeyHex) args.push('--priv', options.privKeyHex);
+      if (options.privKeyHex) {
+        const keyFilePath = join(tmpDir, 'sender.key.json');
+        await writeFile(
+          keyFilePath,
+          JSON.stringify({ priv_key: options.privKeyHex }),
+          { encoding: 'utf8', mode: 0o600 },
+        );
+        args.push('--key-file', keyFilePath);
+      }
       if (typeof options.fencingToken === 'number') {
         args.push('--fencing', String(options.fencingToken));
       }

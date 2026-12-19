@@ -6,6 +6,7 @@ import {
   mkdir,
   readdir,
   readFile,
+  realpath,
   rm,
   stat,
   writeFile,
@@ -13,7 +14,7 @@ import {
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { dirname, join, relative, resolve, delimiter } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, delimiter } from 'node:path';
 import type { LiveSampleStore } from './samples.ts';
 import type { RecipeRegistry } from './recipes.ts';
 import type {
@@ -54,12 +55,29 @@ function normalizeRelPath(baseDir: string, filePath: string): string {
   return relative(baseDir, filePath).replaceAll('\\', '/');
 }
 
+function assertSafeSubpath(baseDir: string, relPath: string, label: string): string {
+  const cleaned = relPath.trim();
+  if (!cleaned || isAbsolute(cleaned) || /^[a-zA-Z]:/.test(cleaned)) {
+    throw new SandboxIntegrityError([`${label} 禁止使用空路徑或絕對路徑：${relPath}`]);
+  }
+  const absBase = resolve(baseDir);
+  const target = resolve(absBase, cleaned);
+  const rel = relative(absBase, target);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new SandboxIntegrityError([`${label} 路徑嘗試跳出沙盒邊界：${relPath}`]);
+  }
+  return target;
+}
+
 async function listFilesRecursive(dir: string): Promise<string[]> {
   if (!existsSync(dir)) return [];
   const entries = await readdir(dir, { withFileTypes: true });
   const results: string[] = [];
   for (const entry of entries) {
     const full = join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new SandboxIntegrityError([`沙盒目錄內禁止存在符號連結：${normalizeRelPath(dir, full)}`]);
+    }
     if (entry.isDirectory()) {
       results.push(...(await listFilesRecursive(full)));
     } else if (entry.isFile()) {
@@ -227,7 +245,7 @@ export class SandboxRunner implements SandboxHandle {
       'utf8',
     );
     for (const extra of options.snapshot.extraFiles ?? []) {
-      const dest = join(inputDir, extra.path);
+      const dest = assertSafeSubpath(inputDir, extra.path, 'snapshot.extraFiles');
       await mkdir(dirname(dest), { recursive: true });
       await writeFile(dest, extra.content, 'utf8');
     }
@@ -404,7 +422,7 @@ export class SandboxRunner implements SandboxHandle {
     const candidates: Array<{ abs: string; label: string }> = [];
     if (explicitScriptRelPath) {
       candidates.push({
-        abs: resolve(this.rootDir, explicitScriptRelPath),
+        abs: assertSafeSubpath(this.rootDir, explicitScriptRelPath, 'explicitScriptRelPath'),
         label: explicitScriptRelPath,
       });
     }
@@ -490,14 +508,13 @@ export class SandboxRunner implements SandboxHandle {
 
     let resolvedCommand = command;
     let resolvedArgs = args;
-    const useShell =
-      process.platform === 'win32' &&
-      (command === 'verify-output' || command.toLowerCase().endsWith('.cmd'));
+    let useShell = false;
 
-    if (command === 'verify-output' && process.platform === 'win32') {
-      resolvedCommand = join(this.binDir, 'verify-output.cmd');
-    } else if (command === 'verify-output') {
-      resolvedCommand = join(this.binDir, 'verify-output');
+    if (command === 'verify-output') {
+      resolvedCommand = process.execPath;
+      resolvedArgs = [join(this.binDir, 'verify-output.mjs'), ...args];
+    } else if (process.platform === 'win32' && command.toLowerCase().endsWith('.cmd')) {
+      useShell = true;
     }
 
     return new Promise<CommandResult>((resolvePromise, rejectPromise) => {
@@ -532,16 +549,35 @@ export class SandboxRunner implements SandboxHandle {
     });
   }
 
-  /** 將腳本寫入 `/work` 並以目前 Node 24 執行（供 Agent 或 0-Token Replay 使用） */
+  /** 將腳本寫入 `/work` 並以 Node 24 `--permission` 檔案邊界隔離執行（供 Agent 或 0-Token Replay 使用） */
   async runNodeScript(
     scriptContent: string,
     filename = 'generate.mjs',
     timeoutMs = 15_000,
   ): Promise<CommandResult> {
-    const scriptPath = join(this.workDir, filename);
+    const scriptPath = assertSafeSubpath(this.workDir, filename, 'runNodeScript.filename');
     await mkdir(dirname(scriptPath), { recursive: true });
     await writeFile(scriptPath, scriptContent, 'utf8');
-    return this.runCommand(process.execPath, [scriptPath], { timeoutMs });
+    const [realInput, realContext, realWork, realOutput] = await Promise.all([
+      realpath(this.inputDir).catch(() => this.inputDir),
+      realpath(this.contextDir).catch(() => this.contextDir),
+      realpath(this.workDir).catch(() => this.workDir),
+      realpath(this.outputDir).catch(() => this.outputDir),
+    ]);
+    return this.runCommand(
+      process.execPath,
+      [
+        '--permission',
+        `--allow-fs-read=${realInput}`,
+        `--allow-fs-read=${realContext}`,
+        `--allow-fs-read=${realWork}`,
+        `--allow-fs-read=${realOutput}`,
+        `--allow-fs-write=${realWork}`,
+        `--allow-fs-write=${realOutput}`,
+        scriptPath,
+      ],
+      { timeoutMs },
+    );
   }
 
   /** 關閉本機閉環驗證伺服器 */

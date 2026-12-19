@@ -313,26 +313,51 @@ export function verifyDetachedEd25519(
   }
 }
 
+export interface PersistedRevocationRecord {
+  kind: 'pub_key' | 'sig';
+  value: string;
+  revokedAt: string;
+  reason: string;
+}
+
 /**
  * 動態能力憑證毫秒級撤銷清單（CRL）：
- * 支援即時封鎖外洩之主體公鑰或特定單一憑證簽章，立即阻斷飛行中尚未過期之 Token。
+ * 支援即時封鎖外洩之主體公鑰或特定單一憑證簽章，立即阻斷飛行中尚未過期之 Token；
+ * 支援選配持久化回呼與 hydrate() 防止冷重啟後撤銷清單歸零。
  */
 export class CapabilityRevocationRegistry {
   private readonly revokedPubKeys = new Map<string, { revokedAt: string; reason: string }>();
   private readonly revokedSigs = new Map<string, { revokedAt: string; reason: string }>();
+  private onPersist?: (record: PersistedRevocationRecord) => void;
+
+  setPersistenceHook(hook: (record: PersistedRevocationRecord) => void): void {
+    this.onPersist = hook;
+  }
+
+  hydrate(records: PersistedRevocationRecord[]): void {
+    for (const rec of records) {
+      const normalized = rec.value.trim().toLowerCase();
+      if (!normalized) continue;
+      if (rec.kind === 'pub_key') {
+        this.revokedPubKeys.set(normalized, { revokedAt: rec.revokedAt, reason: rec.reason });
+      } else if (rec.kind === 'sig') {
+        this.revokedSigs.set(normalized, { revokedAt: rec.revokedAt, reason: rec.reason });
+      }
+    }
+  }
 
   revokePublicKey(pubKeyHex: string, reason = 'manual_revocation'): void {
-    this.revokedPubKeys.set(pubKeyHex.trim().toLowerCase(), {
-      revokedAt: new Date().toISOString(),
-      reason,
-    });
+    const normalized = pubKeyHex.trim().toLowerCase();
+    const revokedAt = new Date().toISOString();
+    this.revokedPubKeys.set(normalized, { revokedAt, reason });
+    this.onPersist?.({ kind: 'pub_key', value: normalized, revokedAt, reason });
   }
 
   revokeTokenSignature(sigHex: string, reason = 'manual_revocation'): void {
-    this.revokedSigs.set(sigHex.trim().toLowerCase(), {
-      revokedAt: new Date().toISOString(),
-      reason,
-    });
+    const normalized = sigHex.trim().toLowerCase();
+    const revokedAt = new Date().toISOString();
+    this.revokedSigs.set(normalized, { revokedAt, reason });
+    this.onPersist?.({ kind: 'sig', value: normalized, revokedAt, reason });
   }
 
   isRevoked(token: Pick<CapabilityToken, 'pub_key' | 'sig'>): boolean {

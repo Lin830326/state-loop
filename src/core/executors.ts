@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { AgentExecutionContext, AgentExecutor, SandboxHandle } from './types.ts';
 
@@ -279,7 +279,22 @@ async function executeSandboxTool(
             verifyPassed: false,
           };
         }
-        const cmdRes = await ctx.sandbox.runCommand(process.execPath, [fullPath]);
+        const [realInput, realContext, realWork, realOutput] = await Promise.all([
+          realpath(ctx.sandbox.inputDir).catch(() => ctx.sandbox.inputDir),
+          realpath(ctx.sandbox.contextDir).catch(() => ctx.sandbox.contextDir),
+          realpath(ctx.sandbox.workDir).catch(() => ctx.sandbox.workDir),
+          realpath(ctx.sandbox.outputDir).catch(() => ctx.sandbox.outputDir),
+        ]);
+        const cmdRes = await ctx.sandbox.runCommand(process.execPath, [
+          '--permission',
+          `--allow-fs-read=${realInput}`,
+          `--allow-fs-read=${realContext}`,
+          `--allow-fs-read=${realWork}`,
+          `--allow-fs-read=${realOutput}`,
+          `--allow-fs-write=${realWork}`,
+          `--allow-fs-write=${realOutput}`,
+          fullPath,
+        ]);
         return {
           result: {
             ok: cmdRes.exitCode === 0,

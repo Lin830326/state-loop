@@ -24,7 +24,7 @@ import type {
   AlangRulePack,
   AlangWorldEvolutionReport,
 } from './alang-pack.ts';
-import { distillExemplarsPipeline } from './apprenticeship.ts';
+import { assertCleanTextField, distillExemplarsPipeline } from './apprenticeship.ts';
 import type { LearnFromExemplarsOptions, LearnFromExemplarsReport } from './apprenticeship.ts';
 import {
   BurnableHoldoutPool,
@@ -195,6 +195,8 @@ export interface StateKernelOptions<TState = unknown> {
   toolPromotionThreshold?: { minDistinctSessions?: number; minDistinctTasks?: number };
   /** 欄位級雙重安全格標籤映射（供 runReadOnlyTool 與 getAgentContext CaMeL 淨化使用） */
   fieldLabels?: FieldLabelMap;
+  /** 選配動態欄位安全標籤推導器（用於初始陣列為空時，於後續新增外部文字欄位時即時套用 CaMeL Vault 遮蔽） */
+  fieldLabelsResolver?: (state: TState) => FieldLabelMap;
   /** 金絲雀（canary_active）資產之確定性線上抽樣分流比例（0..1，預設 0.2，設為 0 停用分流） */
   canaryTrafficRatio?: number;
   /** 是否在 fulfill() 結束時自動寫入 ExecutionTrace 並回報注入之技能／工具線上成敗（預設 true） */
@@ -239,6 +241,7 @@ export interface InvokeActionOptions {
   params?: Record<string, unknown>;
   goal?: string;
   fencingToken?: number;
+  epistemicInput?: EpistemicInputEnvelope;
 }
 
 export interface FulfillOptions<TState = unknown> {
@@ -477,6 +480,92 @@ function selectActionByIntent(
   return bestScore >= 1 && !tied ? best : undefined;
 }
 
+function isUntrustedPathPattern(path: string, fieldLabels: FieldLabelMap): boolean {
+  const normalized = path.replace(/\[\d+\]/g, '[*]');
+  const direct = fieldLabels[path] ?? fieldLabels[normalized];
+  if (direct && direct.integrityLevel === 'untrusted') return true;
+  for (const [pattern, label] of Object.entries(fieldLabels)) {
+    if (label.integrityLevel !== 'untrusted') continue;
+    if (pattern === path || pattern === normalized) return true;
+    if (path.startsWith(`${pattern}.`) || normalized.startsWith(`${pattern}.`)) return true;
+  }
+  return false;
+}
+
+/**
+ * 偵測轉換函式是否將 `beforeState` 中受 CaMeL Vault 保護之 `untrusted` 欄位原文
+ * 複製到 `afterState` 的非 untrusted（可信）欄位中（防範汙點搬運洗白）。
+ */
+function detectUntrustedTaintLaundering(
+  beforeState: unknown,
+  afterState: unknown,
+  fieldLabels: FieldLabelMap,
+): string | null {
+  const untrustedValues = new Set<string>();
+  const beforeTrustedStrings = new Map<string, string>();
+
+  const collectBefore = (node: unknown, path: string): void => {
+    if (node === null || node === undefined) return;
+    if (typeof node === 'string') {
+      const trimmed = node.trim();
+      if (isUntrustedPathPattern(path, fieldLabels)) {
+        if (trimmed.length >= 8) {
+          untrustedValues.add(trimmed);
+        }
+      } else {
+        beforeTrustedStrings.set(path, node);
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        collectBefore(node[i], `${path}[${i}]`);
+      }
+      return;
+    }
+    if (typeof node === 'object') {
+      const obj = node as Record<string, unknown>;
+      for (const key of Object.keys(obj)) {
+        collectBefore(obj[key], path ? `${path}.${key}` : key);
+      }
+    }
+  };
+  collectBefore(beforeState, '');
+  if (untrustedValues.size === 0) return null;
+
+  let leakedPath: string | null = null;
+  const scanAfter = (node: unknown, path: string): void => {
+    if (leakedPath || node === null || node === undefined) return;
+    if (typeof node === 'string') {
+      if (isUntrustedPathPattern(path, fieldLabels)) return;
+      if (beforeTrustedStrings.get(path) === node) return;
+      for (const secret of untrustedValues) {
+        if (node.includes(secret)) {
+          leakedPath = path || '$';
+          return;
+        }
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        scanAfter(node[i], `${path}[${i}]`);
+        if (leakedPath) return;
+      }
+      return;
+    }
+    if (typeof node === 'object') {
+      const obj = node as Record<string, unknown>;
+      for (const key of Object.keys(obj)) {
+        scanAfter(obj[key], path ? `${path}.${key}` : key);
+        if (leakedPath) return;
+      }
+    }
+  };
+  scanAfter(afterState, '');
+  return leakedPath;
+}
+
 /**
  * 判斷驗證失敗是否「100% 由不可自癒的純輸入紅線錯誤碼構成」。
  * 唯有存在至少一筆 error 級 issue，且所有 error 級 code 皆落於 nonRetryableSet 時，才允許 Fast-Fail 短路。
@@ -516,6 +605,7 @@ export class StateKernel<TState = unknown> {
   readonly maxLessonsInContext: number;
   readonly maxSkillsInContext: number;
   readonly fieldLabels?: FieldLabelMap;
+  private readonly fieldLabelsResolver?: (state: TState) => FieldLabelMap;
   readonly canaryTrafficRatio: number;
   readonly autoTelemetry: boolean;
   readonly sanitizeUntrustedInContext: boolean;
@@ -568,6 +658,7 @@ export class StateKernel<TState = unknown> {
     this.maxLessonsInContext = Math.max(0, options.maxLessonsInContext ?? 5);
     this.maxSkillsInContext = Math.max(0, options.maxSkillsInContext ?? 3);
     this.fieldLabels = options.fieldLabels;
+    this.fieldLabelsResolver = options.fieldLabelsResolver;
     this.canaryTrafficRatio = Math.min(1, Math.max(0, options.canaryTrafficRatio ?? 0.2));
     this.autoTelemetry = options.autoTelemetry ?? true;
     this.sanitizeUntrustedInContext = options.sanitizeUntrustedInContext ?? true;
@@ -584,6 +675,10 @@ export class StateKernel<TState = unknown> {
     this.store =
       options.store ??
       (options.dbPath ? new SqliteKernelStore(options.dbPath) : new InMemoryKernelStore());
+
+    this.revocationRegistry.setPersistenceHook((record) => {
+      this.store.saveRevocation?.(this.driver.domain, record);
+    });
 
     try {
       this.hydrateFromStore();
@@ -700,6 +795,21 @@ export class StateKernel<TState = unknown> {
     for (const hs of savedHandlerStates) {
       this.persistedEffectHandlerStates.set(`${hs.effectName}::${hs.handlerId}`, hs);
     }
+
+    const savedRevocations = this.store.loadRevocations?.(domain) ?? [];
+    if (savedRevocations.length > 0) {
+      this.revocationRegistry.hydrate(savedRevocations);
+    }
+  }
+
+  private resolveEffectiveFieldLabels(state: TState): FieldLabelMap | undefined {
+    const dynamic = this.fieldLabelsResolver?.(state);
+    if (!dynamic && !this.fieldLabels) return undefined;
+    const merged: FieldLabelMap = {
+      ...(dynamic ?? {}),
+      ...(this.fieldLabels ?? {}),
+    };
+    return Object.keys(merged).length > 0 ? merged : undefined;
   }
 
   /**
@@ -725,8 +835,9 @@ export class StateKernel<TState = unknown> {
     let exposedState: TState = rawState;
     let untrustedRefs: AgentKernelContext<TState>['untrustedRefs'];
     let untrustedVault: UntrustedPayloadVault | undefined;
-    if (shouldSanitize && this.fieldLabels && Object.keys(this.fieldLabels).length > 0) {
-      const sanitized = sanitizeStateForPrivilegedPlanner(rawState, this.fieldLabels);
+    const effectiveLabels = shouldSanitize ? this.resolveEffectiveFieldLabels(rawState) : undefined;
+    if (shouldSanitize && effectiveLabels && Object.keys(effectiveLabels).length > 0) {
+      const sanitized = sanitizeStateForPrivilegedPlanner(rawState, effectiveLabels);
       if (sanitized.redactedRefs.length > 0) {
         exposedState = sanitized.sanitizedState as TState;
         untrustedRefs = sanitized.redactedRefs;
@@ -826,6 +937,7 @@ export class StateKernel<TState = unknown> {
       paramKeys,
       maxSkills: this.maxSkillsInContext,
       actorPermissions: actor.permissions,
+      tenantId: actor.tenantId,
       allowedStates: ['active', 'canary_active'],
     }).map((s) => ({
       skillId: s.skillId,
@@ -915,10 +1027,11 @@ export class StateKernel<TState = unknown> {
     ) {
       assertPermission(options.actor, 'state:commit');
     }
-    const guidance = options.guidance.replace(/\s+/g, ' ').trim();
-    if (!guidance) {
+    const rawGuidance = options.guidance.replace(/\s+/g, ' ').trim();
+    if (!rawGuidance) {
       throw new Error('老員工經驗指引（guidance）不可為空');
     }
+    const guidance = assertCleanTextField('guidance', rawGuidance);
     const triggerCodes =
       options.triggerCodes && options.triggerCodes.length > 0
         ? Array.from(new Set(options.triggerCodes.map((c) => c.trim()).filter(Boolean))).sort()
@@ -1261,6 +1374,7 @@ export class StateKernel<TState = unknown> {
           params,
           goal: options.goal,
           fencingToken: options.fencingToken,
+          epistemicInput: options.epistemicInput,
         });
         if (tx.status === 'committed' || tx.status === 'staged') {
           const telemetry = this.emitFulfillTelemetry({
@@ -1753,6 +1867,8 @@ export class StateKernel<TState = unknown> {
       );
     }
 
+    const effectiveEpistemic = this.enforceEpistemicInput(options.epistemicInput);
+
     const tx =
       action.tier === 'tier0_wasm'
         ? await this.executeWasmReflexAction(action, options)
@@ -1764,7 +1880,7 @@ export class StateKernel<TState = unknown> {
             sourceCode: action.sourceCode,
             params: options.params ?? {},
             tokensUsed: 0,
-            epistemicLevel: 'verified',
+            epistemicLevel: effectiveEpistemic,
             incomingFencingToken: options.fencingToken,
           });
 
@@ -1909,20 +2025,31 @@ export class StateKernel<TState = unknown> {
           `動作 "${action}" 跨越主體保護閘門 [${restrictedGates.join(', ')}]，必須提供 Ed25519 CapabilityToken`,
         );
       }
+      if (
+        !this.flowPolicy.trustedPublicKeys ||
+        Object.keys(this.flowPolicy.trustedPublicKeys).length === 0
+      ) {
+        throw new CapabilitySecurityError(
+          'E_PRINCIPAL_UNAUTHORIZED',
+          '啟用 CapabilityToken 閘門時必須於 flowPolicy.trustedPublicKeys 釘選可信主體公鑰清單（fail-closed，禁止自簽金鑰）',
+        );
+      }
       this.revocationRegistry.assertNotRevoked(capabilityToken);
-      const expectedSpecHash = capabilityToken.spec_hash
-        ? await this.flowPolicy.pack.getModuleHash()
-        : undefined;
+      const expectedSpecHash = await this.flowPolicy.pack.getModuleHash();
+      if (!capabilityToken.spec_hash || !capabilityToken.spec_hash.trim()) {
+        throw new CapabilitySecurityError(
+          'E_INVALID_CAPABILITY_SIG',
+          'CapabilityToken 缺少必要之 spec_hash 規格雜湊綁定',
+        );
+      }
       for (const gate of restrictedGates) {
         const reqPrincipal = gatePrincipals[gate];
-        if (this.flowPolicy.trustedPublicKeys) {
-          const boundKind = this.flowPolicy.trustedPublicKeys[capabilityToken.pub_key];
-          if (boundKind !== reqPrincipal) {
-            throw new CapabilitySecurityError(
-              'E_PRINCIPAL_UNAUTHORIZED',
-              `公鑰未授權為主體 "${reqPrincipal}"（無法通過閘門 "${gate}"）`,
-            );
-          }
+        const boundKind = this.flowPolicy.trustedPublicKeys[capabilityToken.pub_key];
+        if (boundKind !== reqPrincipal) {
+          throw new CapabilitySecurityError(
+            'E_PRINCIPAL_UNAUTHORIZED',
+            `公鑰未授權為主體 "${reqPrincipal}"（無法通過閘門 "${gate}"）`,
+          );
         }
         verifyCapabilityToken(capabilityToken, {
           requiredPrincipal: reqPrincipal,
@@ -1930,8 +2057,21 @@ export class StateKernel<TState = unknown> {
           expectedSpecHash,
         });
       }
-      const flowFenceScope = `${this.driver.domain}::${actor.tenantId}::flow::${tx.txId}`;
-      this.fencingSequencer.validateAndAdvance(flowFenceScope, capabilityToken.fencing_token);
+      const flowFenceTenantKey = `${actor.tenantId}::flow`;
+      const flowFenceScope = `${this.driver.domain}::${flowFenceTenantKey}`;
+      const advancedFlowFence = this.fencingSequencer.validateAndAdvance(
+        flowFenceScope,
+        capabilityToken.fencing_token,
+      );
+      this.store.saveWatermark?.({
+        domain: this.driver.domain,
+        tenantId: flowFenceTenantKey,
+        currentVersion: tx.baseVersion,
+        lastFencingToken: advancedFlowFence,
+        activeSpecHash: expectedSpecHash,
+        casMerkleRoot: this.lastCasMerkleRoot,
+        updatedAt: new Date().toISOString(),
+      });
       tx.capabilityToken = capabilityToken;
     }
 
@@ -1943,7 +2083,8 @@ export class StateKernel<TState = unknown> {
       actor,
       currentVersion,
     });
-    const ruleInputs = { ...(extracted ?? {}), ...(extraRuleInputs ?? {}) };
+    // 可信 ruleInputsExtractor 欄位具最高優先權，禁止被呼叫端 extraRuleInputs 覆寫
+    const ruleInputs = { ...(extraRuleInputs ?? {}), ...(extracted ?? {}) };
 
     const step = this.flowPolicy.pack.stepFlow<AlangFlowContextShape>(
       this.flowPolicy.flowName,
@@ -2017,15 +2158,23 @@ export class StateKernel<TState = unknown> {
       mode?: 'replace' | 'patch';
       /** 顯式允許移除或重構替換的舊結晶記憶名稱清單（未授權且未列入時禁止靜默省略/改名） */
       allowedRemovedMemories?: string[];
+      /** 顯式允許移除或重構替換的舊規則名稱清單（未授權且未列入時禁止靜默省略/改名） */
+      allowedRemovedRules?: string[];
     },
   ): Promise<EvolveRulePacksReport> {
     assertPermission(actor, 'state:approve');
 
     const mode = options?.mode ?? 'replace';
     const allowedRemoved = new Set(options?.allowedRemovedMemories ?? []);
+    const allowedRemovedRules = new Set(options?.allowedRemovedRules ?? []);
     if (allowedRemoved.size > 0 && options?.humanAuthorized !== true) {
       throw new Error(
         `E_MEMORY_ILLEGAL_DELETION: 指定 allowedRemovedMemories (${[...allowedRemoved].join(', ')}) 必須搭配 humanAuthorized: true 才可移除或重構替換既有結晶記憶`,
+      );
+    }
+    if (allowedRemovedRules.size > 0 && options?.humanAuthorized !== true) {
+      throw new Error(
+        `E_RULE_ILLEGAL_DELETION: 指定 allowedRemovedRules (${[...allowedRemovedRules].join(', ')}) 必須搭配 humanAuthorized: true 才可移除或重構替換既有規則`,
       );
     }
     const effectiveNextPacks: AlangRulePack[] =
@@ -2057,6 +2206,13 @@ export class StateKernel<TState = unknown> {
             );
           }
         }
+        for (const oldRule of oldPack.catalog.rules) {
+          if (!nextRuleNames.has(oldRule)) {
+            throw new Error(
+              `E_RULE_ILLEGAL_DELETION: 規則 "${oldRule}" 在未授權情況下遭到省略或改名刪除（防規則漂白；需 humanAuthorized: true 方可移除或重構替換）`,
+            );
+          }
+        }
         for (const oldWorld of oldPack.catalog.worlds) {
           if (!nextWorldNames.has(oldWorld)) {
             throw new Error(
@@ -2065,14 +2221,27 @@ export class StateKernel<TState = unknown> {
           }
         }
       }
-    } else if (allowedRemoved.size > 0) {
-      // 即使 humanAuthorized: true，若顯式提供 allowedRemovedMemories 則只允許刪除清單內項目
-      for (const oldPack of this.rulePacksData) {
-        for (const oldMem of oldPack.catalog.memories) {
-          if (!nextMemoryNames.has(oldMem) && !allowedRemoved.has(oldMem)) {
-            throw new Error(
-              `E_MEMORY_ILLEGAL_DELETION: 結晶記憶 "${oldMem}" 未列於 allowedRemovedMemories，拒絕刪除`,
-            );
+    } else {
+      // 即使 humanAuthorized: true，若顯式提供 allowedRemovedMemories / allowedRemovedRules 則只允許刪除清單內項目
+      if (allowedRemoved.size > 0) {
+        for (const oldPack of this.rulePacksData) {
+          for (const oldMem of oldPack.catalog.memories) {
+            if (!nextMemoryNames.has(oldMem) && !allowedRemoved.has(oldMem)) {
+              throw new Error(
+                `E_MEMORY_ILLEGAL_DELETION: 結晶記憶 "${oldMem}" 未列於 allowedRemovedMemories，拒絕刪除`,
+              );
+            }
+          }
+        }
+      }
+      if (allowedRemovedRules.size > 0) {
+        for (const oldPack of this.rulePacksData) {
+          for (const oldRule of oldPack.catalog.rules) {
+            if (!nextRuleNames.has(oldRule) && !allowedRemovedRules.has(oldRule)) {
+              throw new Error(
+                `E_RULE_ILLEGAL_DELETION: 規則 "${oldRule}" 未列於 allowedRemovedRules，拒絕刪除`,
+              );
+            }
           }
         }
       }
@@ -2266,6 +2435,20 @@ export class StateKernel<TState = unknown> {
 
     for (const action of activeActions) {
       if (action.tier === 'tier0_wasm') {
+        if (action.validatedRuleDigest && action.validatedRuleDigest !== rulePackDigest) {
+          const reason = '規則已升級，Tier-0 WASM 反射動作無法自動回歸，須依新版規則重新編譯驗真';
+          const invalidated = this.actionRegistry.invalidate(
+            this.driver.domain,
+            actor.tenantId,
+            action.name,
+            reason,
+          );
+          if (invalidated) {
+            this.store.saveAction(invalidated);
+          }
+          invalidatedActions.push({ actionId: action.actionId, name: action.name, reason });
+          continue;
+        }
         const updated = this.actionRegistry.updateValidatedDigest(
           this.driver.domain,
           actor.tenantId,
@@ -2292,6 +2475,27 @@ export class StateKernel<TState = unknown> {
       }
 
       if (observations.length === 0) {
+        if (action.validatedRuleDigest && action.validatedRuleDigest !== rulePackDigest) {
+          const reason = '規則已升級且缺乏歷史回歸樣本，無法驗證舊結晶 Action 與新版規則相容';
+          const invalidated = this.actionRegistry.invalidate(
+            this.driver.domain,
+            actor.tenantId,
+            action.name,
+            reason,
+          );
+          if (invalidated) {
+            this.store.saveAction(invalidated);
+            this.observer.unmarkCrystallized(
+              this.driver.domain,
+              actor.tenantId,
+              action.diffSignature,
+              action.paramKeys,
+              action.normalizedHash,
+            );
+          }
+          invalidatedActions.push({ actionId: action.actionId, name: action.name, reason });
+          continue;
+        }
         const updated = this.actionRegistry.updateValidatedDigest(
           this.driver.domain,
           actor.tenantId,
@@ -3064,6 +3268,18 @@ export class StateKernel<TState = unknown> {
       const afterState = isolated.nextState;
       tx.afterState = afterState;
       tx.diffPaths = computeStateDiffPaths(beforeState, afterState);
+
+      // CaMeL 汙點搬運洗白防線：禁止轉換函式將受 Vault 保護之 untrusted 欄位原文複製到非 untrusted 欄位明文洩出
+      const taintLabels = this.resolveEffectiveFieldLabels(beforeState);
+      if (taintLabels && Object.keys(taintLabels).length > 0) {
+        const launderedPath = detectUntrustedTaintLaundering(beforeState, afterState, taintLabels);
+        if (launderedPath) {
+          throw new EpistemicSecurityError(
+            'E_EPISTEMIC_TAINT_VIOLATION',
+            `偵測到疑似汙點搬運洗白：受保護之 untrusted 欄位內容遭複製至未受保護路徑 "${launderedPath}"`,
+          );
+        }
+      }
 
       const combinedReport = await this.validateStateWithValidators(
         beforeState,

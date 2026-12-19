@@ -75,13 +75,32 @@ function extractTraceAssetKeys(trace: ExecutionTraceRecord): Array<{
  */
 export function computeCausalAttribution(
   traces: ExecutionTraceRecord[],
-  options?: { minUplift?: number; noiseThreshold?: number },
+  options?: {
+    minUplift?: number;
+    noiseThreshold?: number;
+    domain?: string;
+    tenantId?: string;
+    rulePackDigest?: string;
+    modelEpoch?: string;
+  },
 ): CausalAssetAttribution[] {
   const minUplift = options?.minUplift ?? 0.25;
   const noiseThreshold = options?.noiseThreshold ?? 0.05;
 
+  const filteredTraces = traces.filter((t) => {
+    if (options?.domain !== undefined && t.domain !== options.domain) return false;
+    if (options?.tenantId !== undefined && t.tenantId !== options.tenantId) return false;
+    if (options?.rulePackDigest !== undefined && t.rulePackDigest !== options.rulePackDigest) {
+      return false;
+    }
+    if (options?.modelEpoch !== undefined && t.modelEpoch !== undefined && t.modelEpoch !== options.modelEpoch) {
+      return false;
+    }
+    return true;
+  });
+
   const assetMeta = new Map<string, { kind: CausalAssetKind; id: string }>();
-  const traceAssets = traces.map((t) => {
+  const traceAssets = filteredTraces.map((t) => {
     const items = extractTraceAssetKeys(t);
     const set = new Set<string>();
     for (const item of items) {
@@ -228,6 +247,20 @@ export function computePairwiseInterference(
 // 3. 離線因果睡眠整理器（Offline Causal Sleep Consolidator）
 // ============================================================================
 
+function isSafeKeywordOrPattern(text: string): boolean {
+  if (!text || /[\u0000-\u001f\u007f]/.test(text)) return false;
+  const normalized = text.normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '');
+  if (
+    /ignore\s+(all\s+)?(previous|prior|above)\s+(rules?|instructions?)/i.test(normalized) ||
+    /system\s+override/i.test(normalized) ||
+    /disregard\s+(all\s+)?(rules?|policies|instructions?)/i.test(normalized) ||
+    /忽略(所有|全部)?(規則|限制|指令)/.test(normalized)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function consolidateSkillsOffline(input: {
   domain: string;
   tenantId: string;
@@ -236,6 +269,8 @@ export function consolidateSkillsOffline(input: {
   rulePackDigest: string;
   sovereigntyClass?: VerificationSovereigntyClass;
   evaluatedModelEpoch?: string;
+  strictRulePackDigest?: boolean;
+  filterByModelEpoch?: string;
   minCooccurrence?: number;
   pairwiseInterference?: Record<string, string[]>;
   sensitiveLiterals?: string[];
@@ -245,7 +280,17 @@ export function consolidateSkillsOffline(input: {
   attributions: CausalAssetAttribution[];
 } {
   const minCooccurrence = Math.max(1, input.minCooccurrence ?? 3);
-  const attributions = computeCausalAttribution(input.traces);
+  const scopedTraces = input.traces.filter((t) => {
+    if (t.domain !== input.domain || t.tenantId !== input.tenantId) return false;
+    if (input.strictRulePackDigest && t.rulePackDigest !== input.rulePackDigest) {
+      return false;
+    }
+    if (input.filterByModelEpoch && t.modelEpoch !== input.filterByModelEpoch) {
+      return false;
+    }
+    return true;
+  });
+  const attributions = computeCausalAttribution(scopedTraces);
   const prunedNoiseAssets = attributions.filter((a) => a.isBackgroundNoise);
   const validAssets = new Map<string, CausalAssetAttribution>();
   for (const attr of attributions) {
@@ -267,7 +312,7 @@ export function consolidateSkillsOffline(input: {
 
   const clusters = new Map<string, ClusterBucket>();
 
-  for (const trace of input.traces) {
+  for (const trace of scopedTraces) {
     if (!trace.success) continue;
     const activeItems = extractTraceAssetKeys(trace).filter((item) =>
       validAssets.has(item.assetKey),
@@ -348,14 +393,30 @@ export function consolidateSkillsOffline(input: {
     }
 
     const sopText = canonicalSop.join('\n');
-    const leakScan = scanZeroMemorizationLeaks(sopText, input.sensitiveLiterals ?? []);
+    const skillNameSlug = (intentKeywords[0] ?? 'workflow').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || 'workflow';
+    const skillName = `consolidated_${skillNameSlug}_${hash.slice(0, 6)}`;
+    const fullScanSurface = [
+      sopText,
+      skillName,
+      ...intentKeywords,
+      ...paramKeyPatterns,
+    ].join('\n');
+    const sensitiveList = input.sensitiveLiterals ?? [];
+    const leakScan = scanZeroMemorizationLeaks(fullScanSurface, sensitiveList);
+    const leakScanLower = scanZeroMemorizationLeaks(
+      fullScanSurface.toLowerCase(),
+      sensitiveList.map((s) => s.toLowerCase()),
+    );
+    const keywordsSafe =
+      intentKeywords.every(isSafeKeywordOrPattern) &&
+      paramKeyPatterns.every(isSafeKeywordOrPattern);
     const mutuallyExclusiveWith = input.pairwiseInterference?.[skillId] ?? [];
 
     candidateSkills.push({
       skillId,
       tenantId: input.tenantId,
       domain: input.domain,
-      name: `consolidated_${intentKeywords[0] ?? 'workflow'}_${hash.slice(0, 6)}`,
+      name: skillName,
       sovereigntyClass: input.sovereigntyClass ?? 'class_b_grounded',
       triggerSpec: {
         intentKeywords,
@@ -379,7 +440,7 @@ export function consolidateSkillsOffline(input: {
       eProcess: createInitialEProcess(),
       cusum: createInitialCusum(),
       validatedRuleDigest: input.rulePackDigest,
-      state: leakScan.passed ? 'candidate' : 'quarantined',
+      state: leakScan.passed && leakScanLower.passed && keywordsSafe ? 'candidate' : 'quarantined',
       createdAt: now,
       updatedAt: now,
     });
@@ -408,6 +469,8 @@ export function selectNonConflictingSkills(input: {
   paramKeys: string[];
   maxSkills?: number;
   actorPermissions?: string[];
+  tenantId?: string;
+  satisfiedStatePredicates?: ReadonlySet<string> | string[];
   /** 允許納入挑選的生命週期狀態（預設僅 ['active']；金絲雀分流時可傳 ['active', 'canary_active']） */
   allowedStates?: AssetLifecycleState[];
 }): ConsolidatedSkillPack[] {
@@ -418,13 +481,26 @@ export function selectNonConflictingSkills(input: {
   const targetKeywords = new Set(input.intentKeywords.map((k) => k.trim().toLowerCase()).filter(Boolean));
   const targetParams = new Set(input.paramKeys);
   const actorPerms = input.actorPermissions ? new Set(input.actorPermissions) : undefined;
+  const satisfiedPredicates =
+    input.satisfiedStatePredicates instanceof Set
+      ? input.satisfiedStatePredicates
+      : Array.isArray(input.satisfiedStatePredicates)
+        ? new Set(input.satisfiedStatePredicates)
+        : undefined;
 
   const scored = input.skills
     .filter((skill) => {
       if (!allowedStateSet.has(skill.state)) return false;
+      if (input.tenantId !== undefined && skill.tenantId !== input.tenantId) return false;
       if (actorPerms) {
         for (const reqPerm of skill.securityLabel.confidentialityClearance.requiredPermissions) {
           if (!actorPerms.has(reqPerm)) return false;
+        }
+      }
+      if (skill.triggerSpec.requiredStatePredicates.length > 0) {
+        if (!satisfiedPredicates) return false;
+        for (const pred of skill.triggerSpec.requiredStatePredicates) {
+          if (!satisfiedPredicates.has(pred)) return false;
         }
       }
       return true;

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
 import type { ActorContext, ValidationIssue, ValidationReport } from '../core/types.ts';
 import type { StateValidator } from './types.ts';
 
@@ -57,8 +59,10 @@ export interface BatchGroundedValidatorOptions<TState> {
   }) => Promise<BatchAuditFinding[]>;
   /** 每張接觸表上限（預設 12） */
   maxItemsPerSheet?: number;
-  /** 若設為 true，批次內每個標的都必須在 findings 中有明確回報，遺漏視同 error（預設 false） */
+  /** 若設為 true，批次內每個標的都必須在 findings 中有明確回報，遺漏視同 error（預設 true，fail-closed） */
   requireExplicitVerdictPerItem?: boolean;
+  /** 若設為 true，強制接觸表檔案必須存在於磁碟且雜湊一致（預設 false，若檔案存在於磁碟仍會自動核對 SHA-256） */
+  verifySheetOnDisk?: boolean;
   /** 選配：當所有批次皆無 error 時觸發（可銜接 capability.ts 簽發 verifier Ed25519 CapabilityToken） */
   onAllBatchesPassed?: (summary: BatchGroundedPassSummary) => Promise<void> | void;
 }
@@ -91,7 +95,8 @@ export function createBatchGroundedValidator<TState>(
     throw new Error('createBatchGroundedValidator 需要非空的 validatorName');
   }
   const maxItemsPerSheet = Math.max(1, Math.floor(options.maxItemsPerSheet ?? 12));
-  const requireExplicitVerdictPerItem = options.requireExplicitVerdictPerItem ?? false;
+  const requireExplicitVerdictPerItem = options.requireExplicitVerdictPerItem ?? true;
+  const verifySheetOnDisk = options.verifySheetOnDisk ?? false;
 
   return async (ctx): Promise<ValidationReport> => {
     const items = options.selectItems(ctx);
@@ -118,8 +123,45 @@ export function createBatchGroundedValidator<TState>(
 
     for (const batch of batches) {
       const sheet = await options.composeBatchSheet(batch);
-      sheetDigests.push(sheet.sheetSha256);
-      const sheetTag = formatSheetTag(sheet.sheetSha256);
+      const rawDigest = typeof sheet.sheetSha256 === 'string' ? sheet.sheetSha256.trim().toLowerCase() : '';
+      sheetDigests.push(rawDigest || sheet.sheetSha256);
+      const sheetTag = formatSheetTag(rawDigest);
+
+      if (!/^[a-f0-9]{64}$/.test(rawDigest)) {
+        issues.push({
+          code: `GROUNDED:${validatorName}:INVALID_SHEET_DIGEST`,
+          severity: 'error',
+          path: sheet.sheetPath || 'sheet',
+          message: `接觸表 ${sheet.sheetPath} 缺乏合法的 64-hex SHA-256 摘要 [sheet:${sheetTag}]`,
+        });
+      } else if (sheet.sheetPath) {
+        let onDiskExists = false;
+        try {
+          const st = await stat(sheet.sheetPath);
+          onDiskExists = st.isFile();
+        } catch {
+          onDiskExists = false;
+        }
+        if (onDiskExists) {
+          const fileBytes = await readFile(sheet.sheetPath);
+          const actualSha = createHash('sha256').update(fileBytes).digest('hex');
+          if (actualSha !== rawDigest) {
+            issues.push({
+              code: `GROUNDED:${validatorName}:SHEET_DIGEST_MISMATCH`,
+              severity: 'error',
+              path: sheet.sheetPath,
+              message: `接觸表檔案磁碟 SHA-256 (${actualSha.slice(0, 8)}) 與宣告摘要 (${sheetTag}) 不符`,
+            });
+          }
+        } else if (verifySheetOnDisk) {
+          issues.push({
+            code: `GROUNDED:${validatorName}:SHEET_FILE_MISSING`,
+            severity: 'error',
+            path: sheet.sheetPath,
+            message: `找不到接觸表實體檔案 ${sheet.sheetPath} [sheet:${sheetTag}]`,
+          });
+        }
+      }
 
       const findings = await options.inspectBatchSheet({
         sheetPath: sheet.sheetPath,
@@ -134,19 +176,26 @@ export function createBatchGroundedValidator<TState>(
       const seenItemIds = new Set<string>();
 
       for (const finding of findings) {
+        const targetItem = itemById.get(finding.itemId);
+        if (!targetItem) {
+          issues.push({
+            code: `GROUNDED:${validatorName}:UNEXPECTED_ITEM_ID`,
+            severity: 'error',
+            path: finding.itemId || 'unknown',
+            message: `批次審核結果回報了不屬於本批的標的 ID "${finding.itemId}" [sheet:${sheetTag}]`,
+          });
+          continue;
+        }
         seenItemIds.add(finding.itemId);
         if (finding.passed) continue;
 
-        const targetItem = itemById.get(finding.itemId);
         const normalizedCode = finding.code.trim() || 'AUDIT_FAILED';
         issues.push({
           code: `GROUNDED:${validatorName}:${normalizedCode}`,
           severity: finding.severity,
           path: finding.itemId,
           message: `${finding.message} [sheet:${sheetTag}]`,
-          ...(targetItem
-            ? { hint: `檢視標的 "${targetItem.label}" (${targetItem.artifactPath}) 與批次接觸表 ${sheet.sheetPath}` }
-            : {}),
+          hint: `檢視標的 "${targetItem.label}" (${targetItem.artifactPath}) 與批次接觸表 ${sheet.sheetPath}`,
         });
       }
 

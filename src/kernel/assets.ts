@@ -490,11 +490,17 @@ export class ToolRegistry {
       if (!existing.distinctSessionIds.includes(input.sessionId)) {
         existing.distinctSessionIds.push(input.sessionId);
       }
-      if (tier !== 'tier2_attested_cli' && input.sourceCode.length < existing.sourceCode.length) {
+      const canMutateInPlace =
+        existing.state === 'candidate' || existing.state === 'qualifying';
+      if (
+        canMutateInPlace &&
+        tier !== 'tier2_attested_cli' &&
+        input.sourceCode.length < existing.sourceCode.length
+      ) {
         existing.sourceCode = input.sourceCode;
         existing.astCanonicalHash = astCanonicalHash;
       }
-      if (input.externalBridge) {
+      if (canMutateInPlace && input.externalBridge) {
         existing.externalBridge = structuredClone(input.externalBridge);
       }
       existing.updatedAt = now;

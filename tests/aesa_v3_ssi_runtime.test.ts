@@ -408,8 +408,23 @@ test('混沌劇本 F（隱式控制流汙點洗白防護、無限維度血統與
   assert.equal(leakyScan.passed, false);
   assert.deepEqual(leakyScan.leakedLiterals, ['CUST_SECRET_88421']);
 
+  // 註解與 https:// URL 原文同樣會持久化與匯出，內含機密字面量必須攔截（不得靠 // 繞過）
+  const commentLeakyScan = scanZeroMemorizationLeaks(
+    `// comment mentioning CUST_SECRET_88421 must NOT be ignored\n(state, params) => state.customerId === params.targetId`,
+    ['CUST_SECRET_88421'],
+  );
+  assert.equal(commentLeakyScan.passed, false);
+  assert.deepEqual(commentLeakyScan.leakedLiterals, ['CUST_SECRET_88421']);
+
+  const urlLeakyScan = scanZeroMemorizationLeaks(
+    `參閱 https://internal.local/CUST_SECRET_88421 說明`,
+    ['CUST_SECRET_88421'],
+  );
+  assert.equal(urlLeakyScan.passed, false);
+  assert.deepEqual(urlLeakyScan.leakedLiterals, ['CUST_SECRET_88421']);
+
   const cleanScan = scanZeroMemorizationLeaks(
-    `// comment mentioning CUST_SECRET_88421 is ignored\n(state, params) => state.customerId === params.targetId`,
+    `(state, params) => state.customerId === params.targetId`,
     ['CUST_SECRET_88421'],
   );
   assert.equal(cleanScan.passed, true);

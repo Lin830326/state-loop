@@ -233,7 +233,11 @@ function readDotPath(root: unknown, dotPath: string): unknown {
   const parts = dotPath.split('.').filter(Boolean);
   let cur: unknown = root;
   for (const part of parts) {
+    if (part === '__proto__' || part === 'constructor' || part === 'prototype') {
+      return undefined;
+    }
     if (cur === null || cur === undefined || typeof cur !== 'object') return undefined;
+    if (!Object.prototype.hasOwnProperty.call(cur, part)) return undefined;
     cur = (cur as Record<string, unknown>)[part];
   }
   return cur;
@@ -242,14 +246,49 @@ function readDotPath(root: unknown, dotPath: string): unknown {
 /**
  * 將宣告式 JSON 規則清單編譯為純 TypeScript `StateValidator<TState>`：
  * - 線性 O(N) 確定性檢查，完全零外部依賴、不需安裝 alang 即可直接運作
+ * - 動態門檻（thresholdStatePath / maxTotalStatePath）強制從不可竄改的 before 狀態讀取，
+ *   並禁止轉換函式在同一筆提交內竄改、刪除或拉高該上限欄位（fail-closed）
  */
 export function createDeclarativeRuleValidator<TState = Record<string, unknown>>(
   specs: DeclarativeRuleSpec[],
 ): StateValidator<TState> {
-  return ({ after }): ValidationReport => {
+  return ({ before, after }): ValidationReport => {
     const issues: ValidationIssue[] = [];
 
     for (const spec of specs) {
+      const checkedPolicyPaths = new Set<string>();
+      const resolveImmutableStateLimit = (
+        statePath: string,
+        fallbackCode: string,
+      ): number | undefined => {
+        const beforeRaw = readDotPath(before, statePath);
+        const afterRaw = readDotPath(after, statePath);
+        const beforeNum =
+          typeof beforeRaw === 'number' && Number.isFinite(beforeRaw) ? beforeRaw : undefined;
+        const afterNum =
+          typeof afterRaw === 'number' && Number.isFinite(afterRaw) ? afterRaw : undefined;
+
+        if (!checkedPolicyPaths.has(statePath)) {
+          checkedPolicyPaths.add(statePath);
+          if (beforeNum === undefined) {
+            issues.push({
+              code: 'E_RULE_THRESHOLD_MISSING',
+              message: `規則參考之動態上限欄位 "${statePath}" 在變更前狀態缺失或非有限數值（fail-closed）`,
+              severity: 'error',
+              path: statePath,
+            });
+          } else if (afterNum === undefined || afterNum !== beforeNum) {
+            issues.push({
+              code: 'E_POLICY_LIMIT_TAMPERED',
+              message: `禁止於狀態轉換中竄改、刪除或調整受規則引用之政策上限欄位 "${statePath}"（原值 ${beforeNum}，試圖改為 ${String(afterRaw)}）`,
+              severity: 'error',
+              path: statePath,
+            });
+          }
+        }
+        return beforeNum ?? (fallbackCode ? undefined : undefined);
+      };
+
       const rawCollection = readDotPath(after, spec.collectionPath);
       if (!Array.isArray(rawCollection)) {
         issues.push({
@@ -376,7 +415,10 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
             cond.threshold !== undefined
               ? cond.threshold
               : cond.thresholdStatePath
-                ? Number(readDotPath(after, cond.thresholdStatePath))
+                ? resolveImmutableStateLimit(
+                    cond.thresholdStatePath,
+                    cond.code ?? 'E_FLAG_REQUIRED_ABOVE_THRESHOLD',
+                  )
                 : undefined;
           if (
             typeof rawNum === 'number' &&
@@ -413,7 +455,14 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
 
         if (spec.sumCap) {
           const sumVal = item[spec.sumCap.field];
-          if (typeof sumVal === 'number' && Number.isFinite(sumVal)) {
+          if (typeof sumVal !== 'number' || !Number.isFinite(sumVal) || sumVal < 0) {
+            issues.push({
+              code: spec.sumCap.code ?? 'E_SUM_CAP_INVALID_VALUE',
+              message: `${basePath}.${spec.sumCap.field} 必須為非負有限數值，禁止以負值或非數值抵銷累計上限（實得 ${String(sumVal)}）`,
+              severity: 'error',
+              path: `${basePath}.${spec.sumCap.field}`,
+            });
+          } else {
             runningSum += sumVal;
           }
         }
@@ -424,7 +473,10 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
           spec.sumCap.maxTotal !== undefined
             ? spec.sumCap.maxTotal
             : spec.sumCap.maxTotalStatePath
-              ? Number(readDotPath(after, spec.sumCap.maxTotalStatePath))
+              ? resolveImmutableStateLimit(
+                  spec.sumCap.maxTotalStatePath,
+                  spec.sumCap.code ?? 'E_SUM_CAP_EXCEEDED',
+                )
               : undefined;
         if (cap !== undefined && Number.isFinite(cap) && runningSum > cap) {
           issues.push({
@@ -782,8 +834,20 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
     actionMatchStrategy: options.kernelOverrides?.actionMatchStrategy ?? 'param_keys_unique',
     autoTelemetry: options.kernelOverrides?.autoTelemetry ?? true,
     fieldLabels: hasUntrustedLabels ? mergedFieldLabels : undefined,
+    fieldLabelsResolver: shouldAutoDetect
+      ? (liveState: TState) => ({
+          ...inferFieldLabelsFromSampleState(liveState, {
+            tenantId,
+            autoDetect: true,
+            untrustedPaths: options.untrustedPaths,
+            excludePaths: options.excludeUntrustedPaths,
+          }).fieldLabels,
+          ...mergedFieldLabels,
+        })
+      : undefined,
     sanitizeUntrustedInContext:
-      options.kernelOverrides?.sanitizeUntrustedInContext ?? hasUntrustedLabels,
+      options.kernelOverrides?.sanitizeUntrustedInContext ??
+      (hasUntrustedLabels || shouldAutoDetect),
     nonRetryableErrorCodes:
       options.nonRetryableErrorCodes ?? options.kernelOverrides?.nonRetryableErrorCodes,
     autoSupersedeOnFallback:
@@ -791,13 +855,22 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
     runtimeLimits: mergedLimits,
   });
 
-  const defaultActor: ActorContext = {
-    userId: 'app-agent',
-    tenantId,
-    roles: ['editor'],
-    permissions: ['snapshot:read', 'state:commit', 'state:rollback'],
-    rlsScope: {},
-  };
+  const defaultActor: ActorContext =
+    preset === 'mcp_readonly_inspector'
+      ? {
+          userId: 'app-inspector',
+          tenantId,
+          roles: ['viewer'],
+          permissions: ['snapshot:read'],
+          rlsScope: {},
+        }
+      : {
+          userId: 'app-agent',
+          tenantId,
+          roles: ['editor'],
+          permissions: ['snapshot:read', 'state:commit', 'state:rollback'],
+          rlsScope: {},
+        };
 
   const approverActor: ActorContext = {
     userId: 'app-approver',

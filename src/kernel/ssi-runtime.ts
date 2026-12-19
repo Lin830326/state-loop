@@ -312,14 +312,12 @@ export function scanZeroMemorizationLeaks(
   sourceCode: string,
   sensitiveLiterals: string[],
 ): ZeroMemorizationScanResult {
-  const withoutComments = sourceCode
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/\/\/[^\n\r]*/g, ' ');
+  // 不可剝除 `//` 或 `/* */` 註解：註解內容與含 `https://` 之 URL 原文均會持久化並匯出至 SKILL.md / lessons.md
   const leaked = new Set<string>();
   for (const raw of sensitiveLiterals) {
     const literal = raw.trim();
     if (literal.length < 3) continue;
-    if (withoutComments.includes(literal)) {
+    if (sourceCode.includes(literal)) {
       leaked.add(literal);
     }
   }
@@ -475,16 +473,13 @@ parentPort.on('message', (req) => {
     }
 
     const sandbox = Object.create(null);
-    sandbox.__stateJson = stateJson;
-    sandbox.__paramsJson = paramsJson;
-    sandbox.__envJson = envJson;
-    sandbox.__readOnly = mode === 'readonly';
 
     const ctx = vm.createContext(sandbox, {
       codeGeneration: { strings: false, wasm: false },
+      microtaskMode: 'afterEvaluate',
     });
 
-    // 封鎖非確定性內建 API（Math.random / Date）
+    // 封鎖非確定性與非同步逃逸 API（Math.random / Date / FinalizationRegistry）
     vm.runInContext(
       '(function() {' +
       '  function deny(api) {' +
@@ -500,6 +495,31 @@ parentPort.on('message', (req) => {
       '  BlockedDate.UTC = function() { deny("Date.UTC()"); };' +
       '  Object.freeze(BlockedDate);' +
       '  Object.defineProperty(globalThis, "Date", { value: BlockedDate, writable: false, configurable: false });' +
+      '  if (typeof FinalizationRegistry !== "undefined") {' +
+      '    function BlockedFR() { deny("FinalizationRegistry"); }' +
+      '    Object.freeze(BlockedFR);' +
+      '    Object.defineProperty(globalThis, "FinalizationRegistry", { value: BlockedFR, writable: false, configurable: false });' +
+      '  }' +
+      '  if (typeof Promise !== "undefined") {' +
+      '    if (Promise.prototype) {' +
+      '      Object.defineProperty(Promise.prototype, "then", { value: function() { deny("Promise.prototype.then"); }, writable: false, configurable: false });' +
+      '      Object.defineProperty(Promise.prototype, "catch", { value: function() { deny("Promise.prototype.catch"); }, writable: false, configurable: false });' +
+      '      Object.defineProperty(Promise.prototype, "finally", { value: function() { deny("Promise.prototype.finally"); }, writable: false, configurable: false });' +
+      '    }' +
+      '    function BlockedPromise() { deny("Promise"); }' +
+      '    BlockedPromise.resolve = function() { deny("Promise.resolve()"); };' +
+      '    BlockedPromise.reject = function() { deny("Promise.reject()"); };' +
+      '    BlockedPromise.all = function() { deny("Promise.all()"); };' +
+      '    BlockedPromise.race = function() { deny("Promise.race()"); };' +
+      '    BlockedPromise.any = function() { deny("Promise.any()"); };' +
+      '    BlockedPromise.allSettled = function() { deny("Promise.allSettled()"); };' +
+      '    BlockedPromise.withResolvers = function() { deny("Promise.withResolvers()"); };' +
+      '    Object.freeze(BlockedPromise);' +
+      '    Object.defineProperty(globalThis, "Promise", { value: BlockedPromise, writable: false, configurable: false });' +
+      '  }' +
+      '  if (typeof queueMicrotask !== "undefined") {' +
+      '    Object.defineProperty(globalThis, "queueMicrotask", { value: function() { deny("queueMicrotask()"); }, writable: false, configurable: false });' +
+      '  }' +
       '  Object.freeze(Math);' +
       '})();',
       ctx,
@@ -544,202 +564,366 @@ parentPort.on('message', (req) => {
       { timeout: timeoutMs },
     );
 
-    // 建置 SSI Read/Write/Absence/Keyset Proxy 包裝器
-    vm.runInContext(
+    // 在不受 guest 觸及的可信閉包內建置 SSI Proxy 與見證收集器：
+    // 1. 預先捕獲所有核心 intrinsics，防止 guest 透過原型污染偽造見證
+    // 2. 絕不在 globalThis 暴露 __stopTracking / __collectWitnessJson / __rawState
+    // 3. 補齊 getOwnPropertyDescriptor 與 preventExtensions trap，防堵繞過 get 讀取或取出未包裝巢狀參照
+    const harness = vm.runInContext(
       '(function() {' +
-      '  const __rawState = JSON.parse(__stateJson);' +
-      '  const __params = JSON.parse(__paramsJson);' +
-      '  const __env = Object.freeze(JSON.parse(__envJson));' +
-      '  delete globalThis.__stateJson;' +
-      '  delete globalThis.__paramsJson;' +
-      '  delete globalThis.__envJson;' +
-      '  const __pointReads = new Map();' +
-      '  const __absenceReads = new Set();' +
-      '  const __containerKeysets = new Map();' +
-      '  const __vmWritePaths = new Set();' +
-      '  const __proxyCache = new WeakMap();' +
-      '  let __trackingEnabled = true;' +
-      '  const MUTATING_ARRAY_METHODS = new Set(["push","pop","shift","unshift","splice","sort","reverse","fill","copyWithin"]);' +
-      '  const IGNORED_PROPS = new Set(["toJSON","then","valueOf","toString"]);' +
+      '  const _JSONParse = JSON.parse;' +
+      '  const _JSONStringify = JSON.stringify;' +
+      '  const _ObjectCreate = Object.create;' +
+      '  const _ObjectFreeze = Object.freeze;' +
+      '  const _ObjectKeys = Object.keys;' +
+      '  const _HasOwn = Object.prototype.hasOwnProperty;' +
+      '  const _ArrayIsArray = Array.isArray;' +
+      '  const _ArrayFrom = Array.from;' +
+      '  const _ArraySort = Array.prototype.sort;' +
+      '  const _ArrayPush = Array.prototype.push;' +
+      '  const _ArrayJoin = Array.prototype.join;' +
+      '  const _Map = Map;' +
+      '  const _MapSet = Map.prototype.set;' +
+      '  const _MapGet = Map.prototype.get;' +
+      '  const _MapHas = Map.prototype.has;' +
+      '  const _MapForEach = Map.prototype.forEach;' +
+      '  const _Set = Set;' +
+      '  const _SetAdd = Set.prototype.add;' +
+      '  const _SetHas = Set.prototype.has;' +
+      '  const _WeakMap = WeakMap;' +
+      '  const _WeakMapGet = WeakMap.prototype.get;' +
+      '  const _WeakMapSet = WeakMap.prototype.set;' +
+      '  const _Proxy = Proxy;' +
+      '  const _ReflectGet = Reflect.get;' +
+      '  const _ReflectHas = Reflect.has;' +
+      '  const _ReflectOwnKeys = Reflect.ownKeys;' +
+      '  const _ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;' +
+      '  const _ReflectSet = Reflect.set;' +
+      '  const _ReflectDeleteProperty = Reflect.deleteProperty;' +
+      '  const _ReflectDefineProperty = Reflect.defineProperty;' +
+      '  const _ReflectSetPrototypeOf = Reflect.setPrototypeOf;' +
+      '  const _ReflectPreventExtensions = Reflect.preventExtensions;' +
+      '  const _String = String;' +
+      '  const _Error = Error;' +
+      '  const _TypeError = TypeError;' +
+      '  const _RegExpTest = RegExp.prototype.test;' +
+      '  const _INDEX_RE = /^(0|[1-9]\\d*)$/;'+
+      '  const MUTATING_ARRAY_METHODS = new _Set(["push","pop","shift","unshift","splice","sort","reverse","fill","copyWithin"]);' +
+      '  const IGNORED_PROPS = new _Set(["toJSON","then","valueOf","toString"]);' +
+      '  let armedJob = null;' +
       '  function canonicalJson(val) {' +
       '    if (val === undefined) return "undefined";' +
-      '    if (val === null || typeof val !== "object") return JSON.stringify(val);' +
-      '    if (Array.isArray(val)) {' +
+      '    if (val === null || typeof val !== "object") return _JSONStringify(val);' +
+      '    if (_ArrayIsArray(val)) {' +
       '      const parts = [];' +
-      '      for (let i = 0; i < val.length; i++) parts.push(val[i] === undefined ? "null" : canonicalJson(val[i]));' +
-      '      return "[" + parts.join(",") + "]";' +
+      '      for (let i = 0; i < val.length; i++) _ArrayPush.call(parts, val[i] === undefined ? "null" : canonicalJson(val[i]));' +
+      '      return "[" + _ArrayJoin.call(parts, ",") + "]";' +
       '    }' +
-      '    const keys = Object.keys(val).sort();' +
+      '    const keys = _ArraySort.call(_ObjectKeys(val));' +
       '    const pairs = [];' +
       '    for (let i = 0; i < keys.length; i++) {' +
       '      const k = keys[i];' +
       '      if (val[k] === undefined) continue;' +
-      '      pairs.push(JSON.stringify(k) + ":" + canonicalJson(val[k]));' +
+      '      _ArrayPush.call(pairs, _JSONStringify(k) + ":" + canonicalJson(val[k]));' +
       '    }' +
-      '    return "{" + pairs.join(",") + "}";' +
+      '    return "{" + _ArrayJoin.call(pairs, ",") + "}";' +
       '  }' +
       '  function joinPath(base, prop, isArray) {' +
-      '    if (isArray && /^(0|[1-9]\\d*)$/.test(prop)) {' +
+      '    if (isArray && _RegExpTest.call(_INDEX_RE, prop)) {' +
       '      return base ? base + "[" + prop + "]" : "[" + prop + "]";' +
       '    }' +
       '    return base ? base + "." + prop : prop;' +
       '  }' +
       '  function throwReadOnlyError(op, path) {' +
-      '    const e = new Error("唯讀工具禁止對狀態執行 " + op + " 操作：" + (path || "<root>"));' +
+      '    const e = new _Error("唯讀工具禁止對狀態執行 " + op + " 操作：" + (path || "<root>"));' +
       '    e.name = "ReadOnlyMutationError";' +
       '    e.code = "RUNTIME_READONLY_MUTATION_VIOLATION";' +
       '    throw e;' +
       '  }' +
-      '  function recordContainerKeyset(target, path) {' +
-      '    if (!__trackingEnabled) return;' +
-      '    const keys = Object.keys(target).sort();' +
-      '    __containerKeysets.set(path, {' +
-      '      keysJson: canonicalJson(keys),' +
-      '      length: Array.isArray(target) ? target.length : undefined,' +
-      '    });' +
+      '  function serializeErr(err) {' +
+      '    let errorName = "Error";' +
+      '    let errorCode = "RUNTIME_EXECUTION_ERROR";' +
+      '    let errorMessage = "Execution error";' +
+      '    try {' +
+      '      if (err && typeof err.name === "string" && err.name) errorName = err.name;' +
+      '      else if (err && err.name !== undefined) errorName = _String(err.name);' +
+      '    } catch (_) {}' +
+      '    try {' +
+      '      if (err && typeof err.code === "string" && err.code) errorCode = err.code;' +
+      '      else if (err && err.code !== undefined) errorCode = _String(err.code);' +
+      '    } catch (_) {}' +
+      '    try {' +
+      '      if (err && typeof err.message === "string") errorMessage = err.message;' +
+      '      else if (err && err.message !== undefined) errorMessage = _String(err.message);' +
+      '      else errorMessage = _String(err);' +
+      '    } catch (_) { errorMessage = "Unserializable guest exception"; }' +
+      '    const env = _ObjectCreate(null);' +
+      '    env.ok = false;' +
+      '    env.errorName = errorName;' +
+      '    env.errorCode = errorCode;' +
+      '    env.errorMessage = errorMessage;' +
+      '    return _JSONStringify(env);' +
       '  }' +
-      '  function wrapProxy(target, path, readOnly) {' +
-      '    if (target === null || typeof target !== "object") return target;' +
-      '    let byPath = __proxyCache.get(target);' +
-      '    if (byPath && byPath.has(path)) return byPath.get(path);' +
-      '    const isArr = Array.isArray(target);' +
-      '    const proxy = new Proxy(target, {' +
-      '      get(t, prop) {' +
-      '        if (typeof prop === "symbol" || IGNORED_PROPS.has(prop)) {' +
-      '          return Reflect.get(t, prop, t);' +
-      '        }' +
-      '        if (isArr) {' +
-      '          if (readOnly && MUTATING_ARRAY_METHODS.has(prop)) {' +
-      '            return function() { throwReadOnlyError("Array." + prop, path); };' +
-      '          }' +
-      '          if (prop === "length") {' +
+      '  const trampolineKey = "__sl_ssi_exec";' +
+      '  Object.defineProperty(globalThis, trampolineKey, {' +
+      '    value: function() {' +
+      '      const job = armedJob;' +
+      '      armedJob = null;' +
+      '      if (!job) throw new _TypeError("NOT_ARMED");' +
+      '      try {' +
+      '        return job();' +
+      '      } catch (err) {' +
+      '        return serializeErr(err);' +
+      '      }' +
+      '    },' +
+      '    writable: false,' +
+      '    configurable: false,' +
+      '    enumerable: false,' +
+      '  });' +
+      '  return {' +
+      '    trampolineKey: trampolineKey,' +
+      '    arm: function(fn, sJson, pJson, eJson, readOnly, actionsObj) {' +
+      '      const __rawState = _JSONParse(sJson);' +
+      '      const __params = _JSONParse(pJson);' +
+      '      const __env = _ObjectFreeze(_JSONParse(eJson));' +
+      '      const __actions = actionsObj ? _ObjectFreeze(actionsObj) : null;' +
+      '      const __pointReads = new _Map();' +
+      '      const __absenceReads = new _Set();' +
+      '      const __containerKeysets = new _Map();' +
+      '      const __vmWritePaths = new _Set();' +
+      '      const __proxyCache = new _WeakMap();' +
+      '      let __trackingEnabled = true;' +
+      '      function recordContainerKeyset(target, path) {' +
+      '        if (!__trackingEnabled) return;' +
+      '        const keys = _ArraySort.call(_ObjectKeys(target));' +
+      '        const entry = _ObjectCreate(null);' +
+      '        entry.keysJson = canonicalJson(keys);' +
+      '        if (_ArrayIsArray(target)) entry.length = target.length;' +
+      '        _MapSet.call(__containerKeysets, path, entry);' +
+      '      }' +
+      '      function wrapProxy(target, path, isReadOnly) {' +
+      '        if (target === null || typeof target !== "object") return target;' +
+      '        let byPath = _WeakMapGet.call(__proxyCache, target);' +
+      '        if (byPath && _MapHas.call(byPath, path)) return _MapGet.call(byPath, path);' +
+      '        const isArr = _ArrayIsArray(target);' +
+      '        const proxy = new _Proxy(target, {' +
+      '          get(t, prop) {' +
+      '            if (typeof prop === "symbol" || _SetHas.call(IGNORED_PROPS, prop)) {' +
+      '              return _ReflectGet(t, prop, t);' +
+      '            }' +
+      '            if (isArr) {' +
+      '              if (isReadOnly && _SetHas.call(MUTATING_ARRAY_METHODS, prop)) {' +
+      '                return function() { throwReadOnlyError("Array." + prop, path); };' +
+      '              }' +
+      '              if (prop === "length") {' +
+      '                recordContainerKeyset(t, path);' +
+      '                return t.length;' +
+      '              }' +
+      '              if (!_HasOwn.call(t, prop) && typeof t[prop] === "function") {' +
+      '                return t[prop];' +
+      '              }' +
+      '            }' +
+      '            const childPath = joinPath(path, prop, isArr);' +
+      '            if (!_HasOwn.call(t, prop)) {' +
+      '              if (prop in t) {' +
+      '                return _ReflectGet(t, prop, t);' +
+      '              }' +
+      '              if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);' +
+      '              return undefined;' +
+      '            }' +
+      '            const val = t[prop];' +
+      '            if (val === undefined) {' +
+      '              if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);' +
+      '              return undefined;' +
+      '            }' +
+      '            if (val === null || typeof val !== "object") {' +
+      '              if (__trackingEnabled) _MapSet.call(__pointReads, childPath, canonicalJson(val));' +
+      '              return val;' +
+      '            }' +
+      '            return wrapProxy(val, childPath, isReadOnly);' +
+      '          },' +
+      '          getOwnPropertyDescriptor(t, prop) {' +
+      '            const desc = _ReflectGetOwnPropertyDescriptor(t, prop);' +
+      '            if (typeof prop === "symbol" || _SetHas.call(IGNORED_PROPS, prop)) {' +
+      '              return desc;' +
+      '            }' +
+      '            if (isArr && prop === "length") {' +
+      '              recordContainerKeyset(t, path);' +
+      '              return desc;' +
+      '            }' +
+      '            const childPath = joinPath(path, prop, isArr);' +
+      '            if (!desc) {' +
+      '              if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);' +
+      '              return undefined;' +
+      '            }' +
+      '            if ("value" in desc) {' +
+      '              const val = desc.value;' +
+      '              if (val === undefined) {' +
+      '                if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);' +
+      '                return desc;' +
+      '              }' +
+      '              if (val === null || typeof val !== "object") {' +
+      '                if (__trackingEnabled) _MapSet.call(__pointReads, childPath, canonicalJson(val));' +
+      '                return desc;' +
+      '              }' +
+      '              return {' +
+      '                configurable: desc.configurable,' +
+      '                enumerable: desc.enumerable,' +
+      '                writable: desc.writable,' +
+      '                value: wrapProxy(val, childPath, isReadOnly),' +
+      '              };' +
+      '            }' +
+      '            return desc;' +
+      '          },' +
+      '          has(t, prop) {' +
+      '            if (typeof prop === "string" && __trackingEnabled) {' +
+      '              const childPath = joinPath(path, prop, isArr);' +
+      '              if (_HasOwn.call(t, prop) && t[prop] !== undefined) {' +
+      '                const v = t[prop];' +
+      '                if (v === null || typeof v !== "object") _MapSet.call(__pointReads, childPath, canonicalJson(v));' +
+      '              } else if (!(prop in t)) {' +
+      '                _SetAdd.call(__absenceReads, childPath);' +
+      '              }' +
+      '            }' +
+      '            return _ReflectHas(t, prop);' +
+      '          },' +
+      '          ownKeys(t) {' +
       '            recordContainerKeyset(t, path);' +
-      '            return t.length;' +
-      '          }' +
-      '          if (!Object.prototype.hasOwnProperty.call(t, prop) && typeof t[prop] === "function") {' +
-      '            return t[prop];' +
-      '          }' +
+      '            return _ReflectOwnKeys(t);' +
+      '          },' +
+      '          set(t, prop, val) {' +
+      '            const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
+      '            if (isReadOnly) throwReadOnlyError("set", childPath);' +
+      '            if (__trackingEnabled && typeof prop === "string") _SetAdd.call(__vmWritePaths, childPath);' +
+      '            return _ReflectSet(t, prop, val);' +
+      '          },' +
+      '          deleteProperty(t, prop) {' +
+      '            const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
+      '            if (isReadOnly) throwReadOnlyError("delete", childPath);' +
+      '            if (__trackingEnabled && typeof prop === "string") _SetAdd.call(__vmWritePaths, childPath);' +
+      '            return _ReflectDeleteProperty(t, prop);' +
+      '          },' +
+      '          defineProperty(t, prop, desc) {' +
+      '            const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
+      '            if (isReadOnly) throwReadOnlyError("defineProperty", childPath);' +
+      '            if (__trackingEnabled && typeof prop === "string") _SetAdd.call(__vmWritePaths, childPath);' +
+      '            return _ReflectDefineProperty(t, prop, desc);' +
+      '          },' +
+      '          setPrototypeOf(t, proto) {' +
+      '            if (isReadOnly) throwReadOnlyError("setPrototypeOf", path);' +
+      '            return _ReflectSetPrototypeOf(t, proto);' +
+      '          },' +
+      '          preventExtensions(t) {' +
+      '            if (isReadOnly) throwReadOnlyError("preventExtensions", path);' +
+      '            return _ReflectPreventExtensions(t);' +
+      '          },' +
+      '        });' +
+      '        if (!byPath) {' +
+      '          byPath = new _Map();' +
+      '          _WeakMapSet.call(__proxyCache, target, byPath);' +
       '        }' +
-      '        const childPath = joinPath(path, prop, isArr);' +
-      '        if (!Object.prototype.hasOwnProperty.call(t, prop)) {' +
-      '          if (prop in t) {' +
-      '            return Reflect.get(t, prop, t);' +
-      '          }' +
-      '          if (__trackingEnabled) __absenceReads.add(childPath);' +
-      '          return undefined;' +
+      '        _MapSet.call(byPath, path, proxy);' +
+      '        return proxy;' +
+      '      }' +
+      '      const stateProxy = wrapProxy(__rawState, "", readOnly);' +
+      '      armedJob = function() {' +
+      '        if (typeof fn !== "function") {' +
+      '          throw new _TypeError(readOnly ? "唯讀工具必須是一個函式 (state, params, env) => result" : "轉換程式必須是一個函式 (state, params, actions, env) => nextState");' +
       '        }' +
-      '        const val = t[prop];' +
-      '        if (val === undefined) {' +
-      '          if (__trackingEnabled) __absenceReads.add(childPath);' +
-      '          return undefined;' +
+      '        const out = readOnly ? fn(stateProxy, __params, __env) : fn(stateProxy, __params, __actions, __env);' +
+      '        __trackingEnabled = false;' +
+      '        let resultJson;' +
+      '        if (readOnly) {' +
+      '          resultJson = out === undefined ? "null" : _JSONStringify(out);' +
+      '          if (typeof resultJson !== "string") { throw new _TypeError("唯讀工具回傳值無法序列化為 JSON"); }' +
+      '        } else {' +
+      '          if (out === undefined || out === null || typeof out !== "object") { throw new _TypeError("轉換函式必須回傳新狀態物件"); }' +
+      '          resultJson = _JSONStringify(out);' +
+      '          if (typeof resultJson !== "string") { throw new _TypeError("轉換函式回傳值無法序列化為 JSON"); }' +
       '        }' +
-      '        if (val === null || typeof val !== "object") {' +
-      '          if (__trackingEnabled) __pointReads.set(childPath, canonicalJson(val));' +
-      '          return val;' +
-      '        }' +
-      '        return wrapProxy(val, childPath, readOnly);' +
-      '      },' +
-      '      has(t, prop) {' +
-      '        if (typeof prop === "string" && __trackingEnabled) {' +
-      '          const childPath = joinPath(path, prop, isArr);' +
-      '          if (Object.prototype.hasOwnProperty.call(t, prop) && t[prop] !== undefined) {' +
-      '            const v = t[prop];' +
-      '            if (v === null || typeof v !== "object") __pointReads.set(childPath, canonicalJson(v));' +
-      '          } else if (!(prop in t)) {' +
-      '            __absenceReads.add(childPath);' +
-      '          }' +
-      '        }' +
-      '        return Reflect.has(t, prop);' +
-      '      },' +
-      '      ownKeys(t) {' +
-      '        recordContainerKeyset(t, path);' +
-      '        return Reflect.ownKeys(t);' +
-      '      },' +
-      '      set(t, prop, val) {' +
-      '        const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
-      '        if (readOnly) throwReadOnlyError("set", childPath);' +
-      '        if (__trackingEnabled && typeof prop === "string") __vmWritePaths.add(childPath);' +
-      '        return Reflect.set(t, prop, val);' +
-      '      },' +
-      '      deleteProperty(t, prop) {' +
-      '        const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
-      '        if (readOnly) throwReadOnlyError("delete", childPath);' +
-      '        if (__trackingEnabled && typeof prop === "string") __vmWritePaths.add(childPath);' +
-      '        return Reflect.deleteProperty(t, prop);' +
-      '      },' +
-      '      defineProperty(t, prop, desc) {' +
-      '        const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
-      '        if (readOnly) throwReadOnlyError("defineProperty", childPath);' +
-      '        if (__trackingEnabled && typeof prop === "string") __vmWritePaths.add(childPath);' +
-      '        return Reflect.defineProperty(t, prop, desc);' +
-      '      },' +
-      '      setPrototypeOf(t, proto) {' +
-      '        if (readOnly) throwReadOnlyError("setPrototypeOf", path);' +
-      '        return Reflect.setPrototypeOf(t, proto);' +
-      '      },' +
-      '    });' +
-      '    if (!byPath) {' +
-      '      byPath = new Map();' +
-      '      __proxyCache.set(target, byPath);' +
-      '    }' +
-      '    byPath.set(path, proxy);' +
-      '    return proxy;' +
-      '  }' +
-      '  globalThis.__state = wrapProxy(__rawState, "", globalThis.__readOnly);' +
-      '  globalThis.__params = __params;' +
-      '  globalThis.__env = __env;' +
-      '  globalThis.__stopTracking = function() { __trackingEnabled = false; };' +
-      '  globalThis.__collectWitnessJson = function() {' +
-      '    const pointReads = [];' +
-      '    __pointReads.forEach(function(canonicalVal, p) { pointReads.push({ path: p, canonicalVal: canonicalVal }); });' +
-      '    const containerKeysetReads = [];' +
-      '    __containerKeysets.forEach(function(entry, p) { containerKeysetReads.push({ path: p, keysJson: entry.keysJson, length: entry.length }); });' +
-      '    return JSON.stringify({' +
-      '      pointReads: pointReads,' +
-      '      absenceReads: Array.from(__absenceReads),' +
-      '      containerKeysetReads: containerKeysetReads,' +
-      '      vmWritePaths: Array.from(__vmWritePaths),' +
-      '    });' +
+      '        const pointReads = [];' +
+      '        _MapForEach.call(__pointReads, function(canonicalVal, p) {' +
+      '          const item = _ObjectCreate(null);' +
+      '          item.path = p;' +
+      '          item.canonicalVal = canonicalVal;' +
+      '          _ArrayPush.call(pointReads, item);' +
+      '        });' +
+      '        const containerKeysetReads = [];' +
+      '        _MapForEach.call(__containerKeysets, function(entry, p) {' +
+      '          const item = _ObjectCreate(null);' +
+      '          item.path = p;' +
+      '          item.keysJson = entry.keysJson;' +
+      '          if (entry.length !== undefined) item.length = entry.length;' +
+      '          _ArrayPush.call(containerKeysetReads, item);' +
+      '        });' +
+      '        const witnessObj = _ObjectCreate(null);' +
+      '        witnessObj.pointReads = pointReads;' +
+      '        witnessObj.absenceReads = _ArrayFrom(__absenceReads);' +
+      '        witnessObj.containerKeysetReads = containerKeysetReads;' +
+      '        witnessObj.vmWritePaths = _ArrayFrom(__vmWritePaths);' +
+      '        const env = _ObjectCreate(null);' +
+      '        env.ok = true;' +
+      '        env.resultJson = resultJson;' +
+      '        env.rawWitnessJson = _JSONStringify(witnessObj);' +
+      '        return _JSONStringify(env);' +
+      '      };' +
+      '    },' +
+      '    armError: function(errVal) {' +
+      '      armedJob = function() { throw errVal; };' +
+      '    },' +
       '  };' +
       '})();',
       ctx,
       { timeout: timeoutMs },
     );
 
-    let invokeExpr;
-    if (mode === 'readonly') {
-      invokeExpr =
-        '(function() {' +
-        '  const fn = (' + sourceCode + ');' +
-        '  if (typeof fn !== "function") { throw new TypeError("唯讀工具必須是一個函式 (state, params, env) => result"); }' +
-        '  const out = fn(__state, __params, __env);' +
-        '  __stopTracking();' +
-        '  if (out === undefined) { return "null"; }' +
-        '  const json = JSON.stringify(out);' +
-        '  if (typeof json !== "string") { throw new TypeError("唯讀工具回傳值無法序列化為 JSON"); }' +
-        '  return json;' +
-        '})()';
-    } else {
-      const actionEntries = [];
+    let actionsObj = null;
+    if (mode !== 'readonly') {
+      actionsObj = vm.runInContext('Object.create(null)', ctx, { timeout: timeoutMs });
       for (const [name, code] of Object.entries(actionSources || {})) {
-        actionEntries.push(JSON.stringify(name) + ': (' + code + ')');
+        const actScript = new vm.Script('"use strict"; (\\n' + code + '\\n)');
+        actionsObj[name] = actScript.runInContext(ctx, { timeout: timeoutMs });
       }
-      const actionsLiteral = 'Object.freeze({' + actionEntries.join(',') + '})';
-      vm.runInContext('var __actions = ' + actionsLiteral + ';', ctx, { timeout: timeoutMs });
-      invokeExpr =
-        '(function() {' +
-        '  const fn = (' + sourceCode + ');' +
-        '  if (typeof fn !== "function") { throw new TypeError("轉換程式必須是一個函式 (state, params, actions, env) => nextState"); }' +
-        '  const out = fn(__state, __params, __actions, __env);' +
-        '  __stopTracking();' +
-        '  if (out === undefined || out === null || typeof out !== "object") { throw new TypeError("轉換函式必須回傳新狀態物件"); }' +
-        '  const json = JSON.stringify(out);' +
-        '  if (typeof json !== "string") { throw new TypeError("轉換函式回傳值無法序列化為 JSON"); }' +
-        '  return json;' +
-        '})()';
     }
 
-    const resultJson = vm.runInContext(invokeExpr, ctx, { timeout: timeoutMs });
+    const userScript = new vm.Script('"use strict"; (\\n' + sourceCode + '\\n)');
+    let userFn;
+    try {
+      userFn = userScript.runInContext(ctx, { timeout: timeoutMs });
+    } catch (compileRunErr) {
+      const { types: utilTypes } = require('node:util');
+      if (utilTypes.isNativeError(compileRunErr)) throw compileRunErr;
+      harness.armError(compileRunErr);
+      const errJson = vm.runInContext('globalThis[' + JSON.stringify(harness.trampolineKey) + ']()', ctx, {
+        timeout: Math.min(timeoutMs, 50),
+      });
+      const parsedErr = JSON.parse(errJson);
+      parentPort.postMessage({
+        id,
+        ok: false,
+        errorName: parsedErr.errorName,
+        errorCode: parsedErr.errorCode,
+        errorMessage: parsedErr.errorMessage,
+      });
+      return;
+    }
+
+    harness.arm(userFn, stateJson, paramsJson, envJson, mode === 'readonly', actionsObj);
+    const envelopeJson = vm.runInContext('globalThis[' + JSON.stringify(harness.trampolineKey) + ']()', ctx, {
+      timeout: timeoutMs,
+    });
+    const envelope = JSON.parse(envelopeJson);
+    if (!envelope.ok) {
+      parentPort.postMessage({
+        id,
+        ok: false,
+        errorName: envelope.errorName,
+        errorCode: envelope.errorCode,
+        errorMessage: envelope.errorMessage,
+      });
+      return;
+    }
+
+    const resultJson = envelope.resultJson;
     const outputBytes = Buffer.byteLength(resultJson, 'utf8');
     if (outputBytes > maxOutputBytes) {
       const err = new Error(
@@ -749,7 +933,7 @@ parentPort.on('message', (req) => {
       throw err;
     }
 
-    const rawWitnessJson = vm.runInContext('__collectWitnessJson()', ctx, { timeout: timeoutMs });
+    const rawWitnessJson = envelope.rawWitnessJson;
 
     parentPort.postMessage({
       id,
@@ -760,12 +944,34 @@ parentPort.on('message', (req) => {
       durationMs: performance.now() - started,
     });
   } catch (err) {
+    const { types: utilTypes } = require('node:util');
+    let errorName = 'Error';
+    let errorCode = 'RUNTIME_EXECUTION_ERROR';
+    let errorMessage = 'Guest threw a non-Error value';
+    if (utilTypes.isNativeError(err)) {
+      const codeDesc = Object.getOwnPropertyDescriptor(err, 'code');
+      const nameDesc = Object.getOwnPropertyDescriptor(err, 'name');
+      const msgDesc = Object.getOwnPropertyDescriptor(err, 'message');
+      if (nameDesc && 'value' in nameDesc && typeof nameDesc.value === 'string' && nameDesc.value) {
+        errorName = nameDesc.value;
+      } else if (err instanceof Error && err.name) {
+        errorName = err.name;
+      }
+      if (codeDesc && 'value' in codeDesc && typeof codeDesc.value === 'string' && codeDesc.value) {
+        errorCode = codeDesc.value;
+      }
+      if (msgDesc && 'value' in msgDesc && typeof msgDesc.value === 'string') {
+        errorMessage = msgDesc.value;
+      } else {
+        errorMessage = 'Execution error';
+      }
+    }
     parentPort.postMessage({
       id,
       ok: false,
-      errorName: err && err.name ? String(err.name) : 'Error',
-      errorCode: err && err.code ? String(err.code) : 'RUNTIME_EXECUTION_ERROR',
-      errorMessage: err && err.message ? String(err.message) : String(err),
+      errorName,
+      errorCode,
+      errorMessage,
     });
   }
 });
@@ -1078,6 +1284,21 @@ export async function shutdownSSIRuntimePool(): Promise<void> {
   await DEFAULT_SSI_WORKER_POOL.shutdown();
 }
 
+function assertSyncSsiSourceCode(sourceCode: string): void {
+  const skeleton = sourceCode
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, ' ')
+    .replace(/'(?:\\.|[^'\\])*'/g, '""')
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/`(?:\\.|[^`\\])*`/g, '""');
+  if (/(?:^|[^\w$.])async\s*(?:\*|\bfunction\b|\(|[A-Za-z_$][\w$]*\s*(?:=>|\())/.test(skeleton)) {
+    throw new RuntimeSecurityError(
+      'RUNTIME_NONDETERMINISTIC_API',
+      '禁止在確定性 SSI 沙盒中使用 async 非同步函式或微任務排程',
+    );
+  }
+}
+
 /**
  * 執行零能力唯讀診斷／輔助工具（`(state, params, env) => result`）：
  *   - 任何試圖突變 State 的操作皆立即拋出 `RUNTIME_READONLY_MUTATION_VIOLATION`
@@ -1086,6 +1307,7 @@ export async function shutdownSSIRuntimePool(): Promise<void> {
 export async function executeReadOnlyToolWithWitness<TState = unknown, TResult = unknown>(
   request: SSIReadOnlyToolRequest<TState>,
 ): Promise<VerifiedExecutionEnvelope<TResult>> {
+  assertSyncSsiSourceCode(request.sourceCode);
   return DEFAULT_SSI_WORKER_POOL.run<TState, TResult>({
     mode: 'readonly',
     sourceCode: request.sourceCode,
@@ -1107,6 +1329,10 @@ export async function executeReadOnlyToolWithWitness<TState = unknown, TResult =
 export async function executeTransformWithSSIWitness<TState = unknown>(
   request: SSITransformRequest<TState>,
 ): Promise<VerifiedExecutionEnvelope<TState>> {
+  assertSyncSsiSourceCode(request.sourceCode);
+  for (const actCode of Object.values(request.availableActions ?? {})) {
+    assertSyncSsiSourceCode(actCode);
+  }
   return DEFAULT_SSI_WORKER_POOL.run<TState, TState>({
     mode: 'transform',
     sourceCode: request.sourceCode,

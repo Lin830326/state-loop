@@ -1,12 +1,19 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { assertPermission } from '../core/adapter.ts';
 import type { ActorContext } from '../core/types.ts';
 import type { ConsolidatedSkillPack } from '../kernel/aesa-types.ts';
 import { AlangRulePack } from '../kernel/alang-pack.ts';
 import {
+  CapabilitySecurityError,
+  verifyCapabilityToken,
+  type CapabilityToken,
+} from '../kernel/capability.ts';
+import {
   computeFileSha256,
+  ExternalBridgeError,
   invokeAttestedBridge,
   type AttestedExternalBridgeSpec,
 } from '../kernel/external-bridge.ts';
@@ -125,12 +132,40 @@ interface LoadedWorkspaceHandle {
 export interface StateLoopMcpServerOptions {
   /** 預設工作區根目錄（當工具呼叫省略 workspaceDir 時使用） */
   defaultWorkspaceDir?: string;
-  /** 選配：Tier-2 外部橋接器允許的可執行檔白名單 */
+  /** 選配：允許存取的根目錄白名單（含工作區、匯出目錄、腳本路徑邊界約束） */
+  allowedRootDirs?: string[];
+  /** 選配：宿主預註冊之受信任外部橋接器註冊表（鍵為 bridgeId，優先且鎖定參數，防止呼叫端竄改） */
+  registeredBridges?: Record<string, AttestedExternalBridgeSpec>;
+  /** 選配：Tier-2 外部橋接器允許的可執行檔白名單（未設或為空時預設 fail-closed 拒絕 ad-hoc 執行） */
   allowedBridgeExecutables?: string[];
+  /** 選配：受信任之人類主體 Ed25519 公鑰（64-hex 清單），用於核驗放寬／刪除規則時之 CapabilityToken */
+  trustedHumanPublicKeys?: string[];
+  /** 選配：是否允許透過 sl_init_project 覆寫 sandboxFallbackMode（預設 false，僅由環境變數控制） */
+  allowFallbackModeOverride?: boolean;
   /** 預設租戶 ID（預設 "local"） */
   defaultTenantId?: string;
   /** 預設使用者 ID（預設 "desktop-user"） */
   defaultUserId?: string;
+}
+
+const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const DANGEROUS_BRIDGE_FLAGS = new Set([
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '-c',
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--input-type',
+]);
+
+function isWithinDirectory(baseDir: string, targetPath: string): boolean {
+  const rel = relative(resolve(baseDir), resolve(targetPath));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
 function getByDotPath(obj: unknown, dotPath: string): unknown {
@@ -138,25 +173,44 @@ function getByDotPath(obj: unknown, dotPath: string): unknown {
   const parts = dotPath.split('.').filter(Boolean);
   let cur: unknown = obj;
   for (const part of parts) {
-    if (cur === null || typeof cur !== 'object') return undefined;
+    if (FORBIDDEN_PATH_SEGMENTS.has(part)) return undefined;
+    if (cur === null || cur === undefined || typeof cur !== 'object') return undefined;
+    if (!Object.prototype.hasOwnProperty.call(cur, part)) return undefined;
     cur = (cur as Record<string, unknown>)[part];
   }
   return cur;
 }
 
 function defaultActorForConfig(cfg: PersistedMcpProjectConfig): ActorContext {
+  if (cfg.preset === 'mcp_readonly_inspector') {
+    return {
+      userId: cfg.userId,
+      tenantId: cfg.tenantId,
+      roles: ['viewer'],
+      permissions: ['snapshot:read'],
+      rlsScope: {},
+    };
+  }
   return {
     userId: cfg.userId,
     tenantId: cfg.tenantId,
-    roles: ['editor', 'approver', 'admin'],
+    roles: ['editor'],
     permissions: [
       'snapshot:read',
       'state:commit',
-      'state:approve',
       'state:rollback',
       'recipe:promote',
     ],
     rlsScope: {},
+  };
+}
+
+function evolutionActorForConfig(cfg: PersistedMcpProjectConfig): ActorContext {
+  const base = defaultActorForConfig(cfg);
+  assertPermission(base, 'state:commit');
+  return {
+    ...base,
+    permissions: [...base.permissions, 'state:approve'],
   };
 }
 
@@ -240,7 +294,10 @@ function buildDeclarativeTransformCode(args: {
   }
   if (args.appendToArray) {
     const pathKey = args.appendToArray.arrayPath.trim();
-    if (!/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)*$/.test(pathKey)) {
+    if (
+      !/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)*$/.test(pathKey) ||
+      pathKey.split('.').some((seg) => FORBIDDEN_PATH_SEGMENTS.has(seg))
+    ) {
       throw new Error(`不合法的 arrayPath："${pathKey}"`);
     }
     return {
@@ -250,11 +307,17 @@ function buildDeclarativeTransformCode(args: {
   let cur = next;
   for (let i = 0; i < parts.length - 1; i++) {
     const k = parts[i];
-    if (!cur[k] || typeof cur[k] !== 'object') cur[k] = {};
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      throw new TypeError('禁止存取危險原型屬性：' + k);
+    }
+    if (!Object.prototype.hasOwnProperty.call(cur, k) || !cur[k] || typeof cur[k] !== 'object') cur[k] = {};
     cur = cur[k];
   }
   const leaf = parts[parts.length - 1];
-  const prev = Array.isArray(cur[leaf]) ? cur[leaf] : [];
+  if (leaf === '__proto__' || leaf === 'constructor' || leaf === 'prototype') {
+    throw new TypeError('禁止存取危險原型屬性：' + leaf);
+  }
+  const prev = Object.prototype.hasOwnProperty.call(cur, leaf) && Array.isArray(cur[leaf]) ? cur[leaf] : [];
   cur[leaf] = [...prev, ...p.__items];
   return next;
 }`,
@@ -640,22 +703,115 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
 export class StateLoopMcpServer {
   private readonly handles = new Map<string, LoadedWorkspaceHandle>();
   private readonly defaultWorkspaceDir: string;
+  private readonly allowedRootDirs?: string[];
+  private readonly registeredBridges: Record<string, AttestedExternalBridgeSpec>;
   private readonly allowedBridgeExecutables?: string[];
+  private readonly trustedHumanPublicKeys: Set<string>;
+  private readonly allowFallbackModeOverride: boolean;
   private readonly defaultTenantId: string;
   private readonly defaultUserId: string;
 
   constructor(options: StateLoopMcpServerOptions = {}) {
     this.defaultWorkspaceDir = resolve(options.defaultWorkspaceDir ?? process.cwd());
+    this.allowedRootDirs = options.allowedRootDirs
+      ? options.allowedRootDirs.map((d) => resolve(d))
+      : undefined;
+    this.registeredBridges = options.registeredBridges
+      ? structuredClone(options.registeredBridges)
+      : {};
     this.allowedBridgeExecutables = options.allowedBridgeExecutables;
+    this.trustedHumanPublicKeys = new Set(
+      (options.trustedHumanPublicKeys ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean),
+    );
+    this.allowFallbackModeOverride = options.allowFallbackModeOverride === true;
     this.defaultTenantId = options.defaultTenantId ?? 'local';
     this.defaultUserId = options.defaultUserId ?? 'desktop-user';
   }
 
-  private resolveWorkspaceDir(raw?: unknown): string {
-    if (typeof raw === 'string' && raw.trim().length > 0) {
-      return resolve(raw.trim());
+  private assertPathAllowed(targetPath: string, label: string, extraAllowedRoots: string[] = []): void {
+    const resolvedTarget = resolve(targetPath);
+    if (!this.allowedRootDirs || this.allowedRootDirs.length === 0) return;
+    const roots = [...this.allowedRootDirs, ...extraAllowedRoots.map((r) => resolve(r))];
+    if (!roots.some((root) => isWithinDirectory(root, resolvedTarget))) {
+      throw new Error(
+        `PATH_OUTSIDE_ALLOWED_ROOTS: 路徑 "${label}" (${resolvedTarget}) 超出宿主允許之根目錄邊界`,
+      );
     }
-    return this.defaultWorkspaceDir;
+  }
+
+  private async assertExistingRealPathAllowed(
+    targetPath: string,
+    label: string,
+    extraAllowedRoots: string[] = [],
+  ): Promise<string> {
+    const abs = resolve(targetPath);
+    this.assertPathAllowed(abs, label, extraAllowedRoots);
+    const realTarget = await realpath(abs);
+    if (this.allowedRootDirs && this.allowedRootDirs.length > 0) {
+      const realRoots: string[] = [];
+      for (const r of [...this.allowedRootDirs, ...extraAllowedRoots]) {
+        try {
+          realRoots.push(await realpath(resolve(r)));
+        } catch {
+          realRoots.push(resolve(r));
+        }
+      }
+      if (!realRoots.some((root) => isWithinDirectory(root, realTarget))) {
+        throw new Error(
+          `PATH_OUTSIDE_ALLOWED_ROOTS: 實體路徑 "${label}" (${realTarget}) 透過符號連結超出允許之根目錄邊界`,
+        );
+      }
+    }
+    return realTarget;
+  }
+
+  private verifyMcpHumanAuthorization(
+    args: Record<string, unknown>,
+    handle: LoadedWorkspaceHandle,
+    operation: string,
+  ): boolean {
+    if (args.humanAuthorized !== true) {
+      return false;
+    }
+    const rawToken = args.capabilityToken as CapabilityToken | undefined;
+    if (!rawToken || typeof rawToken !== 'object') {
+      throw new CapabilitySecurityError(
+        'E_PRINCIPAL_UNAUTHORIZED',
+        `E_HUMAN_APPROVAL_REQUIRED: 操作 "${operation}" 要求人類授權（humanAuthorized=true）時必須提供經宿主釘選人類公鑰簽署之 Ed25519 capabilityToken，不可僅傳布林值自授權`,
+      );
+    }
+    if (this.trustedHumanPublicKeys.size === 0) {
+      throw new CapabilitySecurityError(
+        'E_PRINCIPAL_UNAUTHORIZED',
+        `E_HUMAN_APPROVAL_REQUIRED: 宿主未設定 trustedHumanPublicKeys（SL_MCP_TRUSTED_HUMAN_PUBKEYS），拒絕未驗證之人類授權覆寫`,
+      );
+    }
+    const pub = (rawToken.pub_key ?? '').trim().toLowerCase();
+    if (!this.trustedHumanPublicKeys.has(pub)) {
+      throw new CapabilitySecurityError(
+        'E_PRINCIPAL_UNAUTHORIZED',
+        `capabilityToken 公鑰不在宿主 trustedHumanPublicKeys 清單內，拒絕操作 "${operation}"`,
+      );
+    }
+    handle.kernel.revocationRegistry.assertNotRevoked(rawToken);
+    const allowedGates = Array.isArray(rawToken.allowed_gates) ? rawToken.allowed_gates : [];
+    const requiredGate = allowedGates.includes('evolve_rules')
+      ? 'evolve_rules'
+      : 'human_override';
+    verifyCapabilityToken(rawToken, {
+      requiredPrincipal: 'human',
+      requiredGate,
+    });
+    return true;
+  }
+
+  private resolveWorkspaceDir(raw?: unknown): string {
+    const dir =
+      typeof raw === 'string' && raw.trim().length > 0
+        ? resolve(raw.trim())
+        : this.defaultWorkspaceDir;
+    this.assertPathAllowed(dir, 'workspaceDir');
+    return dir;
   }
 
   private async openOrLoadWorkspace(workspaceDir: string): Promise<LoadedWorkspaceHandle> {
@@ -678,6 +834,21 @@ export class StateLoopMcpServer {
     configPath: string,
     cfg: PersistedMcpProjectConfig,
   ): Promise<LoadedWorkspaceHandle> {
+    if (!isWithinDirectory(workspaceDir, cfg.dbPath)) {
+      throw new Error(
+        `PATH_OUTSIDE_ALLOWED_ROOTS: project.json 內的 dbPath (${cfg.dbPath}) 超出工作區目錄邊界`,
+      );
+    }
+    for (const spec of cfg.alangSpecs ?? []) {
+      if (spec.path?.trim()) {
+        await this.assertExistingRealPathAllowed(
+          resolve(workspaceDir, spec.path.trim()),
+          'alangSpecs[].path',
+          [workspaceDir],
+        );
+      }
+    }
+
     const prev = this.handles.get(workspaceDir);
     if (prev) {
       prev.kernel.close();
@@ -721,10 +892,23 @@ export class StateLoopMcpServer {
       autoTelemetry: true,
       allowedBridgeExecutables: this.allowedBridgeExecutables,
       fieldLabels: hasUntrusted ? inferred.fieldLabels : undefined,
-      sanitizeUntrustedInContext: hasUntrusted,
-      runtimeLimits: cfg.sandboxFallbackMode
-        ? { fallbackMode: cfg.sandboxFallbackMode }
+      fieldLabelsResolver: shouldAutoDetect
+        ? (liveState) => ({
+            ...inferFieldLabelsFromSampleState(liveState, {
+              tenantId: cfg.tenantId,
+              autoDetect: true,
+              untrustedPaths: cfg.untrustedPaths,
+            }).fieldLabels,
+            ...inferred.fieldLabels,
+          })
         : undefined,
+      sanitizeUntrustedInContext: hasUntrusted || shouldAutoDetect,
+      runtimeLimits:
+        cfg.sandboxFallbackMode &&
+        (this.allowFallbackModeOverride ||
+          process.env.SL_SANDBOX_FALLBACK?.trim().toLowerCase() === 'vm_isolated_fallback')
+          ? { fallbackMode: cfg.sandboxFallbackMode }
+          : undefined,
     });
 
     const handle: LoadedWorkspaceHandle = {
@@ -794,41 +978,38 @@ export class StateLoopMcpServer {
 
     if (existsSync(configPath)) {
       reloadedExisting = true;
-      const existing = JSON.parse(await readFile(configPath, 'utf8')) as PersistedMcpProjectConfig;
-      cfg = {
-        ...existing,
-        domain: typeof args.domain === 'string' && args.domain.trim() ? args.domain.trim() : existing.domain,
-        alangSpecs: Array.isArray(args.alangSpecs)
-          ? (args.alangSpecs as McpAlangSpecInput[])
-          : existing.alangSpecs,
-        listRuleBindings: Array.isArray(args.listRuleBindings)
-          ? (args.listRuleBindings as McpListRuleBinding[])
-          : existing.listRuleBindings,
-        crystallizationThreshold:
-          typeof args.crystallizationThreshold === 'number'
-            ? args.crystallizationThreshold
-            : existing.crystallizationThreshold,
-        preset:
-          typeof args.preset === 'string'
-            ? (args.preset as GuardPresetName)
-            : existing.preset,
-        autoDetectUntrusted:
-          typeof args.autoDetectUntrusted === 'boolean'
-            ? args.autoDetectUntrusted
-            : existing.autoDetectUntrusted,
-        untrustedPaths: Array.isArray(args.untrustedPaths)
-          ? (args.untrustedPaths as string[])
-          : existing.untrustedPaths,
-        declarativeRules: Array.isArray(args.declarativeRules)
-          ? (args.declarativeRules as DeclarativeRuleSpec[])
-          : existing.declarativeRules,
-        sandboxFallbackMode:
-          typeof args.sandboxFallbackMode === 'string'
-            ? (args.sandboxFallbackMode as SandboxFallbackMode)
-            : existing.sandboxFallbackMode,
-        updatedAt: now,
-      };
+      const forbiddenMutationKeys = [
+        'domain',
+        'initialState',
+        'alangSpecs',
+        'listRuleBindings',
+        'declarativeRules',
+        'preset',
+        'autoDetectUntrusted',
+        'untrustedPaths',
+        'sandboxFallbackMode',
+        'crystallizationThreshold',
+      ].filter((k) => args[k] !== undefined);
+      if (forbiddenMutationKeys.length > 0) {
+        throw new Error(
+          `WORKSPACE_ALREADY_INITIALIZED: 工作區 "${workspaceDir}" 已完成初始化，禁止透過 sl_init_project 直接覆寫治理規格或安全設定（試圖修改：${forbiddenMutationKeys.join(', ')}）；變更規則請改走受 Z3 與權限把關的 sl_evolve_rules`,
+        );
+      }
+      cfg = JSON.parse(await readFile(configPath, 'utf8')) as PersistedMcpProjectConfig;
     } else {
+      const requestedFallback =
+        typeof args.sandboxFallbackMode === 'string'
+          ? (args.sandboxFallbackMode as SandboxFallbackMode)
+          : undefined;
+      if (
+        requestedFallback === 'vm_isolated_fallback' &&
+        !this.allowFallbackModeOverride &&
+        process.env.SL_SANDBOX_FALLBACK?.trim().toLowerCase() !== 'vm_isolated_fallback'
+      ) {
+        throw new Error(
+          'SANDBOX_FALLBACK_FORBIDDEN: 禁止由 MCP 工具參數自行開啟 vm_isolated_fallback，必須由宿主環境變數 SL_SANDBOX_FALLBACK=vm_isolated_fallback 明確授權',
+        );
+      }
       const domain =
         typeof args.domain === 'string' && args.domain.trim()
           ? args.domain.trim()
@@ -864,16 +1045,15 @@ export class StateLoopMcpServer {
         declarativeRules: Array.isArray(args.declarativeRules)
           ? (args.declarativeRules as DeclarativeRuleSpec[])
           : undefined,
-        sandboxFallbackMode:
-          typeof args.sandboxFallbackMode === 'string'
-            ? (args.sandboxFallbackMode as SandboxFallbackMode)
-            : undefined,
+        sandboxFallbackMode: requestedFallback,
         createdAt: now,
         updatedAt: now,
       };
     }
 
-    await writeFile(configPath, JSON.stringify(cfg, null, 2), 'utf8');
+    if (!reloadedExisting) {
+      await writeFile(configPath, JSON.stringify(cfg, null, 2), 'utf8');
+    }
     const handle = await this.mountWorkspace(workspaceDir, configPath, cfg);
     const actor = defaultActorForConfig(cfg);
     return {
@@ -1070,12 +1250,59 @@ export class StateLoopMcpServer {
   private async toolEvolveRules(args: Record<string, unknown>): Promise<unknown> {
     const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
     const handle = await this.openOrLoadWorkspace(workspaceDir);
-    const actor = defaultActorForConfig(handle.config);
+    // 先驗權限、人類密碼學憑證與綁定完整性，再編譯外部 .alang 規格（防未授權輸入先觸發編譯）
+    const actor = evolutionActorForConfig(handle.config);
+    const verifiedHumanAuthorized = this.verifyMcpHumanAuthorization(
+      args,
+      handle,
+      'sl_evolve_rules',
+    );
     if (!Array.isArray(args.alangSpecs) || args.alangSpecs.length === 0) {
       throw new Error('sl_evolve_rules 必須提供非空 alangSpecs');
     }
     const mode = args.mode === 'patch' ? 'patch' : 'replace';
     const incomingSpecs = args.alangSpecs as McpAlangSpecInput[];
+
+    for (const spec of incomingSpecs) {
+      if (spec.path?.trim()) {
+        await this.assertExistingRealPathAllowed(
+          resolve(workspaceDir, spec.path.trim()),
+          'alangSpecs[].path',
+          [workspaceDir],
+        );
+      }
+    }
+
+    const nextBindings = Array.isArray(args.listRuleBindings)
+      ? (args.listRuleBindings as McpListRuleBinding[])
+      : handle.config.listRuleBindings;
+
+    // 防解綁攻擊：未經人類密碼學授權，不可透過傳入空的或縮減的 listRuleBindings 移除既有綁定驗證器
+    if (!verifiedHumanAuthorized && Array.isArray(args.listRuleBindings)) {
+      const bindingSig = (b: McpListRuleBinding) => `${b.ruleName}::${b.arrayPath}`;
+      const nextBindingSet = new Set(nextBindings.map(bindingSig));
+      for (const existingBinding of handle.config.listRuleBindings) {
+        if (!nextBindingSet.has(bindingSig(existingBinding))) {
+          throw new Error(
+            `E_RULE_BINDING_ILLEGAL_REMOVAL: 未經人類密碼學授權，禁止透過 sl_evolve_rules 解綁既有規則 "${existingBinding.ruleName}"（陣列路徑 "${existingBinding.arrayPath}"）`,
+          );
+        }
+      }
+    }
+
+    const casStoreDir =
+      typeof args.casStoreDir === 'string' && args.casStoreDir.trim()
+        ? resolve(workspaceDir, args.casStoreDir.trim())
+        : undefined;
+    if (casStoreDir) {
+      this.assertPathAllowed(casStoreDir, 'casStoreDir', [workspaceDir]);
+    }
+    const allowedRemovedMemories = Array.isArray(args.allowedRemovedMemories)
+      ? (args.allowedRemovedMemories as string[])
+      : undefined;
+    const allowedRemovedRules = Array.isArray(args.allowedRemovedRules)
+      ? (args.allowedRemovedRules as string[])
+      : undefined;
 
     // S7a：在 patch 模式下同時比對「宣告 name / path」與「實際編譯後的 pack.name（來自 module 名稱）」，
     // 避免舊規格只填 path 而新規格只填 name+source 時產生雙份並存未覆蓋。
@@ -1105,31 +1332,26 @@ export class StateLoopMcpServer {
       mergedSpecs = incomingSpecs;
     }
 
-    const nextBindings = Array.isArray(args.listRuleBindings)
-      ? (args.listRuleBindings as McpListRuleBinding[])
-      : handle.config.listRuleBindings;
-
     const { packs: nextPacks, validators: nextValidators } = await compilePacksAndValidators(
       workspaceDir,
       mergedSpecs,
       nextBindings,
     );
-
-    const casStoreDir =
-      typeof args.casStoreDir === 'string' && args.casStoreDir.trim()
-        ? resolve(workspaceDir, args.casStoreDir.trim())
-        : undefined;
-    const allowedRemovedMemories = Array.isArray(args.allowedRemovedMemories)
-      ? (args.allowedRemovedMemories as string[])
-      : undefined;
+    // 熱升級後必須持續保留既有 JSON 宣告式規則（declarativeRules），不可在記憶體中靜默遺失
+    if (Array.isArray(handle.config.declarativeRules) && handle.config.declarativeRules.length > 0) {
+      nextValidators.push(
+        createDeclarativeRuleValidator<Record<string, unknown>>(handle.config.declarativeRules),
+      );
+    }
 
     try {
       const report = await handle.kernel.evolveRulePacks(nextPacks, nextValidators, actor, {
-        humanAuthorized: args.humanAuthorized === true,
+        humanAuthorized: verifiedHumanAuthorized,
         archiveStaleLessons: args.archiveStaleLessons !== false,
         mode: 'replace',
         casStoreDir,
         allowedRemovedMemories,
+        allowedRemovedRules,
       });
 
       const oldPacks = handle.packs;
@@ -1166,41 +1388,100 @@ export class StateLoopMcpServer {
 
   private async toolInvokeBridge(args: Record<string, unknown>): Promise<unknown> {
     const action = args.action;
+    const mountedRoots = Array.from(this.handles.keys());
+    const allowedBridgeRoots = [...mountedRoots, this.defaultWorkspaceDir];
+
     if (action === 'hash') {
       if (typeof args.scriptPath !== 'string' || !args.scriptPath.trim()) {
         throw new Error('sl_invoke_bridge (action="hash") 必須提供 scriptPath');
       }
-      const absPath = resolve(args.scriptPath.trim());
-      const sha256 = await computeFileSha256(absPath);
-      return { ok: true, scriptPath: absPath, sha256 };
+      const realScriptPath = await this.assertExistingRealPathAllowed(
+        args.scriptPath.trim(),
+        'scriptPath',
+        allowedBridgeRoots,
+      );
+      const sha256 = await computeFileSha256(realScriptPath);
+      return { ok: true, scriptPath: realScriptPath, sha256 };
     }
 
     if (action === 'run') {
-      if (typeof args.executable !== 'string' || !args.executable.trim()) {
-        throw new Error('sl_invoke_bridge (action="run") 必須提供 executable');
-      }
-      const spec: AttestedExternalBridgeSpec = {
-        bridgeId:
-          typeof args.bridgeId === 'string' && args.bridgeId.trim()
-            ? args.bridgeId.trim()
-            : 'mcp-bridge',
-        version: typeof args.version === 'string' && args.version.trim() ? args.version.trim() : '1.0.0',
-        executable: args.executable.trim(),
-        scriptPath: typeof args.scriptPath === 'string' ? resolve(args.scriptPath.trim()) : undefined,
-        expectedScriptSha256:
-          typeof args.expectedScriptSha256 === 'string' ? args.expectedScriptSha256.trim() : undefined,
-        fixedArgs: Array.isArray(args.fixedArgs) ? (args.fixedArgs as string[]) : [],
-        capabilityMode:
-          args.capabilityMode === 'outbox_effect' ? 'outbox_effect' : 'read_only_inspector',
-        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 15000,
-        cwd: typeof args.cwd === 'string' ? resolve(args.cwd.trim()) : undefined,
-      };
+      const bridgeId =
+        typeof args.bridgeId === 'string' && args.bridgeId.trim()
+          ? args.bridgeId.trim()
+          : 'mcp-bridge';
       const stdinPayload =
         args.stdinPayload && typeof args.stdinPayload === 'object' && !Array.isArray(args.stdinPayload)
           ? (args.stdinPayload as Record<string, unknown>)
           : {};
+
+      // 優先使用宿主靜態預註冊之橋接器（鎖死 executable / fixedArgs / scriptPath / expectedScriptSha256）
+      const registered = this.registeredBridges[bridgeId];
+      if (registered) {
+        return invokeAttestedBridge(structuredClone(registered), stdinPayload);
+      }
+
+      // Ad-hoc 呼叫預設 fail-closed：必須已配置非空 allowedBridgeExecutables、強制釘選腳本與雜湊、且禁止危險直譯器求值旗標
+      if (!this.allowedBridgeExecutables || this.allowedBridgeExecutables.length === 0) {
+        throw new ExternalBridgeError(
+          'BRIDGE_EXECUTABLE_DENIED',
+          bridgeId,
+          '宿主未預註冊該 bridgeId 且未配置 allowedBridgeExecutables（SL_MCP_ALLOWED_EXECUTABLES），預設 fail-closed 拒絕執行外部程式',
+        );
+      }
+      if (typeof args.executable !== 'string' || !args.executable.trim()) {
+        throw new Error('sl_invoke_bridge (action="run") 必須提供 executable');
+      }
+      if (
+        typeof args.scriptPath !== 'string' ||
+        !args.scriptPath.trim() ||
+        typeof args.expectedScriptSha256 !== 'string' ||
+        !args.expectedScriptSha256.trim()
+      ) {
+        throw new ExternalBridgeError(
+          'BRIDGE_DIGEST_MISMATCH',
+          bridgeId,
+          'MCP ad-hoc 橋接呼叫強制要求提供 scriptPath 與 expectedScriptSha256 進行雜湊釘選（禁止無腳本任意執行）',
+        );
+      }
+      const fixedArgs = Array.isArray(args.fixedArgs)
+        ? (args.fixedArgs as unknown[]).map((a) => String(a))
+        : [];
+      for (const flag of fixedArgs) {
+        const lower = flag.trim().toLowerCase();
+        const flagName = lower.includes('=') ? lower.slice(0, lower.indexOf('=')) : lower;
+        if (DANGEROUS_BRIDGE_FLAGS.has(flagName)) {
+          throw new ExternalBridgeError(
+            'BRIDGE_EXECUTABLE_DENIED',
+            bridgeId,
+            `禁止於 ad-hoc 橋接參數中使用危險直譯器旗標："${flag}"`,
+          );
+        }
+      }
+      const realScriptPath = await this.assertExistingRealPathAllowed(
+        args.scriptPath.trim(),
+        'scriptPath',
+        allowedBridgeRoots,
+      );
+      const cwd =
+        typeof args.cwd === 'string' && args.cwd.trim()
+          ? await this.assertExistingRealPathAllowed(args.cwd.trim(), 'cwd', allowedBridgeRoots)
+          : undefined;
+      const spec: AttestedExternalBridgeSpec = {
+        bridgeId,
+        version: typeof args.version === 'string' && args.version.trim() ? args.version.trim() : '1.0.0',
+        executable: args.executable.trim(),
+        scriptPath: realScriptPath,
+        expectedScriptSha256: args.expectedScriptSha256.trim(),
+        fixedArgs,
+        capabilityMode:
+          args.capabilityMode === 'outbox_effect' ? 'outbox_effect' : 'read_only_inspector',
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 15000,
+        cwd,
+      };
       return invokeAttestedBridge(spec, stdinPayload, {
         allowedExecutables: this.allowedBridgeExecutables,
+        requireAllowedExecutables: true,
+        requireScriptPinning: true,
       });
     }
 
@@ -1213,6 +1494,7 @@ export class StateLoopMcpServer {
     const actor = defaultActorForConfig(handle.config);
     const outDir = typeof args.outDir === 'string' ? resolve(workspaceDir, args.outDir.trim()) : '';
     if (!outDir) throw new Error('sl_export_skill 必須提供 outDir');
+    this.assertPathAllowed(outDir, 'outDir', [workspaceDir]);
 
     const skills = handle.kernel.listSkills(actor.tenantId);
     const lessons = handle.kernel.listLessons(actor.tenantId);
@@ -1305,7 +1587,18 @@ export class StateLoopMcpServer {
     if (typeof args.skillDir !== 'string' || !args.skillDir.trim()) {
       throw new Error('sl_import_skill 必須提供 skillDir');
     }
-    const skillDir = resolve(workspaceDir, args.skillDir.trim());
+    const skillDir = await this.assertExistingRealPathAllowed(
+      resolve(workspaceDir, args.skillDir.trim()),
+      'skillDir',
+      [workspaceDir],
+    );
+    const activateSpec = args.activateSpec === true;
+    // 若要求啟用外部規格，先驗權限與人類密碼學憑證，再進入編譯流程
+    const evoActor = activateSpec ? evolutionActorForConfig(handle.config) : undefined;
+    const verifiedHumanAuthorized = activateSpec
+      ? this.verifyMcpHumanAuthorization(args, handle, 'sl_import_skill:activateSpec')
+      : false;
+
     const result = await importSkillDirAsApprenticeship(handle.kernel, actor, skillDir, {
       skillPackName: typeof args.skillPackName === 'string' ? args.skillPackName : undefined,
       sensitiveLiterals: Array.isArray(args.sensitiveLiterals)
@@ -1313,12 +1606,11 @@ export class StateLoopMcpServer {
         : undefined,
     });
 
-    const activateSpec = args.activateSpec === true;
     let specActivated = false;
     let activatedSpecHash: string | undefined;
     let casMerkleRoot: string | undefined;
 
-    if (activateSpec && result.pendingSpecPath) {
+    if (activateSpec && result.pendingSpecPath && evoActor) {
       if (result.pendingSpecPinned === false && args.allowUnpinnedSpec !== true) {
         throw new Error(
           'SKILL_SPEC_UNPINNED: manifest.json 未釘選 specSha256，拒絕未驗真啟用 resources/spec.alang（如需強制啟用請顯式設定 allowUnpinnedSpec: true）',
@@ -1345,6 +1637,11 @@ export class StateLoopMcpServer {
         mergedSpecs,
         mergedBindings,
       );
+      if (Array.isArray(handle.config.declarativeRules) && handle.config.declarativeRules.length > 0) {
+        nextValidators.push(
+          createDeclarativeRuleValidator<Record<string, unknown>>(handle.config.declarativeRules),
+        );
+      }
       const defaultCasDir = join(workspaceDir, '.alang-cas');
       const casStoreDir =
         typeof args.casStoreDir === 'string' && args.casStoreDir.trim()
@@ -1352,9 +1649,12 @@ export class StateLoopMcpServer {
           : existsSync(defaultCasDir)
             ? defaultCasDir
             : undefined;
+      if (casStoreDir) {
+        this.assertPathAllowed(casStoreDir, 'casStoreDir', [workspaceDir]);
+      }
       try {
-        const evo = await handle.kernel.evolveRulePacks(nextPacks, nextValidators, actor, {
-          humanAuthorized: args.humanAuthorized === true,
+        const evo = await handle.kernel.evolveRulePacks(nextPacks, nextValidators, evoActor, {
+          humanAuthorized: verifiedHumanAuthorized,
           archiveStaleLessons: false,
           casStoreDir,
         });

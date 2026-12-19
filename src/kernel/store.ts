@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { verifyDetachedEd25519 } from './capability.ts';
+import type { PersistedRevocationRecord } from './capability.ts';
 import type {
   BurnableHoldoutEpoch,
   CanonicalReadOnlyTool,
@@ -92,6 +93,8 @@ export interface KernelStore {
   loadExecutionTraces?(domain: string, tenantId?: string): ExecutionTraceRecord[];
   saveEffectHandlerState?(domain: string, state: EffectHandlerEvolutionState): void;
   loadEffectHandlerStates?(domain: string): EffectHandlerEvolutionState[];
+  saveRevocation?(domain: string, record: PersistedRevocationRecord): void;
+  loadRevocations?(domain: string): PersistedRevocationRecord[];
   close(): void;
 }
 
@@ -110,6 +113,7 @@ export class InMemoryKernelStore implements KernelStore {
   private readonly holdoutEpochs = new Map<string, BurnableHoldoutEpoch>();
   private readonly executionTraces = new Map<string, ExecutionTraceRecord>();
   private readonly effectHandlerStates = new Map<string, EffectHandlerEvolutionState>();
+  private readonly revocations = new Map<string, PersistedRevocationRecord>();
 
   saveVersion<TState>(domain: string, version: number, state: TState): void {
     let domainMap = this.versions.get(domain);
@@ -275,6 +279,24 @@ export class InMemoryKernelStore implements KernelStore {
     return out;
   }
 
+  saveRevocation(domain: string, record: PersistedRevocationRecord): void {
+    this.revocations.set(
+      `${domain}::${record.kind}::${record.value.trim().toLowerCase()}`,
+      structuredClone(record),
+    );
+  }
+
+  loadRevocations(domain: string): PersistedRevocationRecord[] {
+    const prefix = `${domain}::`;
+    const out: PersistedRevocationRecord[] = [];
+    for (const [key, value] of this.revocations.entries()) {
+      if (key.startsWith(prefix)) {
+        out.push(structuredClone(value));
+      }
+    }
+    return out;
+  }
+
   close(): void {
     // 記憶體實作無需釋放外部資源
   }
@@ -293,7 +315,8 @@ export type KernelTableName =
   | 'kernel_skills'
   | 'kernel_holdout_epochs'
   | 'kernel_execution_traces'
-  | 'kernel_effect_handlers';
+  | 'kernel_effect_handlers'
+  | 'kernel_revocations';
 
 /**
  * 基於 Node 24 內建 `node:sqlite` 的 StateKernel 持久記憶儲存：
@@ -456,6 +479,15 @@ export class SqliteKernelStore implements KernelStore {
         updated_at TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         PRIMARY KEY (domain, effect_name, handler_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS kernel_revocations (
+        domain TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        value TEXT NOT NULL,
+        revoked_at TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        PRIMARY KEY (domain, kind, value)
       );
     `);
   }
@@ -1006,6 +1038,45 @@ export class SqliteKernelStore implements KernelStore {
       )
       .all(domain) as Array<{ payload_json: string }>;
     return rows.map((r) => JSON.parse(r.payload_json) as EffectHandlerEvolutionState);
+  }
+
+  saveRevocation(domain: string, record: PersistedRevocationRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO kernel_revocations (domain, kind, value, revoked_at, reason)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(domain, kind, value) DO UPDATE SET
+           revoked_at = excluded.revoked_at,
+           reason = excluded.reason`,
+      )
+      .run(
+        domain,
+        record.kind,
+        record.value.trim().toLowerCase(),
+        record.revokedAt,
+        record.reason,
+      );
+  }
+
+  loadRevocations(domain: string): PersistedRevocationRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT kind, value, revoked_at, reason FROM kernel_revocations
+         WHERE domain = ?
+         ORDER BY rowid ASC`,
+      )
+      .all(domain) as Array<{
+      kind: 'pub_key' | 'sig';
+      value: string;
+      revoked_at: string;
+      reason: string;
+    }>;
+    return rows.map((r) => ({
+      kind: r.kind,
+      value: r.value,
+      revokedAt: r.revoked_at,
+      reason: r.reason,
+    }));
   }
 
   /** 檢視資料表欄位清單（供架構純淨度測試檢查） */

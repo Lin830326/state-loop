@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ActorContext, ValidationIssue, ValidationReport } from '../core/types.ts';
 import type { CapabilityToken, PrincipalKind } from './capability.ts';
@@ -51,6 +51,10 @@ export interface CompileAlangOptions {
   baseDir?: string;
   /** 模擬或強制測試 Z3 不可用情境（供 loadWithFarkasFallback 容災驗證） */
   simulateZ3Unavailable?: boolean;
+  /** loadWithFarkasFallback 釘選的可信 ProofCertificate 簽章公鑰清單（64-hex）；未提供時改讀環境變數 SL_ALANG_TRUSTED_CERT_PUBKEYS */
+  trustedPublicKeys?: string[];
+  /** 是否強制 ProofCertificate 必須攜帶 Ed25519 簽章（loadWithFarkasFallback 預設為 true） */
+  requireSignature?: boolean;
 }
 
 /** 可攜式零 Z3 信任證明憑證（對齊 A-Lang Ω proof_cert.go） */
@@ -315,6 +319,125 @@ export function extractContractSourceWithoutWorld(source: string): string {
   return contractForms.map(serializeSExprNode).join('\n');
 }
 
+function hasUnsafeModuleControlChars(source: string): string | null {
+  const forms = parseSExpressions(source);
+  for (const form of forms) {
+    if (!Array.isArray(form) || form.length < 2 || typeof form[0] !== 'string') continue;
+    if (form[0] === 'module') {
+      const modName = unquoteAtom(form[1]);
+      if (/[\u0000-\u001f\u007f\u2028\u2029]/.test(modName)) {
+        return modName;
+      }
+    }
+  }
+  return null;
+}
+
+function assertSafeAlangSourceBeforeBuild(name: string, source: string): void {
+  const badModule = hasUnsafeModuleControlChars(source);
+  if (badModule !== null) {
+    throw new AlangVerificationError(name, [
+      {
+        code: 'E_BAD_IDENTIFIER',
+        unit: 'module',
+        message: 'module 名稱包含非法換行或控制字元，拒絕編譯載入',
+      },
+    ]);
+  }
+}
+
+function assertSafeEmittedTypeScriptBeforeImport(name: string, outPath: string, workDir: string, tsCode: string): void {
+  const resolvedOut = resolve(outPath);
+  const resolvedWork = resolve(workDir);
+  const rel = relative(resolvedWork, resolvedOut);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new AlangVerificationError(name, [
+      { code: 'E_UNSAFE_EMIT_PATH', message: `產出路徑 ${resolvedOut} 超出安全暫存目錄` },
+    ]);
+  }
+  const lines = tsCode.split(/\r?\n/);
+  for (const line of lines) {
+    if (line === '' || line.startsWith('//')) continue;
+    if (
+      line.startsWith('const codePoints =') ||
+      line.startsWith('export ') ||
+      line.startsWith('function ') ||
+      line.startsWith('type ') ||
+      line.startsWith('interface ')
+    ) {
+      break;
+    }
+    throw new AlangVerificationError(name, [
+      {
+        code: 'E_UNSAFE_EMITTED_HEADER',
+        message: '編譯產出檔頭出現未預期之非註解語句，拒絕於主程序匯入執行',
+      },
+    ]);
+  }
+}
+
+async function isSubPathWithin(baseDir: string, targetPath: string): Promise<boolean> {
+  const realBase = await realpath(baseDir).catch(() => resolve(baseDir));
+  const realTarget = await realpath(targetPath).catch(() => resolve(targetPath));
+  const b = process.platform === 'win32' ? realBase.toLowerCase() : realBase;
+  const t = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+  const rel = relative(b, t);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+async function expandImportsForProjection(
+  source: string,
+  baseDir?: string,
+  visited = new Set<string>(),
+): Promise<string> {
+  const forms = parseSExpressions(source);
+  if (!baseDir) return source;
+  const parts: string[] = [];
+  for (const form of forms) {
+    if (Array.isArray(form) && form.length >= 2 && form[0] === 'import') {
+      const relImport = unquoteAtom(form[1]);
+      if (!relImport || isAbsolute(relImport)) continue;
+      const candidate = resolve(baseDir, relImport);
+      if (!(await isSubPathWithin(baseDir, candidate))) continue;
+      const realCand = await realpath(candidate).catch(() => candidate);
+      const visitKey = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
+      if (visited.has(visitKey)) continue;
+      visited.add(visitKey);
+      try {
+        const subSrc = stripUtf8Bom(await readFile(realCand, 'utf8'));
+        parts.push(await expandImportsForProjection(subSrc, dirname(realCand), visited));
+      } catch {
+        // ignore unreadable imports here; alang build enforces strict resolution
+      }
+      continue;
+    }
+    parts.push(serializeSExprNode(form));
+  }
+  return parts.join('\n');
+}
+
+function mergeCatalogs(base: AlangUnitCatalog, extra?: Partial<AlangUnitCatalog>): AlangUnitCatalog {
+  const uniq = (a: string[], b?: string[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const v of [...a, ...(b ?? [])]) {
+      if (v && !seen.has(v)) {
+        seen.add(v);
+        out.push(v);
+      }
+    }
+    return out;
+  };
+  return {
+    rules: uniq(base.rules, extra?.rules),
+    memories: uniq(base.memories, extra?.memories),
+    transforms: uniq(base.transforms, extra?.transforms),
+    flows: uniq(base.flows, extra?.flows),
+    protocols: uniq(base.protocols, extra?.protocols),
+    worlds: uniq(base.worlds, extra?.worlds),
+  };
+}
+
 /** 將指定 `(rule <unit> ...)` 與同模組 `(type ...)` 投影為等價 `(memory ...)` 以供 Z3 四態反放寬證明 */
 function projectRuleAsMemorySource(
   source: string,
@@ -474,6 +597,7 @@ export class AlangRulePack {
     mod: Record<string, unknown>;
     verificationMode: AlangVerificationMode;
     tempDirToClean?: string;
+    resolvedCatalog?: Partial<AlangUnitCatalog>;
   }) {
     this.name = params.name;
     this.source = stripUtf8Bom(params.source);
@@ -486,7 +610,7 @@ export class AlangRulePack {
     this.tempDirToClean = params.tempDirToClean;
 
     const meta = extractSpecMetadata(this.source);
-    this.catalog = meta.catalog;
+    this.catalog = mergeCatalogs(meta.catalog, params.resolvedCatalog);
     this.flowGatePrincipals = meta.flowGatePrincipals;
     this.flowEdges = meta.flowEdges;
   }
@@ -514,7 +638,8 @@ export class AlangRulePack {
   ): Promise<AlangRulePack> {
     const source = stripUtf8Bom(rawSource);
     const safeName = name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec';
-    if (options?.baseDir) {
+    const hasImport = /\(\s*import\b/.test(source);
+    if (options?.baseDir && hasImport) {
       const absBase = resolve(options.baseDir);
       const token = randomBytes(6).toString('hex');
       const inlineSpecPath = join(absBase, `.state-loop-inline-${safeName}-${token}.alang`);
@@ -568,24 +693,61 @@ export class AlangRulePack {
         return await AlangRulePack.compileInternal(name, absPath, source, options, false, true);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const looksLikeZ3Outage =
-          msg.toLowerCase().includes('z3') || msg.includes('ENOENT') || msg.includes('timeout');
-        if (!looksLikeZ3Outage) {
+        const isTimeoutOrVerificationFailure =
+          msg.includes('E_Z3_TIMEOUT') ||
+          msg.includes('E_RULE_CONTRADICTION') ||
+          msg.includes('E_OUTPUT_OUT_OF_RANGE') ||
+          msg.includes('E_POSTCONDITION_VIOLATED') ||
+          msg.includes('E_UNPROVEN_PROMOTION_GATE') ||
+          msg.includes('E_INDEX_OUT_OF_BOUNDS');
+        const looksLikeZ3Unavailable =
+          !isTimeoutOrVerificationFailure &&
+          (msg.includes('E_Z3_UNAVAILABLE') ||
+            msg.toLowerCase().includes('z3 executable not found') ||
+            msg.includes('ENOENT'));
+        if (!looksLikeZ3Unavailable) {
           throw err;
         }
       }
     }
 
-    // 零 Z3 容災路徑：先獨立驗證 Farkas 證明憑證（alang cert verify 完全不啟動 Z3）
-    const certVerify = await AlangRulePack.verifyCertificatesForFile(absPath, certificates, alangBin);
+    const envKeys = (process.env.SL_ALANG_TRUSTED_CERT_PUBKEYS ?? '')
+      .split(',')
+      .map((k: string) => k.trim())
+      .filter(Boolean);
+    const trustedPublicKeys = (
+      options?.trustedPublicKeys && options.trustedPublicKeys.length > 0
+        ? options.trustedPublicKeys
+        : envKeys
+    )
+      .map((k: string) => k.trim())
+      .filter(Boolean);
+    if (trustedPublicKeys.length === 0) {
+      throw new AlangVerificationError(name, [
+        {
+          code: 'E_UNTRUSTED_CERT_SIGNER',
+          message:
+            '零 Z3 容災降級必須提供 trustedPublicKeys（或環境變數 SL_ALANG_TRUSTED_CERT_PUBKEYS），拒絕接受未釘選來源之證明憑證',
+        },
+      ]);
+    }
+
+    // 零 Z3 容災路徑：先獨立驗證 Farkas 證明憑證（強制 Ed25519 簽章、釘選公鑰與完整義務覆蓋）
+    const certVerify = await AlangRulePack.verifyCertificatesForFile(absPath, certificates, alangBin, {
+      requireSignature: options?.requireSignature ?? true,
+      trustedPublicKeys,
+      strictComplete: true,
+    });
     if (!certVerify.ok) {
       const diags: AlangDiagnostic[] = certVerify.results
         .filter((r) => !r.ok)
         .map((r) => ({
           code:
-            r.error && r.error.includes('E_INVALID_FARKAS_PROOF')
-              ? 'E_INVALID_FARKAS_PROOF'
-              : 'E_INVALID_PROOF_CERTIFICATE',
+            r.error && r.error.includes('E_UNTRUSTED_CERT_SIGNER')
+              ? 'E_UNTRUSTED_CERT_SIGNER'
+              : r.error && r.error.includes('E_INVALID_FARKAS_PROOF')
+                ? 'E_INVALID_FARKAS_PROOF'
+                : 'E_INVALID_PROOF_CERTIFICATE',
           unit: r.unit,
           message: r.error ?? 'Farkas 證明憑證驗證失敗',
         }));
@@ -605,12 +767,23 @@ export class AlangRulePack {
     specPath: string,
     certificates: AlangProofCertificate[],
     alangBin: string,
+    verifyOptions?: {
+      requireSignature?: boolean;
+      trustedPublicKeys?: string[];
+      strictComplete?: boolean;
+    },
   ): Promise<AlangCertVerifyResult> {
     const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-cert-'));
     try {
       const certPath = join(tmpDir, 'certs.json');
       await writeFile(certPath, JSON.stringify(certificates, null, 2), 'utf8');
-      const res = await execAlangCli(alangBin, ['cert', 'verify', specPath, '--cert', certPath]);
+      const args = ['cert', 'verify', specPath, '--cert', certPath];
+      if (verifyOptions?.requireSignature) args.push('--require-sig');
+      if (verifyOptions?.strictComplete) args.push('--strict-complete');
+      if (verifyOptions?.trustedPublicKeys && verifyOptions.trustedPublicKeys.length > 0) {
+        args.push('--trust-pub', verifyOptions.trustedPublicKeys.join(','));
+      }
+      const res = await execAlangCli(alangBin, args);
       try {
         const parsed = JSON.parse(res.stdout) as AlangCertVerifyResult;
         return {
@@ -647,6 +820,8 @@ export class AlangRulePack {
     ownsTempDir: boolean,
     useZ3Strict: boolean,
   ): Promise<AlangRulePack> {
+    assertSafeAlangSourceBeforeBuild(name, source);
+
     const alangBin = options?.alangBinary ?? 'alang';
     const workDir = options?.outDir ?? (await mkdtemp(join(tmpdir(), 'state-loop-alang-')));
     const shouldCleanDir = ownsTempDir || !options?.outDir;
@@ -659,12 +834,18 @@ export class AlangRulePack {
 
     const buildRes = await execAlangCli(alangBin, buildArgs);
 
-    let parsed: { ok?: boolean; diagnostics?: AlangDiagnostic[]; proofs?: unknown[] } = {};
+    let parsed: {
+      ok?: boolean;
+      diagnostics?: AlangDiagnostic[];
+      proofs?: unknown[];
+      catalog?: Partial<AlangUnitCatalog>;
+    } = {};
     try {
       parsed = JSON.parse(buildRes.stdout) as {
         ok?: boolean;
         diagnostics?: AlangDiagnostic[];
         proofs?: unknown[];
+        catalog?: Partial<AlangUnitCatalog>;
       };
     } catch {
       if (shouldCleanDir) {
@@ -680,6 +861,8 @@ export class AlangRulePack {
       throw new AlangVerificationError(name, parsed.diagnostics ?? [], buildRes.stderr);
     }
 
+    const emittedTs = await readFile(outPath, 'utf8');
+    assertSafeEmittedTypeScriptBeforeImport(name, outPath, workDir, emittedTs);
     const mod = (await import(pathToFileURL(outPath).href)) as Record<string, unknown>;
     return new AlangRulePack({
       name,
@@ -691,6 +874,7 @@ export class AlangRulePack {
       mod,
       verificationMode: useZ3Strict ? 'z3_strict' : 'farkas_zero_z3',
       tempDirToClean: shouldCleanDir ? workDir : undefined,
+      resolvedCatalog: parsed.catalog,
     });
   }
 
@@ -1009,8 +1193,10 @@ export class AlangRulePack {
     options: { unit: string; humanAuthorized?: boolean },
   ): Promise<AlangMemoryEvolutionReport> {
     const evolution = options.humanAuthorized ? 'relax' : 'tighten';
-    const oldProj = projectRuleAsMemorySource(this.source, options.unit, 1, 'genesis', 'tighten');
-    const nextProj = projectRuleAsMemorySource(nextPack.source, options.unit, 2, 'e1', evolution);
+    const expandedOld = await expandImportsForProjection(this.source, dirname(this.specPath));
+    const expandedNext = await expandImportsForProjection(nextPack.source, dirname(nextPack.specPath));
+    const oldProj = projectRuleAsMemorySource(expandedOld, options.unit, 1, 'genesis', 'tighten');
+    const nextProj = projectRuleAsMemorySource(expandedNext, options.unit, 2, 'e1', evolution);
     if (!oldProj || !nextProj) {
       return { ok: true, unit: options.unit, classification: 'SKIPPED_NON_RULE' };
     }
@@ -1695,7 +1881,8 @@ export class AlangCASClient {
           specPath = specPathOrPack.getSpecPath();
         } catch {
           const dir = await ensureTempDir();
-          specPath = join(dir, `${specPathOrPack.name}.alang`);
+          const safePackName = specPathOrPack.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec';
+          specPath = join(dir, `${safePackName}.alang`);
           await writeFile(specPath, specPathOrPack.source, 'utf8');
         }
       } else {

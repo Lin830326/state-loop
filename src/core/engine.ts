@@ -874,8 +874,7 @@ export class StateLoopEngine {
     }
     runRecord.lifecycle = stageStep.ctx;
 
-    const currentVersion = await adapter.getCurrentVersion(actor);
-    const draftVersion = Math.max(snapshot.baseVersion, currentVersion) + 1;
+    const draftVersion = snapshot.baseVersion + 1;
     const requiresHumanApproval = Boolean(
       snapshot.requiresHumanApproval || lastValidation.requiresHumanApproval,
     );
@@ -886,7 +885,7 @@ export class StateLoopEngine {
       domain: adapter.domain,
       tenantId: actor.tenantId,
       actorUserId: actor.userId,
-      baseVersion: currentVersion,
+      baseVersion: snapshot.baseVersion,
       draftVersion,
       snapshotId: snapshot.snapshotId,
       candidate: lastCandidate,

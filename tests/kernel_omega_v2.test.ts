@@ -587,6 +587,7 @@ test('Omega 5（混沌劇本 2 & 4）：Z3 全滅降級 Farkas Zero-Z3 驗簽 + 
     // 1. 模擬 Z3 進程池全滅 -> Level-2 零停機切換至 Farkas Zero-Z3 載入並正常運作
     const fallbackPack = await AlangRulePack.loadWithFarkasFallback(lifecycleSpecPath, certs, {
       simulateZ3Unavailable: true,
+      trustedPublicKeys: [signer.pubKeyHex],
     });
     try {
       assert.equal(fallbackPack.verificationMode, 'farkas_zero_z3');
@@ -620,6 +621,7 @@ test('Omega 5（混沌劇本 2 & 4）：Z3 全滅降級 Farkas Zero-Z3 驗簽 + 
       () =>
         AlangRulePack.loadWithFarkasFallback(lifecycleSpecPath, forgedCerts, {
           simulateZ3Unavailable: true,
+          trustedPublicKeys: [signer.pubKeyHex],
         }),
       (err: unknown) => err instanceof AlangVerificationError,
     );

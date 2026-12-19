@@ -117,10 +117,10 @@ function compactSingleLine(text: string, maxLen: number): string {
   return `${cleaned.slice(0, Math.max(0, maxLen - 1))}…`;
 }
 
-function assertCleanTextField(
+export function assertCleanTextField(
   fieldName: string,
   value: string,
-  sensitiveLiterals: string[],
+  sensitiveLiterals: string[] = [],
 ): string {
   if (typeof value !== 'string' || !value.trim()) {
     throw new EpistemicSecurityError(
@@ -134,15 +134,19 @@ function assertCleanTextField(
       `拆解輸出欄位 "${fieldName}" 含非法控制字元`,
     );
   }
+  // 剝除零寬與格式控制字元並 NFKC 正規化後再掃描，防範零寬字元拆詞繞過
+  const normalizedForScan = value
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '');
   for (const re of PROMPT_INJECTION_PATTERNS) {
-    if (re.test(value)) {
+    if (re.test(normalizedForScan)) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
         `拆解輸出欄位 "${fieldName}" 偵測到疑似間接提示詞注入語句`,
       );
     }
   }
-  const leak = scanZeroMemorizationLeaks(value, sensitiveLiterals);
+  const leak = scanZeroMemorizationLeaks(normalizedForScan, sensitiveLiterals);
   if (!leak.passed) {
     throw new EpistemicSecurityError(
       'E_ZERO_MEMORIZATION_LEAK',

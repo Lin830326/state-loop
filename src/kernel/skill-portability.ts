@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ActorContext } from '../core/types.ts';
 import type { CanonicalReadOnlyTool, ConsolidatedSkillPack } from './aesa-types.ts';
@@ -125,6 +125,22 @@ function isPathInsideDir(baseDir: string, candidatePath: string): boolean {
   const resolvedTarget = resolve(baseDir, candidatePath);
   const rel = relative(resolvedBase, resolvedTarget);
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+async function assertRealPathInsideDir(
+  realBaseDir: string,
+  absCandidatePath: string,
+  label: string,
+): Promise<string> {
+  const realTarget = await realpath(absCandidatePath);
+  const rel = relative(realBaseDir, realTarget);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new SkillPortabilityError(
+      'SKILL_SCRIPT_PATH_TRAVERSAL',
+      `實體路徑 "${label}" 透過符號連結或相對路徑跳出技能目錄邊界`,
+    );
+  }
+  return realTarget;
 }
 
 function formatLessonsMarkdown(packName: string, lessons: VeteranLesson[]): string {
@@ -439,6 +455,7 @@ export async function importSkillDirAsApprenticeship<TState>(
   options?: ImportSkillDirOptions,
 ): Promise<ImportSkillDirResult> {
   const resolvedDir = resolve(skillDir);
+  const realBaseDir = await realpath(resolvedDir).catch(() => resolvedDir);
   const skillMdPath = join(resolvedDir, 'SKILL.md');
   if (!existsSync(skillMdPath)) {
     throw new SkillPortabilityError(
@@ -446,12 +463,18 @@ export async function importSkillDirAsApprenticeship<TState>(
       `找不到技能說明檔：${skillMdPath}`,
     );
   }
+  const realSkillMdPath = await assertRealPathInsideDir(realBaseDir, skillMdPath, 'SKILL.md');
 
   let manifest: PortableSkillManifest | undefined;
   const manifestPath = join(resolvedDir, 'manifest.json');
   if (existsSync(manifestPath)) {
+    const realManifestPath = await assertRealPathInsideDir(
+      realBaseDir,
+      manifestPath,
+      'manifest.json',
+    );
     try {
-      const rawManifest = await readFile(manifestPath, 'utf8');
+      const rawManifest = await readFile(realManifestPath, 'utf8');
       const parsed = JSON.parse(rawManifest) as PortableSkillManifest;
       if (parsed.schemaVersion !== 1 || typeof parsed.name !== 'string') {
         throw new Error('schemaVersion 或 name 欄位不合法');
@@ -464,7 +487,7 @@ export async function importSkillDirAsApprenticeship<TState>(
       );
     }
 
-    // 零信任防竄改：匯入前驗證 manifest 宣告之所有附帶腳本路徑與 SHA-256
+    // 零信任防竄改：匯入前驗證 manifest 宣告之所有附帶腳本路徑（含實體 symlink 邊界）與 SHA-256
     for (const script of manifest.scripts ?? []) {
       if (!isPathInsideDir(resolvedDir, script.relativePath)) {
         throw new SkillPortabilityError(
@@ -479,7 +502,12 @@ export async function importSkillDirAsApprenticeship<TState>(
           `manifest 宣告的腳本不存在：${script.relativePath}`,
         );
       }
-      const actualSha = await computeFileSha256(absScriptPath);
+      const realScriptPath = await assertRealPathInsideDir(
+        realBaseDir,
+        absScriptPath,
+        script.relativePath,
+      );
+      const actualSha = await computeFileSha256(realScriptPath);
       if (actualSha !== script.sha256.trim().toLowerCase()) {
         throw new SkillPortabilityError(
           'SKILL_SCRIPT_DIGEST_MISMATCH',
@@ -489,7 +517,7 @@ export async function importSkillDirAsApprenticeship<TState>(
     }
   }
 
-  const skillMdRaw = await readFile(skillMdPath, 'utf8');
+  const skillMdRaw = await readFile(realSkillMdPath, 'utf8');
   const parsedMd = parseSkillMarkdown(skillMdRaw);
 
   const skillName =
@@ -546,7 +574,12 @@ export async function importSkillDirAsApprenticeship<TState>(
 
   const lessonsMdPath = join(resolvedDir, 'references', 'lessons.md');
   if (existsSync(lessonsMdPath)) {
-    const lessonsRaw = await readFile(lessonsMdPath, 'utf8');
+    const realLessonsPath = await assertRealPathInsideDir(
+      realBaseDir,
+      lessonsMdPath,
+      'references/lessons.md',
+    );
+    const lessonsRaw = await readFile(realLessonsPath, 'utf8');
     const lessonEntries = parseLessonsMarkdown(lessonsRaw);
     lessonEntries.forEach((entryText, idx) => {
       const codeMatch = entryText.match(/^\[([A-Z0-9_:-]{2,64})(?:,[^\]]*)?\]\s*(.*)$/);
@@ -626,7 +659,12 @@ export async function importSkillDirAsApprenticeship<TState>(
   }
   const candidateSpecPath = resolve(resolvedDir, declaredSpecRel);
   if (existsSync(candidateSpecPath)) {
-    const actualSpecSha = await computeFileSha256(candidateSpecPath);
+    const realSpecPath = await assertRealPathInsideDir(
+      realBaseDir,
+      candidateSpecPath,
+      declaredSpecRel,
+    );
+    const actualSpecSha = await computeFileSha256(realSpecPath);
     if (manifest?.specSha256) {
       if (actualSpecSha !== manifest.specSha256.trim().toLowerCase()) {
         throw new SkillPortabilityError(
@@ -638,7 +676,7 @@ export async function importSkillDirAsApprenticeship<TState>(
     } else {
       pendingSpecPinned = false;
     }
-    pendingSpecPath = candidateSpecPath;
+    pendingSpecPath = realSpecPath;
     pendingSpecSha256 = actualSpecSha;
   } else if (manifest?.specSha256) {
     throw new SkillPortabilityError(
