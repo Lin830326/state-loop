@@ -16,6 +16,7 @@
 </p>
 
 <p>
+  <a href="https://github.com/Lin830326/state-loop/releases/latest"><img src="https://img.shields.io/github/v/release/Lin830326/state-loop?color=0b7285" alt="Latest Release"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"/></a>
@@ -29,6 +30,10 @@
 
 > **100% 應用層 Node.js >= 24（不碰 OS 核心）· 零第三方 npm 依賴 · 免 GPU / 不訓模型 · 100% 本地離線運行。**  
 > 可透過零膠水 **11 工具 MCP Server** 直接掛載到各大 AI Desktop（Claude Desktop、Cursor、Codex、Antigravity、Gemini CLI）強化跨 AI 協作，也可直接嵌入任意 Node.js 系統內部（原生 `node:sqlite`、`Worker --permission`、`vm.createContext`），與外層 Docker／容器沙盒完全互補、不衝突。
+
+**直接貼給你的 Coding Agent 開始**（Claude Code、Cursor、Codex、Antigravity、Gemini CLI）：
+
+> Clone `https://github.com/Lin830326/state-loop`，先執行 `npm run test:core` 與 `npm run demo:security:node`（Node >= 24、0 npm 依賴），再將 `src/mcp/cli.ts` 掛載為 stdio MCP Server 並呼叫 `sl_probe_sandbox` 驗證沙盒隔離。
 
 ### 為什麼是 `State over Action` ＋ `Dual-Loop`？
 

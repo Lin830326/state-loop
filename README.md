@@ -16,6 +16,7 @@
 </p>
 
 <p>
+  <a href="https://github.com/Lin830326/state-loop/releases/latest"><img src="https://img.shields.io/github/v/release/Lin830326/state-loop?color=0b7285" alt="Latest Release"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"/></a>
@@ -29,6 +30,10 @@
 
 > **100% user-space Node.js >= 24 · Zero npm dependencies · Zero GPU / zero model training · 100% local.**  
 > Mount as a zero-glue **11-tool MCP governance brain** across AI Desktops (Claude Desktop, Cursor, Codex, Antigravity, Gemini CLI), or embed directly inside your Node.js app via built-in `node:sqlite`, `Worker --permission`, and `vm.createContext` — fully complementary with Docker/container sandboxes.
+
+**Give this to your coding agent** (Claude Code, Cursor, Codex, Antigravity, Gemini CLI):
+
+> Clone `https://github.com/Lin830326/state-loop`, run `npm run test:core` and `npm run demo:security:node` (Node >= 24, 0 npm deps), then configure `src/mcp/cli.ts` as a stdio MCP server and call `sl_probe_sandbox` to verify sandbox isolation.
 
 ### Why `State over Action` + `Dual-Loop`?
 
