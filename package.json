@@ -82,6 +82,8 @@
     "pilot:v4": "node examples/pilots/v4-grounded-pipeline/demo.ts",
     "pilot:relay": "node examples/pilots/alang-relay-sandbox/demo.ts",
     "pilot:blind-bench": "node examples/pilots/alang-relay-sandbox/blind-bench.ts",
+    "pilot:harness2": "node examples/pilots/harness2-external-validator/demo.ts",
+    "pilot:harness2:node": "node examples/pilots/harness2-external-validator/demo.ts --no-alang",
     "console": "node examples/devtools/console-demo.ts"
   }
 }

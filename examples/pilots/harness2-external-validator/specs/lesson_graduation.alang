@@ -1,0 +1,131 @@
+; A-Lang Omega v2.4.1 External Validation Policy for Adopted Agent Lessons
+; Compatible with google-research/harness2 EXPERIENCE.md library artifacts (PR #289 pattern).
+;
+; Core formal guarantees proven by Z3 at compile time:
+;   1. Self-generated lessons MUST start in quarantine with bounded exploration (<= 20%) and
+;      a pre-registered held-out task set hash (adoption is never treated as evidence).
+;   2. Graduation requires >= 3 independent real runs, >= 80% (8000 bps) success rate,
+;      0 regressions, 0 neighboring false captures, Thresholdout pass, and e-Process promotion.
+;   3. Crystallized policy memory (lesson_validation_policy) enforces Z3 4-state anti-regression:
+;      agents cannot silently relax graduation thresholds across runs without human authorization.
+;   4. Principal-bound lifecycle flow prevents proposing agents from self-signing graduation.
+(module "harness2_lesson_validation")
+
+(type Bps (int 0 10000))
+(type SignedBps (int -100000 100000))
+(type RunCount (int 0 10000))
+(type FaultCount (int 0 1000))
+
+; Z3-locked governance floors: future policy updates may only tighten or stay equivalent
+(memory lesson_validation_policy
+  (epoch 1)
+  (parent_hash "genesis")
+  (evolution tighten)
+  (inputs
+    (min_real_runs RunCount)
+    (min_success_rate_bps Bps)
+    (max_regressions FaultCount)
+    (max_false_captures FaultCount)
+    (max_exploration_slot_bps Bps))
+  (invariant (>= min_real_runs 3) "E_MIN_REAL_RUNS_FLOOR_3"
+    (note "Graduating self-generated lessons requires at least 3 independent real runs")
+    (author "principal:human:maintainer"))
+  (invariant (>= min_success_rate_bps 8000) "E_SUCCESS_RATE_FLOOR_80PCT"
+    (note "Minimum success rate floor is 80.00% (8000 bps)")
+    (author "principal:human:maintainer"))
+  (invariant (= max_regressions 0) "E_ZERO_REGRESSION_FLOOR"
+    (note "Any observed regression blocks graduation")
+    (author "principal:human:maintainer"))
+  (invariant (= max_false_captures 0) "E_ZERO_FALSE_CAPTURE_FLOOR"
+    (note "False captures of neighboring tasks count as regressions and must be 0")
+    (author "principal:human:maintainer"))
+  (invariant (<= max_exploration_slot_bps 2000) "E_EXPLORATION_SLOT_CAP_20PCT"
+    (note "Quarantined candidates may only enter real tasks via <= 20% exploration slot")
+    (author "principal:human:maintainer")))
+
+; Step 2 (PR #289): Quarantine lane admission gate
+(rule quarantine_admission_rule
+  (inputs
+    (is_self_generated bool)
+    (is_primary_pick bool)
+    (exploration_slot_bps Bps)
+    (has_preregistered_holdout_hash bool)
+    (contains_grader_verdict bool))
+  (require (= is_self_generated true) "E_CANDIDATE_ORIGIN_UNDECLARED")
+  (require (= is_primary_pick false) "E_QUARANTINE_CANNOT_BE_PRIMARY")
+  (require (<= exploration_slot_bps 2000) "E_EXPLORATION_SLOT_EXCEEDED")
+  (require (= has_preregistered_holdout_hash true) "E_PREREGISTERED_HOLDOUT_HASH_REQUIRED")
+  (require (= contains_grader_verdict false) "E_GRADER_VERDICT_LEAK_DETECTED"))
+
+; Step 2 & 3 (PR #289): Independent held-out + online sequential graduation gate
+(rule graduation_gate_rule
+  (inputs
+    (preregistered_hash_matched bool)
+    (real_runs RunCount)
+    (success_rate_bps Bps)
+    (regressions FaultCount)
+    (false_captures FaultCount)
+    (thresholdout_passed bool)
+    (e_process_promoted bool))
+  (require (= preregistered_hash_matched true) "E_HOLDOUT_HASH_MISMATCH")
+  (require (>= real_runs 3) "E_INSUFFICIENT_REAL_RUNS")
+  (require (>= success_rate_bps 8000) "E_SUCCESS_RATE_BELOW_80PCT")
+  (require (= regressions 0) "E_REGRESSION_BLOCKS_GRADUATION")
+  (require (= false_captures 0) "E_FALSE_CAPTURE_REGRESSION")
+  (require (= thresholdout_passed true) "E_THRESHOLDOUT_OVERFIT_BLOCKED")
+  (require (= e_process_promoted true) "E_EPROCESS_EVIDENCE_INCOMPLETE"))
+
+; Step 4 (PR #289): Active lesson health invariant (failure triggers immediate demotion/undo)
+(rule active_lesson_health_rule
+  (inputs
+    (cusum_alarmed bool)
+    (regressions FaultCount)
+    (false_captures FaultCount)
+    (decayed_credit_bps SignedBps))
+  (require (= cusum_alarmed false) "E_CUSUM_DRIFT_ALARM")
+  (require (= regressions 0) "E_ACTIVE_REGRESSION_DETECTED")
+  (require (= false_captures 0) "E_ACTIVE_FALSE_CAPTURE_DETECTED")
+  (require (>= decayed_credit_bps 0) "E_NEGATIVE_DECAYED_CREDIT"))
+
+; Principal-bound lifecycle automaton: generator (agent) cannot self-sign graduation (verifier)
+(flow lesson_lifecycle
+  (states quarantined canary_exploration graduated_active probation retired rejected)
+  (start quarantined)
+  (ends graduated_active retired rejected)
+  (effects enter_canary promote_primary retire_lesson)
+  (gates
+    (quarantine_registered agent)
+    (external_adjudication verifier))
+  (budget reverify_budget 2)
+
+  (require_gate enter_canary quarantine_registered)
+  (require_rule enter_canary quarantine_admission_rule)
+
+  (require_gate promote_primary quarantine_registered)
+  (require_gate promote_primary external_adjudication)
+  (require_rule promote_primary graduation_gate_rule)
+  (require_memory promote_primary lesson_validation_policy)
+
+  (edge quarantined        canary_exploration (action "admit_canary")
+    (passes quarantine_registered)
+    (requires_rule quarantine_admission_rule)
+    (effects enter_canary))
+  (edge quarantined        rejected           (action "reject_quarantine"))
+  (edge canary_exploration graduated_active   (action "graduate")
+    (passes external_adjudication)
+    (requires_rule graduation_gate_rule)
+    (requires_memory lesson_validation_policy)
+    (effects promote_primary))
+  (edge canary_exploration rejected           (action "reject_canary"))
+  (edge graduated_active   probation          (action "drift_alarm")
+    (clears_gates external_adjudication)
+    (clears_rules graduation_gate_rule)
+    (clears_memories lesson_validation_policy))
+  (edge probation          retired            (action "retire")
+    (effects retire_lesson))
+  (edge probation          graduated_active   (action "reverify_pass")
+    (passes external_adjudication)
+    (requires_rule graduation_gate_rule)
+    (requires_memory lesson_validation_policy)
+    (uses_budget reverify_budget)
+    (effects promote_primary)))
