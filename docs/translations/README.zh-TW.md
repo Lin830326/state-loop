@@ -11,6 +11,7 @@
   <a href="#30-秒快速上手"><b>30 秒上手</b></a> ·
   <a href="#實際運作流程">運作流程</a> ·
   <a href="#範例與實戰-pilot">範例與實測</a> ·
+  <a href="../../llms.txt"><code>llms.txt</code></a> ·
   <a href="../../README.md">English</a> ·
   <b>繁體中文</b>
 </p>
@@ -214,6 +215,6 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | `npm run console` | 啟動選配本機 DevTools HTTP 控制台 |
 
 - **Runner HTTP/UDS 服務與 Python SDK**：[`docs/runner-api.md`](../runner-api.md) · [`sdks/python/README.md`](../../sdks/python/README.md)
-- **整合開發地圖**：[`AGENTS.md`](../../AGENTS.md) · 選配外部沙盒橋接技能：[`skills/SKILL.md`](../../skills/SKILL.md)
+- **整合開發與 Agent 導覽地圖**：[`AGENTS.md`](../../AGENTS.md) · [`llms.txt`](../../llms.txt) · 選配外部沙盒橋接技能：[`skills/SKILL.md`](../../skills/SKILL.md)
 - **安全政策與開源授權**：[Apache-2.0](../../LICENSE) · [NOTICE](../../NOTICE) · [SECURITY.md](../../SECURITY.md)
 - **語言版本**：[English](../../README.md) | [繁體中文](README.zh-TW.md)

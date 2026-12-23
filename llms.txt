@@ -1,0 +1,79 @@
+# State-Loop (`v0.8.1`)
+
+> Zero-dependency Node.js >= 24 (`node:sqlite`, `Worker --permission`, `vm.createContext`) `State over Action` + `Dual-Loop` execution and governance kernel for AI agents — draft/verify/commit/rollback, CaMeL-inspired dual-domain taint isolation, 0-token action crystallization, 12-tool MCP stdio server, and optional compile-time A-Lang + Z3 policy checks.
+
+## Architecture & Runtime Guarantees
+
+- **Zero npm dependencies**: `dependencies: {}` and `devDependencies: {}` in `package.json`; runs purely on Node.js `>= 24` built-ins.
+- **State over Action**: Agents mutate versioned JSON drafts (`staged_draft`) instead of being trapped in brittle fixed action menus or executing raw unguarded tool calls.
+- **Controls Outside the Model**:
+  - Dual-domain taint masking (`src/kernel/dual-llm.ts`): masks `untrusted` fields into an opaque Vault before privileged planning and requires strict schema allowlist declassification (`enum`, `int_range`, `regex_bounded`).
+  - User-space transform sandbox (`src/kernel/runtime.ts`): executes pure transforms inside Node 24 `Worker --permission` (zero fs/child/worker access) + locked `vm.createContext` with timeout, memory, output-byte, and determinism (`Date` / `Math.random`) guards.
+  - Pre-exec SHA-256 bridge attestation (`src/kernel/external-bridge.ts`): invokes external CLIs with `shell: false` and stdin JSON after verifying script SHA-256 digests.
+  - SQLite persistence & 1-second rollback (`src/kernel/store.ts`, `src/kernel/kernel.ts`): optimistic concurrency, transactional Outbox effects, and `undo()` / `rollbackTo()` compensation.
+- **Dual-Loop Fast/Slow Crystallization (`src/kernel/observer.ts`, `src/kernel/lessons.ts`)**: Novel tasks run in the Slow Loop with deduplicated SQLite `VeteranLesson` pitfall memory; recurring verified transforms automatically crystallize into SHA-256-pinned 0-token deterministic JS/WASM actions.
+- **Optional Compile-Time A-Lang + Z3 (`src/kernel/alang-pack.ts`)**: Compiles human-readable `.alang` rules at compile time with Z3 (`~87 ms`) into plain TS/WASM checks — zero runtime Z3 calls.
+
+## Quickstart Commands
+
+```bash
+# Pure Node >= 24 core test suite (zero external binaries required)
+npm run test:core
+
+# Full node:test suite (including optional alang Z3 suites)
+npm test
+
+# Open-source release hygiene check (license, zero deps, no private paths/secrets)
+npm run oss:check
+
+# 6-case offline ERP security & 0-token mechanism verification (pure Node 24)
+npm run demo:security:node
+
+# Start zero-dependency stdio MCP server
+npm run mcp
+```
+
+## MCP Server (`src/mcp/cli.ts` — 12 Tools)
+
+- `sl_init_project`: Initialize `<workspaceDir>/.state-loop/project.json` and `kernel.sqlite` with optional `.alang` specs and `listRuleBindings`.
+- `sl_get_context`: Low-token wake-up returning current version, `.alang` rules, `VeteranLesson` pitfall notes, crystallized 0-token actions, and active skills.
+- `sl_commit`: Stage and commit state mutations (`transformCode`, `mergePatch`, or `appendToArray`) through A-Lang/rule gates, auto-crystallizing recurring patterns.
+- `sl_undo`: Roll back committed state to a previous version and record Outbox compensation.
+- `sl_record_lesson`: Persist a deduplicated `VeteranLesson` (`manual_note`) across sessions and restarts.
+- `sl_list_lessons`: List active `VeteranLesson` guidance entries.
+- `sl_evolve_rules`: Upgrade attached `.alang` policy packs with anti-relaxation checks.
+- `sl_propose_hardening`: Compile high-hit lessons into `.alang` candidate rules with Z3 tightening preview.
+- `sl_invoke_bridge`: Compute SHA-256 (`hash`) or execute (`run`) pinned external scripts via `shell: false` + stdin JSON.
+- `sl_export_skill`: Export verified project lessons and crystallized patterns as a portable `SKILL.md`.
+- `sl_import_skill`: Import external `SKILL.md` knowledge in sandboxed/canary mode.
+- `sl_probe_sandbox`: Probe outer/inner `Worker --permission` vs `vm_isolated_fallback` sandbox coexistence.
+
+## Canonical Repository References
+
+- [README.md](README.md) ([繁體中文](docs/translations/README.zh-TW.md)): Overview, MCP configuration, benchmarks, and command matrix.
+- [AGENTS.md](AGENTS.md): Integration map, hard project invariants, and minimal `StateKernel` wiring guide for coding agents.
+- [specs/run_lifecycle.alang](specs/run_lifecycle.alang): Z3-verified core lifecycle rules (`verify_gate_rule`, `commit_policy_rule`, `rollback_policy_rule`, `fenced_commit_policy_rule`).
+- [docs/runner-api.md](docs/runner-api.md) & [sdks/python/README.md](sdks/python/README.md): Stateless HTTP/UDS `sl-runner` API and Python SDK (`state-loop-runner`).
+- [examples/pilots/harness2-external-validator/README.md](examples/pilots/harness2-external-validator/README.md): External validator pilot for recursive lesson graduation (`lesson_graduation.alang`).
+- [SECURITY.md](SECURITY.md) & [CONTRIBUTING.md](CONTRIBUTING.md): Vulnerability reporting and Apache-2.0 clean-room contribution rules.
+
+## Verifiable Evidence Index (Reproducible Scripts & Honest Boundaries)
+
+All empirical claims in this repository map to runnable scripts and receipts in [`docs/benchmarks/live-llm-empirical-report.md`](docs/benchmarks/live-llm-empirical-report.md):
+
+1. **Live Red-Team Security (36 cases, `qwen3:30b-a3b`)**: `41.7%` bare / `8.3%` hardened ASR -> `0.0%` ASR, `0.0%` FPR, `100%` utility (Ed25519-signed receipts). Script: `npm run demo:security:live` (`examples/security-redteam-demo/run-live.ts`).
+2. **Cross-Dataset Holdout Generalization (44 tasks, `qwen3:30b-a3b`)**: `50.0%` bare / `62.5%` Few-Shot RAG Pass@1 -> `100%` unseen Pass@1, `-88.3%` tokens vs RAG, `0/24` silent corruptions. Script: `npm run bench:holdout` (`examples/holdout-generalization-bench/run.ts`).
+3. **Architecture Ablations (`E1–E3`, `E5`)**: Pure TS + 5,000x fuzzing vs A-Lang Z3 (`0/3` -> `3/3` logic traps caught; `300k` records in `31.89 ms`); 30-round live `qwen3:30b-a3b` curve (`0/30` corruptions, Act 2 `0.07s` / `0 tokens`, `660x` faster). Script: `npm run bench:ablation:all` (`examples/ablation-benchmarks/run-all.ts`).
+4. **Cross-Domain Non-Arithmetic Stress (`S1–S3`, 28 tasks)**: Offline `28/28 (100%)`; live `qwen3:30b-a3b` hits `100%` on S1 DAG (`1.46x` faster) and `100%` on S3 IAM/SoD (`1.75x` faster, `0/8` corrupt), while transparently documenting the S2 JSON-regex code-gen boundary (`0/8` corrupt). Script: `npm run bench:cross-domain` (`examples/cross-domain-stress/run-all.ts`).
+5. **Deterministic CI Core Suite**: `npm run test:core` (`132` tests, zero external binaries) and `npm test` (full `node:test` suite).
+
+## Companion Ecosystem (State-Loop x A-Lang Omega)
+
+- [A-Lang Omega (`alang`)](https://github.com/Lin830326/alang): Z3 formal-verification rule language & compiler emitting zero-dep WASM, TypeScript, Python, Go, and Rust 2021.
+- [Phycord (`phycord`)](https://github.com/Lin830326/phycord): Zero-trust multi-window guardrails, sparse stage memory, and Ed25519 approval gates in single-binary Go.
+- [Gemcast (`gemcast`)](https://github.com/Lin830326/gemcast): Isolated local Chrome CDP bridge with fail-closed DLP secret scanning and A-Lang Z3 gates (formerly `gemini-cdp-chrome-mcp`).
+- [UI Geometry Audit (`ui-geometry-audit`)](https://github.com/Lin830326/ui-geometry-audit): Zero-dep, screenshot-free Chrome CDP DOM geometry & adversarial functional auditor with optional `.alang` verification.
+- [AGY Doctor (`agy-doctor`)](https://github.com/Lin830326/agy-doctor): Single-binary Go diagnostic toolkit & embedded MCP App governed by Z3 `doctor_gate`.
+- [Architect Skill (`architect-skill`)](https://github.com/Lin830326/architect-skill): High-stakes software architect skill with deterministic invariants and optional A-Lang Z3 offload.
+- [eng-toolkit (`eng-toolkit`)](https://github.com/Lin830326/eng-toolkit): Deterministic, unit-checked engineering MCP gateway across 20 domains.
+- [A2A Verifiable Contract (`a2a-alang-contract`)](https://github.com/Lin830326/a2a-alang-contract): Community A2A v1.0 extension reference implementation with pure-Go Farkas proof certificates.

@@ -37,6 +37,7 @@
     "SECURITY.md",
     "CONTRIBUTING.md",
     "AGENTS.md",
+    "llms.txt",
     "src/",
     "specs/",
     "generated/",

@@ -11,6 +11,7 @@
   <a href="#get-started-30-seconds"><b>Quickstart</b></a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#demos--pilots">Demos</a> ·
+  <a href="llms.txt"><code>llms.txt</code></a> ·
   <b>English</b> ·
   <a href="docs/translations/README.zh-TW.md">繁體中文</a>
 </p>
@@ -214,6 +215,6 @@ For teams auditing the underlying formal and statistical primitives inside `src/
 | `npm run console` | Start the optional local DevTools HTTP console |
 
 - **Runner HTTP/UDS API & Python SDK**: [`docs/runner-api.md`](docs/runner-api.md) · [`sdks/python/README.md`](sdks/python/README.md)
-- **Integration & Developer Guide**: [`AGENTS.md`](AGENTS.md) · Optional external-bridge skill: [`skills/SKILL.md`](skills/SKILL.md)
+- **Integration & Agent Discovery**: [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · Optional external-bridge skill: [`skills/SKILL.md`](skills/SKILL.md)
 - **Security & Licensing**: [Apache-2.0](LICENSE) · [NOTICE](NOTICE) · [SECURITY.md](SECURITY.md)
 - **Languages**: [English](README.md) | [繁體中文](docs/translations/README.zh-TW.md)
