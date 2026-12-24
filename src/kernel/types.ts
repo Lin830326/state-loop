@@ -670,6 +670,8 @@ export interface OutboxEffectRecord {
   leaseHolder?: string;
   /** 租約到期時間（epoch 毫秒）。到期前其他行程不得接手，到期代表持有者已中斷 */
   leaseExpiresAt?: number;
+  /** 補償已嘗試的次數；用來辨認晚到的補償完成回報屬於哪一次 */
+  compensationAttempts?: number;
   /** 人工解鎖紀錄（誰、何時、依據什麼判定結果） */
   resolutions?: OutboxManualResolution[];
 }

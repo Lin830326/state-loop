@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { verifyDetachedEd25519 } from './capability.ts';
 import type { PersistedRevocationRecord } from './capability.ts';
+import { legacyContentHashKey, legacyMatchValue } from './effect-content.ts';
 import type {
   BurnableHoldoutEpoch,
   CanonicalReadOnlyTool,
@@ -104,8 +105,15 @@ export interface KernelStore {
     expectedStatuses: readonly OutboxStatus[],
     nextRecord: OutboxEffectRecord,
   ): boolean;
-  /** 選配：更換既有副作用的冪等鍵（認領 0.9.x 自動產生的內容雜湊鍵時使用）；新鍵已存在則回傳 false */
+  /** 選配：替 0.9.x 自動產生鍵值的副作用換上真正的單號，並解除舊紀錄標記；單號已被使用則回傳 false */
   rekeyOutboxEffect?(effectId: string, nextRecord: OutboxEffectRecord): boolean;
+  /** 選配：列出尚未補上單號的 0.9.x 副作用；matchValue 指定時只回傳內容相同者 */
+  loadLegacyOutboxEffects?(
+    domain: string,
+    tenantId: string,
+    toolName: string,
+    matchValue?: string,
+  ): OutboxEffectRecord[];
   saveWatermark?(record: FencingWatermarkRecord): void;
   loadWatermarks?(domain: string): FencingWatermarkRecord[];
   allocateNextFencingToken?(
@@ -331,23 +339,6 @@ export class InMemoryKernelStore implements KernelStore {
     return false;
   }
 
-  rekeyOutboxEffect(effectId: string, nextRecord: OutboxEffectRecord): boolean {
-    const nextKey = this.outboxScopeKey(
-      nextRecord.domain,
-      nextRecord.tenantId,
-      nextRecord.idempotencyKey,
-    );
-    if (this.outbox.has(nextKey)) return false;
-    for (const [k, e] of this.outbox.entries()) {
-      if (e.effectId === effectId) {
-        this.outbox.delete(k);
-        this.outbox.set(nextKey, structuredClone(nextRecord));
-        return true;
-      }
-    }
-    return false;
-  }
-
   saveWatermark(record: FencingWatermarkRecord): void {
     const key = `${record.domain}::${record.tenantId}`;
     const prev = this.watermarks.get(key);
@@ -512,7 +503,13 @@ export type KernelTableName =
  *   - 5 張表全數領域無關，任意軟體 State 皆可無縫持久化與跨重啟恢復
  *   - `loadActions()` 內建 SHA-256 防竄改驗簽，杜絕外部修改 SQLite 檔注入惡意程式碼
  */
-/** 帳本結構版本（PRAGMA user_version）。1 = 冪等鍵一律以「工具名::」開頭，且唯一性以 domain + tenant 為範圍 */
+/**
+ * 帳本結構版本（PRAGMA user_version）。版本 1：
+ *   - 冪等鍵一律以「工具名::」開頭，唯一性以 domain + tenant 為範圍
+ *   - requires_state_loop_0_10 沒有預設值：0.9.x 不認得這一欄，寫入新副作用時會失敗，
+ *     因此不會用舊規則在已升級的帳本上重複執行
+ *   - legacy_match 標記尚未補上單號的 0.9.x 紀錄
+ */
 export const KERNEL_LEDGER_SCHEMA_VERSION = 1;
 
 /** 帳本無法安全開啟（版本過新，或舊資料無法判讀）。絕不把讀不懂的舊紀錄當成「沒執行過」 */
@@ -534,6 +531,24 @@ const FIREWALL_EFFECT_STATUSES: ReadonlySet<string> = new Set<OutboxStatus>([
   'compensated',
 ]);
 
+interface LegacyOutboxRow {
+  effect_id: string;
+  idempotency_key: string;
+  domain: string;
+  tenant_id: string;
+  effect_name: string;
+  status: string;
+  payload_json: string;
+}
+
+/** 同一操作有多筆舊紀錄時，以最能證明「外部動作發生過」的那筆為準 */
+export function legacyEvidenceRank(status: string): number {
+  if (status === 'delivered' || status === 'dispatched') return 3;
+  if (status === 'compensated') return 1;
+  if (status === 'failed_retryable') return 0;
+  return 2;
+}
+
 const OUTBOX_TABLE_COLUMNS = `(
   effect_id TEXT PRIMARY KEY,
   idempotency_key TEXT NOT NULL,
@@ -550,6 +565,8 @@ const OUTBOX_TABLE_COLUMNS = `(
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   payload_json TEXT NOT NULL,
+  legacy_match TEXT,
+  requires_state_loop_0_10 INTEGER NOT NULL,
   UNIQUE (domain, tenant_id, idempotency_key)
 )`;
 
@@ -775,33 +792,24 @@ export class SqliteKernelStore implements KernelStore {
       const locked = this.readUserVersion();
       this.assertSupportedSchema(locked);
       if (locked === KERNEL_LEDGER_SCHEMA_VERSION) return; // 另一個行程剛完成遷移
-      this.rebuildOutboxIfGloballyUnique();
+      this.rebuildOutbox();
       this.normalizeLegacyOutboxRows();
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_kernel_outbox_legacy
+        ON kernel_outbox (domain, tenant_id, legacy_match) WHERE legacy_match IS NOT NULL`);
       this.db.exec(`PRAGMA user_version = ${KERNEL_LEDGER_SCHEMA_VERSION}`);
     });
   }
 
-  /** 0.9.1 的冪等鍵是整個資料庫共用一個 UNIQUE；SQLite 無法直接移除該約束，只能重建資料表 */
-  private rebuildOutboxIfGloballyUnique(): void {
-    const indexes = this.db.prepare('PRAGMA index_list(kernel_outbox)').all() as Array<{
-      name: string;
-      unique: number;
-    }>;
-    const isGlobal = indexes.some((idx) => {
-      if (Number(idx.unique) !== 1) return false;
-      const columns = this.db.prepare(`PRAGMA index_info("${idx.name}")`).all() as Array<{
-        name: string;
-      }>;
-      return columns.length === 1 && columns[0].name === 'idempotency_key';
-    });
-    if (!isGlobal) return;
-
+  /** SQLite 不能直接移除 0.9.1 的全域 UNIQUE，也不能加入沒有預設值的必填欄位，因此重建資料表 */
+  private rebuildOutbox(): void {
     const columns = `effect_id, idempotency_key, tx_id, domain, tenant_id, version, effect_name,
       is_compensation, status, attempts, max_attempts, last_error, created_at, updated_at, payload_json`;
+    const existing = this.getTableColumns('kernel_outbox');
+    if (existing.includes('requires_state_loop_0_10')) return; // 新建立的帳本
     this.db.exec(`
       CREATE TABLE kernel_outbox_migrating ${OUTBOX_TABLE_COLUMNS};
-      INSERT INTO kernel_outbox_migrating (${columns})
-        SELECT ${columns} FROM kernel_outbox ORDER BY rowid;
+      INSERT INTO kernel_outbox_migrating (${columns}, requires_state_loop_0_10)
+        SELECT ${columns}, 1 FROM kernel_outbox ORDER BY rowid;
       DROP TABLE kernel_outbox;
       ALTER TABLE kernel_outbox_migrating RENAME TO kernel_outbox;
       CREATE INDEX idx_kernel_outbox_domain_status ON kernel_outbox (domain, tenant_id, status);
@@ -809,61 +817,108 @@ export class SqliteKernelStore implements KernelStore {
     `);
   }
 
-  /** 補上工具名前綴，並把舊狀態名 dispatched 改為 delivered；任何一列讀不懂就整批放棄 */
+  /** 補上工具名前綴、統一舊狀態名，並標記自動產生的鍵；任何一列讀不懂就整批放棄 */
   private normalizeLegacyOutboxRows(): void {
     const rows = this.db
-      .prepare('SELECT effect_id, idempotency_key, effect_name, status, payload_json FROM kernel_outbox')
-      .all() as Array<{
-      effect_id: string;
-      idempotency_key: string;
-      effect_name: string;
-      status: string;
-      payload_json: string;
-    }>;
+      .prepare(
+        `SELECT effect_id, idempotency_key, domain, tenant_id, effect_name, status, payload_json
+         FROM kernel_outbox ORDER BY rowid`,
+      )
+      .all() as unknown as LegacyOutboxRow[];
     const update = this.db.prepare(
-      'UPDATE kernel_outbox SET idempotency_key = ?, status = ?, payload_json = ? WHERE effect_id = ?',
+      'UPDATE kernel_outbox SET idempotency_key = ?, status = ?, payload_json = ?, legacy_match = ? WHERE effect_id = ?',
     );
+    const findByKey = this.db.prepare(
+      'SELECT effect_id, status FROM kernel_outbox WHERE domain = ? AND tenant_id = ? AND idempotency_key = ?',
+    );
+    const rowById = new Map(rows.map((r) => [r.effect_id, r]));
     for (const row of rows) {
-      const fail = (why: string): never => {
-        throw new LedgerMigrationError(
-          'E_LEDGER_MIGRATION_FAILED',
-          `副作用紀錄 ${row.effect_id} ${why}，無法確認是否執行過，因此拒絕開啟。帳本未被修改`,
-        );
-      };
-      let record: OutboxEffectRecord;
-      try {
-        record = JSON.parse(row.payload_json) as OutboxEffectRecord;
-      } catch {
-        return fail('的內容不是有效 JSON');
-      }
-      let status = (row.status === 'dispatched' ? 'delivered' : row.status) as OutboxStatus;
+      const { record, status, userKey, needsPrefix } = this.readLegacyOutboxRow(row);
       let key = row.idempotency_key;
-      // 工具防火牆寫入的紀錄以 undo- 開頭；其餘由 StateKernel 產生，鍵格式沒有變過
-      if (row.effect_id.startsWith('undo-')) {
-        const receipt = record?.payload as { idempotencyKey?: unknown } | undefined;
-        if (typeof receipt?.idempotencyKey !== 'string' || !receipt.idempotencyKey) {
-          return fail('缺少原始冪等鍵');
+      let legacyMatch: string | null = null;
+      if (userKey !== undefined) {
+        const input = (record.payload as { input?: unknown }).input;
+        if (userKey === legacyContentHashKey(row.effect_name, input)) {
+          legacyMatch = legacyMatchValue(row.effect_name, input);
         }
-        const scoped = `${row.effect_name}::${receipt.idempotencyKey}`;
-        if (key === receipt.idempotencyKey) {
+        if (needsPrefix) {
+          // 先後用過 0.9.1 與 0.9.4 時，同一把鍵可能各執行過一次。兩筆都要保留：
+          // 由「執行過」的那筆持有單號，另一筆改用後綴鍵
+          const scoped = `${row.effect_name}::${userKey}`;
           key = scoped;
-          // 0.9.1 把 HTTP 502 這類「可能已送達」的錯誤也標成失敗；一律改為結果不明，交由對帳或人工確認
-          if (row.status === 'failed' || row.status === 'failed_retryable') status = 'pending';
-        } else if (key !== scoped && !key.startsWith(`${scoped}#g`)) {
-          return fail('的冪等鍵格式無法辨識');
-        }
-        if (!FIREWALL_EFFECT_STATUSES.has(status)) {
-          return fail(`的狀態 "${row.status}" 無法辨識`);
+          const holder = findByKey.get(row.domain, row.tenant_id, scoped) as
+            | { effect_id: string; status: string }
+            | undefined;
+          if (holder) {
+            const spare = `${scoped}#0.9.1-${row.effect_id}`;
+            if (legacyEvidenceRank(status) > legacyEvidenceRank(holder.status)) {
+              const other = rowById.get(holder.effect_id)!;
+              const parkedKey = `${scoped}#0.9.4-${other.effect_id}`;
+              this.db
+                .prepare(
+                  `UPDATE kernel_outbox SET idempotency_key = ?,
+                     payload_json = json_set(payload_json, '$.idempotencyKey', ?) WHERE effect_id = ?`,
+                )
+                .run(parkedKey, parkedKey, other.effect_id);
+              other.idempotency_key = parkedKey;
+              other.payload_json = JSON.stringify({
+                ...(JSON.parse(other.payload_json) as object),
+                idempotencyKey: parkedKey,
+              });
+            } else {
+              key = spare;
+            }
+          }
         }
       }
-      if (key === row.idempotency_key && status === row.status) continue;
+      if (key === row.idempotency_key && status === row.status && legacyMatch === null) continue;
       update.run(
         key,
         status,
         JSON.stringify({ ...record, idempotencyKey: key, status }),
+        legacyMatch,
         row.effect_id,
       );
     }
+  }
+
+  private readLegacyOutboxRow(row: LegacyOutboxRow): {
+    record: OutboxEffectRecord;
+    status: OutboxStatus;
+    userKey?: string;
+    needsPrefix: boolean;
+  } {
+    const fail = (why: string): never => {
+      throw new LedgerMigrationError(
+        'E_LEDGER_MIGRATION_FAILED',
+        `副作用紀錄 ${row.effect_id} ${why}，無法確認是否執行過，因此拒絕開啟。帳本未被修改`,
+      );
+    };
+    let record: OutboxEffectRecord;
+    try {
+      record = JSON.parse(row.payload_json) as OutboxEffectRecord;
+    } catch {
+      return fail('的內容不是有效 JSON');
+    }
+    const status = (row.status === 'dispatched' ? 'delivered' : row.status) as OutboxStatus;
+    // 工具防火牆寫入的紀錄以 undo- 開頭；其餘由 StateKernel 產生，鍵格式沒有變過
+    if (!row.effect_id.startsWith('undo-')) return { record, status, needsPrefix: false };
+
+    const userKey = (record?.payload as { idempotencyKey?: unknown } | undefined)?.idempotencyKey;
+    if (typeof userKey !== 'string' || !userKey) return fail('缺少原始冪等鍵');
+    const scoped = `${row.effect_name}::${userKey}`;
+    if (row.idempotency_key === userKey) {
+      // 0.9.1 把 HTTP 502 這類「可能已送達」的錯誤也標成失敗；一律改為結果不明，交由對帳或人工確認
+      const known = row.status === 'failed' || status === 'failed_retryable' ? 'pending' : status;
+      if (!FIREWALL_EFFECT_STATUSES.has(known)) return fail(`的狀態 "${row.status}" 無法辨識`);
+      return { record, status: known, userKey, needsPrefix: true };
+    }
+    // 後綴為 0.9.4 的重複執行世代（#g2…）或上面剛改用的後綴鍵
+    if (row.idempotency_key !== scoped && !row.idempotency_key.startsWith(`${scoped}#`)) {
+      return fail('的冪等鍵格式無法辨識');
+    }
+    if (!FIREWALL_EFFECT_STATUSES.has(status)) return fail(`的狀態 "${row.status}" 無法辨識`);
+    return { record, status, userKey, needsPrefix: false };
   }
 
   /**
@@ -1238,6 +1293,7 @@ export class SqliteKernelStore implements KernelStore {
         this.db
           .prepare(
             `UPDATE kernel_outbox SET
+               tx_id = ?,
                status = ?,
                attempts = ?,
                max_attempts = ?,
@@ -1247,6 +1303,7 @@ export class SqliteKernelStore implements KernelStore {
              WHERE effect_id = ?`,
           )
           .run(
+            effect.txId,
             effect.status,
             effect.attempts,
             effect.maxAttempts,
@@ -1261,8 +1318,8 @@ export class SqliteKernelStore implements KernelStore {
             `INSERT INTO kernel_outbox (
                effect_id, idempotency_key, tx_id, domain, tenant_id, version,
                effect_name, is_compensation, status, attempts, max_attempts,
-               last_error, created_at, updated_at, payload_json
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               last_error, created_at, updated_at, payload_json, requires_state_loop_0_10
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
           )
           .run(
             effect.effectId,
@@ -1341,6 +1398,7 @@ export class SqliteKernelStore implements KernelStore {
       const res = this.db
         .prepare(
           `UPDATE kernel_outbox SET
+             tx_id = ?,
              status = ?,
              attempts = ?,
              max_attempts = ?,
@@ -1350,6 +1408,7 @@ export class SqliteKernelStore implements KernelStore {
            WHERE effect_id = ? AND status IN (${placeholders})`,
         )
         .run(
+          nextRecord.txId,
           nextRecord.status,
           nextRecord.attempts,
           nextRecord.maxAttempts,
@@ -1365,18 +1424,15 @@ export class SqliteKernelStore implements KernelStore {
 
   rekeyOutboxEffect(effectId: string, nextRecord: OutboxEffectRecord): boolean {
     return this.runAtomic(() => {
-      if (
-        this.loadOutboxEffectByKey(
-          nextRecord.domain,
-          nextRecord.tenantId,
-          nextRecord.idempotencyKey,
-        )
-      ) {
-        return false;
-      }
+      const holder = this.loadOutboxEffectByKey(
+        nextRecord.domain,
+        nextRecord.tenantId,
+        nextRecord.idempotencyKey,
+      );
+      if (holder && holder.effectId !== effectId) return false;
       const res = this.db
         .prepare(
-          `UPDATE kernel_outbox SET idempotency_key = ?, updated_at = ?, payload_json = ?
+          `UPDATE kernel_outbox SET idempotency_key = ?, updated_at = ?, payload_json = ?, legacy_match = NULL
            WHERE effect_id = ?`,
         )
         .run(
@@ -1387,6 +1443,25 @@ export class SqliteKernelStore implements KernelStore {
         );
       return Number(res.changes) === 1;
     });
+  }
+
+  loadLegacyOutboxEffects(
+    domain: string,
+    tenantId: string,
+    toolName: string,
+    matchValue?: string,
+  ): OutboxEffectRecord[] {
+    // legacy_match 為「工具名 + 換行 + 內容雜湊」；\v 是換行的下一個字元，兩者之間即為該工具的所有紀錄
+    const [from, to] = matchValue === undefined ? [`${toolName}\n`, `${toolName}\v`] : [matchValue, matchValue];
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM kernel_outbox
+         WHERE domain = ? AND tenant_id = ? AND legacy_match IS NOT NULL
+           AND legacy_match >= ? AND legacy_match <= ?
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(domain, tenantId, from, to) as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as OutboxEffectRecord);
   }
 
   saveWatermark(record: FencingWatermarkRecord): void {

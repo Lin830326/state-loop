@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
@@ -9,8 +9,13 @@ import {
   check_tool_call_firewall_gate,
   type EffectTransitionGateInput,
 } from '../../generated/tool_firewall.ts';
-import { DEFAULT_MAX_JSON_DEPTH, assertMaxJsonDepth } from '../kernel/runtime.ts';
-import { InMemoryKernelStore, SqliteKernelStore } from '../kernel/store.ts';
+import {
+  canonicalJson,
+  comparableInput,
+  legacyMatchValue,
+  sha256Hex,
+} from '../kernel/effect-content.ts';
+import { InMemoryKernelStore, SqliteKernelStore, legacyEvidenceRank } from '../kernel/store.ts';
 import type { KernelStore } from '../kernel/store.ts';
 import type { KernelTransaction, OutboxEffectRecord, OutboxManualResolution } from '../kernel/types.ts';
 
@@ -80,6 +85,7 @@ export interface OpaqueUntrustedValue {
 
 export interface ToolFirewallExecutionContext {
   readonly txId: string;
+  /** 請一併送給支援冪等鍵的外部系統：行程被系統暫停而租約逾時時，由對方擋下重複執行 */
   readonly idempotencyKey: string;
   readonly approvedBy?: string;
   readonly untrustedVault: ReadonlyMap<string, string>;
@@ -136,6 +142,8 @@ export interface GuardToolOptions<
     | { resolved: true; result: TResult }
     | { resolved: false; reason: string; confirmedNotExecuted?: boolean }
   >;
+  /** reconcile 的時限（預設 30000 毫秒）；逾時視為仍無法確認，可再次對帳或人工解鎖 */
+  reconcileTimeoutMs?: number;
   /**
    * 選配（預設永遠回傳 false — Fail-Closed）：
    * 僅當呼叫端能百分百確定某錯誤發生在外部副作用送出前（絕無重複扣款/重複寫入風險）時，
@@ -147,7 +155,7 @@ export interface GuardToolOptions<
 }
 
 export interface GuardToolCallMeta {
-  /** 提出這次操作的登入身分；核可人不得與其相同 */
+  /** 提出這次操作的登入身分。需要核可的操作必填：核可人不得與其相同 */
   actorId?: string;
   /** idempotencyKey: 'caller' 的工具必填（如外部交易單號） */
   idempotencyKey?: string;
@@ -287,25 +295,6 @@ export interface ToolFirewall {
   close(): void;
 }
 
-function canonicalJson(value: unknown, _depth = 0): string {
-  if (_depth === 0) {
-    assertMaxJsonDepth(value, DEFAULT_MAX_JSON_DEPTH, 'toolInput');
-  }
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((v) => canonicalJson(v, _depth + 1)).join(',')}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k], _depth + 1)}`).join(',')}}`;
-}
-
-function sha256Hex(input: string): string {
-  return createHash('sha256').update(input, 'utf8').digest('hex');
-}
-
 /** 檢查是否包含 Windows NTFS Alternate Data Stream 語法（如 `.env::$DATA`、`secret.key:stream`） */
 export function hasNtfsAdsSyntax(filePath: string): boolean {
   const trimmed = filePath.trim();
@@ -412,6 +401,7 @@ const DECLASSIFY_FORBIDDEN_CHARS_RE =
 const DECLASSIFY_TAG_BLOCK_RE = /[\u{E0000}-\u{E007F}]/u;
 
 const DEFAULT_EFFECT_LEASE_MS = 30_000;
+const DEFAULT_RECONCILE_TIMEOUT_MS = 30_000;
 /** 0.9.x 寫入的執行中紀錄沒有租約，舊行程可能還活著，先等這段時間再接手 */
 const LEGACY_IN_FLIGHT_GRACE_MS = 5 * 60_000;
 const MAX_READ_CACHE_ENTRIES = 500;
@@ -442,12 +432,28 @@ function isLeaseAlive(effect: OutboxEffectRecord): boolean {
   return mayBeRunning && Date.parse(effect.updatedAt) + LEGACY_IN_FLIGHT_GRACE_MS > Date.now();
 }
 
-/** 同鍵重送時比對的內容：不可信欄位（信件內文等）本來就會變動，不列入 */
-function comparableInput(input: unknown): string {
-  const entries = Object.entries((input ?? {}) as Record<string, unknown>).filter(
-    ([, v]) => (v as { __opaqueUntrustedRef?: unknown } | null)?.__opaqueUntrustedRef !== true,
+/** 舊紀錄的每個欄位在新輸入中都有相同的值；新輸入可以多出欄位，例如升級時才加上的單號 */
+function coversInput(oldInput: unknown, newInput: Record<string, unknown>): boolean {
+  const shared = Object.fromEntries(
+    Object.keys((oldInput ?? {}) as Record<string, unknown>)
+      .filter((k) => Object.hasOwn(newInput, k))
+      .map((k) => [k, newInput[k]]),
   );
-  return canonicalJson(JSON.parse(JSON.stringify(Object.fromEntries(entries))));
+  return comparableInput(oldInput) === comparableInput(shared);
+}
+
+async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`超過 ${ms} 毫秒沒有回應`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** 副作用已經發生，結果存不下來也不能改判為失敗 */
@@ -461,8 +467,24 @@ function toStorableResult(result: unknown): { result?: unknown; resultUnavailabl
 }
 
 function errorText(err: unknown): string {
-  return (err instanceof Error ? err.message : String(err)) || 'unknown error';
+  try {
+    return (err instanceof Error ? err.message : String(err)) || 'unknown error';
+  } catch {
+    return 'unknown error'; // 例如 throw Object.create(null)
+  }
 }
+
+/** 欄位缺漏或誤用不可信欄位時，不同單據會得到同一把鍵，第二張單就會被當成重送 */
+function validateKey(key: string): { key: string } | { problem: string } {
+  if (!key) return { problem: 'E_IDEMPOTENCY_KEY_REQUIRED' };
+  if (/\[object Object\]|\bundefined\b|\bNaN\b/.test(key)) {
+    return { problem: `E_IDEMPOTENCY_KEY_INVALID: 鍵值 "${key}" 含有未取得的欄位` };
+  }
+  return { key };
+}
+
+/** 0.9.x 在呼叫端沒有提供 actorId 時填入的值；代表申請人不明 */
+const UNKNOWN_ACTOR = 'tool-caller';
 
 function normalizeIdentity(id: string): string {
   return id.normalize('NFKC').trim().toLowerCase();
@@ -520,6 +542,8 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     | { as: 'holder'; holder: string }
     /** 執行者回報已完成：即使租約已過期，只要沒有新的執行嘗試，仍以它為準 */
     | { as: 'executor_done'; attempts: number }
+    /** 補償者回報已完成：同樣以最近一次補償嘗試為準，避免晚到的退款被忽略後又退一次 */
+    | { as: 'compensator_done'; attempts: number }
     /** 接手沒有人持有的副作用（對帳、補償、人工解鎖）；from 為讀取當時的狀態 */
     | { as: 'takeover'; from: OutboxEffectRecord['status'] };
   type EffectChange =
@@ -554,8 +578,11 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         to: next.status,
         is_lease_holder: actor.as === 'holder',
         lease_alive: isLeaseAlive(current),
-        is_same_attempt: actor.as === 'executor_done' && actor.attempts === current.attempts,
+        is_same_attempt:
+          (actor.as === 'executor_done' && actor.attempts === current.attempts) ||
+          (actor.as === 'compensator_done' && actor.attempts === (current.compensationAttempts ?? 0)),
         executor_reports_done: actor.as === 'executor_done',
+        compensator_reports_done: actor.as === 'compensator_done',
       });
       if (!gate.ok) return { ok: false, errors: gate.errors, current };
       if (store.transitionOutboxStatus) {
@@ -585,30 +612,31 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     return () => clearInterval(timer);
   };
 
-  /** 0.9.x 未指定鍵值時以內容雜湊當鍵（重複執行時加 #g2、#g3…）；回傳相同內容最近一次的紀錄 */
-  const findLegacyContentHashEffect = (
-    toolName: string,
-    safeInput: unknown,
+  const rekeyEffect = (
+    effect: OutboxEffectRecord,
+    userKey: string,
+    storageKey = `${effect.effectName}::${userKey}`,
+    extra: Partial<OutboxEffectRecord> = {},
   ): OutboxEffectRecord | undefined => {
-    const base = `${toolName}::${toolName}:${sha256Hex(canonicalJson(safeInput)).slice(0, 24)}`;
-    let latest = loadOutboxByKey(base);
-    for (let gen = 2; ; gen += 1) {
-      const next = loadOutboxByKey(`${base}#g${gen}`);
-      if (!next) return latest;
-      latest = next;
-    }
-  };
-
-  const rekeyEffect = (effect: OutboxEffectRecord, userKey: string, extra: Partial<OutboxEffectRecord> = {}) => {
     const next: OutboxEffectRecord = {
       ...effect,
       ...extra,
-      idempotencyKey: `${effect.effectName}::${userKey}`,
+      idempotencyKey: storageKey,
       payload: { ...effect.payload, idempotencyKey: userKey },
       updatedAt: new Date().toISOString(),
     };
     return store.rekeyOutboxEffect?.(effect.effectId, next) ? next : undefined;
   };
+
+  const isUnkeyedLegacy = (effect: OutboxEffectRecord): boolean =>
+    (
+      store.loadLegacyOutboxEffects?.(
+        domain,
+        tenantId,
+        effect.effectName,
+        legacyMatchValue(effect.effectName, (effect.payload as { input?: unknown }).input),
+      ) ?? []
+    ).some((e) => e.effectId === effect.effectId);
 
   const loadTx = (txId: string): KernelTransaction<unknown> | undefined => {
     const tx = store.loadTransactionById
@@ -669,6 +697,12 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     if (toolOpts.cacheable && toolOpts.readOnly === false) {
       throw new ToolFirewallConfigError('E_TOOL_OPTIONS_CONFLICT', `工具 "${toolName}" 會寫入外部狀態，不可設定 cacheable`);
     }
+    if (
+      toolOpts.reconcileTimeoutMs !== undefined &&
+      !(Number.isInteger(toolOpts.reconcileTimeoutMs) && toolOpts.reconcileTimeoutMs > 0)
+    ) {
+      throw new ToolFirewallConfigError('E_TOOL_OPTIONS_CONFLICT', 'reconcileTimeoutMs 必須為正整數毫秒');
+    }
     const isReadOnly = toolOpts.readOnly === true || toolOpts.cacheable === true;
     const keySource = toolOpts.idempotencyKey;
     if (!isReadOnly && typeof keySource !== 'function' && keySource !== 'caller') {
@@ -683,13 +717,45 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       compensators.set(toolName, toolOpts.compensate);
     }
 
+    /** 由工具定義算出單號；算不出來或含有未取得的欄位時回傳原因 */
+    const computeKey = (safeInput: Record<string, unknown>): { key: string } | { problem: string } => {
+      if (typeof keySource !== 'function') return { problem: 'E_IDEMPOTENCY_KEY_REQUIRED' };
+      try {
+        const computed: unknown = keySource(structuredClone(safeInput) as TInput);
+        return validateKey(typeof computed === 'string' ? computed.trim() : '');
+      } catch (err) {
+        return { problem: `E_IDEMPOTENCY_KEY_REQUIRED: idempotencyKey 函式執行失敗（${errorText(err)}）` };
+      }
+    };
+
+    /** 無法由輸入算出單號的 0.9.x 紀錄；補單號的交易成功後才會有值 */
+    let unkeyedLegacy: OutboxEffectRecord[] | undefined;
+    /**
+     * 0.9.x 的紀錄沒有單號。工具能由輸入算出單號時，替該工具的所有舊紀錄補上，
+     * 之後以相同單號重送（即使金額或信件內文不同）都能認出這張單已經執行過。
+     * 回傳仍算不出單號的紀錄。
+     */
+    const assignLegacyKeys = (): OutboxEffectRecord[] => {
+      const rows = store.loadLegacyOutboxEffects?.(domain, tenantId, toolName) ?? [];
+      rows.sort((a, b) => legacyEvidenceRank(b.status) - legacyEvidenceRank(a.status));
+      return rows.filter((row) => {
+        const computed = computeKey((row.payload as { input?: Record<string, unknown> }).input ?? {});
+        if (!('key' in computed)) return row.status !== 'failed_retryable';
+        if (!rekeyEffect(row, computed.key)) {
+          // 同一張單在舊版執行過不只一次：單號已由另一筆持有，這筆維持原鍵並解除標記
+          rekeyEffect(row, String((row.payload as { idempotencyKey?: unknown }).idempotencyKey), row.idempotencyKey);
+        }
+        return false;
+      });
+    };
+
     const effectiveValueCap = toolOpts.valueCap ?? options.valueCap;
     const effectiveApproval = toolOpts.approvalThreshold ?? options.approvalThreshold;
 
     const invoke = async (
       rawInput: unknown,
       meta: GuardToolCallMeta,
-      approval?: { draftTxId: string; approverId: string },
+      approval?: { draftTxId: string; approverId: string; approvedInput: unknown; approvedKey?: string },
     ): Promise<GuardToolResult<TResult>> => {
       const now = new Date().toISOString();
       const txId = `fw-${Date.now()}-${randomBytes(4).toString('hex')}`;
@@ -951,29 +1017,33 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       const metaKey = typeof meta.idempotencyKey === 'string' ? meta.idempotencyKey.trim() : '';
       let idempotencyKey = '';
       if (schemaValid && !isReadOnly) {
-        if (typeof keySource === 'function') {
-          try {
-            const computed: unknown = keySource(structuredClone(safeInput) as TInput);
-            idempotencyKey = typeof computed === 'string' ? computed.trim() : '';
-          } catch (err) {
-            issues.push(`E_IDEMPOTENCY_KEY_REQUIRED: idempotencyKey 函式執行失敗（${errorText(err)}）`);
-          }
-          if (metaKey && idempotencyKey && metaKey !== idempotencyKey) {
-            idempotencyKey = '';
-            issues.push('E_IDEMPOTENCY_KEY_CONFLICT: meta.idempotencyKey 與工具定義算出的鍵不同');
-          }
+        const computed = typeof keySource === 'function' ? computeKey(safeInput) : validateKey(metaKey);
+        if ('problem' in computed) {
+          issues.push(computed.problem);
+        } else if (metaKey && metaKey !== computed.key) {
+          issues.push('E_IDEMPOTENCY_KEY_CONFLICT: meta.idempotencyKey 與工具定義算出的鍵不同');
         } else {
-          idempotencyKey = metaKey;
-        }
-        // 欄位缺漏或誤用不可信欄位時，不同單據會得到同一把鍵，第二張單就會被當成重送
-        if (/\[object Object\]|\bundefined\b|\bNaN\b/.test(idempotencyKey)) {
-          issues.push(`E_IDEMPOTENCY_KEY_INVALID: 鍵值 "${idempotencyKey}" 含有未取得的欄位`);
-          idempotencyKey = '';
+          idempotencyKey = computed.key;
         }
       } else if (isReadOnly) {
         idempotencyKey = metaKey || `read:${txId}`;
       }
       const storageKey = `${toolName}::${idempotencyKey}`;
+
+      // 路徑捷徑改指他處、工具定義改版等情況，會讓同一份輸入解析出不同內容；執行的必須是核可人看到的那一份
+      if (
+        approval &&
+        (approval.approvedKey !== idempotencyKey ||
+          comparableInput(approval.approvedInput) !== comparableInput(safeInput))
+      ) {
+        return {
+          ok: false,
+          status: 'blocked',
+          txId: approval.draftTxId,
+          issues: ['E_DRAFT_CONTENT_CHANGED'],
+          error: `E_DRAFT_CONTENT_CHANGED: 草稿 "${approval.draftTxId}" 的內容或單號與送審時不同，未執行。請申請人重新送出${issues.length > 0 ? `（${issues.join('; ')}）` : ''}`,
+        };
+      }
 
       // 5. A-Lang Ω Z3 證明生成之確定性防火牆閘門；只有會產生新的執行時才需要核可
       const evaluateGate = (startsNewExecution: boolean) =>
@@ -988,13 +1058,18 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         });
 
       const refuse = (errors: string[]): GuardToolResult<TResult> => {
+        const onlyNeedsApproval = errors.length === 1 && errors[0] === 'E_HUMAN_APPROVAL_REQUIRED';
+        const requester = meta.actorId?.trim();
+        const awaitsApproval = onlyNeedsApproval && !!requester && requester !== UNKNOWN_ACTOR;
+        if (onlyNeedsApproval && !awaitsApproval) {
+          issues.push('E_ACTOR_REQUIRED: 這項操作需要核可，必須以 meta.actorId 提供申請人的登入身分，才能確認核可人不是本人');
+        }
         const combinedIssues = Array.from(new Set([...issues, ...errors]));
-        const awaitsApproval = errors.length === 1 && errors[0] === 'E_HUMAN_APPROVAL_REQUIRED';
         persistTx({
           txId,
           domain,
           tenantId,
-          actorUserId: meta.actorId ?? 'tool-caller',
+          actorUserId: meta.actorId ?? UNKNOWN_ACTOR,
           goal: `tool:${toolName}`,
           mode: awaitsApproval ? 'approval_gate' : 'direct_tx',
           sourceCode: `tool:${toolName}`,
@@ -1157,18 +1232,25 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         | { kind: 'refused'; errors: string[] }
         | { kind: 'draft_gone' };
 
+      let stillUnkeyed = unkeyedLegacy;
       const claim: Claim = runAtomic((): Claim => {
         let previous: OutboxEffectRecord | undefined;
         if (idempotencyKey) {
           previous = loadOutboxByKey(storageKey);
+          if (!previous && typeof keySource === 'function') {
+            stillUnkeyed ??= assignLegacyKeys();
+            previous = loadOutboxByKey(storageKey);
+          }
           if (!previous) {
-            const legacy = findLegacyContentHashEffect(toolName, safeInput);
-            if (legacy) {
-              // 鍵由輸入算出時，相同輸入必為同一筆，可直接認領；由呼叫端給鍵時無從判斷，交由人工指定
-              const adopted = typeof keySource === 'function' ? rekeyEffect(legacy, idempotencyKey) : undefined;
-              if (!adopted) return { kind: 'legacy_ambiguous', record: legacy };
-              previous = adopted;
-            }
+            // 無從得知舊紀錄是哪一張單時，內容相符者只能交由人工指定
+            const sameContent =
+              typeof keySource === 'function'
+                ? (stillUnkeyed ?? []).filter((e) => coversInput((e.payload as { input?: unknown }).input, safeInput))
+                : (
+                    store.loadLegacyOutboxEffects?.(domain, tenantId, toolName, legacyMatchValue(toolName, safeInput)) ?? []
+                  ).filter((e) => e.status !== 'failed_retryable');
+            const legacy = sameContent.filter(isUnkeyedLegacy).at(-1);
+            if (legacy) return { kind: 'legacy_ambiguous', record: legacy };
           }
         }
         const confirmedNotExecuted = previous?.status === 'failed_retryable';
@@ -1242,6 +1324,8 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         return { kind: 'acquired', record };
       });
 
+      unkeyedLegacy = stillUnkeyed;
+
       if (claim.kind === 'refused') return refuse(claim.errors);
       if (claim.kind === 'draft_gone') return draftNotFound(approval!.draftTxId);
       if (claim.kind === 'key_reused') {
@@ -1251,7 +1335,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           txId: claim.record.txId,
           idempotencyKey,
           issues: ['E_IDEMPOTENCY_KEY_REUSED'],
-          error: `E_IDEMPOTENCY_KEY_REUSED: 冪等鍵 "${idempotencyKey}" 已用於內容不同的操作（${claim.record.txId}）。新的操作請使用新的鍵`,
+          error: `E_IDEMPOTENCY_KEY_REUSED: 冪等鍵 "${idempotencyKey}" 已用於內容不同的操作（${claim.record.txId}，狀態 "${claim.record.status}"）。同一單號只能執行一次：若這是另一張單，請使用它自己的單號`,
         };
       }
       if (claim.kind === 'legacy_ambiguous') {
@@ -1287,7 +1371,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           txId,
           domain,
           tenantId,
-          actorUserId: meta.actorId ?? 'tool-caller',
+          actorUserId: meta.actorId ?? UNKNOWN_ACTOR,
           goal: `tool:${toolName}`,
           sourceCode: `tool:${toolName}`,
           params: structuredClone(safeInput),
@@ -1525,7 +1609,10 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       const finish = (next: Partial<OutboxEffectRecord>): EffectChange =>
         changeEffect(record.effectId, { as: 'holder', holder }, () => ({ ...next, ...releasedLease }));
       try {
-        const outcome = await toolOpts.reconcile(structuredClone(receipt));
+        const outcome = await withTimeout(
+          Promise.resolve(toolOpts.reconcile(structuredClone(receipt))),
+          toolOpts.reconcileTimeoutMs ?? DEFAULT_RECONCILE_TIMEOUT_MS,
+        );
         stopRenewing();
         if (outcome.resolved) {
           const done = finish({
@@ -1594,6 +1681,15 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           error: `草稿 "${txId}" 由舊版建立，沒有保存原始輸入，請申請人重新送出`,
         };
       }
+      if (draft.actorUserId === UNKNOWN_ACTOR) {
+        return {
+          ok: false,
+          status: 'blocked',
+          txId,
+          issues: ['E_ACTOR_REQUIRED'],
+          error: `E_ACTOR_REQUIRED: 草稿 "${txId}" 沒有記錄申請人，無法確認核可人不是本人。請以 meta.actorId 重新送出`,
+        };
+      }
       const identity = await authenticate(credential, {
         purpose: 'approve_draft',
         domain,
@@ -1628,7 +1724,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           actorId: draft.actorUserId,
           ...(keySource === 'caller' ? { idempotencyKey: saved.idempotencyKey } : {}),
         },
-        { draftTxId: txId, approverId },
+        { draftTxId: txId, approverId, approvedInput: saved.safeInput, approvedKey: saved.idempotencyKey },
       );
     };
 
@@ -1670,14 +1766,16 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
 
       // 先搶鎖（delivered -> compensating）再呼叫外部補償，避免同時退款兩次
       const holder = randomUUID();
-      const locked = changeEffect(undoToken, { as: 'takeover', from: 'delivered' }, () => ({
+      const locked = changeEffect(undoToken, { as: 'takeover', from: 'delivered' }, (cur) => ({
         status: 'compensating',
+        compensationAttempts: (cur.compensationAttempts ?? 0) + 1,
         lastError: undefined,
         ...newLease(holder),
       }));
       if (!locked.ok) {
         return { ok: false, error: `undoToken "${undoToken}" 已被其他併發請求搶先補償` };
       }
+      const attempts = locked.record.compensationAttempts ?? 0;
       const receipt = target.payload as unknown as ToolFirewallReceipt;
       const stopRenewing = keepLease(undoToken, holder);
       try {
@@ -1704,16 +1802,24 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       try {
         const done = runAtomic(() => {
           const now = new Date().toISOString();
-          const change = changeEffect(undoToken, { as: 'holder', holder }, () => ({
+          const change = changeEffect(undoToken, { as: 'compensator_done', attempts }, () => ({
             status: 'compensated',
+            lastError: undefined,
             payload: { ...receipt, status: 'compensated', updatedAt: now },
             ...releasedLease,
           }));
           if (change.ok) recordCompensation(change.record, reason, now);
           return change;
         });
-        if (done.ok) return { ok: true, txId: target.txId };
-        return { ok: false, error: `E_EFFECT_STATE_CHANGED: 補償已執行，但帳本狀態已被改變（${done.errors.join('; ')}）` };
+        const alreadyRecorded =
+          !done.ok &&
+          done.current?.status === 'compensated' &&
+          done.current.compensationAttempts === attempts;
+        if (done.ok || alreadyRecorded) return { ok: true, txId: target.txId };
+        return {
+          ok: false,
+          error: `E_EFFECT_STATE_CHANGED: 這次補償已完成，但期間又有另一次補償開始（目前為 "${done.current?.status ?? '不存在'}"），請人工核對是否重複退款`,
+        };
       } catch (err) {
         return {
           ok: false,
@@ -1753,7 +1859,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         tenantId,
         toolName: target.effectName,
         txId: target.txId,
-        requestedBy: loadTx(target.txId)?.actorUserId ?? 'tool-caller',
+        requestedBy: loadTx(target.txId)?.actorUserId ?? UNKNOWN_ACTOR,
         input: (target.payload as { input?: unknown }).input,
       });
       if ('error' in identity) return { ok: false, error: identity.error };
@@ -1771,17 +1877,10 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           const newKey = typeof request.idempotencyKey === 'string' ? request.idempotencyKey.trim() : '';
           if (!reason) return { ok: false, error: 'E_RESOLUTION_REASON_REQUIRED' };
           if (!newKey) return { ok: false, error: 'E_IDEMPOTENCY_KEY_REQUIRED: assign_key 必須提供 idempotencyKey' };
-          const input = (current.payload as { input?: unknown }).input;
-          const legacy = findLegacyContentHashEffect(current.effectName, input);
-          if (legacy?.effectId !== current.effectId) {
-            return {
-              ok: false,
-              error: legacy
-                ? `E_LEGACY_EFFECT_ORDER: 相同內容還有較新的舊紀錄 ${legacy.txId}，請先處理`
-                : 'E_LEGACY_EFFECT_EXPECTED: 這筆紀錄已有單號，不可更換',
-            };
+          if (!isUnkeyedLegacy(current)) {
+            return { ok: false, error: 'E_LEGACY_EFFECT_EXPECTED: 這筆紀錄已有單號，不可更換' };
           }
-          const rekeyed = rekeyEffect(current, newKey, { resolutions });
+          const rekeyed = rekeyEffect(current, newKey, undefined, { resolutions });
           return rekeyed
             ? { ok: true, txId: rekeyed.txId, status: rekeyed.status }
             : { ok: false, error: `E_IDEMPOTENCY_KEY_REUSED: 單號 "${newKey}" 已有其他紀錄` };
@@ -1800,7 +1899,11 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         if (!gate.ok) {
           return {
             ok: false,
-            error: `${gate.errors.join('; ')}: 紀錄 ${current.txId} 目前為 "${current.status}"，無法記錄 "${request.outcome}"`,
+            error:
+              `${gate.errors.join('; ')}: 紀錄 ${current.txId} 目前為 "${current.status}"，無法記錄 "${request.outcome}"` +
+              (gate.errors.includes('E_EFFECT_IN_FLIGHT')
+                ? '。仍有行程在執行；若該行程已卡住，請先結束它，租約到期後再解鎖'
+                : ''),
           };
         }
         const nextStatus = (

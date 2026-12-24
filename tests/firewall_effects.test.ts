@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -14,6 +14,7 @@ import {
   type GuardToolResult,
 } from '../src/firewall/tool-firewall.ts';
 import { SqliteKernelStore } from '../src/kernel/store.ts';
+import type { OutboxEffectRecord } from '../src/kernel/types.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const FIREWALL_URL = pathToFileURL(join(ROOT, 'src', 'firewall', 'tool-firewall.ts')).href;
@@ -404,6 +405,218 @@ test('執行者晚回報：對帳誤判未執行時，以執行者的完成回�
   store.close();
 });
 
+test('執行者晚回報：已有新的執行嘗試時，舊的完成回報不得覆蓋它，並提示人工核對', async () => {
+  const store = new SqliteKernelStore(':memory:');
+  const finish: Array<() => void> = [];
+  const fw = createToolFirewall({ domain: 'pay', store, authenticateApprover, effectLeaseMs: 60_000 });
+  const pay = fw.guardTool({
+    name: 'pay',
+    inputSchema: { id: { type: 'string' } },
+    idempotencyKey: (i: { id: string }) => i.id,
+    execute: async () => {
+      const attempt = finish.length + 1;
+      await new Promise<void>((r) => finish.push(r));
+      return attempt;
+    },
+  });
+  const first = pay({ id: '1' });
+  await sleep(5);
+  const [effect] = store.loadOutboxEffects('pay');
+  store.saveOutboxEffect({ ...effect, leaseExpiresAt: 1 });
+  assert.ok((await fw.resolveEffect({ effect: effect.txId, outcome: 'not_executed', reason: '查無' }, 's-bob')).ok);
+  const second = pay({ id: '1' });
+  await sleep(5);
+  finish[0]();
+  const stale = failure(await first);
+  assert.ok(stale.issues.includes('E_EFFECT_STATE_CHANGED'));
+  assert.equal(store.loadOutboxEffects('pay')[0].status, 'pending');
+  finish[1]();
+  const done = await second;
+  assert.equal(done.ok && done.result, 2);
+  const replayed = await pay({ id: '1' });
+  assert.equal(replayed.ok && replayed.result, 2);
+  fw.close();
+  store.close();
+});
+
+test('補償者晚回報：退款完成就要記下，不得再退一次；已被新的補償取代時提示人工核對', async () => {
+  const store = new SqliteKernelStore(':memory:');
+  const finish: Array<() => void> = [];
+  const fw = createToolFirewall({ domain: 'pay', store, authenticateApprover, effectLeaseMs: 60_000 });
+  const pay = fw.guardTool({
+    name: 'pay',
+    inputSchema: { id: { type: 'string' } },
+    idempotencyKey: (i: { id: string }) => i.id,
+    execute: () => 'paid',
+    compensate: () => new Promise<void>((r) => finish.push(r)),
+  });
+  const byId = (effectId: string) => store.loadOutboxEffects('pay').find((e) => e.effectId === effectId)!;
+  const refundWhileSuspended = async (id: string) => {
+    const paid = await pay({ id });
+    assert.ok(paid.ok);
+    const refund = fw.undo(paid.undoToken);
+    await sleep(5);
+    const effect = byId(paid.undoToken);
+    store.saveOutboxEffect({ ...effect, leaseExpiresAt: 1 });
+    const resolved = await fw.resolveEffect({ effect: paid.txId, outcome: 'not_compensated', reason: '尚未入帳' }, 's-bob');
+    assert.ok(resolved.ok);
+    return { undoToken: paid.undoToken, refund };
+  };
+
+  const a = await refundWhileSuspended('a');
+  finish[0]();
+  assert.equal((await a.refund).ok, true);
+  assert.equal(byId(a.undoToken).status, 'compensated');
+  assert.equal((await fw.undo(a.undoToken)).ok, false);
+  assert.equal(finish.length, 1, '只退款一次');
+
+  const b = await refundWhileSuspended('b');
+  const again = fw.undo(b.undoToken);
+  await sleep(5);
+  finish[1]();
+  const stale = await b.refund;
+  assert.ok(!stale.ok && stale.error.startsWith('E_EFFECT_STATE_CHANGED'));
+  finish[2]();
+  assert.equal((await again).ok, true);
+  fw.close();
+  store.close();
+});
+
+test('還原：讀取之後被其他行程搶先補償時，不得再呼叫外部退款', async () => {
+  let otherProcessWins = false;
+  class RacingStore extends SqliteKernelStore {
+    override transitionOutboxStatus(...args: Parameters<SqliteKernelStore['transitionOutboxStatus']>): boolean {
+      if (otherProcessWins) {
+        otherProcessWins = false;
+        const [current] = this.loadOutboxEffects('pay');
+        this.saveOutboxEffect({ ...current, status: 'compensating', leaseHolder: 'other', leaseExpiresAt: Date.now() + 60_000 });
+      }
+      return super.transitionOutboxStatus(...args);
+    }
+  }
+  const store = new RacingStore(':memory:');
+  let refunds = 0;
+  const fw = createToolFirewall({ domain: 'pay', store });
+  const pay = fw.guardTool({
+    name: 'pay',
+    inputSchema: { id: { type: 'string' } },
+    idempotencyKey: (i: { id: string }) => i.id,
+    execute: () => 'paid',
+    compensate: () => {
+      refunds += 1;
+    },
+  });
+  const paid = await pay({ id: '1' });
+  assert.ok(paid.ok);
+  otherProcessWins = true;
+  assert.equal((await fw.undo(paid.undoToken)).ok, false);
+  assert.equal(refunds, 0);
+  fw.close();
+  store.close();
+});
+
+test('核可：沒有申請人、草稿屬於其他工具、送審後內容或單號改變，都不得執行', async () => {
+  await withDir(async (dir) => {
+    const store = new SqliteKernelStore(':memory:');
+    const written: string[] = [];
+    const root = join(dir, 'ws');
+    for (const sub of ['ws', 'ws/drafts', 'ws/payroll']) mkdirSync(join(dir, sub));
+    const link = join(root, 'link');
+    symlinkSync(join(root, 'drafts'), link, 'junction');
+    const open = (name: string, idempotencyKey = (i: { file: string }) => `file:${i.file}`) => {
+      const fw = createToolFirewall({ domain: 'files', store, authenticateApprover });
+      return fw.guardTool({
+        name,
+        inputSchema: { file: { type: 'path', workspaceRoot: root }, size: { type: 'number' } },
+        idempotencyKey,
+        approvalThreshold: { field: 'size', maxWithoutApproval: 1 },
+        execute: (i: { file: string }) => written.push(i.file),
+      });
+    };
+    const write = open('write');
+    const input = { file: join(link, 'a.txt'), size: 9 };
+
+    for (const meta of [{}, { actorId: ' ' }, { actorId: 'tool-caller' }]) {
+      const anonymous = failure(await write(input, meta));
+      assert.equal(anonymous.status, 'blocked');
+      assert.ok(anonymous.issues.some((i) => i.startsWith('E_ACTOR_REQUIRED')));
+      assert.equal((await write.approveAndExecute(anonymous.txId, 's-bob')).ok, false);
+    }
+
+    const draft = failure(await write(input, { actorId: 'alice' }));
+    assert.equal(draft.status, 'pending_approval');
+    assert.deepEqual(failure(await open('other').approveAndExecute(draft.txId, 's-bob')).issues, ['E_PENDING_DRAFT_NOT_FOUND']);
+    const rekeyed = open('write', () => 'file:other');
+    assert.deepEqual(failure(await rekeyed.approveAndExecute(draft.txId, 's-bob')).issues, ['E_DRAFT_CONTENT_CHANGED']);
+
+    rmSync(link, { recursive: true });
+    symlinkSync(join(root, 'payroll'), link, 'junction');
+    assert.deepEqual(failure(await write.approveAndExecute(draft.txId, 's-bob')).issues, ['E_DRAFT_CONTENT_CHANGED']);
+    assert.deepEqual(written, []);
+
+    rmSync(link, { recursive: true });
+    symlinkSync(join(root, 'drafts'), link, 'junction');
+    assert.equal((await write.approveAndExecute(draft.txId, 's-bob')).ok, true);
+    assert.equal(written.length, 1);
+    store.close();
+  });
+});
+
+for (const kind of ['sqlite', 'memory']) {
+  test(`確認沒有執行（${kind}）：同一單號可更正後重送，且錯誤訊息給的 txId 查得到最新一次`, async () => {
+    const runs: number[] = [];
+    let fail = true;
+    const fw = createToolFirewall({ domain: 'pay', authenticateApprover, ...(kind === 'sqlite' ? { dbPath: ':memory:' } : {}) });
+    const pay = fw.guardTool({
+      name: 'pay',
+      inputSchema: invoice,
+      idempotencyKey: (i: Invoice) => `inv:${i.vendor}`,
+      execute: (i: Invoice) => {
+        if (fail) throw Object.create(null); // 沒有 message 也不能轉成字串的錯誤
+        return runs.push(i.amount);
+      },
+    });
+    const first = failure(await pay({ vendor: 'A', amount: -1 }));
+    assert.equal(first.status, 'unknown_state_in_flight');
+    assert.deepEqual(failure(await pay({ vendor: 'A', amount: 1 })).issues, ['E_IDEMPOTENCY_KEY_REUSED']);
+    assert.ok((await fw.resolveEffect({ effect: first.txId, outcome: 'not_executed', reason: '銀行退件' }, 's-bob')).ok);
+
+    const second = failure(await pay({ vendor: 'A', amount: 2 }));
+    assert.notEqual(second.txId, first.txId);
+    assert.deepEqual(fw.listUnresolvedEffects().map((e) => e.txId), [second.txId]);
+    const old = await fw.resolveEffect({ effect: first.txId, outcome: 'executed', reason: 'x' }, 's-bob');
+    assert.ok(!old.ok && old.error.startsWith('E_EFFECT_NOT_FOUND'), '舊的 txId 不得改到新的執行');
+    assert.ok((await fw.resolveEffect({ effect: second.txId, outcome: 'not_executed', reason: '銀行退件' }, 's-bob')).ok);
+
+    fail = false;
+    assert.equal((await pay({ vendor: 'A', amount: 3 })).ok, true);
+    assert.deepEqual(runs, [3]);
+    fw.close();
+  });
+}
+
+test('對帳：外部查詢沒有回應時在時限後放手，之後可人工解鎖', async () => {
+  const fw = createToolFirewall({ domain: 'pay', authenticateApprover });
+  const define = (reconcileTimeoutMs: number) =>
+    fw.guardTool({
+      name: 'pay',
+      inputSchema: { id: { type: 'string' } },
+      idempotencyKey: (i: { id: string }) => i.id,
+      execute: () => {
+        throw new Error('timeout');
+      },
+      reconcile: () => new Promise<never>(() => {}),
+      reconcileTimeoutMs,
+    });
+  assert.throws(() => define(0), /E_TOOL_OPTIONS_CONFLICT/);
+  const pay = define(30);
+  const lost = failure(await pay({ id: '1' }));
+  assert.equal(failure(await pay({ id: '1' })).status, 'unknown_state_in_flight');
+  assert.equal(fw.listUnresolvedEffects()[0].inProgress, false);
+  assert.ok((await fw.resolveEffect({ effect: lost.txId, outcome: 'executed', reason: '對帳單' }, 's-bob')).ok);
+  fw.close();
+});
+
 test('人工解鎖：只能在沒有人執行時，由驗證過的身分附理由記錄結果', async () => {
   let runs = 0;
   let refunds = 0;
@@ -552,7 +765,7 @@ for (const version of ['0.9.1', '0.9.4']) {
     });
   });
 
-  test(`升級 ${version} 帳本：不同租戶可使用相同單號；待核可草稿不會被當成已執行`, async () => {
+  test(`升級 ${version} 帳本：不同租戶可使用相同單號；不知道申請人的舊草稿不得核可`, async () => {
     await withDir(async (dir) => {
       const dbPath = load(dir);
       let paid = 0;
@@ -569,14 +782,123 @@ for (const version of ['0.9.1', '0.9.4']) {
       const draft = t1.fw.listTransactions().find((t) => t.status === 'staged');
       assert.ok(draft);
       const approved = await t1.big.approveAndExecute(draft.txId, 's-bob');
-      if (version === '0.9.1') assert.deepEqual(failure(approved).issues, ['E_PENDING_DRAFT_INCOMPLETE']);
-      else assert.equal(approved.ok, true);
-      assert.equal(paid, version === '0.9.1' ? 1 : 2);
+      assert.deepEqual(failure(approved).issues, [
+        version === '0.9.1' ? 'E_PENDING_DRAFT_INCOMPLETE' : 'E_ACTOR_REQUIRED',
+      ]);
+      assert.equal(paid, 1);
       t1.fw.close();
       t2.fw.close();
     });
   });
 }
+
+const loadFixture = (dir: string, name: string): string => {
+  const dbPath = join(dir, 'old.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(readFileSync(join(ROOT, 'tests', 'fixtures', 'upgrade', `${name}.sql`), 'utf8'));
+  db.close();
+  return dbPath;
+};
+
+test('升級：先後用過 0.9.1 與 0.9.4 的帳本保留兩邊紀錄，以執行過的那筆為準', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.1-then-0.9.4');
+    let paid = 0;
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
+    const call = (name: string, vendor: string, amount: number) =>
+      fw.guardTool({ name, inputSchema: invoice, idempotencyKey: (i: Invoice) => `inv:${i.vendor}`, execute: () => (paid += 1) })({
+        vendor,
+        amount,
+      });
+    const results = [await call('pay_twice', 'A', 10), await call('pay_old_ok', 'B', 20), await call('pay_mid_ok', 'C', 30)];
+    assert.deepEqual(
+      results.map((r) => r.ok && r.result),
+      [{ paid: 10, by: 'mid' }, { paid: 20, by: 'old' }, { paid: 30, by: 'mid' }],
+    );
+    assert.equal(paid, 0);
+    assert.equal(fw.store.loadOutboxEffects('pay').length, 6, '兩邊的紀錄都要保留');
+    fw.close();
+  });
+});
+
+test('升級：0.9.x 不能再寫入新的副作用，避免以舊規則重複執行', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.4');
+    const count = (db: DatabaseSync) => (db.prepare('SELECT count(*) AS n FROM kernel_outbox').get() as { n: number }).n;
+    const db = new DatabaseSync(dbPath);
+    const insertLike094 = (id: string) =>
+      db
+        .prepare(
+          `INSERT INTO kernel_outbox (effect_id, idempotency_key, tx_id, domain, tenant_id, version, effect_name, is_compensation,
+             status, attempts, max_attempts, last_error, created_at, updated_at, payload_json)
+           VALUES (?, ?, 'tx', 'pay', 't1', 1, 'pay', 0, 'pending', 1, 1, NULL, '', '', '{}')`,
+        )
+        .run(id, id);
+    insertLike094('undo-before');
+    db.exec("DELETE FROM kernel_outbox WHERE effect_id = 'undo-before'");
+    const before = count(db);
+    new SqliteKernelStore(dbPath).close();
+    assert.throws(() => insertLike094('undo-after'), /requires_state_loop_0_10/);
+    assert.equal(count(db), before);
+    db.close();
+  });
+});
+
+for (const version of ['0.9.1', '0.9.4']) {
+  test(`升級 ${version} 帳本：工具改版才加上單號欄位時，內容相符的舊紀錄須先確認`, async () => {
+    await withDir(async (dir) => {
+      const dbPath = loadFixture(dir, `firewall-${version}`);
+      let paid = 0;
+      const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
+      const pay = fw.guardTool({
+        name: 'pay_auto',
+        inputSchema: { ...invoice, orderId: { type: 'string' } },
+        idempotencyKey: (i: Invoice & { orderId: string }) => i.orderId,
+        execute: () => (paid += 1),
+      });
+      assert.equal((await pay({ orderId: 'po-1', vendor: 'Z', amount: 1 })).ok, true);
+      const blocked = failure(await pay({ orderId: 'po-2', vendor: 'B', amount: 6000 }));
+      assert.deepEqual(blocked.issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
+      assert.equal(paid, 1);
+      const assign = { effect: blocked.txId, outcome: 'assign_key' as const, idempotencyKey: 'po-old', reason: '採購單' };
+      assert.ok((await fw.resolveEffect(assign, 's-bob')).ok);
+      assert.equal((await pay({ orderId: 'po-2', vendor: 'B', amount: 6000 })).ok, true);
+      const old = await pay({ orderId: 'po-old', vendor: 'B', amount: 6000 });
+      assert.ok(!old.ok || old.status === 'replayed_idempotent');
+      assert.equal(paid, 2);
+      fw.close();
+    });
+  });
+}
+
+test('升級：補單號的交易失敗後重送，仍認得已付過的舊單', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.4');
+    let diskFull = true;
+    class FlakyStore extends SqliteKernelStore {
+      override saveOutboxEffect(effect: OutboxEffectRecord): void {
+        if (diskFull) throw new Error('database or disk is full');
+        super.saveOutboxEffect(effect);
+      }
+    }
+    const store = new FlakyStore(dbPath);
+    let paid = 0;
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', store });
+    const pay = fw.guardTool({
+      name: 'pay_auto',
+      inputSchema: invoice,
+      idempotencyKey: (i: Invoice) => `${i.vendor}/${i.amount}`,
+      execute: () => (paid += 1),
+    });
+    await assert.rejects(async () => pay({ vendor: 'new', amount: 1 }), /disk is full/);
+    diskFull = false;
+    const resent = await pay({ vendor: 'A', amount: 5000 });
+    assert.equal(resent.ok && resent.status, 'replayed_idempotent');
+    assert.equal(paid, 0);
+    fw.close();
+    store.close();
+  });
+});
 
 test('升級：讀不懂的舊紀錄或較新的帳本一律拒絕開啟，且不修改檔案', async () => {
   await withDir(async (dir) => {

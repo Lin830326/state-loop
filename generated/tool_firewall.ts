@@ -83,8 +83,8 @@ export function check_effect_claim_gate(input: EffectClaimGateInput): RuleResult
   if (typeof input.same_input_as_previous !== 'boolean') errors.push("same_input_as_previous:not_boolean");
   if (typeof input.previous_confirmed_not_executed !== 'boolean') errors.push("previous_confirmed_not_executed:not_boolean");
   if (errors.length > 0) return { ok: false, errors };
-  if (!(!input.has_previous_effect || input.same_input_as_previous)) errors.push("E_IDEMPOTENCY_KEY_REUSED");
-  if (!(!input.has_previous_effect || input.previous_confirmed_not_executed)) errors.push("E_EFFECT_ALREADY_CLAIMED");
+  if (!(!(input.has_previous_effect && (!input.previous_confirmed_not_executed)) || input.same_input_as_previous)) errors.push("E_IDEMPOTENCY_KEY_REUSED");
+  if (!(!(input.has_previous_effect && input.same_input_as_previous) || input.previous_confirmed_not_executed)) errors.push("E_EFFECT_ALREADY_CLAIMED");
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }
 
@@ -96,6 +96,7 @@ export interface EffectTransitionGateInput {
   lease_alive: boolean;
   is_same_attempt: boolean;
   executor_reports_done: boolean;
+  compensator_reports_done: boolean;
 }
 
 export function check_effect_transition_gate(input: EffectTransitionGateInput): RuleResult {
@@ -106,16 +107,18 @@ export function check_effect_transition_gate(input: EffectTransitionGateInput): 
   if (typeof input.lease_alive !== 'boolean') errors.push("lease_alive:not_boolean");
   if (typeof input.is_same_attempt !== 'boolean') errors.push("is_same_attempt:not_boolean");
   if (typeof input.executor_reports_done !== 'boolean') errors.push("executor_reports_done:not_boolean");
+  if (typeof input.compensator_reports_done !== 'boolean') errors.push("compensator_reports_done:not_boolean");
   if (errors.length > 0) return { ok: false, errors };
   if (!(!(input.from === "compensated"))) errors.push("E_EFFECT_TERMINAL");
-  if (!(!(input.from === "delivered") || (input.to === "compensating"))) errors.push("E_EFFECT_ALREADY_DELIVERED");
+  if (!(!(input.from === "delivered") || ((input.to === "compensating") || input.compensator_reports_done))) errors.push("E_EFFECT_ALREADY_DELIVERED");
   if (!(!(input.to === "compensating") || ((input.from === "delivered") || (input.from === "compensating")))) errors.push("E_COMPENSATE_BEFORE_DELIVERED");
-  if (!(!(input.to === "compensated") || (input.from === "compensating"))) errors.push("E_COMPENSATED_WITHOUT_LOCK");
+  if (!(!(input.to === "compensated") || ((input.from === "compensating") || input.compensator_reports_done))) errors.push("E_COMPENSATED_WITHOUT_LOCK");
   if (!(!(input.from === "compensating") || ((input.to === "compensating") || (input.to === "compensated") || (input.to === "delivered")))) errors.push("E_COMPENSATING_CANNOT_RERUN");
   if (!(!((input.from === "compensating") && (input.to === "compensating")) || input.is_lease_holder)) errors.push("E_COMPENSATION_ALREADY_STARTED");
   if (!(!(input.to === "reconciling") || ((input.from === "pending") || (input.from === "reconciling")))) errors.push("E_NOTHING_TO_RECONCILE");
-  if (!(!(input.lease_alive && (!input.is_lease_holder)) || (input.executor_reports_done && input.is_same_attempt))) errors.push("E_EFFECT_IN_FLIGHT");
+  if (!(!(input.lease_alive && (!input.is_lease_holder)) || (input.is_same_attempt && (input.executor_reports_done || input.compensator_reports_done)))) errors.push("E_EFFECT_IN_FLIGHT");
   if (!(!input.executor_reports_done || (input.is_same_attempt && (input.to === "delivered") && (!(input.from === "compensating"))))) errors.push("E_STALE_EXECUTOR");
+  if (!(!input.compensator_reports_done || (input.is_same_attempt && (input.to === "compensated") && ((input.from === "compensating") || (input.from === "delivered"))))) errors.push("E_STALE_COMPENSATOR");
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }
 

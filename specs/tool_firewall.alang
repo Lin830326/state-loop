@@ -33,16 +33,18 @@
   (require (implies requires_script_hash script_sha256_verified) "E_SCRIPT_HASH_UNVERIFIED"))
 
 ; 3. 副作用認領閘門：同一把冪等鍵只准執行一次；同鍵不同內容必須拒絕，不可當成重送
+;    前次確認沒有執行時，單號尚未用掉，可以更正內容後再送
 (rule effect_claim_gate
   (inputs
     (has_previous_effect bool)
     (same_input_as_previous bool)
     (previous_confirmed_not_executed bool))
-  (require (implies has_previous_effect same_input_as_previous) "E_IDEMPOTENCY_KEY_REUSED")
-  (require (implies has_previous_effect previous_confirmed_not_executed) "E_EFFECT_ALREADY_CLAIMED"))
+  (require (implies (and has_previous_effect (not previous_confirmed_not_executed)) same_input_as_previous) "E_IDEMPOTENCY_KEY_REUSED")
+  (require (implies (and has_previous_effect same_input_as_previous) previous_confirmed_not_executed) "E_EFFECT_ALREADY_CLAIMED"))
 
 ; 4. 副作用狀態轉移閘門：帳本上每一次狀態變更都要先過這一關
-;    is_same_attempt：發動變更的是目前這一次執行嘗試（attempts 相同），不是被取代的舊執行者
+;    is_same_attempt：回報完成的是最近一次執行（或補償）嘗試，不是已被取代的舊嘗試
+;    執行或補償的完成回報即使晚於租約也要採信：外部動作已經發生，忽略它就會再做一次
 (rule effect_transition_gate
   (inputs
     (from (enum "pending" "reconciling" "failed_retryable" "delivered" "compensating" "compensated"))
@@ -50,16 +52,18 @@
     (is_lease_holder bool)
     (lease_alive bool)
     (is_same_attempt bool)
-    (executor_reports_done bool))
+    (executor_reports_done bool)
+    (compensator_reports_done bool))
   (require (not (= from "compensated")) "E_EFFECT_TERMINAL")
-  (require (implies (= from "delivered") (= to "compensating")) "E_EFFECT_ALREADY_DELIVERED")
+  (require (implies (= from "delivered") (or (= to "compensating") compensator_reports_done)) "E_EFFECT_ALREADY_DELIVERED")
   (require (implies (= to "compensating") (or (= from "delivered") (= from "compensating"))) "E_COMPENSATE_BEFORE_DELIVERED")
-  (require (implies (= to "compensated") (= from "compensating")) "E_COMPENSATED_WITHOUT_LOCK")
+  (require (implies (= to "compensated") (or (= from "compensating") compensator_reports_done)) "E_COMPENSATED_WITHOUT_LOCK")
   (require (implies (= from "compensating") (or (= to "compensating") (= to "compensated") (= to "delivered"))) "E_COMPENSATING_CANNOT_RERUN")
   (require (implies (and (= from "compensating") (= to "compensating")) is_lease_holder) "E_COMPENSATION_ALREADY_STARTED")
   (require (implies (= to "reconciling") (or (= from "pending") (= from "reconciling"))) "E_NOTHING_TO_RECONCILE")
-  (require (implies (and lease_alive (not is_lease_holder)) (and executor_reports_done is_same_attempt)) "E_EFFECT_IN_FLIGHT")
-  (require (implies executor_reports_done (and is_same_attempt (= to "delivered") (not (= from "compensating")))) "E_STALE_EXECUTOR"))
+  (require (implies (and lease_alive (not is_lease_holder)) (and is_same_attempt (or executor_reports_done compensator_reports_done))) "E_EFFECT_IN_FLIGHT")
+  (require (implies executor_reports_done (and is_same_attempt (= to "delivered") (not (= from "compensating")))) "E_STALE_EXECUTOR")
+  (require (implies compensator_reports_done (and is_same_attempt (= to "compensated") (or (= from "compensating") (= from "delivered")))) "E_STALE_COMPENSATOR"))
 
 ; 5. 草稿核可閘門：核可人必須由登入身分驗證而來，且不得是申請人本人
 (rule effect_approval_gate

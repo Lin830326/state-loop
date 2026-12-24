@@ -88,67 +88,73 @@ test("effect_claim_gate：Z3 反例觸發錯誤碼 E_EFFECT_ALREADY_CLAIMED", ()
 });
 
 test("effect_claim_gate：Z3 反例觸發錯誤碼 E_IDEMPOTENCY_KEY_REUSED", () => {
-  const res = mod.check_effect_claim_gate({"has_previous_effect":true,"previous_confirmed_not_executed":true,"same_input_as_previous":false});
+  const res = mod.check_effect_claim_gate({"has_previous_effect":true,"previous_confirmed_not_executed":false,"same_input_as_previous":false});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_IDEMPOTENCY_KEY_REUSED"), JSON.stringify(res));
 });
 
 // ---------- effect_transition_gate ----------
 test("effect_transition_gate：Z3 見證輸入通過驗證", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":true,"from":"pending","is_lease_holder":false,"is_same_attempt":true,"lease_alive":false,"to":"delivered"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":false,"from":"compensating","is_lease_holder":false,"is_same_attempt":true,"lease_alive":false,"to":"compensated"});
   assert.equal(res.ok, true, JSON.stringify(res));
 });
 
 test("effect_transition_gate：Z3 反例觸發錯誤碼 E_COMPENSATED_WITHOUT_LOCK", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"failed_retryable","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"compensated"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":false,"from":"failed_retryable","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"compensated"});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_COMPENSATED_WITHOUT_LOCK"), JSON.stringify(res));
 });
 
 test("effect_transition_gate：Z3 反例觸發錯誤碼 E_COMPENSATE_BEFORE_DELIVERED", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"failed_retryable","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"compensating"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":false,"from":"failed_retryable","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"compensating"});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_COMPENSATE_BEFORE_DELIVERED"), JSON.stringify(res));
 });
 
 test("effect_transition_gate：Z3 反例觸發錯誤碼 E_COMPENSATING_CANNOT_RERUN", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"compensating","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"pending"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":false,"from":"compensating","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"pending"});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_COMPENSATING_CANNOT_RERUN"), JSON.stringify(res));
 });
 
 test("effect_transition_gate：Z3 反例觸發錯誤碼 E_COMPENSATION_ALREADY_STARTED", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"compensating","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"compensating"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":false,"from":"compensating","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"compensating"});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_COMPENSATION_ALREADY_STARTED"), JSON.stringify(res));
 });
 
 test("effect_transition_gate：Z3 反例觸發錯誤碼 E_EFFECT_ALREADY_DELIVERED", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":true,"from":"delivered","is_lease_holder":false,"is_same_attempt":true,"lease_alive":false,"to":"delivered"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":false,"from":"delivered","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"pending"});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_EFFECT_ALREADY_DELIVERED"), JSON.stringify(res));
 });
 
 test("effect_transition_gate：Z3 反例觸發錯誤碼 E_EFFECT_IN_FLIGHT", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"reconciling","is_lease_holder":false,"is_same_attempt":false,"lease_alive":true,"to":"reconciling"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":false,"from":"reconciling","is_lease_holder":false,"is_same_attempt":false,"lease_alive":true,"to":"reconciling"});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_EFFECT_IN_FLIGHT"), JSON.stringify(res));
 });
 
 test("effect_transition_gate：Z3 反例觸發錯誤碼 E_EFFECT_TERMINAL", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":true,"from":"compensated","is_lease_holder":false,"is_same_attempt":true,"lease_alive":false,"to":"delivered"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":false,"from":"compensated","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"pending"});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_EFFECT_TERMINAL"), JSON.stringify(res));
 });
 
 test("effect_transition_gate：Z3 反例觸發錯誤碼 E_NOTHING_TO_RECONCILE", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"failed_retryable","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"reconciling"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":false,"from":"failed_retryable","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"reconciling"});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_NOTHING_TO_RECONCILE"), JSON.stringify(res));
 });
 
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_STALE_COMPENSATOR", () => {
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":true,"executor_reports_done":false,"from":"reconciling","is_lease_holder":true,"is_same_attempt":false,"lease_alive":false,"to":"reconciling"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_STALE_COMPENSATOR"), JSON.stringify(res));
+});
+
 test("effect_transition_gate：Z3 反例觸發錯誤碼 E_STALE_EXECUTOR", () => {
-  const res = mod.check_effect_transition_gate({"executor_reports_done":true,"from":"failed_retryable","is_lease_holder":true,"is_same_attempt":false,"lease_alive":false,"to":"pending"});
+  const res = mod.check_effect_transition_gate({"compensator_reports_done":false,"executor_reports_done":true,"from":"reconciling","is_lease_holder":true,"is_same_attempt":false,"lease_alive":false,"to":"reconciling"});
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_STALE_EXECUTOR"), JSON.stringify(res));
 });

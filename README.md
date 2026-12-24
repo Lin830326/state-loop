@@ -73,31 +73,37 @@ const firewall = createToolFirewall({
   },
 });
 
-export const updateOrder = firewall.guardTool({
-  name: 'update_order',
+export const payInvoice = firewall.guardTool({
+  name: 'pay_invoice',
   inputSchema: {
-    orderId: { type: 'string', pattern: '^PO-[0-9]{4,8}$' },
+    invoiceNo: { type: 'string', pattern: '^INV-[0-9]{4,8}$' },
     amount: { type: 'number', min: 1, max: 500_000 },
     emailBody: { type: 'string', untrusted: true }, // CaMeL-masked into opaque Vault ref
   },
   // Required for writes: same key = same request (runs once), new key = new request.
   // Use 'caller' instead when only the caller knows the request number (meta.idempotencyKey).
-  idempotencyKey: (safeInput) => `order:${safeInput.orderId}:${safeInput.amount}`,
-  execute: async (safeInput) => db.updateOrder(safeInput),
-  // Asks the other system what happened when a process died or a call timed out
-  reconcile: async (receipt) => db.findOrderUpdate(receipt.idempotencyKey),
-  compensate: async (receipt) => db.restoreOrder(receipt.result.before),
+  idempotencyKey: (safeInput) => `invoice:${safeInput.invoiceNo}`,
+  // Pass the key on: if this process is suspended past its lease, the bank still refuses a second payment
+  execute: (safeInput, ctx) => bank.pay(safeInput.invoiceNo, safeInput.amount, ctx.idempotencyKey),
+  // Asks the bank what happened when a process died or a call timed out
+  reconcile: (receipt) => bank.findPayment(receipt.idempotencyKey),
+  // receipt.result is undefined when an operator recorded the outcome by hand
+  compensate: (receipt) => bank.refund(receipt.idempotencyKey),
 });
 // Blocks extra keys / __proto__ / NaN / taint copy; enforces Z3-compiled gate;
 // deduplicates retries via SQLite UNIQUE idempotency_key; returns 1-second undoToken.
 
-// Over the threshold -> status 'pending_approval'; a different, logged-in person releases it:
-await updateOrder.approveAndExecute(txId, approverSessionToken);
+const paid = await payInvoice(modelArguments, { actorId: session.userId });
 
-// Outcome unknown and no reconcile()? Check the other system, then record what really happened:
+// Over the threshold -> status 'pending_approval'; a different, logged-in person releases it:
+await payInvoice.approveAndExecute(txId, approverSessionToken);
+
+// Outcome unknown and no reconcile()? Check with the bank, then record what really happened:
 firewall.listUnresolvedEffects();
 await firewall.resolveEffect({ effect: txId, outcome: 'executed', reason: 'bank statement 07-03' }, approverSessionToken);
 ```
+
+**Upgrading a ledger from 0.9.x:** stop every process that uses the file, back it up, then start the new version. The first open converts the file, and 0.9.x can no longer record new actions in it.
 
 ### Subpath Exports (Modular Zero-Dependency Surface)
 
