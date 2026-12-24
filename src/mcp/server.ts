@@ -1423,7 +1423,7 @@ export class StateLoopMcpServer {
       // 回滾是 Append-Only：成功時版本必為 expectedVersion + 1，與 restoredState 成對
       currentVersion: expectedVersion + 1,
       reason,
-      restoredState: restored,
+      restoredState: handle.kernel.sanitizeStateForAgent(restored).state,
     };
   }
 

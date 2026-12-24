@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -15,6 +15,7 @@ import {
   Harness2ExternalValidator,
   computePreregisteredHash,
 } from '../examples/pilots/harness2-external-validator/validator.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -57,7 +58,7 @@ test('parses real Harness2 INDEX.md + EXPERIENCE.md layout and computes tamper-e
     assert.notEqual(broad2.harnessTreeSha256, beforeHash);
     assert.equal(broad2.containsGraderVerdict, true);
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await removeTempDir(workDir);
   }
 });
 
@@ -106,7 +107,7 @@ test('rejects tampered/unregistered held-out task set hash fail-closed', async (
       await validator.dispose();
     }
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await removeTempDir(workDir);
   }
 });
 

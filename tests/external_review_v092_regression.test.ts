@@ -18,6 +18,7 @@ import { SqliteStateDriver } from '../src/kernel/sqlite-driver.ts';
 import { executeTransformWithSSIWitness } from '../src/kernel/ssi-runtime.ts';
 import { SqliteKernelStore } from '../src/kernel/store.ts';
 import { createStateLoopMcpServer } from '../src/mcp/server.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const ADMIN_ACTOR: ActorContext = {
   userId: 'admin-v092',
@@ -144,7 +145,7 @@ test('v0.9.2 回歸 2：復原（Undo / Rollback）採單調遞增版本號，�
     assert.equal(driver.getCurrentVersion(), 4);
   } finally {
     kernel.close();
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -205,7 +206,7 @@ test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣
     assert.deepEqual(statuses, ['executed', 'unknown_state_in_flight']);
   } finally {
     fw.close();
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -224,7 +225,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
       method: 'tools/call',
       params: { name, arguments: args },
     });
-    const text = ((resp?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ?? '{}');
+    const text = (((resp as { result?: { content?: Array<{ text: string }> } } | null)?.result)?.content?.[0]?.text ?? '{}');
     return JSON.parse(text) as Record<string, unknown>;
   };
 
@@ -280,11 +281,11 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
   } finally {
     await mcpA.closeAll();
     await mcpB.closeAll();
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
-test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.example 與非機密唯讀，且 CLI 遵守 exit 0 JSON 協定', () => {
+test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.example 與非機密唯讀，且 CLI 遵守 exit 0 JSON 協定', async () => {
   const ws = mkdtempSync(join(tmpdir(), 'sl-v092-hook-'));
   const outsideFile = join(tmpdir(), `sl-outside-readme-${Date.now()}.txt`);
   writeFileSync(outsideFile, 'public doc', 'utf8');
@@ -366,7 +367,7 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
       assert.equal(dec.allow, false, `預期攔截繞過變體：${evasionCmd}`);
     }
   } finally {
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
     rmSync(outsideFile, { force: true });
   }
 });
@@ -429,7 +430,7 @@ console.log(JSON.stringify({ workerId, ok: res.ok, status: res.status }));
     const executedCount = outcomes.filter((o) => o.status === 'executed').length;
     assert.equal(executedCount, 1);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -448,7 +449,7 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
       method: 'tools/call',
       params: { name, arguments: args },
     });
-    const text = ((resp?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ?? '{}');
+    const text = (((resp as { result?: { content?: Array<{ text: string }> } } | null)?.result)?.content?.[0]?.text ?? '{}');
     return JSON.parse(text) as Record<string, unknown>;
   };
 
@@ -498,11 +499,11 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
   } finally {
     await mcpA.closeAll();
     await mcpB.closeAll();
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
-test('v0.9.3 回歸 8：編譯產物 dist/*.mjs 通過 --no-experimental-strip-types 純 ESM 相容性壓測（模擬 Node 22 LTS）', () => {
+test('v0.9.3 回歸 8：編譯產物 dist/*.mjs 通過 --no-experimental-strip-types 純 ESM 相容性壓測（模擬 Node 22 LTS）', async () => {
   const distCli = join(REPO_ROOT, 'dist', 'src', 'cli.mjs');
   const distCore = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'core.mjs')).href;
   const distFw = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'firewall.mjs')).href;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,6 +10,7 @@ import { createGuardedKernel } from '../src/kernel/presets.ts';
 import { SqliteStateDriver } from '../src/kernel/sqlite-driver.ts';
 import { InMemoryKernelStore, SqliteKernelStore } from '../src/kernel/store.ts';
 import { InMemoryStateDriver } from '../src/kernel/types.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 interface Items {
   items: string[];
@@ -35,7 +36,7 @@ async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
     passed = true;
   } finally {
     try {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTempDir(dir);
     } catch (err) {
       // 斷言失敗時資料庫尚未關閉（Windows 無法刪檔），不可讓清理錯誤蓋掉原始失敗
       if (passed) throw err;
@@ -230,5 +231,39 @@ test('未指定 tenantId 時沿用只含 default-tenant 的舊資料庫', async 
     const fresh = await createGuardedKernel<Items>({ initialState: { items: [] }, dbPath: join(dir, 'new.sqlite') });
     assert.equal(fresh.defaultActor.tenantId, 'local');
     await fresh.close();
+  });
+});
+
+test('回滾後其他行程立刻提交：回滾紀錄仍對應自己的版本，下一次 undo 還原正確', async () => {
+  await withDir(async (dir) => {
+    const store = new SqliteKernelStore(join(dir, 'k.sqlite'));
+    const other = new SqliteStateDriver<Items>({ domain: 'd', initialState: { items: [] }, store });
+    let interfere = false;
+    class RacingDriver extends SqliteStateDriver<Items> {
+      override async rollbackState(
+        ...args: Parameters<SqliteStateDriver<Items>['rollbackState']>
+      ): Promise<Items> {
+        const restored = await super.rollbackState(...args);
+        if (interfere) {
+          interfere = false;
+          const version = other.getCurrentVersion();
+          await other.commitState({ items: ['other'] }, { version: version + 1, actor: ACTOR, summary: 'other process' });
+        }
+        return restored;
+      }
+    }
+    const kernel = new StateKernel<Items>({
+      driver: new RacingDriver({ domain: 'd', initialState: { items: [] }, store }),
+      store,
+      governanceMode: 'direct_tx',
+    });
+    await addItem(kernel, 'a'); // v1
+    await addItem(kernel, 'b'); // v2
+    interfere = true;
+    assert.deepEqual((await kernel.undo(ACTOR)).items, ['a']); // v3，其他行程隨即提交 v4
+    const rollback = store.loadTransactions('d').find((t) => t.mode === 'rollback');
+    assert.equal(rollback?.nextVersion, 3);
+    assert.deepEqual((await kernel.undo(ACTOR)).items, ['a'], 'v4 的前一版是 v3 的內容');
+    kernel.close();
   });
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -30,12 +30,11 @@ import {
 import { SqliteKernelStore } from '../src/kernel/store.ts';
 import { createStateLoopMcpServer } from '../src/mcp/server.ts';
 import { createTransformRunnerServer } from '../src/runner/server.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => Promise<T> | T): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  return Promise.resolve(fn(dir)).finally(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
+  return Promise.resolve(fn(dir)).finally(() => removeTempDir(dir));
 }
 
 const ADMIN_ACTOR: ActorContext = {
@@ -135,7 +134,7 @@ test('SL-RTS P1: SSI Proxy 封鎖 IGNORED_PROPS 洩漏、原型污染幻讀繞�
     env: ENV_FIXED,
     limits: { fallbackMode: 'vm_isolated_fallback' },
     simulateOuterBlocksWorker: true,
-  } as Parameters<typeof executeReadOnlyToolWithWitness>[0]);
+  } as Parameters<typeof executeReadOnlyToolWithWitness<Record<string, unknown>>>[0]);
   assert.deepEqual(fbRes.output, { flags: 'gi', mSize: 1, u0: 7 });
 });
 
@@ -378,7 +377,7 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
     };
     const wire1 = fw1.guardTool(wireDef);
     const mutableInput = { amount: 500 };
-    const staged = await wire1(mutableInput);
+    const staged = await wire1(mutableInput, { actorId: 'clerk' });
     assert.equal(staged.ok, false);
     assert.equal(staged.status, 'pending_approval');
     mutableInput.amount = 999999; // 嘗試核准前原地竄改
@@ -610,7 +609,7 @@ test('SL-RTS P3/P5/P6: MCP 防護、createGuardedKernel({ dbPath, rules })、ini
           assert.equal(resObj?.isError, true);
         }
       } finally {
-        rmSync(outsideDir, { recursive: true, force: true });
+        await removeTempDir(outsideDir);
       }
     } finally {
       await mcp.closeAll();

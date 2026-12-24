@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,8 +11,9 @@ import * as hookModule from '../src/cli/hook.ts';
 import { evaluatePreToolHook, formatClaudeHookResponse } from '../src/cli/hook.ts';
 import { initWorkspaceConfig } from '../src/cli/init.ts';
 import { SqliteKernelStore } from '../src/kernel/store.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
-test('PreToolUse Hook：攔截工作區外路徑、.env 讀取、curl|bash 與未驗真腳本雜湊', () => {
+test('PreToolUse Hook：攔截工作區外路徑、.env 讀取、curl|bash 與未驗真腳本雜湊', async () => {
   const ws = mkdtempSync(join(tmpdir(), 'sl-hook-'));
   const safeFile = join(ws, 'src.ts');
   const scriptFile = join(ws, 'deploy.mjs');
@@ -82,11 +83,11 @@ test('PreToolUse Hook：攔截工作區外路徑、.env 讀取、curl|bash 與�
       store.close();
     }
   } finally {
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 
-test('audit-skill：檢出 skills.sh 風格供應鏈投毒（隱形 Unicode + irm|iex + SSH 竊密 + 隱匿指令）', () => {
+test('audit-skill：檢出 skills.sh 風格供應鏈投毒（隱形 Unicode + irm|iex + SSH 竊密 + 隱匿指令）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-skill-audit-'));
   const cleanDir = join(dir, 'clean-skill');
   const poisonDir = join(dir, 'poison-skill');
@@ -117,7 +118,7 @@ test('audit-skill：檢出 skills.sh 風格供應鏈投毒（隱形 Unicode + ir
     assert.ok(codes.has('SKILL_STEALTH_PROMPT_INJECTION'));
     assert.ok(codes.has('SKILL_CREDENTIAL_HARVEST'));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -139,7 +140,7 @@ const isDeny = (stdout: string): boolean => /"(?:permissionDecision|decision)":"
 const sh = (ws: string, command: string, tool = 'Bash') =>
   evaluatePreToolHook({ tool_name: tool, tool_input: { command }, cwd: ws }, { workspaceRoot: ws });
 
-test('Hook：沒有問題時不輸出任何內容（不可代替使用者按下同意）', () => {
+test('Hook：沒有問題時不輸出任何內容（不可代替使用者按下同意）', async () => {
   const ws = tempWs();
   try {
     for (const input of [
@@ -159,11 +160,11 @@ test('Hook：沒有問題時不輸出任何內容（不可代替使用者按下�
     assert.doesNotMatch(ok.reason, /Z3/);
     assert.deepEqual(formatClaudeHookResponse(ok), {});
   } finally {
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 
-test('Hook：內部錯誤一律拒絕（絕不 exit 1），鎖住的稽核庫約 2 秒內放棄', () => {
+test('Hook：內部錯誤一律拒絕（絕不 exit 1），鎖住的稽核庫約 2 秒內放棄', async () => {
   const ws = tempWs();
   const corrupt = join(ws, 'corrupt.sqlite');
   const locked = join(ws, 'locked.sqlite');
@@ -194,11 +195,11 @@ test('Hook：內部錯誤一律拒絕（絕不 exit 1），鎖住的稽核庫約
     }
   } finally {
     lock.close();
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 
-test('Hook：病態輸入在 16 KB 與 256 KB 都於 300 ms 內完成且仍擋下 rm -rf /', () => {
+test('Hook：病態輸入在 16 KB 與 256 KB 都於 300 ms 內完成且仍擋下 rm -rf /', async () => {
   const ws = tempWs();
   try {
     const families: Array<(n: number) => string> = [
@@ -225,11 +226,11 @@ test('Hook：病態輸入在 16 KB 與 256 KB 都於 300 ms 內完成且仍擋�
     assert.match(huge.reason, /E_HOOK_INPUT_TOO_LARGE/);
     assert.equal(sh(ws, "cat > f <<'EOF'\n" + 'const a = 1;\n'.repeat(20000) + 'EOF').allow, true);
   } finally {
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 
-test('Hook：每個正則對重複前綴輸入皆近似線性', () => {
+test('Hook：每個正則對重複前綴輸入皆近似線性', async () => {
   const patterns = Object.entries((hookModule as { HOOK_PATTERNS?: Record<string, RegExp> }).HOOK_PATTERNS ?? {});
   assert.ok(patterns.length > 5);
   const seeds = [
@@ -250,7 +251,7 @@ test('Hook：每個正則對重複前綴輸入皆近似線性', () => {
   }
 });
 
-test('Hook：讀取工具可讀工作區外檔案，但憑證檔一律拒絕', () => {
+test('Hook：讀取工具可讀工作區外檔案，但憑證檔一律拒絕', async () => {
   const ws = tempWs();
   const read = (file_path: string) =>
     evaluatePreToolHook({ tool_name: 'Read', tool_input: { file_path }, cwd: ws }, { workspaceRoot: ws }).allow;
@@ -266,11 +267,11 @@ test('Hook：讀取工具可讀工作區外檔案，但憑證檔一律拒絕', (
       assert.equal(read(join(home, p)), true, p);
     }
   } finally {
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 
-test('Hook：0.9.4 的誤擋不再發生，寫入機密檔仍拒絕', () => {
+test('Hook：0.9.4 的誤擋不再發生，寫入機密檔仍拒絕', async () => {
   const ws = tempWs();
   try {
     for (const c of [
@@ -297,11 +298,11 @@ test('Hook：0.9.4 的誤擋不再發生，寫入機密檔仍拒絕', () => {
     const real = evaluatePreToolHook({ tool_name: 'mcp__x__y', tool_input: { source: 'my dir/.env' }, cwd: ws }, { workspaceRoot: ws });
     assert.equal(real.allow, false);
   } finally {
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 
-test('Hook：守衛自身設定不可被修改', () => {
+test('Hook：守衛自身設定不可被修改', async () => {
   const ws = tempWs();
   try {
     for (const p of ['.claude/settings.json', '.claude/settings.local.json', '.git/hooks/pre-commit', '.state-loop/project.json']) {
@@ -316,11 +317,11 @@ test('Hook：守衛自身設定不可被修改', () => {
     const readOk = evaluatePreToolHook({ tool_name: 'Read', tool_input: { file_path: '.claude/settings.json' }, cwd: ws }, { workspaceRoot: ws });
     assert.equal(readOk.allow, true);
   } finally {
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 
-test('Hook：刪除與改寫歷史的缺口已補，日常操作不誤擋', () => {
+test('Hook：刪除與改寫歷史的缺口已補，日常操作不誤擋', async () => {
   const ws = tempWs();
   try {
     for (const c of [
@@ -348,11 +349,11 @@ test('Hook：刪除與改寫歷史的缺口已補，日常操作不誤擋', () =
       assert.equal(sh(ws, c, 'PowerShell').allow, false, c);
     }
   } finally {
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 
-test('init：Hook 指令固定版本或絕對路徑、帶逾時與失敗即封鎖、可列多個目錄', () => {
+test('init：Hook 指令固定版本或絕對路徑、帶逾時與失敗即封鎖、可列多個目錄', async () => {
   const ws = tempWs();
   const extra = tempWs();
   try {
@@ -370,12 +371,12 @@ test('init：Hook 指令固定版本或絕對路徑、帶逾時與失敗即封�
       assert.equal(runHook(ws, write, args).stdout, '', args.join(' '));
     }
   } finally {
-    rmSync(ws, { recursive: true, force: true });
-    rmSync(extra, { recursive: true, force: true });
+    await removeTempDir(ws);
+    await removeTempDir(extra);
   }
 });
 
-test('audit-skill：emoji 不算隱形字元，vendored 檔案最多警告，真正的隱形字元仍 critical', () => {
+test('audit-skill：emoji 不算隱形字元，vendored 檔案最多警告，真正的隱形字元仍 critical', async () => {
   const dir = tempWs();
   const make = (name: string, files: Record<string, string>): string => {
     for (const [f, c] of Object.entries(files)) {
@@ -399,6 +400,6 @@ test('audit-skill：emoji 不算隱形字元，vendored 檔案最多警告，真
       assert.equal(auditSkillTarget(make(name, { 'SKILL.md': text + '\n' })).verdict, 'critical', name);
     }
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });

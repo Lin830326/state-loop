@@ -572,6 +572,22 @@ export class StateKernel<TState = unknown> {
     return Object.keys(merged).length > 0 ? merged : undefined;
   }
 
+  /** 交給模型的狀態一律先經過這裡：untrusted 欄位的原文移進 untrustedVault，只留下參照 */
+  sanitizeStateForAgent(
+    state: TState,
+    enabled = this.sanitizeUntrustedInContext,
+  ): Pick<AgentKernelContext<TState>, 'state' | 'untrustedRefs' | 'untrustedVault'> {
+    const labels = enabled ? this.resolveEffectiveFieldLabels(state) : undefined;
+    if (!labels) return { state };
+    const sanitized = sanitizeStateForPrivilegedPlanner(state, labels);
+    if (sanitized.redactedRefs.length === 0) return { state };
+    return {
+      state: sanitized.sanitizedState as TState,
+      untrustedRefs: sanitized.redactedRefs,
+      untrustedVault: sanitized.vault,
+    };
+  }
+
   /**
    * 取得活在軟體裡的 Agent 上下文：
    *   - 預設啟用 CaMeL 雙域淨化（若 fieldLabels 含 untrusted 欄位，原始資料抽離進 untrustedVault）
@@ -591,19 +607,11 @@ export class StateKernel<TState = unknown> {
     assertPermission(actor, 'snapshot:read');
     const { state: rawState, version: stateVersion } = await this.readDriverSnapshot(actor);
 
-    const shouldSanitize = taskHint?.sanitizeUntrusted ?? this.sanitizeUntrustedInContext;
-    let exposedState: TState = rawState;
-    let untrustedRefs: AgentKernelContext<TState>['untrustedRefs'];
-    let untrustedVault: UntrustedPayloadVault | undefined;
-    const effectiveLabels = shouldSanitize ? this.resolveEffectiveFieldLabels(rawState) : undefined;
-    if (shouldSanitize && effectiveLabels && Object.keys(effectiveLabels).length > 0) {
-      const sanitized = sanitizeStateForPrivilegedPlanner(rawState, effectiveLabels);
-      if (sanitized.redactedRefs.length > 0) {
-        exposedState = sanitized.sanitizedState as TState;
-        untrustedRefs = sanitized.redactedRefs;
-        untrustedVault = sanitized.vault;
-      }
-    }
+    const {
+      state: exposedState,
+      untrustedRefs,
+      untrustedVault,
+    } = this.sanitizeStateForAgent(rawState, taskHint?.sanitizeUntrusted);
 
     const rulesSource = this.rulePacksData.map((pack) => ({
       name: pack.name,
@@ -2865,7 +2873,10 @@ export class StateKernel<TState = unknown> {
       throw new StaleTransactionError('rollback', expectedCurrentVersion, prevVersion);
     }
     const restored = await this.driver.rollbackState(targetVersion, actor, reason, prevVersion);
-    const afterRollbackVersion = this.driver.getCurrentVersion();
+    // SQLite 回滾的 CAS 成功時版本必為 prevVersion + 1；事後重讀可能讀到其他行程剛提交的版本，
+    // 回滾紀錄就會對到別人的版本，之後的 undo 會還原到錯的地方
+    const storeBacked = (this.driver as { storeBackedVersions?: boolean }).storeBackedVersions === true;
+    const afterRollbackVersion = storeBacked ? prevVersion + 1 : this.driver.getCurrentVersion();
     const specHash = computeRulePacksDigest(this.rulePacksData);
     const rollbackFencing = this.allocateFencingTokenForCommit(
       scope,
@@ -2881,7 +2892,7 @@ export class StateKernel<TState = unknown> {
       : <T>(fn: () => T): T => fn();
 
     runAtomic(() => {
-      if (!(this.driver as { storeBackedVersions?: boolean }).storeBackedVersions) {
+      if (!storeBacked) {
         this.store.saveVersion(this.driver.domain, afterRollbackVersion, restored);
       }
       this.store.saveWatermark?.({

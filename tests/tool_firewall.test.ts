@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createToolFirewall, guardTool } from '../src/firewall/tool-firewall.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 test('ToolFirewall：封堵 extra 未知鍵、__proto__、NaN/Infinity/-0、bool 混充 number 與路徑越界', async () => {
   const ws = mkdtempSync(join(tmpdir(), 'sl-fw-sec-'));
@@ -70,7 +71,7 @@ test('ToolFirewall：封堵 extra 未知鍵、__proto__、NaN/Infinity/-0、bool
     assert.equal(execCalls, 1);
   } finally {
     fw.close();
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 
@@ -180,7 +181,7 @@ test('ToolFirewall：CaMeL 汙點隔離、人工核准佇列、冪等防重、�
     assert.equal(rReconciled.status, 'replayed_idempotent');
   } finally {
     fw.close();
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
   }
 });
 

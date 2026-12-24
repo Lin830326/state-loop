@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,6 +14,7 @@ import {
 } from '../src/firewall/tool-firewall.ts';
 import { SqliteKernelStore } from '../src/kernel/store.ts';
 import type { OutboxEffectRecord } from '../src/kernel/types.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const FIREWALL_URL = pathToFileURL(join(ROOT, 'src', 'firewall', 'tool-firewall.ts')).href;
@@ -25,7 +25,7 @@ async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
   try {
     await fn(dir);
   } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await removeTempDir(dir);
   }
 }
 
