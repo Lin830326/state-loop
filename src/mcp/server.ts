@@ -55,6 +55,8 @@ import {
 export const STATE_LOOP_MCP_SERVER_NAME = 'state-loop';
 export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.4';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
+/** 本伺服器支援的協定版本（新到舊）；用戶端要求清單外版本時回覆第一項 */
+const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', DEFAULT_MCP_PROTOCOL_VERSION];
 
 export interface McpJsonRpcRequest {
   jsonrpc: '2.0';
@@ -135,8 +137,6 @@ interface LoadedWorkspaceHandle {
   kernel: StateKernel<Record<string, unknown>>;
   packs: AlangRulePack[];
   detectedUntrustedPaths: string[];
-  /** 本 MCP Server 實例（單一視窗／會話）最後觀測或成功提交之版本號，用於防多視窗靜默互蓋 */
-  lastObservedVersion: number;
 }
 
 export interface StateLoopMcpServerOptions {
@@ -324,6 +324,28 @@ async function compilePacksAndValidators(
   return { packs, validators };
 }
 
+class ExpectedVersionError extends Error {
+  readonly code = 'E_EXPECTED_VERSION_REQUIRED';
+}
+
+/** 寫入類工具一律由呼叫端帶入它讀到的版本；伺服器端不代猜 */
+function requireExpectedVersion(tool: string, args: Record<string, unknown>): number {
+  const v = args.expectedVersion;
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
+    throw new ExpectedVersionError(
+      `E_EXPECTED_VERSION_REQUIRED: ${tool} 必須提供整數 expectedVersion（>= 0）。請先呼叫 sl_get_context 讀取狀態，並帶入其回傳的 currentVersion。`,
+    );
+  }
+  return v;
+}
+
+const EXPECTED_VERSION_SCHEMA = {
+  type: 'integer',
+  minimum: 0,
+  description:
+    '必填：呼叫端讀到的版本號（sl_get_context 或前一次寫入回傳的 currentVersion）；版本已前進則回傳 conflict',
+};
+
 function buildDeclarativeTransformCode(args: {
   transformCode?: string;
   mergePatch?: Record<string, unknown>;
@@ -468,7 +490,7 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
       '透過 StateKernel 提交受 A-Lang 規格把關的狀態變更。支援純函式 transformCode、淺層合併 mergePatch 或陣列追加 appendToArray；若違反 A-Lang 規則將拒絕入帳並回傳結構化診斷供即時自癒，重複模式將自動結晶為 0-Token Action。',
     inputSchema: {
       type: 'object',
-      required: ['goal'],
+      required: ['goal', 'expectedVersion'],
       properties: {
         workspaceDir: { type: 'string' },
         goal: { type: 'string', description: '本次狀態變更之業務目標說明' },
@@ -488,36 +510,22 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
           },
         },
         tokensUsed: { type: 'number', description: '選配：本次推論消耗之 Token 數' },
-        expectedVersion: {
-          type: 'number',
-          description:
-            '選配：樂觀鎖預期基底版本號；省略時預設採用本視窗最後觀測版本，若已被其他視窗推進將回傳 conflict 防止靜默覆寫',
-        },
-        forceOverwrite: {
-          type: 'boolean',
-          description: '選配：明確設為 true 時才跳過本視窗基底版本比對（預設 false）',
-        },
+        expectedVersion: EXPECTED_VERSION_SCHEMA,
       },
     },
   },
   {
     name: 'sl_undo',
     description:
-      '一鍵單調遞增回滾狀態至上一版本（或指定 targetVersion），不刪除歷史或重用版號；預設比對本視窗最後觀測版本，防止誤撤銷其他視窗之新提交。',
+      '一鍵單調遞增回滾狀態至上一版本（或指定 targetVersion），不刪除歷史或重用版號；僅在現行版本等於 expectedVersion 時執行，防止誤撤銷他人之新提交。',
     inputSchema: {
       type: 'object',
+      required: ['expectedVersion'],
       properties: {
         workspaceDir: { type: 'string' },
         targetVersion: { type: 'number', description: '選配：指定回滾版本號；省略時回滾至上一版' },
         reason: { type: 'string', description: '回滾原因說明' },
-        expectedVersion: {
-          type: 'number',
-          description: '選配：樂觀鎖預期基底版本號；省略時採用本視窗最後觀測版本',
-        },
-        forceOverwrite: {
-          type: 'boolean',
-          description: '選配：明確設為 true 時才跳過本視窗版本比對（預設 false）',
-        },
+        expectedVersion: EXPECTED_VERSION_SCHEMA,
       },
     },
   },
@@ -879,17 +887,9 @@ export class StateLoopMcpServer {
 
   private syncSharedSqliteRegistries(handle: LoadedWorkspaceHandle): void {
     const domain = handle.config.domain;
+    // 經驗每次變更都會即時落盤，帳本即權威；hydrate 會清空再載入，因此必須整批傳入
     const savedLessons = handle.kernel.store.loadLessons?.(domain);
-    if (savedLessons) {
-      for (const lesson of savedLessons) {
-        const existing = handle.kernel.lessonRegistry
-          .listByTenant(lesson.tenantId, true)
-          .find((l) => l.fingerprint === lesson.fingerprint);
-        if (!existing || lesson.hits > existing.hits || lesson.updatedAt > existing.updatedAt) {
-          handle.kernel.lessonRegistry.loadPersisted([lesson]);
-        }
-      }
-    }
+    if (savedLessons) handle.kernel.lessonRegistry.hydrate(savedLessons);
     const savedActions = handle.kernel.store.loadActions(domain);
     if (savedActions.length > 0) {
       handle.kernel.actionRegistry.hydrate(savedActions);
@@ -911,18 +911,13 @@ export class StateLoopMcpServer {
         this.syncSharedSqliteRegistries(existing);
         return existing;
       }
-      // 規則設定已被外部進程演進，走 single-flight 重載並保留既有觀測版本
+      // 規則設定已被外部進程演進，走 single-flight 重載
       const inflightReload = this.mountingPromises.get(workspaceDir);
       if (inflightReload) return inflightReload;
       const reloadPromise = (async () => {
         const raw = await readFile(configPath, 'utf8');
         const cfg = JSON.parse(raw) as PersistedMcpProjectConfig;
-        const reloaded = await this.mountWorkspace(workspaceDir, configPath, cfg);
-        reloaded.lastObservedVersion = Math.min(
-          existing.lastObservedVersion,
-          reloaded.driver.getCurrentVersion(),
-        );
-        return reloaded;
+        return this.mountWorkspace(workspaceDir, configPath, cfg);
       })().finally(() => {
         this.mountingPromises.delete(workspaceDir);
       });
@@ -1049,7 +1044,6 @@ export class StateLoopMcpServer {
       kernel,
       packs,
       detectedUntrustedPaths: inferred.allProtectedPaths,
-      lastObservedVersion: driver.getCurrentVersion(),
     };
     this.handles.set(workspaceDir, handle);
     while (this.handles.size > this.maxOpenWorkspaces) {
@@ -1269,12 +1263,10 @@ export class StateLoopMcpServer {
       }
     }
 
-    const currentVersion = handle.driver.getCurrentVersion();
-    handle.lastObservedVersion = currentVersion;
     return {
       workspaceDir,
       domain: ctx.domain,
-      currentVersion,
+      currentVersion: ctx.stateVersion,
       state: compact ? stateSummary : ctx.state,
       rulesSource: compact
         ? ctx.rulesSource.map((r) => ({ name: r.name, chars: r.source.length }))
@@ -1289,6 +1281,7 @@ export class StateLoopMcpServer {
   }
 
   private async toolCommit(args: Record<string, unknown>): Promise<unknown> {
+    const expectedVersion = requireExpectedVersion('sl_commit', args);
     const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
     const handle = await this.openOrLoadWorkspace(workspaceDir);
     const actor = defaultActorForConfig(handle.config);
@@ -1314,20 +1307,8 @@ export class StateLoopMcpServer {
     const mergedParams = { ...userParams, ...built.params };
     const tokensUsed = typeof args.tokensUsed === 'number' ? args.tokensUsed : 0;
 
-    // 樂觀鎖防多視窗靜默互蓋：預設比對本視窗最後觀測版本（或呼叫端明示之 expectedVersion）
-    const explicitExpected =
-      typeof args.expectedVersion === 'number' && Number.isInteger(args.expectedVersion)
-        ? args.expectedVersion
-        : undefined;
-    const expectedVersion =
-      explicitExpected !== undefined
-        ? explicitExpected
-        : args.forceOverwrite === true
-          ? undefined
-          : handle.lastObservedVersion;
-
     const liveVersion = handle.driver.getCurrentVersion();
-    if (expectedVersion !== undefined && liveVersion !== expectedVersion) {
+    if (liveVersion !== expectedVersion) {
       return {
         ok: false,
         status: 'conflict',
@@ -1335,7 +1316,7 @@ export class StateLoopMcpServer {
         expectedVersion,
         actualVersion: liveVersion,
         currentVersion: liveVersion,
-        error: `工作區版本衝突：本視窗最後觀測版本為 v${expectedVersion}，但其他視窗或進程已將狀態推進至 v${liveVersion}。請先呼叫 sl_get_context 讀取最新狀態後再提交。`,
+        error: `工作區版本衝突：expectedVersion 為 v${expectedVersion}，但其他視窗或進程已將狀態推進至 v${liveVersion}。請先呼叫 sl_get_context 讀取最新狀態後再提交。`,
       };
     }
 
@@ -1362,7 +1343,7 @@ export class StateLoopMcpServer {
           ok: false,
           status: 'conflict',
           code: 'E_STALE_WORKSPACE_VERSION',
-          expectedVersion: expectedVersion ?? liveVersion,
+          expectedVersion,
           actualVersion: latestVer,
           currentVersion: latestVer,
           error: `併發版本衝突：其他視窗或進程已搶先推進至 v${latestVer}（${err.message}）。請先呼叫 sl_get_context 後再重試。`,
@@ -1371,10 +1352,8 @@ export class StateLoopMcpServer {
       throw err;
     }
 
-    const afterVersion = handle.driver.getCurrentVersion();
-    if (res.tx.status === 'committed') {
-      handle.lastObservedVersion = afterVersion;
-    }
+    // 回傳本次交易產生的版本；事後重讀可能讀到他人的新版本，讓呼叫端在沒看過的狀態上接著寫
+    const afterVersion = res.tx.status === 'committed' ? res.tx.nextVersion : expectedVersion;
 
     return {
       ok: res.tx.status === 'committed',
@@ -1397,25 +1376,15 @@ export class StateLoopMcpServer {
   }
 
   private async toolUndo(args: Record<string, unknown>): Promise<unknown> {
+    const expectedVersion = requireExpectedVersion('sl_undo', args);
     const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
     const handle = await this.openOrLoadWorkspace(workspaceDir);
     const actor = defaultActorForConfig(handle.config);
     const reason =
       typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'MCP 一鍵回滾';
 
-    const explicitExpected =
-      typeof args.expectedVersion === 'number' && Number.isInteger(args.expectedVersion)
-        ? args.expectedVersion
-        : undefined;
-    const expectedVersion =
-      explicitExpected !== undefined
-        ? explicitExpected
-        : args.forceOverwrite === true
-          ? undefined
-          : handle.lastObservedVersion;
-
     const liveVersion = handle.driver.getCurrentVersion();
-    if (expectedVersion !== undefined && liveVersion !== expectedVersion) {
+    if (liveVersion !== expectedVersion) {
       return {
         ok: false,
         status: 'conflict',
@@ -1423,7 +1392,7 @@ export class StateLoopMcpServer {
         expectedVersion,
         actualVersion: liveVersion,
         currentVersion: liveVersion,
-        error: `回滾版本衝突：本視窗最後觀測版本為 v${expectedVersion}，但其他視窗或進程已將狀態推進至 v${liveVersion}。請先呼叫 sl_get_context 確認最新狀態後再決定是否回滾。`,
+        error: `回滾版本衝突：expectedVersion 為 v${expectedVersion}，但其他視窗或進程已將狀態推進至 v${liveVersion}。請先呼叫 sl_get_context 確認最新狀態後再決定是否回滾。`,
       };
     }
 
@@ -1431,8 +1400,8 @@ export class StateLoopMcpServer {
     try {
       restored =
         typeof args.targetVersion === 'number'
-          ? await handle.kernel.rollbackTo(args.targetVersion, actor, reason)
-          : await handle.kernel.undo(actor, reason);
+          ? await handle.kernel.rollbackTo(args.targetVersion, actor, reason, undefined, expectedVersion)
+          : await handle.kernel.undo(actor, reason, expectedVersion);
     } catch (err) {
       if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError) {
         const latestVer = handle.driver.getCurrentVersion();
@@ -1440,7 +1409,7 @@ export class StateLoopMcpServer {
           ok: false,
           status: 'conflict',
           code: 'E_STALE_WORKSPACE_VERSION',
-          expectedVersion: expectedVersion ?? liveVersion,
+          expectedVersion,
           actualVersion: latestVer,
           currentVersion: latestVer,
           error: `併發回滾衝突：其他視窗已推進至 v${latestVer}（${err.message}）。請先呼叫 sl_get_context 後再重試。`,
@@ -1449,12 +1418,10 @@ export class StateLoopMcpServer {
       throw err;
     }
 
-    const afterUndoVersion = handle.driver.getCurrentVersion();
-    handle.lastObservedVersion = afterUndoVersion;
-
     return {
       ok: true,
-      currentVersion: afterUndoVersion,
+      // 回滾是 Append-Only：成功時版本必為 expectedVersion + 1，與 restoredState 成對
+      currentVersion: expectedVersion + 1,
       reason,
       restoredState: restored,
     };
@@ -2068,11 +2035,14 @@ export class StateLoopMcpServer {
           typeof r.params?.protocolVersion === 'string'
             ? r.params.protocolVersion
             : DEFAULT_MCP_PROTOCOL_VERSION;
+        const protocolVersion = SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(clientProto)
+          ? clientProto
+          : SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
         return {
           jsonrpc: '2.0',
           id,
           result: {
-            protocolVersion: clientProto,
+            protocolVersion,
             capabilities: {
               tools: { listChanged: false },
             },
@@ -2118,11 +2088,12 @@ export class StateLoopMcpServer {
           };
         } catch (toolErr) {
           const message = toolErr instanceof Error ? toolErr.message : String(toolErr);
+          const code = toolErr instanceof ExpectedVersionError ? toolErr.code : undefined;
           return {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }],
+              content: [{ type: 'text', text: JSON.stringify({ ok: false, code, error: message }, null, 2) }],
               isError: true,
             },
           };

@@ -743,8 +743,8 @@ export declare class StateKernel<TState = unknown> {
   approveTransaction(txId: string, actor: ActorContext, note?: string): Promise<KernelTransaction<TState>>;
   commitTransaction(txId: string, actor: ActorContext): Promise<KernelTransaction<TState>>;
   rebaseTransaction(txId: string, actor: ActorContext): Promise<KernelTransaction<TState>>;
-  undo(actor: ActorContext, reason?: string): Promise<TState>;
-  rollbackTo(targetVersion: number, actor: ActorContext, reason?: string, incomingFencingToken?: number): Promise<TState>;
+  undo(actor: ActorContext, reason?: string, expectedCurrentVersion?: number): Promise<TState>;
+  rollbackTo(targetVersion: number, actor: ActorContext, reason?: string, incomingFencingToken?: number, expectedCurrentVersion?: number): Promise<TState>;
   recordLesson(options: { actor: ActorContext; guidance: string; triggerCodes?: string[]; goalPattern?: string; paramKeys?: string[] }): VeteranLesson;
   listLessons(tenantId: string): VeteranLesson[];
   listActions(tenantId: string): CrystallizedAction[];
@@ -941,11 +941,13 @@ export interface InspectorServerOptions {
   host?: string;
   port?: number;
   csrfToken?: string;
+  approverId?: string;
 }
 
 export interface InspectorServerHandle {
   readonly port: number;
   readonly url: string;
+  readonly launchUrl: string;
   readonly csrfToken: string;
   stop(): Promise<void>;
 }

@@ -2,16 +2,18 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { ActorContext } from '../core/types.ts';
-import { StateKernel } from '../kernel/kernel.ts';
+import { StaleTransactionError, StateKernel } from '../kernel/kernel.ts';
 import { SqliteStateDriver } from '../kernel/sqlite-driver.ts';
 import { SqliteKernelStore } from '../kernel/store.ts';
+import { RemoteVersionConflictError } from '../kernel/types.ts';
 
 // ============================================================================
 // State-Loop StateKernel 專屬本地 Inspector UI（零依賴 · 純 127.0.0.1）
 // 遵守架構純淨度紅線（不建立 src/server、不污染 src/kernel），直接檢視與操作
 // kernel.sqlite 內之版本鏈 Diff、交易與攔截紀錄、待人工簽核草稿、CaMeL 汙點、
 // VeteranLessons、0-Token 結晶統計與 1 秒 Undo 回滾。
-// 安全防線：強制綁定 127.0.0.1 + Host 白名單防 DNS Rebinding + 隨機 CSRF Token。
+// 安全防線：強制綁定 127.0.0.1 + Host 白名單防 DNS Rebinding + 啟動密鑰（只出現在啟動網址，
+// 換成 HttpOnly cookie）+ 隨機 CSRF Token。
 // ============================================================================
 
 export interface StateKernelInspectorOptions {
@@ -24,11 +26,15 @@ export interface StateKernelInspectorOptions {
   port?: number;
   /** 選配：覆寫 CSRF Token（測試用） */
   csrfToken?: string;
+  /** 簽核人身分（CLI: --approver）。未設定時 /api/approve 一律拒絕；絕不取自請求內容 */
+  approverId?: string;
 }
 
 export interface StateKernelInspectorServer {
   readonly server: Server;
   readonly url: string;
+  /** 含啟動密鑰的網址；首次開啟後換成 cookie。僅應交給啟動 Inspector 的人 */
+  readonly launchUrl: string;
   readonly port: number;
   readonly csrfToken: string;
   stop(): Promise<void>;
@@ -92,22 +98,48 @@ function sendJson(res: ServerResponse, statusCode: number, payload: unknown): vo
   res.end(JSON.stringify(payload));
 }
 
+/** 請求本身的錯誤：回應只帶固定代碼與說明，不回聲本文 */
+class RequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function readCookie(req: IncomingMessage, name: string): string {
+  for (const part of (req.headers.cookie ?? '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq !== -1 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return '';
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of req) {
     const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     bytes += b.length;
-    if (bytes > 1024 * 1024) {
-      throw new Error('REQUEST_BODY_TOO_LARGE');
-    }
-    chunks.push(b);
+    // 超限後仍讀完（丟棄），中途跳出會銷毀連線使 413 送不出去
+    if (bytes <= 1024 * 1024) chunks.push(b);
+  }
+  if (bytes > 1024 * 1024) {
+    throw new RequestError(413, 'REQUEST_BODY_TOO_LARGE', 'Request body exceeds 1 MiB');
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
-  const parsed = JSON.parse(raw) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new RequestError(400, 'INVALID_JSON', 'Request body is not valid JSON');
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('INVALID_JSON_OBJECT');
+    throw new RequestError(400, 'INVALID_JSON_OBJECT', 'Request body must be a JSON object');
   }
   return parsed as Record<string, unknown>;
 }
@@ -338,6 +370,8 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
     let activeDomain = ${safeDomain};
 
     let toastTimer = null;
+    // 畫面上顯示的 domain 與版本；Undo 只撤銷使用者看到的那一版
+    let shown = null;
     function showToast(msg, isErr) {
       const el = document.getElementById('toast');
       if (toastTimer) clearTimeout(toastTimer);
@@ -373,6 +407,7 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
         sel.appendChild(opt);
       }
       activeDomain = data.domain || '';
+      shown = { domain: activeDomain, version: data.currentVersion ?? 0 };
 
       const blockedCount = (data.transactions || []).filter((t) => t.status === 'failed' || t.status === 'rejected').length;
       document.getElementById('kpiVersion').textContent = 'v' + (data.currentVersion ?? 0);
@@ -454,12 +489,13 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
     document.getElementById('refreshBtn').addEventListener('click', () => loadOverview());
     document.getElementById('undoBtn').addEventListener('click', async () => {
       const btn = document.getElementById('undoBtn');
+      if (!shown) return;
       if (btn) btn.disabled = true;
       try {
         const res = await fetch('/api/undo', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-SL-CSRF-Token': CSRF },
-          body: JSON.stringify({ domain: activeDomain, reason: 'inspector_ui_1s_undo' }),
+          body: JSON.stringify({ domain: shown.domain, expectedVersion: shown.version, reason: 'inspector_ui_1s_undo' }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -490,6 +526,8 @@ export async function startStateKernelInspector(
     throw new Error(`E_INSPECTOR_LOOPBACK_ONLY: Inspector UI 僅允許監聽迴環位址，拒絕 "${host}"`);
   }
   const csrfToken = options.csrfToken ?? randomBytes(24).toString('hex');
+  const launchToken = randomBytes(24).toString('hex');
+  const approverId = options.approverId?.trim() || undefined;
   const store = new SqliteKernelStore(options.dbPath);
 
   const server = createServer(async (req, res) => {
@@ -501,6 +539,30 @@ export async function startStateKernelInspector(
 
       const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
       const method = req.method ?? 'GET';
+
+      // cookie 名稱帶埠號：同一 127.0.0.1 上的多個 Inspector 不互相覆蓋
+      const cookieName = `sl_inspector_${req.socket.localPort}`;
+      const queryToken = url.searchParams.get('token');
+      const fromQuery = queryToken !== null && constantTimeEquals(queryToken, launchToken);
+      if (!fromQuery && !constantTimeEquals(readCookie(req, cookieName), launchToken)) {
+        sendJson(res, 401, {
+          ok: false,
+          error: 'UNAUTHORIZED',
+          message: 'Open the URL printed when the Inspector started (it carries the launch token).',
+        });
+        return;
+      }
+      if (fromQuery && method === 'GET') {
+        url.searchParams.delete('token');
+        res.writeHead(302, {
+          Location: `${url.pathname.replace(/^\/+/, '/')}${url.search}`,
+          'Set-Cookie': `${cookieName}=${launchToken}; HttpOnly; SameSite=Strict; Path=/`,
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end();
+        return;
+      }
 
       if (method === 'GET' && url.pathname === '/') {
         const domains = store.listDomains();
@@ -569,8 +631,23 @@ export async function startStateKernelInspector(
         }
         const body = await readJsonBody(req);
         const txId = String(body.txId ?? '').trim();
-        const decision = String(body.decision ?? 'approve').trim().toLowerCase();
-        const approvedBy = String(body.approvedBy ?? 'inspector-human').trim() || 'inspector-human';
+        const decision = body.decision;
+        if (decision !== 'approve' && decision !== 'reject') {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'INVALID_DECISION',
+            message: "decision must be exactly 'approve' or 'reject'",
+          });
+          return;
+        }
+        if (!approverId) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'E_APPROVER_NOT_CONFIGURED',
+            message: 'No approver configured. Restart with --approver <id> (option approverId).',
+          });
+          return;
+        }
         if (!txId) {
           sendJson(res, 400, { ok: false, error: 'TX_ID_REQUIRED' });
           return;
@@ -582,6 +659,14 @@ export async function startStateKernelInspector(
         }
         if (targetTx.status !== 'staged') {
           sendJson(res, 409, { ok: false, error: `TX_NOT_STAGED (${targetTx.status})` });
+          return;
+        }
+        if (approverId === targetTx.actorUserId) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'E_SELF_APPROVAL',
+            message: 'The configured approver created this transaction and cannot decide on it.',
+          });
           return;
         }
         const now = new Date().toISOString();
@@ -596,7 +681,7 @@ export async function startStateKernelInspector(
             : {
                 ...targetTx,
                 approval: {
-                  approvedBy,
+                  approvedBy: approverId,
                   approvedAt: now,
                   note: typeof body.note === 'string' ? body.note : 'Approved via Inspector UI',
                 },
@@ -625,7 +710,33 @@ export async function startStateKernelInspector(
           sendJson(res, 400, { ok: false, error: 'DOMAIN_REQUIRED' });
           return;
         }
+        const expectedVersion = body.expectedVersion;
+        if (
+          typeof expectedVersion !== 'number' ||
+          !Number.isSafeInteger(expectedVersion) ||
+          expectedVersion < 0
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'E_EXPECTED_VERSION_REQUIRED',
+            message: 'expectedVersion (integer >= 0) is required: send the version you are looking at.',
+          });
+          return;
+        }
         const latest = store.loadLatestVersion(domain);
+        const conflict = (actualVersion: number) =>
+          sendJson(res, 409, {
+            ok: false,
+            error: 'E_STALE_WORKSPACE_VERSION',
+            message: `State moved to v${actualVersion} (you were looking at v${expectedVersion}). Refresh and check before undoing.`,
+            expectedVersion,
+            actualVersion,
+            currentVersion: actualVersion,
+          });
+        if ((latest?.version ?? 0) !== expectedVersion) {
+          conflict(latest?.version ?? 0);
+          return;
+        }
         if (!latest || latest.version <= 0) {
           sendJson(res, 400, { ok: false, error: 'ALREADY_AT_VERSION_ZERO' });
           return;
@@ -661,8 +772,12 @@ export async function startStateKernelInspector(
         };
         let restored: unknown;
         try {
-          restored = await kernel.undo(actor, String(body.reason ?? 'inspector_ui_undo'));
+          restored = await kernel.undo(actor, String(body.reason ?? 'inspector_ui_undo'), expectedVersion);
         } catch (undoErr) {
+          if (undoErr instanceof StaleTransactionError || undoErr instanceof RemoteVersionConflictError) {
+            conflict(driver.getCurrentVersion());
+            return;
+          }
           const msg = undoErr instanceof Error ? undoErr.message : String(undoErr);
           if (/最初版本|無法再|沒有可|already.*0|no previous/i.test(msg)) {
             sendJson(res, 400, { ok: false, error: 'ALREADY_AT_VERSION_ZERO', message: msg });
@@ -674,7 +789,8 @@ export async function startStateKernelInspector(
           ok: true,
           domain,
           tenantId: resolvedTenantId,
-          currentVersion: driver.getCurrentVersion(),
+          // 成功的回滾必為 expectedVersion + 1，與 restoredState 成對
+          currentVersion: expectedVersion + 1,
           restoredState: restored,
         });
         return;
@@ -682,6 +798,10 @@ export async function startStateKernelInspector(
 
       sendJson(res, 404, { ok: false, error: 'NOT_FOUND' });
     } catch (err) {
+      if (err instanceof RequestError) {
+        sendJson(res, err.status, { ok: false, error: err.code, message: err.message });
+        return;
+      }
       sendJson(res, 500, {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
@@ -699,6 +819,7 @@ export async function startStateKernelInspector(
     server,
     port: addr.port,
     url: `http://${host}:${addr.port}`,
+    launchUrl: `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${addr.port}/?token=${launchToken}`,
     csrfToken,
     async stop() {
       await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));

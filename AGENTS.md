@@ -113,11 +113,13 @@ await pack.dispose();
 | 編譯 `.alang` 檔案 | `await AlangRulePack.compileFromFile(filePath, { name?, baseDir? })`（優先取 `(module "...")`） |
 | 編譯 `.alang` 字串 | `await AlangRulePack.compileFromSource(name, source, { baseDir? })` |
 | 陣列規則驗證器 | `pack.createListRuleValidator(ruleName, (ctx) => items, (item, index) => ({ path, input }))` |
-| 取得 Agent 上下文 | `await kernel.getAgentContext(actor, { goal?, params?, sessionId? })` → `{ state, rulesSource, availableActions, veteranLessons, activeSkills?, untrustedRefs?, untrustedVault? }` |
+| 取得 Agent 上下文 | `await kernel.getAgentContext(actor, { goal?, params?, sessionId? })` → `{ state, stateVersion, rulesSource, availableActions, veteranLessons, activeSkills?, untrustedRefs?, untrustedVault? }` |
 | `fulfill()` 回傳形狀 | `{ tx: { status, error, beforeState, afterState }, route, attempts, totalTokensUsed, fastFailed?, fastFailCodes?, supersededAction?, distilledLesson?, telemetry? }`（可設 `nonRetryableErrorCodes` 啟用純輸入紅線 0-Token 秒拒、`actionMatchStrategy: 'intent_and_param_keys'` 啟用同參數鍵多動作意圖分流與反義動詞硬否決，以及 `autoSupersedeOnFallback: true` 啟用嚴格超集回歸熱升級） |
 | Outbox 萃取與註冊 | `effectExtractor: ({ tx, actor, flowEffects }) => [{ effectName, payload, maxAttempts? }]` ＋ `kernel.registerEffectHandler(effectName, { execute, compensate? })` |
 | 派發 Outbox 副作用 | `await kernel.dispatchPendingEffects(tenantId?)`（**不是** `dispatchOutbox`） |
-| 一鍵回滾上一版 | `await kernel.undo(actor, reason)`（回傳還原後 `TState`，版本看 `driver.getCurrentVersion()`） |
+| 一鍵回滾上一版 | `await kernel.undo(actor, reason, expectedCurrentVersion?)`（回傳還原後 `TState`；帶版本時，主狀態已前進會拋 `StaleTransactionError`） |
+| MCP 寫入契約 | `sl_commit` / `sl_undo` 必帶 `expectedVersion`（= `sl_get_context` 或前一次寫入回傳的 `currentVersion`），缺少或非整數回 `E_EXPECTED_VERSION_REQUIRED`，過期回 `status: 'conflict'` |
+| Inspector UI | `startStateKernelInspector({ dbPath, approverId? })`：以 `launchUrl`（含啟動密鑰）開頁；`/api/approve` 的 `decision` 僅 `approve`/`reject`，簽核人只取自 `approverId`（CLI `--approver`）；`/api/undo` 必帶 `expectedVersion`，過期回 409 |
 | CaMeL 隔離去汙點萃取 | `const { extracted, declassifiedTo } = await kernel.extractDeclassifiedField({ vault, refId, schema, verifiedBy, qLlmExtractor: ({ rawValue, schema }) => ... })` |
 | 規格熱升級（Z3 演化） | `await kernel.evolveRulePacks(nextPacks, nextValidators, actor, { archiveStaleLessons?: true })`（回傳含 `archivedLessonIds`、`probationToolIds`、`probationSkillIds`） |
 | 模型代際升級掃描 | `kernel.onModelEpochUpgraded(newModelEpoch)`（**不是** `upgradeModelEpoch`） |

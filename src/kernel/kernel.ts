@@ -274,6 +274,8 @@ export interface InvokeActionOptions {
   goal?: string;
   fencingToken?: number;
   epistemicInput?: EpistemicInputEnvelope;
+  /** 呼叫端讀到的版本；主狀態已前進時拋出 StaleTransactionError */
+  expectedBaseVersion?: number;
 }
 
 export interface FulfillOptions<TState = unknown> {
@@ -587,7 +589,7 @@ export class StateKernel<TState = unknown> {
     },
   ): Promise<AgentKernelContext<TState>> {
     assertPermission(actor, 'snapshot:read');
-    const { state: rawState } = await this.readDriverSnapshot(actor);
+    const { state: rawState, version: stateVersion } = await this.readDriverSnapshot(actor);
 
     const shouldSanitize = taskHint?.sanitizeUntrusted ?? this.sanitizeUntrustedInContext;
     let exposedState: TState = rawState;
@@ -717,6 +719,7 @@ export class StateKernel<TState = unknown> {
       domain: this.driver.domain,
       actor,
       state: exposedState,
+      stateVersion,
       rulesSource,
       availableActions,
       veteranLessons,
@@ -1140,6 +1143,7 @@ export class StateKernel<TState = unknown> {
           goal: options.goal,
           fencingToken: options.fencingToken,
           epistemicInput: options.epistemicInput,
+          expectedBaseVersion: options.expectedBaseVersion,
         });
         if (tx.status === 'committed' || tx.status === 'staged') {
           const telemetry = this.emitFulfillTelemetry({
@@ -1190,6 +1194,7 @@ export class StateKernel<TState = unknown> {
           };
         }
       } catch (err) {
+        if (err instanceof StaleTransactionError) throw err;
         fallbackReason = err instanceof Error ? err.message : String(err);
       }
     }
@@ -1661,6 +1666,7 @@ export class StateKernel<TState = unknown> {
             tokensUsed: 0,
             epistemicLevel: effectiveEpistemic,
             incomingFencingToken: options.fencingToken,
+            expectedBaseVersion: options.expectedBaseVersion,
           });
 
     if (tx.status === 'committed' || tx.status === 'staged') {
@@ -2814,8 +2820,15 @@ export class StateKernel<TState = unknown> {
   }
 
   /** 一鍵 Undo 至前一邏輯版本（單調遞增 Append-Only，連按兩次穩定向前回溯至 v0 絕不乒乓） */
-  async undo(actor: ActorContext, reason = '一鍵 Undo'): Promise<TState> {
+  async undo(
+    actor: ActorContext,
+    reason = '一鍵 Undo',
+    expectedCurrentVersion?: number,
+  ): Promise<TState> {
     const { version: current } = await this.resolveDriverVersion(actor);
+    if (expectedCurrentVersion !== undefined && current !== expectedCurrentVersion) {
+      throw new StaleTransactionError('undo', expectedCurrentVersion, current);
+    }
     if (current <= 0) {
       throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
     }
@@ -2823,7 +2836,7 @@ export class StateKernel<TState = unknown> {
     if (logicalCurrent <= 0) {
       throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
     }
-    return this.rollbackTo(logicalCurrent - 1, actor, reason);
+    return this.rollbackTo(logicalCurrent - 1, actor, reason, undefined, expectedCurrentVersion);
   }
 
   /**
@@ -2838,6 +2851,7 @@ export class StateKernel<TState = unknown> {
     actor: ActorContext,
     reason = '版本回滾',
     incomingFencingToken?: number,
+    expectedCurrentVersion?: number,
   ): Promise<TState> {
     assertPermission(actor, 'state:rollback');
     const scope = `${this.driver.domain}::${actor.tenantId}`;
@@ -2847,6 +2861,9 @@ export class StateKernel<TState = unknown> {
     }
 
     const { version: prevVersion } = await this.resolveDriverVersion(actor);
+    if (expectedCurrentVersion !== undefined && prevVersion !== expectedCurrentVersion) {
+      throw new StaleTransactionError('rollback', expectedCurrentVersion, prevVersion);
+    }
     const restored = await this.driver.rollbackState(targetVersion, actor, reason, prevVersion);
     const afterRollbackVersion = this.driver.getCurrentVersion();
     const specHash = computeRulePacksDigest(this.rulePacksData);

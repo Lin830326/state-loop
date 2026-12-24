@@ -520,6 +520,7 @@ test('MCP Server Zero-Config ＋ sl_probe_sandbox：免寫 .alang 完成宣告�
         arguments: {
           workspaceDir: workDir,
           goal: '新增超額項目',
+          expectedVersion: 0,
           appendToArray: {
             arrayPath: 'items',
             items: [{ id: 'I-BAD', amount: 999, externalNote: '' }],
@@ -547,6 +548,7 @@ test('MCP Server Zero-Config ＋ sl_probe_sandbox：免寫 .alang 完成宣告�
           arguments: {
             workspaceDir: workDir,
             goal: '新增合規項目',
+            expectedVersion: 0,
             appendToArray: {
               arrayPath: 'items',
               items: [{ id: 'I-1', amount: 250, externalNote: 'safe' }],

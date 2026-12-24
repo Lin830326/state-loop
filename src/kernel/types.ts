@@ -482,6 +482,8 @@ export interface AgentKernelContext<TState = unknown> {
   domain: string;
   actor: ActorContext;
   state: TState;
+  /** 與 state 出自同一次讀取的版本號（寫入時作為 expected 版本） */
+  stateVersion: number;
   /** 開發者用 A-Lang 編寫的原始規則規格（直接暴露給 AI 讀，無須猜測） */
   rulesSource: Array<{ name: string; source: string }>;
   /** 目前軟體已沉澱出的 0-Token 原生 Action，可被新程式直接組合呼叫 */
