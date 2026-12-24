@@ -246,6 +246,7 @@ export interface AgentHookEvent {
 
 export interface AgentHookOptions {
   workspaceRoot: string;
+  additionalRoots?: string[];
   pinnedScriptHashes?: Record<string, string>;
   auditDbPath?: string;
   allowOutsideWorkspace?: boolean;
@@ -782,6 +783,9 @@ export declare function createOpenAICompatiblePlanner(options: Record<string, un
 `;
 
 const MCP_DTS = `// Type declarations for "state-loop/mcp" (zero-dependency, standard tsc compatible)
+export declare const MAX_HOOK_SCAN_CHARS: number;
+export declare const HOOK_PATTERNS: Record<string, RegExp>;
+export declare function hookDenial(code: string, reason: string, toolName?: string): import('./firewall.js').AgentHookDecision;
 export {
   evaluatePreToolHook,
   formatHookResponse,
@@ -839,6 +843,7 @@ export interface InitWorkspaceOptions {
   workspaceDir: string;
   domain?: string;
   agent?: SupportedAgentClient;
+  addDirs?: string[];
 }
 
 export interface InitWorkspaceResult {

@@ -58,6 +58,13 @@ npx state-loop init --agent claude-code
 npx state-loop ui --db ./.state-loop/kernel.sqlite
 ```
 
+#### What the PreToolUse hook does (and does not do)
+
+- **Silent unless it blocks.** When no rule matches, the hook prints nothing and exits 0, so your agent's own permission prompts still apply. It never answers `allow`.
+- **Fails closed.** Bad input, bad flags or an unusable audit database give a `deny` (exit 2 if no JSON can be written). `init` also sets `timeout` and `onFailure: "block"` (Claude Code 2.1.295+) so that a crashed or hung hook does not let the call through; older versions ignore it.
+- **Several directories:** repeat `--workspace` or use `--add-dir <dir>`. Commands and paths above 512 KiB are denied.
+- **A seat belt, not a sandbox.** It matches known dangerous shapes in command text and file paths. Variables, aliases, scripts written to disk, other interpreters, database or cloud CLIs and many other routes are not detected. Keep permission prompts on, and isolate untrusted agents in a real sandbox or container.
+
 #### Path 2 — For Node.js / TypeScript AI Backends (5-Line Tool Firewall)
 
 ```ts
