@@ -19,7 +19,8 @@ import type { RuntimePermissionProbe } from '../kernel/runtime.ts';
 import { computeCodeDigest } from '../kernel/store.ts';
 import type { RuntimeLimits } from '../kernel/types.ts';
 
-export const DEFAULT_RUNNER_MAX_BODY_BYTES = 12 * 1024 * 1024; // 12 MiB
+// 要能原樣收回自己回傳的最大狀態：Python 的 json.dumps 預設把非 ASCII 寫成 \uXXXX，體積約兩倍
+export const DEFAULT_RUNNER_MAX_BODY_BYTES = 24 * 1024 * 1024; // 24 MiB
 export const DEFAULT_RUNNER_MAX_CONCURRENCY = 4;
 export const DEFAULT_RUNNER_MAX_TIMEOUT_MS = 5000;
 export const DEFAULT_RUNNER_MAX_MEMORY_MB = 128;
@@ -151,7 +152,8 @@ async function readJsonBody(
   }
 
   try {
-    assertMaxJsonDepth(parsed, DEFAULT_MAX_JSON_DEPTH, 'requestBody');
+    // state 包在請求主體（regress 再多兩層）內；state 本身的深度由沙盒檢查
+    assertMaxJsonDepth(parsed, DEFAULT_MAX_JSON_DEPTH + 3, 'requestBody');
   } catch (err) {
     throw new RunnerHttpError(
       400,
