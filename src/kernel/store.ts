@@ -759,6 +759,7 @@ export class SqliteKernelStore implements KernelStore {
         ON kernel_outbox (domain, tenant_id, status);
       CREATE INDEX IF NOT EXISTS idx_kernel_outbox_scope_key
         ON kernel_outbox (domain, tenant_id, idempotency_key);
+      CREATE INDEX IF NOT EXISTS idx_kernel_outbox_tx ON kernel_outbox (domain, tenant_id, tx_id);
       CREATE INDEX IF NOT EXISTS idx_kernel_lessons_domain_status
         ON kernel_lessons (domain, tenant_id, status);
     `);
@@ -838,6 +839,7 @@ export class SqliteKernelStore implements KernelStore {
       ALTER TABLE kernel_outbox_migrating RENAME TO kernel_outbox;
       CREATE INDEX idx_kernel_outbox_domain_status ON kernel_outbox (domain, tenant_id, status);
       CREATE INDEX idx_kernel_outbox_scope_key ON kernel_outbox (domain, tenant_id, idempotency_key);
+      CREATE INDEX idx_kernel_outbox_tx ON kernel_outbox (domain, tenant_id, tx_id);
     `);
     return /\bidempotency_key\s+TEXT\s+NOT\s+NULL\s+UNIQUE\b/i.test(sql);
   }
