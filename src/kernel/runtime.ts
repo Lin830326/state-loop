@@ -418,6 +418,166 @@ export class WasmReflexPool {
 // ============================================================================
 
 /**
+ * ArrayBuffer / TypedArray 的配置不算進 V8 heap，resourceLimits 擋不住；在沙盒 realm 內
+ * 以「單次執行累計位元組預算」把關。原始建構子換成 Proxy 後 guest 取不到原物；
+ * 不經全域建構子的原生配置（slice / toSorted / transfer…）另行包裝。
+ */
+const LOCKED_VM_MEMORY_GUARD_SCRIPT = String.raw`
+(function (limitBytes) {
+  'use strict';
+  const _construct = Reflect.construct;
+  const _apply = Reflect.apply;
+  const _define = Object.defineProperty;
+  const _getProto = Object.getPrototypeOf;
+  const _getDesc = Object.getOwnPropertyDescriptor;
+  const _Proxy = Proxy;
+  const _Error = Error;
+  const _TypeError = TypeError;
+  const _floor = Math.floor;
+  const _iterator = Symbol.iterator;
+  let remaining = limitBytes;
+
+  function charge(bytes) {
+    if (!(bytes > 0)) return;
+    if (bytes > remaining) {
+      const e = new _Error('二進位緩衝區配置超過記憶體上限（累計 ' + limitBytes + ' bytes）');
+      e.name = 'MemoryLimitError';
+      e.code = 'RUNTIME_MEMORY_LIMIT_EXCEEDED';
+      throw e;
+    }
+    remaining -= bytes;
+  }
+
+  function replace(obj, name, value) {
+    _define(obj, name, { value: value, writable: true, configurable: true, enumerable: false });
+  }
+  function getter(proto, name) {
+    return _getDesc(proto, name).get;
+  }
+  function wrap(obj, name, cost) {
+    const original = obj[name];
+    if (typeof original !== 'function') return;
+    replace(obj, name, {
+      [name](...args) {
+        charge(cost(this, args));
+        return _apply(original, this, args);
+      },
+    }[name]);
+  }
+
+  const taProto = _getProto(Int8Array).prototype;
+  const taLength = getter(taProto, 'length');
+  const taTag = getter(taProto, Symbol.toStringTag);
+  const bufferGetters = [getter(ArrayBuffer.prototype, 'byteLength')];
+  if (typeof SharedArrayBuffer === 'function') {
+    bufferGetters.push(getter(SharedArrayBuffer.prototype, 'byteLength'));
+  }
+  function isBuffer(value) {
+    for (let i = 0; i < bufferGetters.length; i++) {
+      try {
+        _apply(bufferGetters[i], value, []);
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  function guard(name, construct) {
+    const Original = globalThis[name];
+    const Guarded = new _Proxy(Original, { construct: construct });
+    replace(Original.prototype, 'constructor', Guarded);
+    replace(globalThis, name, Guarded);
+  }
+
+  const bytesPerElement = Object.create(null);
+  const typedNames = [
+    'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array',
+    'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+  ];
+  function constructTyped(bpe, target, args, newTarget) {
+    const source = args[0];
+    if (source === null || (typeof source !== 'object' && typeof source !== 'function')) {
+      const n = source === undefined ? 0 : +source;
+      charge(n * bpe);
+      return _construct(target, [n], newTarget);
+    }
+    if (isBuffer(source)) return _construct(target, args, newTarget);
+    if (_apply(taTag, source, []) !== undefined) {
+      charge(_apply(taLength, source, []) * bpe);
+      return _construct(target, [source], newTarget);
+    }
+    // 類陣列與可迭代物件可能謊報長度或永不結束：自行走訪、先計量再配置
+    const method = source[_iterator];
+    let items = source;
+    let n = 0;
+    if (method !== undefined && method !== null) {
+      if (typeof method !== 'function') throw new _TypeError('Symbol.iterator 不是函式');
+      items = [];
+      for (const value of { [_iterator]: () => _apply(method, source, []) }) {
+        charge(bpe);
+        items[n++] = value;
+      }
+    } else {
+      const length = +source.length;
+      n = length > 0 ? _floor(length) : 0;
+      charge(n * bpe);
+    }
+    const out = _construct(target, [n], newTarget);
+    for (let i = 0; i < n; i++) out[i] = items[i];
+    return out;
+  }
+  for (let i = 0; i < typedNames.length; i++) {
+    const name = typedNames[i];
+    if (typeof globalThis[name] !== 'function') continue;
+    const bpe = globalThis[name].BYTES_PER_ELEMENT;
+    bytesPerElement[name] = bpe;
+    if (name === 'Uint8Array') {
+      wrap(globalThis[name], 'fromBase64', (_, args) => ('' + args[0]).length);
+      wrap(globalThis[name], 'fromHex', (_, args) => ('' + args[0]).length);
+    }
+    guard(name, (target, args, newTarget) => constructTyped(bpe, target, args, newTarget));
+  }
+  // species 可被 guest 改掉而退回內建建構子，所以複製型方法自己也要計量
+  const copyCost = (self) => {
+    const tag = _apply(taTag, self, []);
+    return tag === undefined ? 0 : _apply(taLength, self, []) * bytesPerElement[tag];
+  };
+  for (const name of ['slice', 'map', 'filter', 'toSorted', 'toReversed', 'with']) {
+    wrap(taProto, name, copyCost);
+  }
+
+  function guardBuffer(name) {
+    if (typeof globalThis[name] !== 'function') return;
+    const proto = globalThis[name].prototype;
+    const byteLength = getter(proto, 'byteLength');
+    const size = (self) => _apply(byteLength, self, []);
+    // 長度引數只轉型一次，避免 valueOf 兩次回傳不同值
+    const resized = (self, args) => {
+      if (args[0] === undefined) return size(self);
+      args[0] = +args[0];
+      return args[0];
+    };
+    const grown = (self, args) => resized(self, args) - size(self);
+    wrap(proto, 'slice', size);
+    wrap(proto, 'transfer', resized);
+    wrap(proto, 'transferToFixedLength', resized);
+    wrap(proto, 'resize', grown);
+    wrap(proto, 'grow', grown);
+    guard(name, (target, args, newTarget) => {
+      const length = args[0] === undefined ? 0 : +args[0];
+      charge(length);
+      return _construct(target, args.length > 1 ? [length, args[1]] : [length], newTarget);
+    });
+  }
+  guardBuffer('ArrayBuffer');
+  guardBuffer('SharedArrayBuffer');
+
+  // 沙盒禁止 wasm 編譯，WebAssembly 只剩配置線性記憶體的用途
+  replace(globalThis, 'WebAssembly', Object.freeze({ Memory: function () { charge(Infinity); } }));
+})
+`;
+
+/**
  * 執行期第 5 道防線常駐 Worker 程式碼：
  *   1. Worker 啟動時強制帶 `--permission` 且檢查零 fs/child/worker 權限
  *   2. 每次請求皆建立全新鎖死 `vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } })`
@@ -469,7 +629,7 @@ function extractSafeHostError(err) {
 }
 
 parentPort.on('message', (req) => {
-  const { id, sourceCode, stateJson, paramsJson, actionSources, timeoutMs, maxOutputBytes } = req;
+  const { id, sourceCode, stateJson, paramsJson, actionSources, timeoutMs, maxOutputBytes, maxMemoryMb } = req;
   const started = performance.now();
   let ctx = null;
   try {
@@ -609,6 +769,10 @@ parentPort.on('message', (req) => {
       '})();',
       ctx,
       { timeout: timeoutMs },
+    );
+
+    vm.runInContext(${JSON.stringify(LOCKED_VM_MEMORY_GUARD_SCRIPT)}, ctx, { timeout: timeoutMs })(
+      maxMemoryMb * 1048576,
     );
 
     // 預先在可信閉包內捕獲核心 intrinsics 與一次性執行器，避免 guest 竄改全域或拋出惡意 getter 逃出 timeout
@@ -943,6 +1107,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
   availableActions?: Record<string, string>;
   timeoutMs: number;
   maxOutputBytes: number;
+  maxMemoryMb: number;
 }): IsolatedTransformResult<TState> {
   const started = performance.now();
   try {
@@ -955,6 +1120,11 @@ function executeInLockedVmFallback<TState = unknown>(input: {
 
     vm.runInContext(LOCKED_VM_DETERMINISM_BLOCK_SCRIPT, ctx, { timeout: input.timeoutMs });
     vm.runInContext(LOCKED_VM_SAFE_CLONE_SCRIPT, ctx, { timeout: input.timeoutMs });
+    (
+      vm.runInContext(LOCKED_VM_MEMORY_GUARD_SCRIPT, ctx, { timeout: input.timeoutMs }) as (
+        limitBytes: number,
+      ) => void
+    )(input.maxMemoryMb * 1024 * 1024);
 
     const harness = vm.runInContext(
       '(function() {' +
@@ -1472,6 +1642,7 @@ export class ZeroCapabilityWorkerPool {
             availableActions: request.availableActions,
             timeoutMs,
             maxOutputBytes,
+            maxMemoryMb,
           });
         }
         const detail = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
@@ -1573,6 +1744,7 @@ export class ZeroCapabilityWorkerPool {
           actionSources: request.availableActions ?? {},
           timeoutMs,
           maxOutputBytes,
+          maxMemoryMb,
         });
       });
 
@@ -1664,8 +1836,12 @@ export function stripJsLiteralsAndComments(code: string): string {
     const ch = code[i]!;
     const next = i + 1 < n ? code[i + 1] : '';
 
-    // 1. 單行註解 // ...
-    if (ch === '/' && next === '/') {
+    // 1. 單行註解 // ...（含 V8 Script 支援的 HTML 式註解 <!-- 與行首 -->）
+    if (
+      (ch === '/' && next === '/') ||
+      code.startsWith('<!--', i) ||
+      (code.startsWith('-->', i) && /(?:^|[\n\r\u2028\u2029])\s*$/.test(code.slice(0, i)))
+    ) {
       out.push(' ');
       i += 2;
       while (i < n && code[i] !== '\n' && code[i] !== '\r') i += 1;
@@ -1829,6 +2005,30 @@ export function stripJsLiteralsAndComments(code: string): string {
   return out.join('');
 }
 
+const IMPORT_WORD = /(?<![$\p{ID_Continue}\u200c\u200d])import(?![$\p{ID_Continue}\u200c\u200d])/gu;
+
+function parsesAsScript(sourceCode: string): boolean {
+  try {
+    // 只編譯、不執行
+    new vm.Script(`"use strict"; (\n${sourceCode}\n)`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 由 V8 解析器判斷是否有 import() / import.meta，不靠自製詞法器（註解、正則會騙過它）：
+ * 把每個 `import` 換成 `class`。`class` 可當方法與屬性名稱，但不能被呼叫或取 `.meta`，
+ * 換完仍能解析，代表所有 `import` 都只是名稱、字串或註解。
+ */
+function usesImportExpression(sourceCode: string, skeleton: string): boolean {
+  if (sourceCode.search(IMPORT_WORD) < 0) return false;
+  if (parsesAsScript(sourceCode.replace(IMPORT_WORD, 'class'))) return false;
+  // 原始碼本身就有語法錯誤時交給沙盒回報，僅沿用詞法比對
+  return parsesAsScript(sourceCode) || /(?:^|[^\w$.])import\s*(?:\(|\.)/.test(skeleton);
+}
+
 export function assertSyncPureSourceCode(sourceCode: string): void {
   const skeleton = stripJsLiteralsAndComments(sourceCode);
   if (/(?:^|[^\w$.])async\s*(?:\*|\bfunction\b|\(|[A-Za-z_$][\w$]*\s*(?:=>|\())/.test(skeleton)) {
@@ -1837,7 +2037,7 @@ export function assertSyncPureSourceCode(sourceCode: string): void {
       '禁止在確定性同步沙盒中使用 async 非同步函式或微任務排程',
     );
   }
-  if (/(?:^|[^\w$.])import\s*(?:\(|\.)/.test(skeleton)) {
+  if (usesImportExpression(sourceCode, skeleton)) {
     throw new RuntimeSecurityError(
       'RUNTIME_NONDETERMINISTIC_API',
       '禁止在確定性同步沙盒中使用動態 import() 或 import.meta',
