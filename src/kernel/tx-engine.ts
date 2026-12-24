@@ -32,13 +32,14 @@ export function persistCommittedTransactionAtomically<TState>(
     (input.driver as { storeBackedVersions?: boolean }).storeBackedVersions === true;
 
   runAtomic(() => {
+    // 交易紀錄先寫：不支援回滾的儲存在此失敗時，版本與水位尚未落地
+    input.persistTx(input.tx);
     if (!alreadyVersionedInStore) {
       const committedFull = input.driver.getVersionState(input.targetVersion);
       if (committedFull !== undefined) {
         input.store.saveVersion(input.driver.domain, input.targetVersion, committedFull);
       }
     }
-    input.persistTx(input.tx);
     input.store.saveWatermark?.(input.watermark);
     input.enqueueEffects();
   });

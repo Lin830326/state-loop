@@ -28,7 +28,8 @@
 ```ts
 import {
   AlangRulePack,
-  InMemoryStateDriver,
+  SqliteKernelStore,
+  SqliteStateDriver,
   StateKernel,
 } from './src/index.ts';
 import type { ActorContext } from './src/index.ts';
@@ -44,13 +45,15 @@ const validator = pack.createListRuleValidator(
 );
 
 // 3. 建立內核（開啟自動結晶、唯一參數鍵自動快路徑與自動遙測）
-const driver = new InMemoryStateDriver({ domain: 'my-domain', initialState: { items: [] } });
+// 狀態與稽核紀錄共享同一個 store（多行程安全、跨重啟持久化）
+const store = new SqliteKernelStore('./my-domain.sqlite');
+const driver = new SqliteStateDriver({ domain: 'my-domain', store, initialState: { items: [] } });
 const kernel = new StateKernel({
   driver,
+  store,
   governanceMode: 'direct_tx',          // 或 'approval_gate' | 'alang_flow'
   rulePacks: [pack],
   validators: [validator],
-  dbPath: './my-domain.sqlite',         // 選配：跨重啟持久化
   crystallizationMode: 'auto',
   crystallizationThreshold: 3,
   actionMatchStrategy: 'param_keys_unique',
@@ -94,6 +97,12 @@ await kernel.dispatchPendingEffects(actor.tenantId);
 kernel.close();
 await pack.dispose();
 ```
+
+接線規則：
+
+- 要落盤就用 `SqliteStateDriver` 並與 `StateKernel` 共享同一個 `SqliteKernelStore`，或直接用 `createGuardedKernel({ initialState, dbPath })`。
+- `InMemoryStateDriver` 只用於純記憶體（不給 `dbPath`／`store`）。搭配持久化儲存會拋 `E_VOLATILE_STATE_WITH_PERSISTENT_STORE`；若確定只有單一行程、只需保存經驗／Action，才傳 `allowVolatileState: true`。
+- 自訂驅動器（`HttpStateDriver`、宿主 adapter）不受此限制。
 
 ---
 

@@ -3,7 +3,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AlangRulePack,
-  InMemoryStateDriver,
   StateKernel,
 } from '../../../src/index.ts';
 import type {
@@ -18,6 +17,8 @@ import type { ApprenticeshipRunReport } from './apprenticeship.ts';
 import { createInitialMarketPulseState } from './data.ts';
 import type { ChannelId, MarketPulseState } from './data.ts';
 import { renderMarketPulseHtml } from './renderer.ts';
+import { durableState } from '../../shared/durable-state.ts';
+import type { DurableStateDriver } from '../../shared/durable-state.ts';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 export const MARKET_PULSE_SPEC_PATH = resolve(CURRENT_DIR, 'specs/market_pulse_v1.alang');
@@ -72,14 +73,14 @@ export const UPDATE_CHANNEL_PRICE_CODE = `(state, params) => ({
 })`;
 
 export class MarketPulseApp {
-  readonly driver: InMemoryStateDriver<MarketPulseState>;
+  readonly driver: DurableStateDriver<MarketPulseState>;
   readonly kernel: StateKernel<MarketPulseState>;
   readonly outDir?: string;
   readonly tenantId: string;
   private readonly pack: AlangRulePack;
 
   private constructor(input: {
-    driver: InMemoryStateDriver<MarketPulseState>;
+    driver: DurableStateDriver<MarketPulseState>;
     kernel: StateKernel<MarketPulseState>;
     pack: AlangRulePack;
     outDir?: string;
@@ -99,10 +100,10 @@ export class MarketPulseApp {
   } = {}): Promise<MarketPulseApp> {
     const tenantId = options.tenantId ?? 'tenant-market-pulse';
     const pack = await AlangRulePack.compileFromFile(MARKET_PULSE_SPEC_PATH);
-    const driver = new InMemoryStateDriver<MarketPulseState>({
+    const { driver, store } = durableState<MarketPulseState>({
       domain: 'market-pulse-app',
       initialState: createInitialMarketPulseState(),
-    });
+    }, options.dbPath);
 
     // CaMeL 雙域防護：所有外部爬蟲抓回來的市場備註皆標為 untrusted
     const fieldLabels: FieldLabelMap = {
@@ -120,13 +121,13 @@ export class MarketPulseApp {
 
     const kernel = new StateKernel<MarketPulseState>({
       driver,
+      store,
       governanceMode: 'direct_tx',
       rulePacks: [pack],
       validators: createMarketValidators(pack),
       crystallizationMode: 'auto',
       crystallizationThreshold: 3,
       actionMatchStrategy: 'param_keys_unique',
-      dbPath: options.dbPath,
       fieldLabels,
       autoTelemetry: true,
       effectExtractor: ({ tx }) => {

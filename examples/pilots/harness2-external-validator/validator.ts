@@ -14,7 +14,8 @@ import {
 } from '../../../src/kernel/assets.ts';
 import { StateKernel } from '../../../src/kernel/kernel.ts';
 import type { StateValidator } from '../../../src/kernel/types.ts';
-import { InMemoryStateDriver } from '../../../src/kernel/types.ts';
+import { durableState } from '../../shared/durable-state.ts';
+import type { DurableStateDriver } from '../../shared/durable-state.ts';
 import type { Harness2ExperienceEntry } from './parser.ts';
 import { scanHarness2DomainLibrary } from './parser.ts';
 
@@ -172,7 +173,7 @@ function pureNodeCheckActiveHealth(input: Record<string, unknown>): { ok: boolea
  */
 export class Harness2ExternalValidator {
   readonly kernel: StateKernel<ExternalValidationLedgerState>;
-  readonly driver: InMemoryStateDriver<ExternalValidationLedgerState>;
+  readonly driver: DurableStateDriver<ExternalValidationLedgerState>;
   readonly holdoutPool: BurnableHoldoutPool;
   readonly rulePack: AlangRulePack | null;
   readonly actor: ActorContext;
@@ -182,7 +183,7 @@ export class Harness2ExternalValidator {
 
   private constructor(args: {
     kernel: StateKernel<ExternalValidationLedgerState>;
-    driver: InMemoryStateDriver<ExternalValidationLedgerState>;
+    driver: DurableStateDriver<ExternalValidationLedgerState>;
     holdoutPool: BurnableHoldoutPool;
     rulePack: AlangRulePack | null;
     actor: ActorContext;
@@ -216,10 +217,10 @@ export class Harness2ExternalValidator {
       lastAuditNote: 'initialized external validation ledger',
     };
 
-    const driver = new InMemoryStateDriver<ExternalValidationLedgerState>({
-      domain: `harness2-ext-val:${options.domain}`,
-      initialState,
-    });
+    const { driver, store } = durableState<ExternalValidationLedgerState>(
+      { domain: `harness2-ext-val:${options.domain}`, initialState },
+      options.dbPath,
+    );
 
     const holdoutPool = new BurnableHoldoutPool();
     holdoutPool.registerEpoch({
@@ -333,7 +334,7 @@ export class Harness2ExternalValidator {
       rulePacks: rulePack ? [rulePack] : [],
       validators: [ledgerValidator],
       crystallizationMode: 'suggest',
-      dbPath: options.dbPath,
+      store,
     });
 
     return new Harness2ExternalValidator({

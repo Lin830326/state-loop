@@ -203,6 +203,13 @@ export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState
     return state === undefined ? undefined : structuredClone(state);
   }
 
+  /** 供 StateKernel 在提交後續步驟失敗時撤回剛寫入的版本（僅限仍為最新版時） */
+  revertUncommitted(version: number): void {
+    if (version !== this.currentVersion) return;
+    this.versions.delete(version);
+    this.currentVersion = version - 1;
+  }
+
   restoreVersions(versions: Array<{ version: number; state: TState }>): void {
     if (versions.length === 0) return;
     this.versions.clear();
@@ -391,6 +398,8 @@ export interface KernelTransaction<TState = unknown> {
   flowContext?: AlangFlowContextShape;
   validation: ValidationReport;
   beforeState: TState;
+  /** 暫存當下基底版本完整狀態（不經 RLS 過濾）的摘要，提交前比對內容用 */
+  baseStateDigest?: string;
   afterState?: TState;
   diffPaths: string[];
   tokensUsed: number;

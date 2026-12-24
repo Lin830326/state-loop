@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { assertPermission, hasPermission } from '../core/adapter.ts';
 import type { ActorContext, ValidationIssue, ValidationReport } from '../core/types.ts';
 import type {
@@ -51,7 +52,7 @@ import {
   verifyBridgeScriptAttestation,
 } from './external-bridge.ts';
 import type { AttestedExternalBridgeSpec } from './external-bridge.ts';
-import { executeReadOnlyToolWithWitness } from './ssi-runtime.ts';
+import { computeCanonicalDigest, executeReadOnlyToolWithWitness } from './ssi-runtime.ts';
 import {
   CapabilityRevocationRegistry,
   CapabilitySecurityError,
@@ -99,7 +100,7 @@ import { persistCommittedTransactionAtomically } from './tx-engine.ts';
 import { InMemoryKernelStore, SqliteKernelStore, computeCodeDigest } from './store.ts';
 import type { KernelStore } from './store.ts';
 import { SqliteStateDriver } from './sqlite-driver.ts';
-import { RemoteVersionConflictError } from './types.ts';
+import { InMemoryStateDriver, RemoteVersionConflictError } from './types.ts';
 import type {
   AgentKernelContext,
   AlangFlowContextShape,
@@ -154,6 +155,11 @@ interface VersionedEffectHandlerEntry {
   updatedAt: string;
 }
 
+/** 以持久化後的 JSON 形式比對狀態（忽略 undefined、鍵序） */
+function toJsonValue(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value ?? null));
+}
+
 /** 併發事務衝突：草稿所基於的基底版本已過期，必須先執行 Rebase */
 export class StaleTransactionError extends Error {
   readonly code = 'TX_STALE_BASE_VERSION';
@@ -161,9 +167,9 @@ export class StaleTransactionError extends Error {
   readonly expectedBaseVersion: number;
   readonly actualVersion: number;
 
-  constructor(txId: string, expectedBaseVersion: number, actualVersion: number) {
+  constructor(txId: string, expectedBaseVersion: number, actualVersion: number, detail?: string) {
     super(
-      `事務 ${txId} 基底版本過期（預期 v${expectedBaseVersion}，目前主狀態為 v${actualVersion}），請先執行 rebaseTransaction()`,
+      `事務 ${txId} 基底版本過期（${detail ?? `預期 v${expectedBaseVersion}，目前主狀態為 v${actualVersion}`}），請先執行 rebaseTransaction()`,
     );
     this.name = 'StaleTransactionError';
     this.txId = txId;
@@ -198,6 +204,11 @@ export interface StateKernelOptions<TState = unknown> {
   store?: KernelStore;
   /** 若未提供 store 而指定 dbPath，將自動建立 SqliteKernelStore 實現跨重啟持久記憶 */
   dbPath?: string;
+  /**
+   * 允許 InMemoryStateDriver 搭配持久化儲存（預設 false）。僅適用單一行程且只想保存經驗／Action 的情境：
+   * 多行程併寫會靜默遺失已提交的變更。
+   */
+  allowVolatileState?: boolean;
   /** governanceMode === 'alang_flow' 時必傳，定義自訂 .alang 流程與權限映射 */
   flowPolicy?: AlangFlowPolicy<TState>;
   /** 萃取正式 Commit 後應寫入 Transactional Outbox 的外部副作用 */
@@ -396,6 +407,29 @@ export class StateKernel<TState = unknown> {
     );
     this.currentModelEpochData = options.currentModelEpoch ?? 'epoch-default';
     this.runtimeLimits = options.runtimeLimits;
+    const persistentPath =
+      options.store instanceof SqliteKernelStore
+        ? options.store.dbPath
+        : options.store
+          ? undefined
+          : options.dbPath;
+    if (
+      !options.allowVolatileState &&
+      options.driver instanceof InMemoryStateDriver &&
+      persistentPath &&
+      persistentPath !== ':memory:'
+    ) {
+      throw Object.assign(
+        new Error(
+          'InMemoryStateDriver 不可搭配持久化儲存：多行程併寫會靜默遺失變更。請改用共享同一 store 的 SqliteStateDriver：\n' +
+            '  const store = new SqliteKernelStore(dbPath);\n' +
+            '  const driver = new SqliteStateDriver({ domain, store, initialState });\n' +
+            '  new StateKernel({ driver, store, governanceMode });\n' +
+            '或使用 createGuardedKernel({ initialState, dbPath })。若確定只有單一行程且只需保存經驗／Action，請傳 allowVolatileState: true。',
+        ),
+        { code: 'E_VOLATILE_STATE_WITH_PERSISTENT_STORE' },
+      );
+    }
     this.store =
       options.store ??
       (options.dbPath ? new SqliteKernelStore(options.dbPath) : new InMemoryKernelStore());
@@ -1703,6 +1737,7 @@ export class StateKernel<TState = unknown> {
     latestTx.baseRevisionTag = snapshot.revisionTag;
     latestTx.nextVersion = currentVersion + 1;
     latestTx.beforeState = beforeState;
+    latestTx.baseStateDigest = this.digestVersionState(currentVersion);
     latestTx.afterState = afterState;
     latestTx.diffPaths = diffPaths;
     latestTx.approval = undefined;
@@ -3118,6 +3153,7 @@ export class StateKernel<TState = unknown> {
         );
       }
 
+      tx.baseStateDigest = this.digestVersionState(tx.baseVersion);
       tx.status = 'staged';
       tx.updatedAt = new Date().toISOString();
       this.persistTx(tx);
@@ -3257,6 +3293,7 @@ export class StateKernel<TState = unknown> {
         );
       }
 
+      tx.baseStateDigest = this.digestVersionState(tx.baseVersion);
       tx.status = 'staged';
       tx.updatedAt = new Date().toISOString();
       this.persistTx(tx);
@@ -3344,6 +3381,42 @@ export class StateKernel<TState = unknown> {
     return this.fencingSequencer.issueNext(scope);
   }
 
+  private digestVersionState(version: number): string | undefined {
+    const state = this.driver.getVersionState(version);
+    return state === undefined ? undefined : computeCanonicalDigest(toJsonValue(state));
+  }
+
+  /**
+   * 版本號相同不代表內容相同（0.9.1 於 undo 後會重用版本號），故先前暫存的事務須再比對內容。
+   * 無摘要的舊事務改比對 beforeState（完整狀態或提交者可見範圍任一相符）；
+   * 不保留歷史的遠端驅動器由版本號與 revisionTag 把關。
+   */
+  private async assertStagedBaseUnchanged(
+    tx: KernelTransaction<TState>,
+    actor: ActorContext,
+  ): Promise<void> {
+    const full = this.driver.getVersionState(tx.baseVersion);
+    if (full === undefined) return;
+    const live = toJsonValue(full);
+    let unchanged: boolean;
+    if (tx.baseStateDigest !== undefined) {
+      unchanged = computeCanonicalDigest(live) === tx.baseStateDigest;
+    } else {
+      const before = toJsonValue(tx.beforeState);
+      unchanged =
+        isDeepStrictEqual(before, live) ||
+        isDeepStrictEqual(before, toJsonValue((await this.readDriverSnapshot(actor)).state));
+    }
+    if (!unchanged) {
+      throw new StaleTransactionError(
+        tx.txId,
+        tx.baseVersion,
+        tx.baseVersion,
+        `版本號同為 v${tx.baseVersion}，但狀態內容已與暫存時不同`,
+      );
+    }
+  }
+
   private async commitVerifiedTransaction(
     tx: KernelTransaction<TState>,
     actor: ActorContext,
@@ -3370,14 +3443,22 @@ export class StateKernel<TState = unknown> {
     ) {
       throw new StaleTransactionError(tx.txId, tx.baseVersion, currentVersion);
     }
+    if (tx.status === 'staged') {
+      await this.assertStagedBaseUnchanged(tx, actor);
+    }
 
     const targetVersion = currentVersion + 1;
     const specHash = computeRulePacksDigest(this.rulePacksData);
     const now = new Date().toISOString();
+    // 提交途中任一步失敗時，事務物件須回到提交前的樣子，才能安全重試
+    const { status, baseVersion, nextVersion, fencingToken, casMerkleRoot, updatedAt } = tx;
+    const restoreTx = (): void => {
+      Object.assign(tx, { status, baseVersion, nextVersion, fencingToken, casMerkleRoot, updatedAt });
+    };
 
     if (this.driver instanceof SqliteStateDriver && this.driver.store === this.store) {
       try {
-        this.store.runAtomic(() => {
+        this.driver.store.runAtomic(() => {
           const latestStored = this.store.loadTransactionById?.<TState>(tx.txId);
           if (latestStored && (latestStored.status === 'rejected' || latestStored.status === 'committed')) {
             throw new Error(
@@ -3420,9 +3501,10 @@ export class StateKernel<TState = unknown> {
             casMerkleRoot: this.lastCasMerkleRoot,
             updatedAt: now,
           });
-          this.enqueueCommitEffects(tx, actor, flowEffects);
+          this.saveOutboxRecords(this.buildCommitEffects(tx, actor, flowEffects));
         });
       } catch (err) {
+        restoreTx();
         if (err instanceof RemoteVersionConflictError) {
           throw new StaleTransactionError(
             tx.txId,
@@ -3459,40 +3541,50 @@ export class StateKernel<TState = unknown> {
         throw err;
       }
 
-      const effectiveFencing = this.allocateFencingTokenForCommit(
-        scope,
-        actor.tenantId,
-        targetVersion,
-        specHash,
-        incomingFencingToken,
-      );
+      try {
+        const effectiveFencing = this.allocateFencingTokenForCommit(
+          scope,
+          actor.tenantId,
+          targetVersion,
+          specHash,
+          incomingFencingToken,
+        );
 
-      tx.baseVersion = currentVersion;
-      tx.nextVersion = targetVersion;
-      tx.fencingToken = effectiveFencing;
-      if (this.lastCasMerkleRoot) {
-        tx.casMerkleRoot = this.lastCasMerkleRoot;
+        tx.baseVersion = currentVersion;
+        tx.nextVersion = targetVersion;
+        tx.fencingToken = effectiveFencing;
+        if (this.lastCasMerkleRoot) {
+          tx.casMerkleRoot = this.lastCasMerkleRoot;
+        }
+        tx.status = 'committed';
+        tx.updatedAt = now;
+
+        const effects = this.buildCommitEffects(tx, actor, flowEffects);
+        persistCommittedTransactionAtomically({
+          store: this.store,
+          driver: this.driver,
+          targetVersion,
+          tx,
+          watermark: {
+            domain: this.driver.domain,
+            tenantId: actor.tenantId,
+            currentVersion: targetVersion,
+            lastFencingToken: effectiveFencing,
+            activeSpecHash: specHash,
+            casMerkleRoot: this.lastCasMerkleRoot,
+            updatedAt: now,
+          },
+          persistTx: (record) => this.persistTx(record),
+          enqueueEffects: () => this.saveOutboxRecords(effects),
+        });
+      } catch (err) {
+        // 記憶體狀態沒有交易可回滾：撤回剛寫入的版本，避免呼叫端重試時套用兩次
+        if (this.driver instanceof InMemoryStateDriver) {
+          this.driver.revertUncommitted(targetVersion);
+          restoreTx();
+        }
+        throw err;
       }
-      tx.status = 'committed';
-      tx.updatedAt = now;
-
-      persistCommittedTransactionAtomically({
-        store: this.store,
-        driver: this.driver,
-        targetVersion,
-        tx,
-        watermark: {
-          domain: this.driver.domain,
-          tenantId: actor.tenantId,
-          currentVersion: targetVersion,
-          lastFencingToken: effectiveFencing,
-          activeSpecHash: specHash,
-          casMerkleRoot: this.lastCasMerkleRoot,
-          updatedAt: now,
-        },
-        persistTx: (record) => this.persistTx(record),
-        enqueueEffects: () => this.enqueueCommitEffects(tx, actor, flowEffects),
-      });
     }
 
     if (tx.mode === 'agent_code') {
@@ -3505,11 +3597,17 @@ export class StateKernel<TState = unknown> {
     return tx;
   }
 
-  private enqueueCommitEffects(
+  private saveOutboxRecords(records: OutboxEffectRecord[]): void {
+    for (const record of records) {
+      this.store.saveOutboxEffect(record);
+    }
+  }
+
+  private buildCommitEffects(
     tx: KernelTransaction<TState>,
     actor: ActorContext,
     flowEffects: string[],
-  ): void {
+  ): OutboxEffectRecord[] {
     const items = new Map<
       string,
       { effectName: string; payload: Record<string, unknown>; maxAttempts: number }
@@ -3542,7 +3640,7 @@ export class StateKernel<TState = unknown> {
       }
     }
 
-    for (const item of items.values()) {
+    return Array.from(items.values(), (item) => {
       this.effectSeq += 1;
       const now = new Date().toISOString();
       const record: OutboxEffectRecord = {
@@ -3570,8 +3668,8 @@ export class StateKernel<TState = unknown> {
         createdAt: now,
         updatedAt: now,
       };
-      this.store.saveOutboxEffect(record);
-    }
+      return record;
+    });
   }
 
   private async observeAndMaybeCrystallize(

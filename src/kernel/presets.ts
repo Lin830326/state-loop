@@ -2,16 +2,17 @@ import type { ActorContext, ValidationIssue, ValidationReport } from '../core/ty
 import type { DualSecurityLabel, FieldLabelMap } from './aesa-types.ts';
 import { AlangRulePack, AlangVerificationError } from './alang-pack.ts';
 import { StateKernel } from './kernel.ts';
+import type { StateKernelOptions } from './kernel.ts';
 import type { SandboxFallbackMode } from './runtime.ts';
 import { SqliteStateDriver } from './sqlite-driver.ts';
 import { SqliteKernelStore } from './store.ts';
+import type { KernelStore } from './store.ts';
 import { InMemoryStateDriver } from './types.ts';
 import type {
   CrystallizationMode,
   KernelGovernanceMode,
   RuntimeLimits,
   StateDriver,
-  StateKernelOptions,
   StateValidator,
 } from './types.ts';
 
@@ -641,11 +642,11 @@ export interface CreateGuardedKernelOptions<TState> {
   preset?: GuardPresetName;
   /** 初始狀態（與自訂 `driver` 二擇一） */
   initialState?: TState;
-  /** 選配：自訂 StateDriver（省略時自動建立 InMemoryStateDriver） */
+  /** 選配：自訂 StateDriver（省略時：有 dbPath 用 SqliteStateDriver，否則 InMemoryStateDriver） */
   driver?: StateDriver<TState>;
   /** 領域識別名稱（預設 `'app-state'`） */
   domain?: string;
-  /** 預設租戶 ID（預設 `'default-tenant'`） */
+  /** 預設租戶 ID（預設 `'local'`；資料庫只有舊版 `'default-tenant'` 紀錄時沿用舊值） */
   tenantId?: string;
   /** 選配：SQLite 持久化檔案路徑（省略時採記憶體儲存） */
   dbPath?: string;
@@ -735,6 +736,24 @@ const PRESET_DEFAULTS: Record<GuardPresetName, PresetDefaults> = {
   },
 };
 
+/** 0.9.4 起預設租戶改為 'local'；舊資料庫只有 'default-tenant' 紀錄時沿用，避免經驗與待審事務消失 */
+function detectLegacyTenant(store: KernelStore, domain: string): string | undefined {
+  const tenants = new Set(
+    [
+      store.loadTransactions(domain),
+      store.loadActions(domain),
+      store.loadLessons?.(domain) ?? [],
+      store.loadOutboxEffects(domain),
+      store.loadObservations(domain),
+      store.loadCandidates(domain),
+      store.loadTools?.(domain) ?? [],
+      store.loadSkills?.(domain) ?? [],
+      store.loadWatermarks?.(domain) ?? [],
+    ].flatMap((rows) => rows.map((row) => row.tenantId)),
+  );
+  return tenants.size === 1 && tenants.has('default-tenant') ? 'default-tenant' : undefined;
+}
+
 /**
  * 10 行內開箱即用的 Zero-Config 保護內核工廠：
  * 一次完成 Driver 建立、外部不可信欄位自動推導、宣告式 JSON 規則掛載、
@@ -746,33 +765,36 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
   const preset: GuardPresetName = options.preset ?? 'strict_write_guard';
   const defaults = PRESET_DEFAULTS[preset];
   const domain = options.domain?.trim() || 'app-state';
-  const tenantId = options.tenantId?.trim() || 'local';
 
   if (!options.driver && options.initialState === undefined) {
     throw new Error('createGuardedKernel 需要提供 initialState 或自訂 driver');
   }
 
   const resolvedDbPath = options.dbPath ?? options.kernelOverrides?.dbPath;
-  const sharedSqliteStore =
-    !options.driver &&
-    !options.kernelOverrides?.store &&
-    resolvedDbPath &&
-    resolvedDbPath !== ':memory:'
+  const overrideStore = options.kernelOverrides?.store;
+  const ownStore =
+    !overrideStore && resolvedDbPath && resolvedDbPath !== ':memory:'
       ? new SqliteKernelStore(resolvedDbPath)
       : undefined;
+  const persistentStore = ownStore ?? overrideStore;
 
   const driver: StateDriver<TState> =
     options.driver ??
-    (sharedSqliteStore
+    (persistentStore instanceof SqliteKernelStore && persistentStore.dbPath !== ':memory:'
       ? new SqliteStateDriver<TState>({
           domain,
-          store: sharedSqliteStore,
+          store: persistentStore,
           initialState: structuredClone(options.initialState as TState),
         })
       : new InMemoryStateDriver<TState>({
           domain,
           initialState: structuredClone(options.initialState as TState),
         }));
+
+  const tenantId =
+    options.tenantId?.trim() ||
+    (persistentStore && detectLegacyTenant(persistentStore, driver.domain)) ||
+    'local';
 
   const sampleState = options.initialState;
   const shouldAutoDetect = options.autoDetectUntrusted ?? defaults.autoDetectUntrusted;
@@ -852,14 +874,14 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
 
   const hasUntrustedLabels = Object.keys(mergedFieldLabels).length > 0;
 
-  const kernel = new StateKernel<TState>({
+  const kernelOptions: StateKernelOptions<TState> = {
     ...options.kernelOverrides,
     driver,
-    ...(sharedSqliteStore ? { store: sharedSqliteStore } : {}),
+    ...(ownStore ? { store: ownStore } : {}),
     governanceMode: options.governanceMode ?? defaults.governanceMode,
     rulePacks: [...(options.rulePacks ?? []), ...compiledAutoPacks],
     validators,
-    dbPath: sharedSqliteStore ? undefined : resolvedDbPath,
+    dbPath: ownStore ? undefined : resolvedDbPath,
     crystallizationMode: options.crystallizationMode ?? defaults.crystallizationMode,
     crystallizationThreshold:
       options.crystallizationThreshold ?? defaults.crystallizationThreshold,
@@ -885,7 +907,14 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
     autoSupersedeOnFallback:
       options.autoSupersedeOnFallback ?? options.kernelOverrides?.autoSupersedeOnFallback,
     runtimeLimits: mergedLimits,
-  });
+  };
+  let kernel: StateKernel<TState>;
+  try {
+    kernel = new StateKernel<TState>(kernelOptions);
+  } catch (err) {
+    ownStore?.close();
+    throw err;
+  }
 
   const defaultActor: ActorContext =
     preset === 'mcp_readonly_inspector'

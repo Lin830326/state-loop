@@ -3,7 +3,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AlangRulePack,
-  InMemoryStateDriver,
   StateKernel,
 } from '../../../src/index.ts';
 import type {
@@ -19,6 +18,8 @@ import { scoutDesignCommunities } from './design-scout.ts';
 import type { DesignScoutOptions } from './design-scout.ts';
 import { renderAiSlopHtml, renderCraftedStudioHtml } from './renderer.ts';
 import type { FrontendDesignState, StudioProjectItem } from './renderer.ts';
+import { durableState } from '../../shared/durable-state.ts';
+import type { DurableStateDriver } from '../../shared/durable-state.ts';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 export const AESTHETIC_SPEC_V1_PATH = resolve(CURRENT_DIR, 'specs/aesthetic_craft_v1.alang');
@@ -186,7 +187,7 @@ export const APPEND_PROJECT_CODE = `(state, params) => ({
 })`;
 
 export class AestheticFrontendStudioApp {
-  readonly driver: InMemoryStateDriver<FrontendDesignState>;
+  readonly driver: DurableStateDriver<FrontendDesignState>;
   readonly kernel: StateKernel<FrontendDesignState>;
   readonly outDir?: string;
   readonly tenantId: string;
@@ -195,7 +196,7 @@ export class AestheticFrontendStudioApp {
   private v2Pack?: AlangRulePack;
 
   private constructor(input: {
-    driver: InMemoryStateDriver<FrontendDesignState>;
+    driver: DurableStateDriver<FrontendDesignState>;
     kernel: StateKernel<FrontendDesignState>;
     activePack: AlangRulePack;
     outDir?: string;
@@ -213,10 +214,10 @@ export class AestheticFrontendStudioApp {
     const specPath = options.policyVersion === 'v2' ? AESTHETIC_SPEC_V2_PATH : AESTHETIC_SPEC_V1_PATH;
     const activePack = await AlangRulePack.compileFromFile(specPath);
 
-    const driver = new InMemoryStateDriver<FrontendDesignState>({
+    const { driver, store } = durableState<FrontendDesignState>({
       domain: 'aesthetic-frontend-studio',
       initialState: createAiSlopInitialState(),
-    });
+    }, options.dbPath);
 
     // CaMeL 雙域汙點隔離：所有從外部設計網站／社群抓回來的原始貼文皆標為 untrusted
     const fieldLabels: FieldLabelMap = {
@@ -234,13 +235,13 @@ export class AestheticFrontendStudioApp {
 
     const kernel = new StateKernel<FrontendDesignState>({
       driver,
+      store,
       governanceMode: 'direct_tx',
       rulePacks: [activePack],
       validators: createAestheticValidators(activePack),
       crystallizationMode: 'auto',
       crystallizationThreshold: 3,
       actionMatchStrategy: 'param_keys_unique',
-      dbPath: options.dbPath,
       fieldLabels,
       autoTelemetry: true,
       effectExtractor: ({ tx }) => {

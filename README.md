@@ -105,6 +105,20 @@ await firewall.resolveEffect({ effect: txId, outcome: 'executed', reason: 'bank 
 
 **Upgrading a ledger from 0.9.x:** stop every process that uses the file, back it up, then start the new version. The first open converts the file, and 0.9.x can no longer record new actions in it.
 
+#### Persisting kernel state
+
+```ts
+import { createGuardedKernel } from 'state-loop';
+
+// With dbPath, state and audit records share one SQLite store (safe across processes).
+const { kernel, close } = await createGuardedKernel({
+  initialState: { items: [] },
+  dbPath: './.state-loop/kernel.sqlite',
+});
+```
+
+Wiring `StateKernel` by hand: pair a file-backed store with `SqliteStateDriver`. `InMemoryStateDriver` plus a persistent store throws `E_VOLATILE_STATE_WITH_PERSISTENT_STORE`, because concurrent processes would silently lose committed changes. `allowVolatileState: true` opts out, for a single process that only needs lessons and actions to persist.
+
 ### Subpath Exports (Modular Zero-Dependency Surface)
 
 | Subpath | Audience | Key Exports |

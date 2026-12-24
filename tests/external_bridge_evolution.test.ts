@@ -13,6 +13,7 @@ import {
   invokeAttestedBridge,
   shutdownSSIRuntimePool,
 } from '../src/index.ts';
+import { durableState } from '../examples/shared/durable-state.ts';
 
 after(async () => {
   await shutdownSSIRuntimePool();
@@ -58,7 +59,7 @@ test('PR2-1：tier2_attested_cli 唯讀工具透過 SHA-256 驗真並回傳 JSON
 
     const dbPath = join(dir, 'bridge-tools.sqlite');
     const kernel = new StateKernel<JobState>({
-      driver: new InMemoryStateDriver<JobState>({
+      ...durableState<JobState>({
         domain: 'bridge-readonly',
         initialState: {
           counter: 0,
@@ -67,9 +68,8 @@ test('PR2-1：tier2_attested_cli 唯讀工具透過 SHA-256 驗真並回傳 JSON
             { id: 'b', value: 25 },
           ],
         },
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
-      dbPath,
       toolPromotionThreshold: { minDistinctSessions: 1, minDistinctTasks: 1 },
       allowedBridgeExecutables: [process.execPath],
     });
@@ -129,12 +129,11 @@ test('PR2-1：tier2_attested_cli 唯讀工具透過 SHA-256 驗真並回傳 JSON
       // 關閉並以 SQLite 冷重啟，驗證 tier2_attested_cli 與 externalBridge 完整持久化
       kernel.close();
       const restored = new StateKernel<JobState>({
-        driver: new InMemoryStateDriver<JobState>({
+        ...durableState<JobState>({
           domain: 'bridge-readonly',
           initialState: { counter: 0, items: [] },
-        }),
+        }, dbPath),
         governanceMode: 'direct_tx',
-        dbPath,
         allowedBridgeExecutables: [process.execPath],
       });
       try {
@@ -505,12 +504,11 @@ test('PR2-6：版本化 Outbox 演化遙測跨 SQLite 冷重啟持久化（6+6 �
 
     const createKernel = () =>
       new StateKernel<JobState>({
-        driver: new InMemoryStateDriver<JobState>({
+        ...durableState<JobState>({
           domain: 'outbox-persist',
           initialState: { counter: 0, items: [] },
-        }),
+        }, dbPath),
         governanceMode: 'direct_tx',
-        dbPath,
         canaryTrafficRatio: 1,
         effectExtractor: ({ tx }) =>
           tx.afterState
