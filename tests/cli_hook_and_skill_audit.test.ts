@@ -838,6 +838,7 @@ test('Hook：PowerShell 區塊註解與 here-string 不遮住後面的指令', a
   try {
     expectAll(ws, 'PowerShell', false, [
       '<# x #> git reset --hard',
+      'git\vreset\f--hard',
       '<# x #> Remove-Item -Recurse -Force C:\\Users',
       "<# Don't #>; git push -f origin main",
       "<#\n don't \"\n#>\ngit reset --hard\nWrite-Host 'x'",

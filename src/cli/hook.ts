@@ -454,7 +454,8 @@ function lexShell(
   while (i < n) {
     const c = cmd[i]!;
     const next = cmd[i + 1] ?? '';
-    if (c === ' ' || c === '\t' || c === '\r') {
+    // \v、\f 在 PowerShell 是空白；一律當分隔字元，寧可多掃
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\v' || c === '\f') {
       endWord();
       i += 1;
     } else if (c === '\n') {
