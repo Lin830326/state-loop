@@ -227,7 +227,7 @@ async def test_async_client_context_manager() -> None:
                     "ok": True,
                     "service": "sl-runner",
                     "permissionModel": {"enforced": True},
-                    "limits": {"maxConcurrency": 2, "activeExecutions": 0},
+                    "maxConcurrency": 2, "activeExecutions": 0,
                 },
             )
         if request.url.path == "/v1/execute":
