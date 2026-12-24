@@ -38,6 +38,8 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - In workspaces with untrusted fields, errors returned to the agent carry only codes; the full text stays in the stored transaction.
 - `alang >= 2.4.1` is required for A-Lang features (`E_ALANG_VERSION_UNSUPPORTED`). `human` and `verifier` gates accept only the host-supplied `ActorContext.principalKind` or a verified `CapabilityToken`.
 - `ArrayBuffer` allocations count toward `maxMemoryMb`; `WebAssembly.Memory` is refused inside transforms.
+- `maxMemoryMb` is now the allowance of the transform itself. The worker's heap limit adds what the input and output need, about 60 MB by default and up to 1-2 GB for states near 10 MiB made of many small objects. Take this into account when you set a container memory limit.
+- A state that could be written can always be read again: input and output share one size rule. States and `params` above the limit are refused (`RUNTIME_INPUT_LIMIT_EXCEEDED`, `RUNTIME_OUTPUT_LIMIT_EXCEEDED`); an older oversized state can still be read by a transform that makes it smaller.
 - Node.js `^22.13.0 || >=23.4.0`. Node 22.12 never loaded the package.
 
 ### Upgrading
@@ -69,7 +71,7 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - Approve, reject, rebase, commit and flow steps from two processes could overwrite each other without an error.
 - An oversized commit or transform result ended the MCP server or runner process; it now returns an error.
 - The runner Docker image did not start because a source file was missing, and its Compose example had no auth token.
-- TypeScript declarations missed options and declared a method that does not exist. The Python client's `health()` reported wrong concurrency values.
+- TypeScript declarations missed options and declared a method that does not exist. Interfaces and types are now copied from the source, and CI compares the rest. The Python client's `health()` reported wrong concurrency values.
 - An undo while another process committed could later restore the wrong version.
 - Lessons stored by releases before 0.9.4 were not found because the default tenant had changed.
 
