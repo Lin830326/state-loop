@@ -759,9 +759,11 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         const computed = computeKey(input);
         if (!('key' in computed)) {
           const match = legacyMatchValue(toolName, input);
-          if (!unkeyed.has(match)) unkeyed.set(match, legacyFields(input));
-        } else if (!rekeyEffect(row, computed.key)) {
-          detachLegacy(row); // 同一張單在舊版執行過不只一次：單號已由另一筆持有
+          // 確認未執行過的紀錄不需要比對
+          if (row.status !== 'failed_retryable' && !unkeyed.has(match)) unkeyed.set(match, legacyFields(input));
+        } else if (!rekeyEffect(row, computed.key) && !detachLegacy(row)) {
+          // 同一張單在舊版執行過不只一次時，單號由另一筆持有，這筆只解除標記；兩者都失敗就不可放行
+          throw new Error(`E_LEDGER_INCONSISTENT: 無法替舊紀錄 ${row.txId} 補上單號，為避免重複執行，拒絕繼續`);
         }
       }
       return unkeyed;
