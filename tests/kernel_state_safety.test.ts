@@ -503,7 +503,7 @@ test('舊鍵格式的補償紀錄：不再新增，已排入的重複補償也�
 
 const stagedIn = async (kernel: StateKernel<Items>) => (await addItem(kernel, 'x')).tx.txId;
 
-test('兩個行程同時核准與駁回同一筆事務：只有一方成功', async () => {
+test('兩個行程同時核准同一筆事務：只有一方成功，不會蓋掉原核准人；提交前仍可駁回', async () => {
   await withDir(async (dir) => {
     const main = fileKernel(dir, {}, 'approval_gate');
     const txId = await stagedIn(main.kernel);
@@ -515,13 +515,45 @@ await kernel.approveTransaction(${JSON.stringify(txId)}, ACTOR); kernel.close();
       'approval_gate',
     );
     await waitMarker(dir);
-    await assert.rejects(main.kernel.rejectTransaction(txId, ACTOR, 'no'), { code: 'TX_ALREADY_DECIDED' });
-    const res = await done;
-    assert.equal(res.code, 0, res.err);
-    assert.equal(main.kernel.getTransaction(txId)?.status, 'staged');
-    assert.ok(main.kernel.getTransaction(txId)?.approval);
-    main.kernel.close();
+    try {
+      const second = { ...ACTOR, userId: 'second' };
+      await assert.rejects(main.kernel.approveTransaction(txId, second), { code: 'TX_ALREADY_DECIDED' });
+      const res = await done;
+      assert.equal(res.code, 0, res.err);
+      assert.equal(main.kernel.getTransaction(txId)?.approval?.approvedBy, ACTOR.userId);
+      await main.kernel.rejectTransaction(txId, second, 'veto');
+      assert.equal(main.kernel.getTransaction(txId)?.status, 'rejected');
+      await assert.rejects(main.kernel.commitTransaction(txId, ACTOR));
+      assert.deepEqual(main.driver.getFullState().items, []);
+    } finally {
+      await done;
+      main.kernel.close();
+    }
   });
+});
+
+test('重算（rebase）期間完成的核准不會被悄悄清掉', async () => {
+  let slow = false;
+  const kernel = new StateKernel<Items>({
+    driver: memoryDriver(),
+    store: new InMemoryKernelStore(),
+    governanceMode: 'approval_gate',
+    validators: [
+      async () => {
+        if (slow) await sleep(100);
+        return { ok: true, issues: [] };
+      },
+    ],
+  });
+  const txId = await stagedIn(kernel);
+  slow = true;
+  const [rebase, approve] = await Promise.allSettled([
+    kernel.rebaseTransaction(txId, ACTOR),
+    sleep(20).then(() => kernel.approveTransaction(txId, ACTOR)),
+  ]);
+  assert.equal(approve.status, 'fulfilled');
+  assert.equal((rebase as PromiseRejectedResult).reason.code, 'TX_CONCURRENT_UPDATE');
+  assert.equal(kernel.getTransaction(txId)?.approval?.approvedBy, ACTOR.userId);
 });
 
 test('提交進行中（非共享儲存的驅動器）不可駁回，已提交的事務不會倒回', async () => {

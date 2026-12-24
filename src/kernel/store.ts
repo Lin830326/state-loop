@@ -541,6 +541,22 @@ interface LegacyOutboxRow {
   payload_json: string;
 }
 
+/** 升級時由交易紀錄或殘留欄位補回的執行；沒有 input 代表當時的內容無從得知 */
+interface RestoredEffect {
+  effectId: string;
+  txId: string;
+  domain: string;
+  tenantId: string;
+  toolName: string;
+  userKey: string;
+  input?: unknown;
+  status: OutboxStatus;
+  result?: unknown;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** 同一操作有多筆舊紀錄時，以最能證明「外部動作發生過」的那筆為準 */
 export function legacyEvidenceRank(status: string): number {
   if (status === 'delivered' || status === 'dispatched') return 3;
@@ -793,9 +809,9 @@ export class SqliteKernelStore implements KernelStore {
       this.assertSupportedSchema(locked);
       if (locked === KERNEL_LEDGER_SCHEMA_VERSION) return; // 另一個行程剛完成遷移
       const keysWereGlobal = this.rebuildOutbox();
-      const unprefixedKeys = this.alignOutboxIdentity(keysWereGlobal);
+      const { unprefixedKeys, interrupted } = this.alignOutboxIdentity();
       this.normalizeLegacyOutboxRows();
-      if (keysWereGlobal) this.restoreOverwrittenEffects(unprefixedKeys);
+      if (keysWereGlobal) this.restoreOverwrittenEffects(unprefixedKeys, interrupted);
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_kernel_outbox_legacy
         ON kernel_outbox (domain, tenant_id, legacy_match) WHERE legacy_match IS NOT NULL`);
       this.db.exec(`PRAGMA user_version = ${KERNEL_LEDGER_SCHEMA_VERSION}`);
@@ -828,9 +844,10 @@ export class SqliteKernelStore implements KernelStore {
 
   /**
    * 0.9.x 以同一把鍵再次寫入時只換掉內容，編號、工具、租戶等欄位仍是第一次的。
-   * 內容才是最後一次執行的事實，因此以它改正欄位。回傳還沒有工具名前綴的鍵。
+   * 內容才是最後一次執行的事實，因此以它改正欄位。
+   * 回傳還沒有工具名前綴的鍵，以及執行到一半中斷、又被別的租戶或工具蓋掉的執行（結果不明）。
    */
-  private alignOutboxIdentity(keysWereGlobal: boolean): Set<string> {
+  private alignOutboxIdentity(): { unprefixedKeys: Set<string>; interrupted: RestoredEffect[] } {
     const rows = this.db
       .prepare(
         `SELECT effect_id, idempotency_key, tx_id, domain, tenant_id, effect_name, status, created_at, payload_json
@@ -841,10 +858,11 @@ export class SqliteKernelStore implements KernelStore {
       `UPDATE kernel_outbox SET effect_id = ?, tx_id = ?, domain = ?, tenant_id = ?, effect_name = ? WHERE effect_id = ?`,
     );
     const findTx = this.db.prepare('SELECT 1 FROM kernel_transactions WHERE tx_id = ?');
-    const keys = new Set<string>();
+    const unprefixedKeys = new Set<string>();
+    const interrupted: RestoredEffect[] = [];
     for (const row of rows) {
       const { record, userKey, needsPrefix } = this.readLegacyOutboxRow(row);
-      if (needsPrefix) keys.add(row.idempotency_key);
+      if (needsPrefix) unprefixedKeys.add(row.idempotency_key);
       const actual = [record.effectId, record.txId, record.domain, record.tenantId, record.effectName];
       if (actual.some((v) => typeof v !== 'string' || !v) || !record.effectId.startsWith('undo-')) {
         throw new LedgerMigrationError(
@@ -856,40 +874,42 @@ export class SqliteKernelStore implements KernelStore {
       if (actual.every((v, i) => v === stored[i])) continue;
       update.run(...actual, row.effect_id);
 
-      // 第一次的執行沒有留下交易紀錄：執行到一半就中斷，之後被別的租戶或工具蓋掉，結果不明
+      // 欄位所指的第一次執行沒有交易紀錄，代表它執行到一半就中斷
       const otherOwner = [2, 3, 4].some((i) => actual[i] !== stored[i]);
-      if (!keysWereGlobal || !needsPrefix || !otherOwner || findTx.get(row.tx_id)) continue;
+      if (!needsPrefix || !otherOwner || findTx.get(row.tx_id)) continue;
       const input = (record.payload as { input?: unknown }).input;
       const isContentKey = userKey === legacyContentHashKey(record.effectName, input);
-      this.insertRestoredEffect({
+      interrupted.push({
         effectId: row.effect_id,
         txId: row.tx_id,
         domain: row.domain,
         tenantId: row.tenant_id,
         toolName: row.effect_name,
         userKey: isContentKey ? legacyContentHashKey(row.effect_name, input) : userKey!,
-        input: isContentKey ? input : {},
+        ...(isContentKey ? { input } : {}),
         status: 'pending',
         createdAt: row.created_at,
         updatedAt: row.created_at,
       });
     }
-    return keys;
+    return { unprefixedKeys, interrupted };
   }
 
   /**
    * 0.9.1 的鍵不分租戶、領域與工具，後寫的執行會蓋掉先前的。交易紀錄仍保有每一次執行，
    * 由它補回被蓋掉的部分，否則那些租戶重送時會再執行一次。
    */
-  private restoreOverwrittenEffects(unprefixedKeys: Set<string>): void {
+  private restoreOverwrittenEffects(unprefixedKeys: Set<string>, interrupted: RestoredEffect[]): void {
     interface LegacyToolTx extends KernelTransaction<Record<string, unknown>> {
       afterState?: { undoToken?: unknown; idempotencyKey?: unknown; result?: unknown };
     }
-    const recordedTx = new Set(
-      (this.db.prepare('SELECT tx_id FROM kernel_outbox WHERE is_compensation = 0').all() as Array<{ tx_id: string }>).map(
-        (r) => r.tx_id,
-      ),
-    );
+    const recorded = new Set<unknown>();
+    for (const r of this.db.prepare('SELECT effect_id, tx_id FROM kernel_outbox WHERE is_compensation = 0').all() as Array<{
+      effect_id: string;
+      tx_id: string;
+    }>) {
+      recorded.add(r.effect_id).add(r.tx_id);
+    }
     // 由新到舊，且先處理已完成的執行：同一把鍵以最近一次執行過的為準
     const txs = (
       this.db
@@ -912,16 +932,20 @@ export class SqliteKernelStore implements KernelStore {
 
     // 0.9.1 每把鍵只留一筆補償紀錄：欄位是第一次撤銷的，內容是最後一次撤銷的，中間的無從得知
     const undone = new Map<string, { first: string; last: string }>();
+    const compensated = new Set<string>();
     for (const r of this.db
       .prepare('SELECT effect_id, idempotency_key, payload_json FROM kernel_outbox WHERE is_compensation = 1')
       .all() as Array<{ effect_id: string; idempotency_key: string; payload_json: string }>) {
-      const last = String((JSON.parse(r.payload_json) as { effectId?: unknown }).effectId);
-      undone.set(r.idempotency_key, { first: r.effect_id.replace(/^comp-/, ''), last: last.replace(/^comp-/, '') });
+      const [first, last] = [r.effect_id, String((JSON.parse(r.payload_json) as { effectId?: unknown }).effectId)].map(
+        (id) => id.replace(/^comp-/, ''),
+      ) as [string, string];
+      undone.set(r.idempotency_key, { first, last });
+      compensated.add(first).add(last);
     }
     const statusOf = (undoToken: string, userKey: string, age: number): OutboxStatus => {
+      if (compensated.has(undoToken)) return 'compensated';
       const undos = undone.get(`comp:${userKey}`);
       if (!undos) return 'delivered';
-      if (undoToken === undos.first || undoToken === undos.last) return 'compensated';
       const newerThanLast = age < (ageByToken.get(undos.last) ?? -1);
       const olderThanFirst = age > (ageByToken.get(undos.first) ?? Infinity);
       return undos.first === undos.last || newerThanLast || olderThanFirst ? 'delivered' : 'compensating';
@@ -931,7 +955,8 @@ export class SqliteKernelStore implements KernelStore {
     );
 
     txs.forEach((tx, age) => {
-      if (recordedTx.has(tx.txId) || !String(tx.goal).startsWith('tool:')) return;
+      if (recorded.has(tx.txId) || recorded.has(tx.afterState?.undoToken)) return;
+      if (!String(tx.goal).startsWith('tool:')) return;
       if (tx.validation?.ok === false) return; // 被規則擋下，沒有執行
       const toolName = tx.goal.slice('tool:'.length);
       const input = (tx.beforeState as { safeInput?: unknown } | undefined)?.safeInput ?? {};
@@ -969,22 +994,19 @@ export class SqliteKernelStore implements KernelStore {
         updatedAt: tx.updatedAt,
       });
     });
+    // 同一租戶、同一工具之後若有其他紀錄，以後來的為準
+    for (const e of interrupted) {
+      if (!findByKey.get(e.domain, e.tenantId, `${e.toolName}::${e.userKey}`)) this.insertRestoredEffect(e);
+    }
   }
 
-  private insertRestoredEffect(e: {
-    effectId: string;
-    txId: string;
-    domain: string;
-    tenantId: string;
-    toolName: string;
-    userKey: string;
-    input: unknown;
-    status: OutboxStatus;
-    result?: unknown;
-    lastError?: string;
-    createdAt: string;
-    updatedAt: string;
-  }): void {
+  private insertRestoredEffect(e: RestoredEffect): void {
+    if (this.db.prepare('SELECT 1 FROM kernel_outbox WHERE effect_id = ?').get(e.effectId)) {
+      throw new LedgerMigrationError(
+        'E_LEDGER_MIGRATION_FAILED',
+        `副作用紀錄 ${e.effectId} 重複，無法確認是否執行過，因此拒絕開啟。帳本未被修改`,
+      );
+    }
     this.saveOutboxEffect({
       effectId: e.effectId,
       idempotencyKey: `${e.toolName}::${e.userKey}`,
@@ -1003,7 +1025,8 @@ export class SqliteKernelStore implements KernelStore {
         undoToken: e.effectId,
         toolName: e.toolName,
         idempotencyKey: e.userKey,
-        input: e.input,
+        input: e.input ?? {},
+        ...('input' in e ? {} : { inputUnknown: true }),
         ...('result' in e ? { result: e.result } : {}),
         status: e.status === 'pending' ? 'in_flight' : e.status === 'compensated' ? 'compensated' : 'executed',
         createdAt: e.createdAt,
@@ -1012,7 +1035,7 @@ export class SqliteKernelStore implements KernelStore {
       createdAt: e.createdAt,
       updatedAt: e.updatedAt,
     });
-    if (e.userKey === legacyContentHashKey(e.toolName, e.input)) {
+    if ('input' in e && e.userKey === legacyContentHashKey(e.toolName, e.input)) {
       this.db
         .prepare('UPDATE kernel_outbox SET legacy_match = ? WHERE effect_id = ?')
         .run(legacyMatchValue(e.toolName, e.input), e.effectId);

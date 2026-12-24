@@ -644,8 +644,8 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     );
 
   const isSameInput = (previous: OutboxEffectRecord, safeInput: Record<string, unknown>): boolean => {
-    const input = (previous.payload as { input?: unknown }).input;
-    if (comparableInput(input) === comparableInput(safeInput)) return true;
+    const { input, inputUnknown } = previous.payload as { input?: unknown; inputUnknown?: boolean };
+    if (inputUnknown || comparableInput(input) === comparableInput(safeInput)) return true;
     // 已由人工認定為同一筆的舊紀錄：升級時增減的欄位不算內容不同
     return (
       previous.resolutions?.some((r) => r.outcome === 'assign_key') === true &&

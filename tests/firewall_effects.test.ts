@@ -877,6 +877,33 @@ test('升級 0.9.1 帳本：被重試、其他租戶或其他工具蓋掉的執�
   });
 });
 
+test('升級：0.9.1 中斷的執行不會蓋掉同一租戶後來在 0.9.4 完成或撤銷的紀錄', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.1-interrupted-then-0.9.4');
+    let paid = 0;
+    let refunded = 0;
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
+    const pay = fw.guardTool({
+      name: 'pay',
+      inputSchema: { to: { type: 'string' }, amount: { type: 'number' } },
+      idempotencyKey: (i: { to: string; amount: number }) => `pay/${i.to}/${i.amount}`,
+      execute: () => (paid += 1),
+      compensate: () => void (refunded += 1),
+    });
+    const keyed = await pay({ to: 'keyed', amount: 1 });
+    assert.ok(keyed.ok);
+    assert.deepEqual([keyed.status, keyed.result], ['replayed_idempotent', { by: 't1/mid' }]);
+    failure(await pay({ to: 'undone', amount: 2 }));
+    for (const tx of fw.listTransactions()) {
+      const input = (tx.beforeState as { safeInput?: { to?: string } } | undefined)?.safeInput;
+      const token = (tx.afterState as { undoToken?: string } | undefined)?.undoToken;
+      if (token && input?.to === 'undone') assert.equal((await fw.undo(token)).ok, false);
+    }
+    assert.deepEqual([paid, refunded], [0, 0]);
+    fw.close();
+  });
+});
+
 test('升級：0.9.x 不能再寫入新的副作用，避免以舊規則重複執行', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4');

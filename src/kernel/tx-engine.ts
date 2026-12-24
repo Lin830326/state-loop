@@ -72,10 +72,11 @@ export function decisionRefusal(
       message: `agent 主體不可核准事務 ${tx.txId}：請由人類（principalKind: 'human'）核准`,
     };
   }
-  if ((action === 'approve' || action === 'reject') && tx.approval) {
+  // 尚未提交前仍可駁回已核准的事務；重複核准則不可蓋掉原核准人
+  if (action === 'approve' && tx.approval) {
     return {
       code: 'TX_ALREADY_DECIDED',
-      message: `事務 ${tx.txId} 已由 ${tx.approval.approvedBy} 核准，無法再${verb}（需改判請先 rebaseTransaction()）`,
+      message: `事務 ${tx.txId} 已由 ${tx.approval.approvedBy} 核准，無法再${verb}`,
     };
   }
   return undefined;

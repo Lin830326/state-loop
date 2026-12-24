@@ -1766,6 +1766,7 @@ export class StateKernel<TState = unknown> {
 
     const txSnapshot = this.requireTx(txId, actor.tenantId);
     this.assertDecidable(txSnapshot, 'rebase');
+    const loadedRevision = txRevision(txSnapshot);
 
     const prevBase = txSnapshot.baseVersion;
     const snapshot = await this.readDriverSnapshot(actor);
@@ -1799,41 +1800,47 @@ export class StateKernel<TState = unknown> {
 
     // 驗證完畢後重新核對最新交易狀態，避免期間已被併發 commit/reject 時把已結案交易倒回 staged
     return this.atomic(() => {
-    const latestTx = { ...this.requireTx(txId, actor.tenantId) };
-    this.assertDecidable(latestTx, 'rebase');
-    latestTx.commitClaim = undefined;
+      const latestTx = { ...this.requireTx(txId, actor.tenantId) };
+      this.assertDecidable(latestTx, 'rebase');
+      if (txRevision(latestTx) !== loadedRevision) {
+        throw new TransactionDecisionError(
+          'TX_CONCURRENT_UPDATE',
+          `事務 ${txId} 在重算期間已被其他呼叫或行程變更（例如剛完成核准），請重新讀取後再試`,
+        );
+      }
+      latestTx.commitClaim = undefined;
 
-    latestTx.rebasedFromVersion = prevBase;
-    latestTx.rebaseCount = (latestTx.rebaseCount ?? 0) + 1;
-    latestTx.baseVersion = currentVersion;
-    latestTx.baseRevisionTag = snapshot.revisionTag;
-    latestTx.nextVersion = currentVersion + 1;
-    latestTx.beforeState = beforeState;
-    latestTx.baseStateDigest = this.digestVersionState(currentVersion);
-    latestTx.afterState = afterState;
-    latestTx.diffPaths = diffPaths;
-    latestTx.approval = undefined;
+      latestTx.rebasedFromVersion = prevBase;
+      latestTx.rebaseCount = (latestTx.rebaseCount ?? 0) + 1;
+      latestTx.baseVersion = currentVersion;
+      latestTx.baseRevisionTag = snapshot.revisionTag;
+      latestTx.nextVersion = currentVersion + 1;
+      latestTx.beforeState = beforeState;
+      latestTx.baseStateDigest = this.digestVersionState(currentVersion);
+      latestTx.afterState = afterState;
+      latestTx.diffPaths = diffPaths;
+      latestTx.approval = undefined;
 
-    if (this.governanceMode === 'alang_flow' && this.flowPolicy) {
-      latestTx.flowContext = this.flowPolicy.pack.createFlow<AlangFlowContextShape>(
-        this.flowPolicy.flowName,
-      );
-    }
+      if (this.governanceMode === 'alang_flow' && this.flowPolicy) {
+        latestTx.flowContext = this.flowPolicy.pack.createFlow<AlangFlowContextShape>(
+          this.flowPolicy.flowName,
+        );
+      }
 
-    latestTx.validation = validation;
-    latestTx.requiresApproval = Boolean(validation.requiresHumanApproval);
+      latestTx.validation = validation;
+      latestTx.requiresApproval = Boolean(validation.requiresHumanApproval);
 
-    if (!validation.ok) {
-      latestTx.status = 'failed';
-      latestTx.error = validation.issues.map((i) => `${i.code}: ${i.message}`).join('; ');
-    } else {
-      latestTx.status = 'staged';
-      latestTx.error = undefined;
-    }
+      if (!validation.ok) {
+        latestTx.status = 'failed';
+        latestTx.error = validation.issues.map((i) => `${i.code}: ${i.message}`).join('; ');
+      } else {
+        latestTx.status = 'staged';
+        latestTx.error = undefined;
+      }
 
-    latestTx.updatedAt = new Date().toISOString();
-    this.persistTx(latestTx);
-    return latestTx;
+      latestTx.updatedAt = new Date().toISOString();
+      this.persistTx(latestTx);
+      return latestTx;
     });
   }
 
@@ -2556,7 +2563,7 @@ export class StateKernel<TState = unknown> {
         if (effect.isCompensation) {
           // 舊版可能已排入重複補償：只有最早那筆可執行，且任一筆已送出後其餘作廢
           const siblings = compensationsOf(
-            this.store.loadOutboxEffects(this.driver.domain, { tenantId: effect.tenantId }),
+            this.store.loadOutboxEffects(this.driver.domain, { tenantId: effect.tenantId, txId: effect.txId }),
             effect,
           );
           const redundant =
@@ -2642,7 +2649,10 @@ export class StateKernel<TState = unknown> {
         if (!effect.isCompensation && rolledBack) {
           this.enqueueCompensation(
             effect,
-            this.store.loadOutboxEffects(effect.domain, { tenantId: effect.tenantId }),
+            compensationsOf(
+              this.store.loadOutboxEffects(effect.domain, { tenantId: effect.tenantId, txId: effect.txId }),
+              effect,
+            ).length > 0,
             effect.fencingToken,
             { rollbackReason: 'IN_FLIGHT_DISPATCH_POST_ROLLBACK_COMPENSATION' },
           );
@@ -3160,6 +3170,8 @@ export class StateKernel<TState = unknown> {
     }
 
     const effects = this.store.loadOutboxEffects(this.driver.domain, { tenantId: actor.tenantId });
+    const effectKey = (e: OutboxEffectRecord): string => `${e.txId}\n${e.effectName}`;
+    const compensated = new Set(effects.filter((e) => e.isCompensation).map(effectKey));
     for (const eff of effects) {
       if (eff.isCompensation || eff.version <= targetVersion || eff.version > prevVersion) continue;
       if (eff.status === 'pending' || eff.status === 'failed_retryable' || eff.status === 'dispatching') {
@@ -3168,7 +3180,7 @@ export class StateKernel<TState = unknown> {
         eff.updatedAt = nowRollback;
         this.store.saveOutboxEffect(eff);
       } else if (eff.status === 'delivered') {
-        this.enqueueCompensation(eff, effects, rollbackFencing, {
+        this.enqueueCompensation(eff, compensated.has(effectKey(eff)), rollbackFencing, {
           rollbackToVersion: targetVersion,
           rollbackFencingToken: rollbackFencing,
           rollbackReason: reason,
@@ -3182,12 +3194,12 @@ export class StateKernel<TState = unknown> {
   /** 每筆正向副作用終身只排一次補償（含舊鍵格式、待派發與 dead_letter 的紀錄） */
   private enqueueCompensation(
     eff: OutboxEffectRecord,
-    existing: OutboxEffectRecord[],
+    alreadyCompensated: boolean,
     fencingToken: number | undefined,
     extraPayload: Record<string, unknown>,
   ): void {
     if (!this.hasCompensatorForEffect(eff.effectName)) return;
-    if (compensationsOf(existing, eff).length > 0) return;
+    if (alreadyCompensated) return;
     this.effectSeq += 1;
     const now = new Date().toISOString();
     this.store.saveOutboxEffect({
@@ -3890,7 +3902,7 @@ export class StateKernel<TState = unknown> {
       this.effectSeq += 1;
       const now = new Date().toISOString();
       const record: OutboxEffectRecord = {
-        effectId: `eff-${Date.now()}-${this.effectSeq}`,
+        effectId: `eff-${Date.now()}-${this.effectSeq}-${randomBytes(3).toString('hex')}`,
         idempotencyKey: `${tx.txId}:${item.effectName}`,
         txId: tx.txId,
         domain: tx.domain,
