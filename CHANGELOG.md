@@ -22,11 +22,20 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 
 **PreToolUse hook**
 - The hook prints nothing when no rule matches. Earlier versions answered `allow`, which skipped the agent's own permission prompts.
-- Bad input, unknown flags and internal errors deny. Writes to `.claude/settings*.json`, `.git/hooks/**` and `.state-loop/project.json` are denied.
+- Bad input, unknown flags and internal errors deny. So do inputs that are too large to scan in time (`E_HOOK_INPUT_TOO_LARGE`) and shell or MCP events without content (`E_HOOK_NOTHING_TO_INSPECT`).
+- Writes to the hook and settings files of the supported agents, `.git/hooks/**` and `.state-loop/project.json` are denied, also from the shell. The hook is a deny list, not a security boundary.
+- Claude Code output has no top-level `decision` or `reason` any more; read `hookSpecificOutput.permissionDecision`.
+- `init --agent cursor`, `codex` and `antigravity` print a different snippet, and Gemini CLI has its own `--agent gemini`. Print the snippet again and replace the old one: the Cursor hook of 0.9.4 let every shell and MCP call through. These four follow the published hook documentation and have not been run inside the products.
+- `init` refuses workspace paths that a shell would rewrite (`E_INIT_UNSAFE_PATH`).
 
 **Kernel, A-Lang and runtime**
 - `InMemoryStateDriver` with a file-backed store throws `E_VOLATILE_STATE_WITH_PERSISTENT_STORE`. Use `SqliteStateDriver` or `createGuardedKernel({ dbPath })`; `allowVolatileState: true` opts out.
 - Committing a staged transaction whose base content has changed throws `StaleTransactionError`, even when the version number is the same.
+- `approveTransaction()` refuses an actor with `principalKind: 'agent'` (`E_AGENT_APPROVAL_FORBIDDEN`). A second approval throws `TX_ALREADY_DECIDED`; an approved transaction can still be rejected until it is committed.
+- Decisions and commits that collide throw `TransactionDecisionError` (`TX_NOT_STAGED`, `TX_CONCURRENT_UPDATE`, `TX_COMMIT_IN_PROGRESS`) instead of a plain `Error`. `undo()` throws `StaleTransactionError` when the version changes while it runs.
+- A `SqliteStateDriver` that shares the kernel's store must override `rollbackStateSync` instead of `rollbackState` (`E_ROLLBACK_OVERRIDE_UNSUPPORTED`). Compensation keys are now `compensate:<forward key>`.
+- `sl_undo` refuses a `targetVersion` that is not an integer of 0 or more (`E_INVALID_TARGET_VERSION`) instead of undoing one step.
+- In workspaces with untrusted fields, errors returned to the agent carry only codes; the full text stays in the stored transaction.
 - `alang >= 2.4.1` is required for A-Lang features (`E_ALANG_VERSION_UNSUPPORTED`). `human` and `verifier` gates accept only the host-supplied `ActorContext.principalKind` or a verified `CapabilityToken`.
 - `ArrayBuffer` allocations count toward `maxMemoryMb`; `WebAssembly.Memory` is refused inside transforms.
 - Node.js `^22.13.0 || >=23.4.0`. Node 22.12 never loaded the package.
@@ -42,6 +51,9 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - Firewall leases (`effectLeaseMs`): a running action is never reconciled or repeated by another process. After a crash, one process takes over when the lease has expired.
 - `listUnresolvedEffects()` and `resolveEffect()` to record the outcome of an action by hand, with a reason and a verified identity.
 - `reconcileTimeoutMs`, `ctx.idempotencyKey` guidance for outside systems, `SL_RUNNER_ALLOWED_HOSTS`, and `auth_token` in the Python client.
+- Approve and Reject buttons for staged transactions in the Inspector, when it is started with `--approver`.
+- Dispatch leases (`outboxLeaseMs`) in the kernel: an outside action interrupted by a crash becomes `dead_letter` with an unknown result and is not sent again.
+- CI builds the runner image and checks its health.
 - CI runs a type check, the complete suite with Z3 and A-Lang, Windows, and the lowest supported Node version.
 
 ### Fixed
@@ -49,7 +61,15 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - `sl_get_context` could return a state and a version from two different reads.
 - `sl_undo` returned untrusted fields in full.
 - Crafted commands could make the hook patterns run past the hook timeout, which lets the command through; the scan is now linear and limited to 512 KiB.
+- PowerShell paths ending in a backslash hid the commands after them from the hook. Commit messages, quoted heredocs and search patterns that only mention a dangerous command are no longer blocked.
+- `audit-skill` downgraded scripts and referenced files inside `vendor/` and `node_modules/`.
 - A retry after a storage error could apply a change twice in memory.
+- Undo saved the restored version and its record separately, so a crash or a second process in between could bring back a change that had just been undone.
+- Undo, redo and undo again repeated a compensating action such as a refund.
+- Approve, reject, rebase, commit and flow steps from two processes could overwrite each other without an error.
+- An oversized commit or transform result ended the MCP server or runner process; it now returns an error.
+- The runner Docker image did not start because a source file was missing, and its Compose example had no auth token.
+- TypeScript declarations missed options and declared a method that does not exist. The Python client's `health()` reported wrong concurrency values.
 - An undo while another process committed could later restore the wrong version.
 - Lessons stored by releases before 0.9.4 were not found because the default tenant had changed.
 
