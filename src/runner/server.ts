@@ -25,6 +25,9 @@ export const DEFAULT_RUNNER_MAX_TIMEOUT_MS = 5000;
 export const DEFAULT_RUNNER_MAX_MEMORY_MB = 128;
 export const DEFAULT_RUNNER_MAX_REGRESSION_CASES = 50;
 
+// fallbackMode 不由請求決定，沿用 Runner 行程的 SL_SANDBOX_FALLBACK
+type RunnerLimits = Required<Omit<RuntimeLimits, 'fallbackMode'>>;
+
 export interface TransformRunnerOptions {
   /** TCP 監聽位址（未設定 socketPath 時使用，預設 127.0.0.1） */
   host?: string;
@@ -66,7 +69,7 @@ interface ExecutePayload {
   state: unknown;
   params: Record<string, unknown>;
   availableActions: Record<string, string>;
-  limits: Required<RuntimeLimits>;
+  limits: RunnerLimits;
 }
 
 interface RegressionCaseInput {
@@ -80,7 +83,7 @@ interface RegressionCaseInput {
 interface RegressPayload {
   sourceCode: string;
   availableActions: Record<string, string>;
-  limits: Required<RuntimeLimits>;
+  limits: RunnerLimits;
   includeActualStates: boolean;
   cases: RegressionCaseInput[];
 }
@@ -205,15 +208,15 @@ function parseAvailableActions(raw: unknown): Record<string, string> {
 
 function parseAndClampLimits(
   raw: unknown,
-  ceilings: Required<RuntimeLimits>,
-): Required<RuntimeLimits> {
+  ceilings: RunnerLimits,
+): RunnerLimits {
   if (raw !== undefined && !isPlainRecord(raw)) {
     throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'limits 必須為物件');
   }
   const input = (raw ?? {}) as Record<string, unknown>;
 
   const clampPositive = (
-    name: keyof RuntimeLimits,
+    name: keyof RunnerLimits,
     defaultVal: number,
     ceiling: number,
   ): number => {
@@ -238,7 +241,7 @@ function parseAndClampLimits(
 
 function parseExecutePayload(
   body: Record<string, unknown>,
-  ceilings: Required<RuntimeLimits>,
+  ceilings: RunnerLimits,
 ): ExecutePayload {
   const sourceCode = body.sourceCode;
   if (typeof sourceCode !== 'string' || !sourceCode.trim()) {
@@ -263,7 +266,7 @@ function parseExecutePayload(
 
 function parseRegressPayload(
   body: Record<string, unknown>,
-  ceilings: Required<RuntimeLimits>,
+  ceilings: RunnerLimits,
   maxCases: number,
 ): RegressPayload {
   const sourceCode = body.sourceCode;
@@ -370,9 +373,9 @@ function extractHostHeaderName(hostHeader: string | undefined): string | null {
     const portPart = trimmed.slice(firstColon + 1);
     if (!isValidPortString(portPart)) return null;
     const hostPart = trimmed.slice(0, firstColon);
-    return hostPart && /^[a-z0-9.-]+$/.test(hostPart) ? hostPart : null;
+    return hostPart && /^[a-z0-9._-]+$/.test(hostPart) ? hostPart : null;
   }
-  return /^[a-z0-9.-]+$/.test(trimmed) ? trimmed : null;
+  return /^[a-z0-9._-]+$/.test(trimmed) ? trimmed : null;
 }
 
 function constantTimeTokenMatch(actual: string, expected: string): boolean {
@@ -398,7 +401,7 @@ export function createTransformRunnerServer(
     1,
     options.maxRegressionCases ?? DEFAULT_RUNNER_MAX_REGRESSION_CASES,
   );
-  const ceilings: Required<RuntimeLimits> = {
+  const ceilings: RunnerLimits = {
     timeoutMs: Math.max(10, options.maxTimeoutMs ?? DEFAULT_RUNNER_MAX_TIMEOUT_MS),
     maxMemoryMb: Math.max(16, options.maxMemoryMb ?? DEFAULT_RUNNER_MAX_MEMORY_MB),
     maxOutputBytes: Math.max(256, options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES),

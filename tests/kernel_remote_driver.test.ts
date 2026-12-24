@@ -693,7 +693,7 @@ test('D1 滿血疊加：A-Lang 規則包與 RemoteDomainValidator 同核並聯�
       onTransportError: 'throw',
     });
     await assert.rejects(
-      () =>
+      async () =>
         strictValidator({
           before: snap.state,
           after: snap.state,

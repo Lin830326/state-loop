@@ -226,11 +226,11 @@ export class Harness2ExternalValidator {
       epochId: options.preregisteredHoldout.suiteId,
       domain: options.domain,
       minSampleTimestamp: options.preregisteredHoldout.registeredAt,
+      maxSampleTimestamp: options.preregisteredHoldout.registeredAt,
       sampleCount: 10,
       rhoBudgetTotal: options.holdoutRhoBudget ?? 1000,
       rhoBudgetRemaining: options.holdoutRhoBudget ?? 1000,
       status: 'active',
-      createdAt: options.preregisteredHoldout.registeredAt,
     });
 
     const checkRule = (ruleName: string, input: Record<string, unknown>) => {
@@ -332,7 +332,7 @@ export class Harness2ExternalValidator {
       governanceMode: 'direct_tx',
       rulePacks: rulePack ? [rulePack] : [],
       validators: [ledgerValidator],
-      crystallizationMode: 'off',
+      crystallizationMode: 'suggest',
       dbPath: options.dbPath,
     });
 

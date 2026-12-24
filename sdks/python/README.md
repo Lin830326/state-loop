@@ -29,6 +29,10 @@ with SLRunnerClient(SLRunnerConfig(base_url="http://127.0.0.1:8787")) as client:
     print(res.next_state, res.code_digest)
 ```
 
+### 驗證 Token
+
+Runner 設有 `SL_RUNNER_AUTH_TOKEN` 時，傳入 `SLRunnerConfig(auth_token=...)`，或在用戶端行程設定同名環境變數。Token 不會出現在 `repr` 或 SDK 日誌中。
+
 ### 非同步用法
 
 ```python

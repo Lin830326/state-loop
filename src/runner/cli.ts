@@ -23,6 +23,14 @@ const host = process.env.SL_RUNNER_HOST?.trim() || '127.0.0.1';
 const port = readIntEnv('SL_RUNNER_PORT', 8787);
 const authToken = process.env.SL_RUNNER_AUTH_TOKEN?.trim() || undefined;
 const allowInsecureNoAuth = process.env.SL_RUNNER_ALLOW_INSECURE_NO_AUTH === '1';
+const extraHosts = (process.env.SL_RUNNER_ALLOWED_HOSTS ?? '')
+  .split(',')
+  .map((h) => h.trim())
+  .filter(Boolean);
+// 迴環名稱一併保留，否則容器 HEALTHCHECK（Host: 127.0.0.1）會被擋下
+const allowedHosts = extraHosts.length
+  ? [...extraHosts, 'localhost', '127.0.0.1', '::1']
+  : undefined;
 
 const runner = createTransformRunnerServer({
   host,
@@ -30,6 +38,7 @@ const runner = createTransformRunnerServer({
   socketPath,
   authToken,
   allowInsecureNoAuth,
+  allowedHosts,
   maxBodyBytes: readIntEnv('SL_RUNNER_MAX_BODY_BYTES', DEFAULT_RUNNER_MAX_BODY_BYTES),
   maxConcurrency: readIntEnv('SL_RUNNER_MAX_CONCURRENCY', DEFAULT_RUNNER_MAX_CONCURRENCY),
   maxTimeoutMs: readIntEnv('SL_RUNNER_MAX_TIMEOUT_MS', DEFAULT_RUNNER_MAX_TIMEOUT_MS),

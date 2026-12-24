@@ -1225,7 +1225,7 @@ async function build(): Promise<void> {
   }
 
   console.log(
-    `Built ${builtCount} zero-dependency ESM modules + ${dtsEntries.length} parity-verified .d.ts files (${autoAddedCount} auto-synced runtime exports) into dist/ (Node >= 22.12 compatible).`,
+    `Built ${builtCount} zero-dependency ESM modules + ${dtsEntries.length} parity-verified .d.ts files (${autoAddedCount} auto-synced runtime exports) into dist/ (Node >= 22.13 compatible).`,
   );
 }
 

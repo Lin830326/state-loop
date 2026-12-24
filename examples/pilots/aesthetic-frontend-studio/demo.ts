@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import type { ActorContext } from '../../../src/index.ts';
 import { EpistemicSecurityError } from '../../../src/index.ts';
 import { AestheticFrontendStudioApp } from './app.ts';
+import type { StudioProjectItem } from './renderer.ts';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_OUT_DIR = resolve(CURRENT_DIR, 'output');
@@ -103,7 +104,7 @@ async function main(): Promise<void> {
     );
 
     // 階段 4：連續新增 4 件典藏作品，驗證第 4 件以不同中文 goal 自動命中 0-Token 結晶 Action
-    const extraWorks = [
+    const extraWorks: StudioProjectItem[] = [
       {
         id: 'tamsui-timber-teahouse',
         code: 'FIG. 04',

@@ -20,10 +20,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
 
@@ -38,6 +40,12 @@ jobs:
             console.log('Zero npm dependencies verified.');
           "
 
+      - name: Type check (compiler installed for this job only)
+        run: |
+          npm install --no-save --no-package-lock --ignore-scripts typescript@5.9.3 @types/node@24.19.5
+          node node_modules/typescript/bin/tsc --noEmit
+          git diff --exit-code -- package.json
+
       - name: Build zero-dependency dist/*.mjs and run OSS hygiene check
         run: npm run oss:check
 
@@ -49,3 +57,100 @@ jobs:
 
       - name: Run 6-case AI Security Red-Team Benchmark (pure Node 24)
         run: npm run demo:security:node
+
+  full-tests:
+    name: Node 24 + Z3 + A-Lang 2.4.1 (complete test suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Checkout A-Lang v2.4.1
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: Lin830326/alang
+          ref: f042a600c9b33a0a7bcfc0b125abffea8b3ad7d1 # v2.4.1
+          path: alang-src
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: alang-src/go/go.mod
+          cache: false
+
+      - name: Install Z3 and build alang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          (cd alang-src/go && go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/bin/alang" ./cmd/alang)
+          rm -rf alang-src
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Build
+        run: npm run build
+
+      - name: Run the complete test suite
+        run: |
+          z3 --version
+          alang version
+          npm test
+
+  windows-node-tests:
+    name: Windows Node 24 core tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Build
+        run: npm run build
+
+      - name: Run pure Node 24 core test suites
+        run: npm run test:node
+
+      - name: Run 6-case AI Security Red-Team Benchmark (pure Node 24)
+        run: npm run demo:security:node
+
+  minimum-node:
+    name: Built package on the lowest supported Node (22.13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # 建置需要 Node 24（stripTypeScriptTypes），之後切回最低版本驗證產物
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Build
+        run: npm run build
+
+      - name: Setup Node.js 22.13.0
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.13.0'
+
+      - name: Import every subpath, CLI --version, MCP initialize
+        run: node scripts/smoke-dist.mjs

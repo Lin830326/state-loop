@@ -18,7 +18,7 @@
 
 <p>
   <a href="https://github.com/Lin830326/state-loop/releases/latest"><img src="https://img.shields.io/github/v/release/Lin830326/state-loop?color=0b7285" alt="Latest Release"/></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D22.12%20%7C%2024-339933?logo=node.js&logoColor=white" alt="Node >= 22.12 | 24"/></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D22.13%20%7C%2024-339933?logo=node.js&logoColor=white" alt="Node >= 22.13 | 24"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"/></a>
   <a href="src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite%20WAL-blue" alt="Persistence: node:sqlite WAL"/></a>
@@ -33,7 +33,7 @@
 
 ---
 
-> **100% user-space Node.js `>= 22.12` / `24` · Zero npm dependencies (`dependencies: {}`, `devDependencies: {}`) · Zero GPU · 100% local.**  
+> **100% user-space Node.js `>= 22.13` / `24` · Zero npm dependencies (`dependencies: {}`, `devDependencies: {}`) · Zero GPU · 100% local.**  
 > Pick your landing path: **(1) Coding Agent Shield** (`npx state-loop init | mcp | hook | audit-skill | ui` with a **12-tool** multi-process SQLite MCP server), or **(2) 5-line App Tool Firewall** (`guardTool()` / `createToolFirewall()`) for Node.js, ERP, and MCP backends.
 
 **Give this to your coding agent** (Claude Code, Cursor, Codex, Antigravity, Gemini CLI):

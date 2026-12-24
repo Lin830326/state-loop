@@ -1,6 +1,6 @@
 # State-Loop (`v0.9.0`)
 
-> Zero-dependency Node.js `>= 22.12` / `24` (`node:sqlite` WAL, `Worker --permission`, `vm.createContext`) Tool Firewall, Coding Agent PreToolUse Hook, Skill Supply-Chain Auditor, and `State over Action` + `Dual-Loop` governance kernel — draft/verify/commit/rollback, CaMeL dual-domain taint isolation, multi-process `SqliteStateDriver`, 0-token replay, 12-tool MCP stdio server, local Inspector UI, and optional compile-time A-Lang + Z3 checks.
+> Zero-dependency Node.js `>= 22.13` / `24` (`node:sqlite` WAL, `Worker --permission`, `vm.createContext`) Tool Firewall, Coding Agent PreToolUse Hook, Skill Supply-Chain Auditor, and `State over Action` + `Dual-Loop` governance kernel — draft/verify/commit/rollback, CaMeL dual-domain taint isolation, multi-process `SqliteStateDriver`, 0-token replay, 12-tool MCP stdio server, local Inspector UI, and optional compile-time A-Lang + Z3 checks.
 
 ## Subpath Exports (Modular Zero-Dependency Package)
 
@@ -33,7 +33,7 @@ npm run test:core
 # Full node:test suite (including optional alang Z3 suites)
 npm test
 
-# Build zero-dependency dist/*.mjs (Node >= 22.12 compatible) + OSS release hygiene check
+# Build zero-dependency dist/*.mjs (Node >= 22.13 compatible) + OSS release hygiene check
 npm run oss:check
 
 # 30-second offline Tool Firewall + CaMeL + 1s Undo demo

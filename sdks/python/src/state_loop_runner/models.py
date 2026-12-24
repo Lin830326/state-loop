@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence
 
@@ -49,6 +50,11 @@ class SLRunnerConfig:
     default_timeout_ms: int = 5000
     default_max_memory_mb: int = 128
     default_max_output_bytes: int = 10 * 1024 * 1024
+    # Bearer token; repr=False keeps it out of logs and tracebacks.
+    auth_token: Optional[str] = field(
+        default_factory=lambda: os.environ.get("SL_RUNNER_AUTH_TOKEN"),
+        repr=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -125,11 +131,14 @@ def resolve_client_kwargs(
         timeout=cfg.request_timeout_s,
         connect=cfg.connect_timeout_s,
     )
+    token = (cfg.auth_token or "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     if transport is not None:
         return {
             "base_url": cfg.base_url.rstrip("/"),
             "transport": transport,
             "timeout": timeout,
+            "headers": headers,
         }
     if cfg.socket_path:
         uds_transport = (
@@ -141,10 +150,12 @@ def resolve_client_kwargs(
             "base_url": "http://sl-runner.local",
             "transport": uds_transport,
             "timeout": timeout,
+            "headers": headers,
         }
     return {
         "base_url": cfg.base_url.rstrip("/"),
         "timeout": timeout,
+        "headers": headers,
     }
 
 

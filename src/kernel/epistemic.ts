@@ -20,7 +20,9 @@ export type EpistemicErrorCode =
   | 'E_EPISTEMIC_TAINT_VIOLATION'
   | 'E_EPISTEMIC_ECHO_CHAMBER'
   | 'E_OPINION_SIMPLEX'
-  | 'E_UNPROVEN_PROMOTION_GATE';
+  | 'E_UNPROVEN_PROMOTION_GATE'
+  | 'E_APPRENTICESHIP_EMPTY_FIELD'
+  | 'E_ZERO_MEMORIZATION_LEAK';
 
 /** 認知安全格違規、女巫回音室或晉升門檻不足時拋出的結構化錯誤 */
 export class EpistemicSecurityError extends Error {
