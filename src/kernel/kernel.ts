@@ -1812,7 +1812,8 @@ export class StateKernel<TState = unknown> {
           `事務 ${txId} 在重算期間已被其他呼叫或行程變更（例如剛完成核准），請重新讀取後再試`,
         );
       }
-      latestTx.commitClaim = undefined;
+      // 版本沒動但提交結果仍不明時，標記要留著：遲到的提交可能在重算之後才生效
+      this.assertClaimUnchanged(latestTx, txSnapshot);
 
       latestTx.rebasedFromVersion = prevBase;
       latestTx.rebaseCount = (latestTx.rebaseCount ?? 0) + 1;
@@ -2009,12 +2010,15 @@ export class StateKernel<TState = unknown> {
     tx.flowContext = step.ctx;
     const rejectedStates = this.flowPolicy.rejectedStates ?? ['rejected'];
     if (rejectedStates.includes(step.ctx.state)) {
-      tx.status = 'rejected';
-      tx.error = `流程進入駁回終態：${step.ctx.state}`;
+      const unknown = tx.commitClaim !== undefined && currentVersion !== tx.baseVersion;
+      const reason = `流程進入駁回終態：${step.ctx.state}`;
+      tx.status = unknown ? 'failed' : 'rejected';
+      tx.error = unknown ? `${commitOutcomeUnknown(tx, currentVersion)}；${reason}` : reason;
     }
     tx.updatedAt = new Date().toISOString();
     this.atomic(() => {
-      this.assertUnchanged(txId, loadedRevision);
+      const stored = this.assertUnchanged(txId, loadedRevision);
+      if (stored) this.assertClaimUnchanged(stored, tx);
       this.persistTx(tx);
     });
     return tx;
@@ -2502,9 +2506,7 @@ export class StateKernel<TState = unknown> {
     return this.atomic(() => {
       const tx = { ...this.requireTx(txId, actor.tenantId) };
       this.assertDecidable(tx, 'reject');
-      if (tx.commitClaim && !seen.commitClaim) {
-        throw new TransactionDecisionError('TX_CONCURRENT_UPDATE', `事務 ${txId} 剛開始提交，請重新讀取後再試`);
-      }
+      this.assertClaimUnchanged(tx, seen);
       const unknown = tx.commitClaim !== undefined && head !== tx.baseVersion;
       tx.error = unknown ? `${commitOutcomeUnknown(tx, head)}；駁回原因：${reason}` : `事務已被駁回：${reason}`;
       tx.commitClaim = undefined;
@@ -4700,6 +4702,13 @@ export class StateKernel<TState = unknown> {
     if (refusal) throw new TransactionDecisionError(refusal.code, refusal.message);
   }
 
+  /** 須在 atomic() 內呼叫：等待期間有人開始提交過，就不能用先前讀到的結果判斷 */
+  private assertClaimUnchanged(latest: KernelTransaction<TState>, seen: KernelTransaction<TState>): void {
+    if (latest.commitClaim?.holder !== seen.commitClaim?.holder) {
+      throw new TransactionDecisionError('TX_CONCURRENT_UPDATE', `事務 ${latest.txId} 在處理期間曾開始提交，請重新讀取後再試`);
+    }
+  }
+
   /** 須在 atomic() 內呼叫：儲存中的事務自讀取後被別人改過就拒絕寫回 */
   private assertUnchanged(txId: string, loadedRevision: string): KernelTransaction<TState> | undefined {
     const stored = this.store.loadTransactionById?.<TState>(txId);
@@ -4735,8 +4744,10 @@ export class StateKernel<TState = unknown> {
         this.store.saveTransaction({ ...stored, commitClaim: { holder, expiresAt: Date.now() + COMMIT_CLAIM_MS } });
         return true;
       });
+    let earlier: string | undefined;
     const claimed = this.atomic(() => {
       const stored = this.assertUnchanged(txId, loadedRevision);
+      earlier = stored?.commitClaim?.holder;
       if (stored) {
         this.store.saveTransaction({ ...stored, commitClaim: { holder, expiresAt: Date.now() + COMMIT_CLAIM_MS } });
       }
@@ -4750,7 +4761,9 @@ export class StateKernel<TState = unknown> {
         this.atomic(() => {
           const stored = this.store.loadTransactionById?.<TState>(txId);
           if (stored?.commitClaim?.holder === holder) {
-            this.store.saveTransaction({ ...stored, commitClaim: mayBeApplied ? { holder, expiresAt: 0 } : undefined });
+            // 這次確定沒生效，不代表更早那次也沒有：先前留下的標記要還原
+            const left = mayBeApplied ? holder : earlier;
+            this.store.saveTransaction({ ...stored, commitClaim: left ? { holder: left, expiresAt: 0 } : undefined });
           }
         });
       } catch {

@@ -262,48 +262,73 @@ export function parseSandboxResult(resultJson: string, maxOutputBytes: number): 
 
 /**
  * 沙盒內的序列化器原始碼（在 guest 程式執行前求值）。超大字串若讓 JSON.stringify 攤平會是單次配置，
- * 因此邊走邊扣預算。扣的量一定不高於真正輸出的長度：陣列索引與被省略的屬性不算鍵名。
+ * 因此邊走邊扣預算；扣的量一定不高於真正輸出的長度（被省略的屬性不算）。
  */
 export const BOUNDED_STRINGIFY_SOURCE =
   '(function() {' +
   '  const _stringify = JSON.stringify;' +
   '  const _isArray = Array.isArray;' +
+  '  const _Array = Array;' +
   '  const _String = String;' +
   '  const _Error = Error;' +
+  '  const _create = Object.create;' +
   '  const _protoOf = Object.getPrototypeOf;' +
   '  const _keys = Object.keys;' +
   '  const _objectProto = Object.prototype;' +
-  // 大陣列逐項呼叫 replacer 很慢（會擠掉轉換的時限）：純資料且確定不超限時走原生快速路徑
+  '  const NOT_PLAIN = _create(null);' +
+  // 大陣列逐項呼叫 replacer 很慢（會擠掉轉換的時限）：先抄成純資料並扣預算，再走原生快速路徑。
+  // 抄寫時每個值只讀一次，getter 或 Proxy 第二次才回傳的巨大內容進不了序列化。
   '  return function(value, limit) {' +
   '    let left = limit;' +
   '    let objects = 0;' +
-  '    const fits = function(v, depth) {' +
-  '      if (typeof v === "string") return (left -= v.length) >= 0;' +
-  '      if (v === null || typeof v !== "object") return (left -= 1) >= 0;' +
-  '      if (depth > 200 || ++objects > 100000 || v.toJSON !== undefined) return false;' +
+  '    let props = 0;' +
+  '    const copyPlain = function(v, depth) {' +
+  '      const t = typeof v;' +
+  '      if (t === "string") return (left -= v.length + 2) < 0 ? NOT_PLAIN : v;' +
+  '      if (v === null || t === "number" || t === "boolean") return (left -= 1) < 0 ? NOT_PLAIN : v;' +
+  '      if (t !== "object" || depth > 200 || ++objects > 100000 || v.toJSON !== undefined) return NOT_PLAIN;' +
+  '      left -= 1;' +
   '      if (_isArray(v)) {' +
-  '        for (let i = 0; i < v.length; i++) {' +
+  '        const n = v.length;' +
+  '        if ((left -= n) < 0) return NOT_PLAIN;' +
+  '        const out = new _Array(n);' +
+  '        for (let i = 0; i < n; i++) {' +
   '          const item = v[i];' +
-  '          if (typeof item === "number" ? (left -= 1) < 0 : !fits(item, depth + 1)) return false;' +
+  '          if (typeof item === "number") { left -= 1; out[i] = item; continue; }' +
+  '          const c = item === undefined ? null : copyPlain(item, depth + 1);' +
+  '          if (c === NOT_PLAIN) return NOT_PLAIN;' +
+  '          out[i] = c;' +
   '        }' +
-  '        return true;' +
+  '        return left < 0 ? NOT_PLAIN : out;' +
   '      }' +
   '      const proto = _protoOf(v);' +
-  '      if (proto !== _objectProto && proto !== null) return false;' +
+  '      if (proto !== _objectProto && proto !== null) return NOT_PLAIN;' +
   '      const keys = _keys(v);' +
+  '      if ((props += keys.length) > 500000) return NOT_PLAIN;' +
+  '      const out = _create(null);' +
   '      for (let i = 0; i < keys.length; i++) {' +
-  '        if ((left -= keys[i].length) < 0 || !fits(v[keys[i]], depth + 1)) return false;' +
+  '        const item = v[keys[i]];' +
+  '        if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;' +
+  '        if ((left -= keys[i].length + 4) < 0) return NOT_PLAIN;' +
+  '        const c = copyPlain(item, depth + 1);' +
+  '        if (c === NOT_PLAIN) return NOT_PLAIN;' +
+  '        out[keys[i]] = c;' +
   '      }' +
-  '      return true;' +
+  '      return out;' +
   '    };' +
-  '    if (fits(value, 0)) return _stringify(value);' +
+  '    const plain = copyPlain(value, 0);' +
+  '    if (plain !== NOT_PLAIN) return _stringify(plain);' +
   '    let budget = limit;' +
+  '    let root = true;' +
   '    return _stringify(value, function(key, v) {' +
+  '      if (typeof v === "object" && v instanceof _String) v = _String(v);' +
   '      const t = typeof v;' +
-  '      const size = t === "string" || (t === "object" && v instanceof _String) ? v.length : 1;' +
-  '      if (_isArray(this)) budget -= size;' +
-  '      else if (t === "undefined" || t === "function" || t === "symbol") return v;' +
-  '      else budget -= key.length + size;' +
+  '      const omitted = t === "undefined" || t === "function" || t === "symbol";' +
+  '      if (root) root = false;' +
+  '      else if (_isArray(this)) budget -= 1;' +
+  '      else if (omitted) return v;' +
+  '      else budget -= key.length + 4;' +
+  '      budget -= t === "string" ? v.length + 2 : 1;' +
   '      if (budget < 0) {' +
   '        const e = new _Error("轉換結果超過上限 (" + limit + " bytes)");' +
   '        e.code = "RUNTIME_OUTPUT_LIMIT_EXCEEDED";' +

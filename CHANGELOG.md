@@ -77,6 +77,8 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - TypeScript declarations missed options and declared a method that does not exist. Interfaces and types are now copied from the source, and CI compares the rest. The Python client's `health()` reported wrong concurrency values.
 - An undo while another process committed could later restore the wrong version.
 - Lessons stored by releases before 0.9.4 were not found because the default tenant had changed.
+- On Windows, scripts of the file sandbox could not read their own folder when the temp path was a short name such as `C:\Users\RUNNER~1`.
+- The hook now also denies downloads that reach an interpreter as a here-string, through `source /dev/stdin`, or as the code of `node -e`, `perl -e` and `ruby -e`.
 
 ---
 

@@ -104,6 +104,7 @@ export const HOOK_PATTERNS = {
   catHeredoc: /\$\(\s{0,8}cat\s{1,8}<<(-?)\s{0,8}(['"])([A-Za-z_]\w{0,63})\2[ \t]{0,8}\r?\n/y,
   closeParen: /\s{0,200}\)/y,
   emptyParen: /[ \t]{0,8}\)/y,
+  plainDelimiter: /^(?:\\?[\w.-]+|'[^'\\\n]+'|"[^"\\$`\n]+")$/,
   plainSub: /^\s{0,8}(?:cat|git|date|pwd|basename|dirname|whoami|hostname)\b[^;|&<>`$()\n]{0,400}$/,
   runVariable: /^(?:PATH|ENV|IFS|BASH\w{0,40}|LD_\w{0,40}|GIT_\w{0,40}|PROMPT_COMMAND|PS\d|\w{0,40}(?:EDITOR|PAGER))\+?=/,
   systemConfig: /^(?:\/etc\/|~\/\.[^/]{0,100}$)/,
@@ -111,8 +112,9 @@ export const HOOK_PATTERNS = {
     /[^/]\.(?:md|markdown|mdx|txt|rst|adoc|jsonc?|json5|ya?ml|toml|ini|csv|tsv|html?|s?css|svg|xml|log|sql|py|[cm]?[jt]s|[jt]sx|java|kt|go|rs|c|h|cpp|hpp|cs|rb|php|swift|lua|vue|svelte|alang)$/i,
   codeRunsInput:
     /\b(?:exec\w{0,10}|eval|Function|iex|Invoke-Expression|popen[23]?|system|subprocess|spawn\w{0,6}|fork|child_process|vm|runIn\w{1,12}|run_\w{1,8}|runpy|(?<!\bre\.)_?compile|startfile|import(?=\s{0,4}\()|__import__|importlib|pickle|marshal|ctypes|pty|shell(?=\s{0,4}=)|Interactive\w{1,14}|runsource|runcode|require\s{0,4}\(\s{0,4}[^'"\s])\b/i,
-  downloadedCode: /^\s{0,8}(?:\$\(|`)\s{0,8}(?:sudo\s{1,8})?(?:curl|wget|fetch)\b/i,
+  downloadedCode: /(?:^|[;&|\n])\s{0,8}(?:\$\(|`)\s{0,8}(?:sudo\s{1,8})?(?:curl|wget|fetch)\b/i,
   shellCodeFlag: /^-[a-zA-Z]{0,6}c$/,
+  scriptCodeFlag: /^-(?:c|e|p|pe|ne|-eval|-print)$/,
   downloader: /\b(?:curl|wget|fetch)\b/i,
   pipedShell: /^\s{0,64}(?:ba?sh|zsh|sh|pwsh|powershell|node|python3?)\b/i,
   psDownloader: /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b/i,
@@ -285,6 +287,7 @@ function lexShell(
   let heredocNext = false;
   let heredocQuoted = false;
   let heredocTabs = false;
+  let heredocAt = 0;
   const pending: Array<{ delim: string; quoted: boolean; tabs: boolean }> = [];
   /** 結尾在哪一行看法不只一種（多了空白、右括號、換行格式混用、沒有結尾）：本文一律掃描 */
   let unclearEnd = /\r\n/.test(cmd) && /(?:^|[^\r])\n/.test(cmd);
@@ -309,6 +312,7 @@ function lexShell(
     count.words += 1;
     if (count.words > MAX_LEXED_WORDS) throw new TooManyWords();
     if (heredocNext) {
+      unclearEnd ||= !RX.plainDelimiter.test(cmd.slice(heredocAt, i));
       pending.push({ delim: word.replace(/\\/g, ''), quoted: heredocQuoted, tabs: heredocTabs });
       heredocNext = false;
     } else if (redirectNext) {
@@ -355,6 +359,8 @@ function lexShell(
         let end = cmd.indexOf('\n', i);
         if (end === -1) end = n;
         closed = endsDoc(cmd.slice(i, end), delim, tabs);
+        // 未加引號的本文，行尾反斜線會把兩行接成一行：結尾可能提早或延後
+        if (!quoted && cmd[i - 2] === '\\') unclearEnd = true;
         if (closed) stop = i;
         i = end + 1;
       }
@@ -499,7 +505,9 @@ function lexShell(
       else if (next === '\n') i += 2;
       else {
         noteCommandSub();
+        const feeds = { outer: seg, at: seg.words.length, file: false, prefix: word };
         endSegment();
+        seg.feeds = feeds;
         i += 1;
       }
     } else if (c === '$' && next === '{') {
@@ -537,6 +545,7 @@ function lexShell(
         heredocTabs = cmd[i + 2] === '-';
         i += heredocTabs ? 3 : 2;
         while (cmd[i] === ' ' || cmd[i] === '\t') i += 1;
+        heredocAt = i;
         heredocQuoted = cmd[i] === "'" || cmd[i] === '"' || cmd[i] === '\\';
       } else i += 1;
     } else if ((c === '{' || c === '}') && (has || (c === '{' && next === '}'))) {
@@ -890,26 +899,42 @@ function stdinIsData(words: string[]): boolean {
 }
 
 /** 這個指令（已去掉 sudo、env 之類的前綴）會把標準輸入當程式執行 */
-const runsStdin = (words: string[]): boolean => isCommand(words[0]!, PIPE_TARGETS) && !stdinIsData(words);
+const runsStdin = (words: string[]): boolean =>
+  (isCommand(words[0]!, PIPE_TARGETS) && !stdinIsData(words)) || (isCommand(words[0]!, set('source .')) && words[1] === '/dev/stdin');
 
 /** 接在這些字詞後面的那個字詞會被執行；file：它是檔案，否則是程式碼本身 */
 function runsWordAt(before: string[], file: boolean): boolean {
   const { head, args } = headOf(before);
-  if (file) return (isCommand(head, PIPE_TARGETS) || isCommand(head, set('source .'))) && args.every((w) => w.startsWith('-'));
-  return before.length === 0 || isCommand(head, set('eval iex invoke-expression')) || (isCommand(head, PIPE_TARGETS) && RX.shellCodeFlag.test(args.at(-1) ?? ''));
+  if (file) {
+    // bash -o pipefail <(…)：旗標的值不是腳本
+    const isFlag = (w: string, i: number): boolean => /^[-+]/.test(w) || /^[-+][a-zA-Z]{0,6}[oO]$/.test(args[i - 1] ?? '');
+    return (isCommand(head, PIPE_TARGETS) || isCommand(head, set('source .'))) && args.every(isFlag);
+  }
+  if (head === '' || isCommand(head, set('eval iex invoke-expression'))) return true;
+  const flag = isCommand(head, CODE_INTERPRETERS) ? RX.scriptCodeFlag : RX.shellCodeFlag;
+  return isCommand(head, PIPE_TARGETS) && flag.test(args.at(-1) ?? '');
+}
+
+/** 到目前為止的字詞是會把標準輸入當程式的指令：接下來的 here-string 會被執行 */
+function runsHereString(before: string[]): boolean {
+  const { head, args } = headOf(before);
+  return head !== '' && runsStdin([head, ...args]);
 }
 
 /** 遠端下載／編碼執行類：依斷詞後的管線段判斷，引號內的文字是資料 */
 function detectPipelines(segs: Segment[], hit: (code: string, label: string) => void): void {
   const stages = new Map<string, { download: boolean; psDownload: boolean; decode: boolean }>();
-  for (const { words, redirects, stmt, stage, feeds } of segs) {
+  for (const { words, redirects, stmt, stage, feeds, herestring } of segs) {
     const has = (names: ReadonlySet<string>): boolean => words.some((w) => isCommand(w, names));
     const fedTo = feeds ? [...feeds.outer.words.slice(0, feeds.at), feeds.prefix].filter(Boolean) : [];
-    if (feeds && has(DOWNLOADERS) && runsWordAt(fedTo, feeds.file)) {
+    // x=$(curl …) 只是存起來
+    const stored = feeds?.prefix && headOf(fedTo).head === '';
+    if (feeds && !stored && has(DOWNLOADERS) && (runsWordAt(fedTo, feeds.file) || (feeds.outer.herestring && runsHereString(fedTo)))) {
       hit('REMOTE_PIPE_EXEC', '遠端下載直接執行（bash <(curl …)、eval $(curl …)）');
     }
     const code = words.findIndex((w) => RX.downloadedCode.test(w));
-    if (code !== -1 && runsWordAt(words.slice(0, code), false)) {
+    const given = words.slice(0, Math.max(code, 0));
+    if (code !== -1 && !/^\w{1,60}\+?=/.test(words[code]!) && (runsWordAt(given, false) || (herestring && runsHereString(given)))) {
       hit('REMOTE_PIPE_EXEC', '遠端下載直接執行（bash -c "$(curl …)"）');
     }
     const head = words[0] ?? '';

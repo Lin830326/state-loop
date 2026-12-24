@@ -11,7 +11,7 @@ import { StateKernel, StaleTransactionError } from '../src/kernel/kernel.ts';
 import { createGuardedKernel } from '../src/kernel/presets.ts';
 import { SqliteStateDriver } from '../src/kernel/sqlite-driver.ts';
 import { InMemoryKernelStore, SqliteKernelStore } from '../src/kernel/store.ts';
-import { InMemoryStateDriver } from '../src/kernel/types.ts';
+import { InMemoryStateDriver, RemoteVersionConflictError, type StateDriver } from '../src/kernel/types.ts';
 import { removeTempDir } from './helpers/tmp.ts';
 
 interface Items {
@@ -615,6 +615,114 @@ test('外部儲存已套用、紀錄卻沒寫成：之後不可重算再套用�
       stateStore.close();
     });
   }
+});
+
+/** 遠端狀態：驗版本後才套用；mode 決定下一次提交怎麼失敗 */
+function remoteDriver() {
+  const inner = memoryDriver();
+  const remote = { late: undefined as undefined | (() => Promise<void>), mode: 'ok', readDelayMs: 0 };
+  const items = () => inner.getFullState().items;
+  const driver: StateDriver<Items> = {
+    domain: 'd',
+    getCurrentVersion: () => inner.getCurrentVersion(),
+    cloneState: (state) => inner.cloneState(state),
+    readState: (actor) => inner.readState(actor),
+    getVersionState: () => undefined,
+    rollbackState: async () => inner.getFullState(),
+    readSnapshot: async (actor) => {
+      const snapshot = { state: await inner.readState(actor), version: inner.getCurrentVersion() };
+      if (remote.readDelayMs) await sleep(remote.readDelayMs);
+      return snapshot;
+    },
+    commitState: async (state, meta) => {
+      const { mode } = remote;
+      remote.mode = 'ok';
+      const send = async () => {
+        if (meta.version !== inner.getCurrentVersion() + 1) {
+          throw new RemoteVersionConflictError('conflict', { actualVersion: inner.getCurrentVersion() });
+        }
+        await inner.commitState(state, meta);
+      };
+      if (mode === 'late') {
+        remote.late = send;
+        throw new Error('timeout');
+      }
+      if (mode === 'late arrives first') await remote.late!();
+      await send();
+      if (mode === 'response lost') throw new Error('response lost');
+    },
+  };
+  return { driver, remote, items };
+}
+
+async function approvedOnRemote() {
+  const { driver, remote, items } = remoteDriver();
+  const kernel = new StateKernel<Items>({ driver, store: new InMemoryKernelStore(), governanceMode: 'approval_gate' });
+  const txId = await stagedIn(kernel);
+  await kernel.approveTransaction(txId, ACTOR);
+  return { items, remote, kernel, txId };
+}
+
+const UNKNOWN = { code: 'TX_COMMIT_OUTCOME_UNKNOWN' };
+
+test('提交逾時後重試遇到版本衝突：第一次可能已生效，不可重算再套用', async () => {
+  const { items, remote, kernel, txId } = await approvedOnRemote();
+  remote.mode = 'late';
+  await assert.rejects(kernel.commitTransaction(txId, ACTOR), /timeout/);
+  remote.mode = 'late arrives first';
+  await assert.rejects(kernel.commitTransaction(txId, ACTOR), StaleTransactionError);
+  await assert.rejects(kernel.rebaseTransaction(txId, ACTOR), UNKNOWN);
+  assert.deepEqual(items(), ['x']);
+});
+
+test('提交逾時後在版本未動時重算：遲到的提交生效後，不可再重算套用', async () => {
+  const { items, remote, kernel, txId } = await approvedOnRemote();
+  remote.mode = 'late';
+  await assert.rejects(kernel.commitTransaction(txId, ACTOR), /timeout/);
+  await kernel.rebaseTransaction(txId, ACTOR);
+  await remote.late!();
+  await kernel.approveTransaction(txId, ACTOR);
+  await assert.rejects(kernel.commitTransaction(txId, ACTOR), StaleTransactionError);
+  await assert.rejects(kernel.rebaseTransaction(txId, ACTOR), UNKNOWN);
+  assert.deepEqual(items(), ['x']);
+});
+
+test('重算期間有人提交且沒收到回應：重算要重來，不可蓋掉那次提交的標記', async () => {
+  const { items, remote, kernel, txId } = await approvedOnRemote();
+  remote.readDelayMs = 100;
+  const rebasing = assert.rejects(kernel.rebaseTransaction(txId, ACTOR), { code: 'TX_CONCURRENT_UPDATE' });
+  await sleep(20);
+  remote.readDelayMs = 0;
+  remote.mode = 'response lost';
+  await assert.rejects(kernel.commitTransaction(txId, ACTOR), /response lost/);
+  await rebasing;
+  await assert.rejects(kernel.rebaseTransaction(txId, ACTOR), UNKNOWN);
+  assert.deepEqual(items(), ['x']);
+});
+
+test('alang_flow 提交沒收到回應後走到駁回終態：狀態是 failed 並說明可能已生效', async () => {
+  const pack = {
+    getFlowGatePrincipals: () => ({}),
+    getFlowEdgePassedGates: () => [],
+    getModuleHash: async () => 'h',
+    createFlow: () => ({ state: 'review' }),
+    stepFlow: (_f: string, _c: unknown, action: string) =>
+      ({ ok: true, ctx: { state: action === 'ship' ? 'done' : 'rejected' }, effects: action === 'ship' ? ['commit'] : [] }),
+  };
+  const { driver, remote, items } = remoteDriver();
+  const kernel = new StateKernel<Items>({
+    driver,
+    store: new InMemoryKernelStore(),
+    governanceMode: 'alang_flow',
+    flowPolicy: { pack: pack as never, flowName: 'f', commitEffect: 'commit' },
+  });
+  const tx = await kernel.evolveState({ actor: ACTOR, goal: 'g', transformCode: "(s) => ({ items: [...s.items, 'x'] })" });
+  remote.mode = 'response lost';
+  await assert.rejects(kernel.advanceTransaction(tx.txId, 'ship', ACTOR), /response lost/);
+  const closed = await kernel.advanceTransaction(tx.txId, 'reject', ACTOR);
+  assert.equal(closed.status, 'failed');
+  assert.match(closed.error ?? '', /TX_COMMIT_OUTCOME_UNKNOWN/);
+  assert.deepEqual(items(), ['x']);
 });
 
 test('alang_flow 併發推進同一事務：駁回不會被另一個推進悄悄蓋掉', async () => {
