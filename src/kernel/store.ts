@@ -104,6 +104,8 @@ export interface KernelStore {
     expectedStatuses: readonly OutboxStatus[],
     nextRecord: OutboxEffectRecord,
   ): boolean;
+  /** 選配：更換既有副作用的冪等鍵（認領 0.9.x 自動產生的內容雜湊鍵時使用）；新鍵已存在則回傳 false */
+  rekeyOutboxEffect?(effectId: string, nextRecord: OutboxEffectRecord): boolean;
   saveWatermark?(record: FencingWatermarkRecord): void;
   loadWatermarks?(domain: string): FencingWatermarkRecord[];
   allocateNextFencingToken?(
@@ -329,6 +331,23 @@ export class InMemoryKernelStore implements KernelStore {
     return false;
   }
 
+  rekeyOutboxEffect(effectId: string, nextRecord: OutboxEffectRecord): boolean {
+    const nextKey = this.outboxScopeKey(
+      nextRecord.domain,
+      nextRecord.tenantId,
+      nextRecord.idempotencyKey,
+    );
+    if (this.outbox.has(nextKey)) return false;
+    for (const [k, e] of this.outbox.entries()) {
+      if (e.effectId === effectId) {
+        this.outbox.delete(k);
+        this.outbox.set(nextKey, structuredClone(nextRecord));
+        return true;
+      }
+    }
+    return false;
+  }
+
   saveWatermark(record: FencingWatermarkRecord): void {
     const key = `${record.domain}::${record.tenantId}`;
     const prev = this.watermarks.get(key);
@@ -462,8 +481,8 @@ export class InMemoryKernelStore implements KernelStore {
   listDomains(): string[] {
     const seen = new Set<string>();
     for (const d of this.versions.keys()) seen.add(d);
-    for (const d of this.transactions.keys()) seen.add(d);
-    for (const d of this.lessons.keys()) seen.add(d);
+    for (const tx of this.txs.values()) seen.add(tx.domain);
+    for (const lesson of this.lessons.values()) seen.add(lesson.domain);
     return Array.from(seen).sort();
   }
 
@@ -493,6 +512,47 @@ export type KernelTableName =
  *   - 5 張表全數領域無關，任意軟體 State 皆可無縫持久化與跨重啟恢復
  *   - `loadActions()` 內建 SHA-256 防竄改驗簽，杜絕外部修改 SQLite 檔注入惡意程式碼
  */
+/** 帳本結構版本（PRAGMA user_version）。1 = 冪等鍵一律以「工具名::」開頭，且唯一性以 domain + tenant 為範圍 */
+export const KERNEL_LEDGER_SCHEMA_VERSION = 1;
+
+/** 帳本無法安全開啟（版本過新，或舊資料無法判讀）。絕不把讀不懂的舊紀錄當成「沒執行過」 */
+export class LedgerMigrationError extends Error {
+  readonly code: 'E_LEDGER_SCHEMA_TOO_NEW' | 'E_LEDGER_MIGRATION_FAILED';
+  constructor(code: LedgerMigrationError['code'], message: string) {
+    super(`${code}: ${message}`);
+    this.name = 'LedgerMigrationError';
+    this.code = code;
+  }
+}
+
+const FIREWALL_EFFECT_STATUSES: ReadonlySet<string> = new Set<OutboxStatus>([
+  'pending',
+  'reconciling',
+  'failed_retryable',
+  'delivered',
+  'compensating',
+  'compensated',
+]);
+
+const OUTBOX_TABLE_COLUMNS = `(
+  effect_id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL,
+  tx_id TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  effect_name TEXT NOT NULL,
+  is_compensation INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  attempts INTEGER NOT NULL,
+  max_attempts INTEGER NOT NULL,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  UNIQUE (domain, tenant_id, idempotency_key)
+)`;
+
 export class SqliteKernelStore implements KernelStore {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
@@ -510,6 +570,7 @@ export class SqliteKernelStore implements KernelStore {
       if (this.dbPath !== ':memory:') {
         this.db.exec('PRAGMA busy_timeout = 5000;');
       }
+      this.assertSupportedSchema(this.readUserVersion());
       for (let attempt = 0; attempt <= 12; attempt += 1) {
         try {
           if (this.dbPath !== ':memory:') {
@@ -570,24 +631,7 @@ export class SqliteKernelStore implements KernelStore {
         UNIQUE (domain, tenant_id, name)
       );
 
-      CREATE TABLE IF NOT EXISTS kernel_outbox (
-        effect_id TEXT PRIMARY KEY,
-        idempotency_key TEXT NOT NULL,
-        tx_id TEXT NOT NULL,
-        domain TEXT NOT NULL,
-        tenant_id TEXT NOT NULL,
-        version INTEGER NOT NULL,
-        effect_name TEXT NOT NULL,
-        is_compensation INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        attempts INTEGER NOT NULL,
-        max_attempts INTEGER NOT NULL,
-        last_error TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        UNIQUE (domain, tenant_id, idempotency_key)
-      );
+      CREATE TABLE IF NOT EXISTS kernel_outbox ${OUTBOX_TABLE_COLUMNS};
 
       CREATE TABLE IF NOT EXISTS kernel_fencing_watermarks (
         domain TEXT NOT NULL,
@@ -697,6 +741,7 @@ export class SqliteKernelStore implements KernelStore {
           throw err;
         }
       }
+      this.migrateLedger();
     } catch (err) {
       try {
         this.db.close();
@@ -704,6 +749,120 @@ export class SqliteKernelStore implements KernelStore {
         // ignore secondary close error
       }
       throw err;
+    }
+  }
+
+  private readUserVersion(): number {
+    const row = this.db.prepare('PRAGMA user_version').get() as { user_version: number };
+    return Number(row.user_version);
+  }
+
+  private assertSupportedSchema(version: number): void {
+    if (version <= KERNEL_LEDGER_SCHEMA_VERSION) return;
+    throw new LedgerMigrationError(
+      'E_LEDGER_SCHEMA_TOO_NEW',
+      `帳本結構版本為 ${version}，此版本只支援到 ${KERNEL_LEDGER_SCHEMA_VERSION}。請改用較新的 state-loop 開啟`,
+    );
+  }
+
+  /**
+   * 將 0.9.x 帳本轉成目前格式。整個過程在同一筆交易內：不是全部完成，就是維持原狀並拒絕開啟。
+   */
+  private migrateLedger(): void {
+    if (this.readUserVersion() === KERNEL_LEDGER_SCHEMA_VERSION) return;
+
+    this.runAtomic(() => {
+      const locked = this.readUserVersion();
+      this.assertSupportedSchema(locked);
+      if (locked === KERNEL_LEDGER_SCHEMA_VERSION) return; // 另一個行程剛完成遷移
+      this.rebuildOutboxIfGloballyUnique();
+      this.normalizeLegacyOutboxRows();
+      this.db.exec(`PRAGMA user_version = ${KERNEL_LEDGER_SCHEMA_VERSION}`);
+    });
+  }
+
+  /** 0.9.1 的冪等鍵是整個資料庫共用一個 UNIQUE；SQLite 無法直接移除該約束，只能重建資料表 */
+  private rebuildOutboxIfGloballyUnique(): void {
+    const indexes = this.db.prepare('PRAGMA index_list(kernel_outbox)').all() as Array<{
+      name: string;
+      unique: number;
+    }>;
+    const isGlobal = indexes.some((idx) => {
+      if (Number(idx.unique) !== 1) return false;
+      const columns = this.db.prepare(`PRAGMA index_info("${idx.name}")`).all() as Array<{
+        name: string;
+      }>;
+      return columns.length === 1 && columns[0].name === 'idempotency_key';
+    });
+    if (!isGlobal) return;
+
+    const columns = `effect_id, idempotency_key, tx_id, domain, tenant_id, version, effect_name,
+      is_compensation, status, attempts, max_attempts, last_error, created_at, updated_at, payload_json`;
+    this.db.exec(`
+      CREATE TABLE kernel_outbox_migrating ${OUTBOX_TABLE_COLUMNS};
+      INSERT INTO kernel_outbox_migrating (${columns})
+        SELECT ${columns} FROM kernel_outbox ORDER BY rowid;
+      DROP TABLE kernel_outbox;
+      ALTER TABLE kernel_outbox_migrating RENAME TO kernel_outbox;
+      CREATE INDEX idx_kernel_outbox_domain_status ON kernel_outbox (domain, tenant_id, status);
+      CREATE INDEX idx_kernel_outbox_scope_key ON kernel_outbox (domain, tenant_id, idempotency_key);
+    `);
+  }
+
+  /** 補上工具名前綴，並把舊狀態名 dispatched 改為 delivered；任何一列讀不懂就整批放棄 */
+  private normalizeLegacyOutboxRows(): void {
+    const rows = this.db
+      .prepare('SELECT effect_id, idempotency_key, effect_name, status, payload_json FROM kernel_outbox')
+      .all() as Array<{
+      effect_id: string;
+      idempotency_key: string;
+      effect_name: string;
+      status: string;
+      payload_json: string;
+    }>;
+    const update = this.db.prepare(
+      'UPDATE kernel_outbox SET idempotency_key = ?, status = ?, payload_json = ? WHERE effect_id = ?',
+    );
+    for (const row of rows) {
+      const fail = (why: string): never => {
+        throw new LedgerMigrationError(
+          'E_LEDGER_MIGRATION_FAILED',
+          `副作用紀錄 ${row.effect_id} ${why}，無法確認是否執行過，因此拒絕開啟。帳本未被修改`,
+        );
+      };
+      let record: OutboxEffectRecord;
+      try {
+        record = JSON.parse(row.payload_json) as OutboxEffectRecord;
+      } catch {
+        return fail('的內容不是有效 JSON');
+      }
+      let status = (row.status === 'dispatched' ? 'delivered' : row.status) as OutboxStatus;
+      let key = row.idempotency_key;
+      // 工具防火牆寫入的紀錄以 undo- 開頭；其餘由 StateKernel 產生，鍵格式沒有變過
+      if (row.effect_id.startsWith('undo-')) {
+        const receipt = record?.payload as { idempotencyKey?: unknown } | undefined;
+        if (typeof receipt?.idempotencyKey !== 'string' || !receipt.idempotencyKey) {
+          return fail('缺少原始冪等鍵');
+        }
+        const scoped = `${row.effect_name}::${receipt.idempotencyKey}`;
+        if (key === receipt.idempotencyKey) {
+          key = scoped;
+          // 0.9.1 把 HTTP 502 這類「可能已送達」的錯誤也標成失敗；一律改為結果不明，交由對帳或人工確認
+          if (row.status === 'failed' || row.status === 'failed_retryable') status = 'pending';
+        } else if (key !== scoped && !key.startsWith(`${scoped}#g`)) {
+          return fail('的冪等鍵格式無法辨識');
+        }
+        if (!FIREWALL_EFFECT_STATUSES.has(status)) {
+          return fail(`的狀態 "${row.status}" 無法辨識`);
+        }
+      }
+      if (key === row.idempotency_key && status === row.status) continue;
+      update.run(
+        key,
+        status,
+        JSON.stringify({ ...record, idempotencyKey: key, status }),
+        row.effect_id,
+      );
     }
   }
 
@@ -1199,6 +1358,32 @@ export class SqliteKernelStore implements KernelStore {
           JSON.stringify(nextRecord),
           effectId,
           ...expectedStatuses,
+        );
+      return Number(res.changes) === 1;
+    });
+  }
+
+  rekeyOutboxEffect(effectId: string, nextRecord: OutboxEffectRecord): boolean {
+    return this.runAtomic(() => {
+      if (
+        this.loadOutboxEffectByKey(
+          nextRecord.domain,
+          nextRecord.tenantId,
+          nextRecord.idempotencyKey,
+        )
+      ) {
+        return false;
+      }
+      const res = this.db
+        .prepare(
+          `UPDATE kernel_outbox SET idempotency_key = ?, updated_at = ?, payload_json = ?
+           WHERE effect_id = ?`,
+        )
+        .run(
+          nextRecord.idempotencyKey,
+          nextRecord.updatedAt,
+          JSON.stringify(nextRecord),
+          effectId,
         );
       return Number(res.changes) === 1;
     });

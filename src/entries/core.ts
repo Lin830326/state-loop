@@ -24,6 +24,7 @@ export type {
 } from '../kernel/presets.ts';
 export { SqliteStateDriver, type SqliteStateDriverOptions } from '../kernel/sqlite-driver.ts';
 export {
+  LedgerMigrationError,
   SqliteKernelStore,
   InMemoryKernelStore,
   computeCodeDigest,
@@ -48,12 +49,16 @@ export {
   guardTool,
   isPathWithinRoot,
   isSensitiveSecretFile,
+  ToolFirewallConfigError,
   type ToolFirewall,
   type GuardToolOptions,
   type GuardToolResult,
   type GuardedToolHandle,
   type ToolInputSchema,
   type OpaqueUntrustedValue,
+  type CreateToolFirewallOptions,
+  type ResolveEffectRequest,
+  type UnresolvedEffect,
 } from '../firewall/tool-firewall.ts';
 export {
   UntrustedPayloadVault,

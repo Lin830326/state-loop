@@ -74,3 +74,159 @@ test("agent_hook_exec_gate：Z3 反例觸發錯誤碼 E_SECRET_FILE_ACCESS_DENIE
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_SECRET_FILE_ACCESS_DENIED"), JSON.stringify(res));
 });
+
+// ---------- effect_claim_gate ----------
+test("effect_claim_gate：Z3 見證輸入通過驗證", () => {
+  const res = mod.check_effect_claim_gate({"has_previous_effect":false,"previous_confirmed_not_executed":false,"same_input_as_previous":false});
+  assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+test("effect_claim_gate：Z3 反例觸發錯誤碼 E_EFFECT_ALREADY_CLAIMED", () => {
+  const res = mod.check_effect_claim_gate({"has_previous_effect":true,"previous_confirmed_not_executed":false,"same_input_as_previous":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_EFFECT_ALREADY_CLAIMED"), JSON.stringify(res));
+});
+
+test("effect_claim_gate：Z3 反例觸發錯誤碼 E_IDEMPOTENCY_KEY_REUSED", () => {
+  const res = mod.check_effect_claim_gate({"has_previous_effect":true,"previous_confirmed_not_executed":true,"same_input_as_previous":false});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_IDEMPOTENCY_KEY_REUSED"), JSON.stringify(res));
+});
+
+// ---------- effect_transition_gate ----------
+test("effect_transition_gate：Z3 見證輸入通過驗證", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":true,"from":"pending","is_lease_holder":false,"is_same_attempt":true,"lease_alive":false,"to":"delivered"});
+  assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_COMPENSATED_WITHOUT_LOCK", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"failed_retryable","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"compensated"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_COMPENSATED_WITHOUT_LOCK"), JSON.stringify(res));
+});
+
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_COMPENSATE_BEFORE_DELIVERED", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"failed_retryable","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"compensating"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_COMPENSATE_BEFORE_DELIVERED"), JSON.stringify(res));
+});
+
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_COMPENSATING_CANNOT_RERUN", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"compensating","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"pending"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_COMPENSATING_CANNOT_RERUN"), JSON.stringify(res));
+});
+
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_COMPENSATION_ALREADY_STARTED", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"compensating","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"compensating"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_COMPENSATION_ALREADY_STARTED"), JSON.stringify(res));
+});
+
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_EFFECT_ALREADY_DELIVERED", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":true,"from":"delivered","is_lease_holder":false,"is_same_attempt":true,"lease_alive":false,"to":"delivered"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_EFFECT_ALREADY_DELIVERED"), JSON.stringify(res));
+});
+
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_EFFECT_IN_FLIGHT", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"reconciling","is_lease_holder":false,"is_same_attempt":false,"lease_alive":true,"to":"reconciling"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_EFFECT_IN_FLIGHT"), JSON.stringify(res));
+});
+
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_EFFECT_TERMINAL", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":true,"from":"compensated","is_lease_holder":false,"is_same_attempt":true,"lease_alive":false,"to":"delivered"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_EFFECT_TERMINAL"), JSON.stringify(res));
+});
+
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_NOTHING_TO_RECONCILE", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":false,"from":"failed_retryable","is_lease_holder":false,"is_same_attempt":false,"lease_alive":false,"to":"reconciling"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_NOTHING_TO_RECONCILE"), JSON.stringify(res));
+});
+
+test("effect_transition_gate：Z3 反例觸發錯誤碼 E_STALE_EXECUTOR", () => {
+  const res = mod.check_effect_transition_gate({"executor_reports_done":true,"from":"failed_retryable","is_lease_holder":true,"is_same_attempt":false,"lease_alive":false,"to":"pending"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_STALE_EXECUTOR"), JSON.stringify(res));
+});
+
+// ---------- effect_approval_gate ----------
+test("effect_approval_gate：Z3 見證輸入通過驗證", () => {
+  const res = mod.check_effect_approval_gate({"approver_authenticated":true,"approver_is_requester":false,"draft_is_staged":true,"same_tenant_and_domain":true,"same_tool":true});
+  assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+test("effect_approval_gate：Z3 反例觸發錯誤碼 E_APPROVER_NOT_AUTHENTICATED", () => {
+  const res = mod.check_effect_approval_gate({"approver_authenticated":false,"approver_is_requester":false,"draft_is_staged":true,"same_tenant_and_domain":true,"same_tool":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_APPROVER_NOT_AUTHENTICATED"), JSON.stringify(res));
+});
+
+test("effect_approval_gate：Z3 反例觸發錯誤碼 E_DRAFT_NOT_STAGED", () => {
+  const res = mod.check_effect_approval_gate({"approver_authenticated":true,"approver_is_requester":false,"draft_is_staged":false,"same_tenant_and_domain":true,"same_tool":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_DRAFT_NOT_STAGED"), JSON.stringify(res));
+});
+
+test("effect_approval_gate：Z3 反例觸發錯誤碼 E_DRAFT_OTHER_TOOL", () => {
+  const res = mod.check_effect_approval_gate({"approver_authenticated":true,"approver_is_requester":false,"draft_is_staged":true,"same_tenant_and_domain":true,"same_tool":false});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_DRAFT_OTHER_TOOL"), JSON.stringify(res));
+});
+
+test("effect_approval_gate：Z3 反例觸發錯誤碼 E_DRAFT_OUT_OF_SCOPE", () => {
+  const res = mod.check_effect_approval_gate({"approver_authenticated":true,"approver_is_requester":false,"draft_is_staged":true,"same_tenant_and_domain":false,"same_tool":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_DRAFT_OUT_OF_SCOPE"), JSON.stringify(res));
+});
+
+test("effect_approval_gate：Z3 反例觸發錯誤碼 E_SELF_APPROVAL_FORBIDDEN", () => {
+  const res = mod.check_effect_approval_gate({"approver_authenticated":true,"approver_is_requester":true,"draft_is_staged":true,"same_tenant_and_domain":true,"same_tool":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_SELF_APPROVAL_FORBIDDEN"), JSON.stringify(res));
+});
+
+// ---------- effect_resolution_gate ----------
+test("effect_resolution_gate：Z3 見證輸入通過驗證", () => {
+  const res = mod.check_effect_resolution_gate({"lease_alive":false,"outcome":"compensated","reason_present":true,"resolver_authenticated":true,"status":"compensating"});
+  assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+test("effect_resolution_gate：Z3 反例觸發錯誤碼 E_APPROVER_NOT_AUTHENTICATED", () => {
+  const res = mod.check_effect_resolution_gate({"lease_alive":false,"outcome":"compensated","reason_present":true,"resolver_authenticated":false,"status":"compensating"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_APPROVER_NOT_AUTHENTICATED"), JSON.stringify(res));
+});
+
+test("effect_resolution_gate：Z3 反例觸發錯誤碼 E_EFFECT_IN_FLIGHT", () => {
+  const res = mod.check_effect_resolution_gate({"lease_alive":true,"outcome":"compensated","reason_present":true,"resolver_authenticated":true,"status":"compensating"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_EFFECT_IN_FLIGHT"), JSON.stringify(res));
+});
+
+test("effect_resolution_gate：Z3 反例觸發錯誤碼 E_EFFECT_NOT_UNRESOLVED", () => {
+  const res = mod.check_effect_resolution_gate({"lease_alive":false,"outcome":"compensated","reason_present":true,"resolver_authenticated":true,"status":"failed_retryable"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_EFFECT_NOT_UNRESOLVED"), JSON.stringify(res));
+});
+
+test("effect_resolution_gate：Z3 反例觸發錯誤碼 E_OUTCOME_MUST_DESCRIBE_COMPENSATION", () => {
+  const res = mod.check_effect_resolution_gate({"lease_alive":false,"outcome":"executed","reason_present":true,"resolver_authenticated":true,"status":"compensating"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_OUTCOME_MUST_DESCRIBE_COMPENSATION"), JSON.stringify(res));
+});
+
+test("effect_resolution_gate：Z3 反例觸發錯誤碼 E_OUTCOME_MUST_DESCRIBE_EXECUTION", () => {
+  const res = mod.check_effect_resolution_gate({"lease_alive":false,"outcome":"compensated","reason_present":true,"resolver_authenticated":true,"status":"reconciling"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_OUTCOME_MUST_DESCRIBE_EXECUTION"), JSON.stringify(res));
+});
+
+test("effect_resolution_gate：Z3 反例觸發錯誤碼 E_RESOLUTION_REASON_REQUIRED", () => {
+  const res = mod.check_effect_resolution_gate({"lease_alive":false,"outcome":"compensated","reason_present":false,"resolver_authenticated":true,"status":"compensating"});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_RESOLUTION_REASON_REQUIRED"), JSON.stringify(res));
+});

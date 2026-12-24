@@ -202,6 +202,7 @@ test('SL-RTS P2: ToolFirewall 路徑 ADS/symlink/..notes.txt、NaN、/g pattern 
     try {
       const readTool = fw.guardTool({
         name: 'read_file',
+        readOnly: true,
         inputSchema: {
           file: { type: 'path', required: true, workspaceRoot: dir },
           tag: { type: 'string', required: false, pattern: /^ok-[0-9]+$/g },
@@ -361,12 +362,15 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
     const dbPath = join(dir, 'fw.sqlite');
 
     // 1. 核准後不可透過原物件參考竄改 payload，且支援跨實例恢復
-    const fw1 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath });
+    const authenticateApprover = (credential: unknown) =>
+      credential === 'approver-session' ? { approverId: 'human-approver' } : null;
+    const fw1 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
     let executedAmount = 0;
     const wireDef = {
       name: 'wire',
       inputSchema: { amount: { type: 'number' as const, required: true } },
       approvalThreshold: { field: 'amount', maxWithoutApproval: 100 },
+      idempotencyKey: (inp: { amount: number }) => `wire:${inp.amount}`,
       execute: (inp: { amount: number }) => {
         executedAmount = inp.amount;
         return { paid: inp.amount };
@@ -381,10 +385,10 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
     fw1.close();
 
     // 重建新實例後執行 approveAndExecute
-    const fw2 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath });
+    const fw2 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
     try {
       const wire2 = fw2.guardTool(wireDef);
-      const approved = await wire2.approveAndExecute(staged.txId, 'human-approver');
+      const approved = await wire2.approveAndExecute(staged.txId, 'approver-session');
       assert.equal(approved.ok, true);
       assert.equal(executedAmount, 500);
 
@@ -393,32 +397,34 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
       const charge = fw2.guardTool({
         name: 'charge',
         inputSchema: { sku: { type: 'string', required: true } },
+        idempotencyKey: 'caller',
         execute: (inp) => ({ charged: inp.sku }),
         compensate: async () => {
           await new Promise((r) => setTimeout(r, 20));
           compCalls += 1;
         },
       });
-      const r1 = await charge({ sku: 'A' });
+      const r1 = await charge({ sku: 'A' }, { idempotencyKey: 'order-1' });
       assert.equal(r1.ok, true);
       const [u1, u2] = await Promise.all([fw2.undo(r1.undoToken), fw2.undo(r1.undoToken)]);
       assert.equal([u1, u2].filter((x) => x.ok).length, 1);
       assert.equal(compCalls, 1);
 
-      // 3. undo 後相同輸入可再次正常執行（不再永久磚化），且 A -> B -> A 可執行
-      const r1Again = await charge({ sku: 'A' });
-      assert.equal(r1Again.ok, true);
-      assert.equal(r1Again.status, 'executed');
-      const rB = await charge({ sku: 'B' });
-      assert.equal(rB.ok, true);
-      const rA2 = await charge({ sku: 'A' });
-      assert.equal(rA2.ok, true);
-      assert.equal(rA2.status, 'executed');
+      // 3. undo 後以新單號可再次執行；舊單號的重送不會再執行，A -> B -> A 也只看單號
+      const resent = await charge({ sku: 'A' }, { idempotencyKey: 'order-1' });
+      assert.equal(resent.ok, false);
+      const r1Again = await charge({ sku: 'A' }, { idempotencyKey: 'order-2' });
+      assert.equal(r1Again.ok && r1Again.status, 'executed');
+      const rB = await charge({ sku: 'B' }, { idempotencyKey: 'order-3' });
+      assert.equal(rB.ok && rB.status, 'executed');
+      const rA2 = await charge({ sku: 'A' }, { idempotencyKey: 'order-2' });
+      assert.equal(rA2.ok && rA2.status, 'replayed_idempotent');
 
       // 4. 不同工具使用相同顯式 idempotencyKey 不互相撞車
       const refund = fw2.guardTool({
         name: 'refund',
         inputSchema: { sku: { type: 'string', required: true } },
+        idempotencyKey: 'caller',
         execute: (inp) => ({ refunded: inp.sku }),
       });
       const cSame = await charge({ sku: 'Z' }, { idempotencyKey: 'shared-order-1' });

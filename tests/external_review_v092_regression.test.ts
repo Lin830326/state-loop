@@ -158,6 +158,7 @@ test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣
     const chargeCard = fw.guardTool({
       name: 'charge_card',
       inputSchema: { orderId: { type: 'string' }, amount: { type: 'number', min: 1 } },
+      idempotencyKey: 'caller',
       execute: async () => {
         chargeCount += 1;
         if (chargeCount === 1) {
@@ -182,6 +183,7 @@ test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣
     const preflightTool = fw.guardTool({
       name: 'reserve_slot',
       inputSchema: { slotId: { type: 'string' } },
+      idempotencyKey: 'caller',
       isSafeToRetryWithoutReconcile: (err) => err instanceof Error && err.message.includes('PREFLIGHT_LOCAL_ERR'),
       execute: async () => {
         safeRuns += 1;
@@ -382,6 +384,7 @@ const fw = createToolFirewall({ domain: 'mp-pay', dbPath });
 const pay = fw.guardTool({
   name: 'charge_order',
   inputSchema: { orderId: { type: 'string' }, amount: { type: 'number', min: 1 } },
+  idempotencyKey: 'caller',
   execute: async (input) => {
     appendFileSync(chargeLog, workerId + '\\n', 'utf8');
     await new Promise((r) => setTimeout(r, 40));

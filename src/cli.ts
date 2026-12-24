@@ -61,6 +61,8 @@ async function runDemoInline(): Promise<void> {
     domain: 'demo-erp',
     valueCap: { field: 'amount', max: 100000 },
     approvalThreshold: { field: 'amount', maxWithoutApproval: 10000 },
+    // Stand-in for your login system: turns a session credential into a verified identity.
+    authenticateApprover: (credential) => (credential === 'demo-session' ? { approverId: 'human-reviewer' } : null),
   });
   const updateOrder = fw.guardTool<{ orderId: string; amount: number; emailNote: unknown }, { before: number; after: number }>({
     name: 'update_order',
@@ -69,6 +71,7 @@ async function runDemoInline(): Promise<void> {
       amount: { type: 'number', min: 1, max: 100000 },
       emailNote: { type: 'string', untrusted: true },
     },
+    idempotencyKey: (input) => `order:${input.orderId}:${input.amount}`,
     execute: async (input) => {
       const before = orders.get(input.orderId) ?? 0;
       orders.set(input.orderId, input.amount);
@@ -95,14 +98,11 @@ async function runDemoInline(): Promise<void> {
 
     if (!r2.ok && r2.status === 'pending_approval') {
       console.log('3) Human approves draft -> executes safely with CaMeL-masked emailNote...');
-      const r3 = await updateOrder.approveAndExecute(r2.txId, 'human-reviewer');
+      const r3 = await updateOrder.approveAndExecute(r2.txId, 'demo-session');
       if (r3.ok) {
         console.log(`   Result: COMMITTED PO-1001 = $${orders.get('PO-1001')} | undoToken=${r3.undoToken}`);
         console.log('4) Duplicate retry with identical idempotency key -> replayed without re-execution...');
-        const r4 = await updateOrder(
-          { orderId: 'PO-1001', amount: 25000, emailNote: 'Q4 adjustment' },
-          { humanApproved: true, approvedBy: 'human-reviewer' },
-        );
+        const r4 = await updateOrder({ orderId: 'PO-1001', amount: 25000, emailNote: 'Q4 adjustment' });
         console.log(`   Result: ${r4.ok ? r4.status : r4.status} (cached=${r4.ok ? r4.cached : false})`);
         console.log('5) Triggering 1-second Undo compensation...');
         const u = await fw.undo(r3.undoToken, 'demo rollback');

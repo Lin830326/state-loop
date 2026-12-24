@@ -66,6 +66,11 @@ import { createToolFirewall } from 'state-loop/firewall';
 const firewall = createToolFirewall({
   dbPath: './.state-loop/erp.sqlite',
   approvalThreshold: { field: 'amount', maxWithoutApproval: 10_000 },
+  // Approver identity comes from your login system, never from the caller
+  authenticateApprover: async (sessionToken) => {
+    const user = await auth.verifySession(sessionToken);
+    return user?.canApproveOrders ? { approverId: user.id } : null;
+  },
 });
 
 export const updateOrder = firewall.guardTool({
@@ -75,11 +80,23 @@ export const updateOrder = firewall.guardTool({
     amount: { type: 'number', min: 1, max: 500_000 },
     emailBody: { type: 'string', untrusted: true }, // CaMeL-masked into opaque Vault ref
   },
+  // Required for writes: same key = same request (runs once), new key = new request.
+  // Use 'caller' instead when only the caller knows the request number (meta.idempotencyKey).
+  idempotencyKey: (safeInput) => `order:${safeInput.orderId}:${safeInput.amount}`,
   execute: async (safeInput) => db.updateOrder(safeInput),
+  // Asks the other system what happened when a process died or a call timed out
+  reconcile: async (receipt) => db.findOrderUpdate(receipt.idempotencyKey),
   compensate: async (receipt) => db.restoreOrder(receipt.result.before),
 });
 // Blocks extra keys / __proto__ / NaN / taint copy; enforces Z3-compiled gate;
 // deduplicates retries via SQLite UNIQUE idempotency_key; returns 1-second undoToken.
+
+// Over the threshold -> status 'pending_approval'; a different, logged-in person releases it:
+await updateOrder.approveAndExecute(txId, approverSessionToken);
+
+// Outcome unknown and no reconcile()? Check the other system, then record what really happened:
+firewall.listUnresolvedEffects();
+await firewall.resolveEffect({ effect: txId, outcome: 'executed', reason: 'bank statement 07-03' }, approverSessionToken);
 ```
 
 ### Subpath Exports (Modular Zero-Dependency Surface)

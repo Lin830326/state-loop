@@ -125,7 +125,10 @@ export interface GuardToolOptions<
   allowExtraKeys?: boolean;
   valueCap?: { field: string; max: number };
   approvalThreshold?: { field: string; maxWithoutApproval: number };
-  idempotencyKey?: (safeInput: TInput) => string;
+  /** Required for tools that write: a function of the input, or 'caller' (pass meta.idempotencyKey on every call). */
+  idempotencyKey?: ((safeInput: TInput) => string) | 'caller';
+  /** The tool changes nothing outside; no key needed, every call runs. */
+  readOnly?: boolean;
   execute: (safeInput: TInput, ctx: ToolFirewallExecutionContext) => Promise<TResult> | TResult;
   compensate?: (receipt: ToolFirewallReceipt<TInput, TResult>) => Promise<void> | void;
   reconcile?: (
@@ -140,8 +143,6 @@ export interface GuardToolOptions<
 
 export interface GuardToolCallMeta {
   actorId?: string;
-  humanApproved?: boolean;
-  approvedBy?: string;
   idempotencyKey?: string;
 }
 
@@ -154,6 +155,7 @@ export type GuardToolResult<TResult = unknown> =
       idempotencyKey: string;
       result: TResult;
       cached: boolean;
+      resultUnavailable?: true;
     }
   | {
       ok: false;
@@ -162,7 +164,45 @@ export type GuardToolResult<TResult = unknown> =
       idempotencyKey?: string;
       issues: string[];
       error: string;
+      retryAfterMs?: number;
     };
+
+export interface ApproverAuthenticationRequest {
+  purpose: 'approve_draft' | 'resolve_effect';
+  domain: string;
+  tenantId: string;
+  toolName: string;
+  txId: string;
+  requestedBy: string;
+  input: unknown;
+}
+
+export interface ResolveEffectRequest {
+  /** txId or undoToken of the effect */
+  effect: string;
+  outcome: 'executed' | 'not_executed' | 'compensated' | 'not_compensated' | 'assign_key';
+  reason: string;
+  result?: unknown;
+  idempotencyKey?: string;
+}
+
+export interface UnresolvedEffect {
+  txId: string;
+  undoToken: string;
+  toolName: string;
+  idempotencyKey: string;
+  status: string;
+  inProgress: boolean;
+  leaseExpiresAt?: string;
+  lastError?: string;
+  input: unknown;
+  updatedAt: string;
+}
+
+export declare class ToolFirewallConfigError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string);
+}
 
 export interface CreateToolFirewallOptions {
   domain?: string;
@@ -173,6 +213,13 @@ export interface CreateToolFirewallOptions {
   workspaceRoot?: string;
   valueCap?: { field: string; max: number };
   approvalThreshold?: { field: string; maxWithoutApproval: number };
+  /** Verifies the approver's login credential. Without it nothing can be approved or unlocked. */
+  authenticateApprover?: (
+    credential: unknown,
+    request: ApproverAuthenticationRequest,
+  ) => Promise<{ approverId: string } | null> | { approverId: string } | null;
+  /** Lease of the running executor in ms (default 30000, renewed while it runs). */
+  effectLeaseMs?: number;
 }
 
 export interface GuardedToolHandle<
@@ -181,7 +228,7 @@ export interface GuardedToolHandle<
 > {
   readonly name: string;
   (rawInput: unknown, meta?: GuardToolCallMeta): Promise<GuardToolResult<TResult>>;
-  approveAndExecute(txId: string, approvedBy: string): Promise<GuardToolResult<TResult>>;
+  approveAndExecute(txId: string, credential: unknown): Promise<GuardToolResult<TResult>>;
 }
 
 export interface ToolFirewall {
@@ -193,6 +240,11 @@ export interface ToolFirewall {
   >(options: GuardToolOptions<TInput, TResult>): GuardedToolHandle<TInput, TResult>;
   undo(undoToken: string, reason?: string): Promise<{ ok: true; txId: string } | { ok: false; error: string }>;
   listTransactions(): Array<Record<string, unknown>>;
+  listUnresolvedEffects(): UnresolvedEffect[];
+  resolveEffect(
+    request: ResolveEffectRequest,
+    credential: unknown,
+  ): Promise<{ ok: true; txId: string; status: string } | { ok: false; error: string }>;
   close(): void;
 }
 
@@ -204,8 +256,13 @@ export declare function guardTool<
   options: GuardToolOptions<TInput, TResult> & {
     dbPath?: string;
     workspaceRoot?: string;
+    authenticateApprover?: CreateToolFirewallOptions['authenticateApprover'];
   },
-): GuardedToolHandle<TInput, TResult> & { close(): void; undo: ToolFirewall['undo'] };
+): GuardedToolHandle<TInput, TResult> & {
+  close(): void;
+  undo: ToolFirewall['undo'];
+  resolveEffect: ToolFirewall['resolveEffect'];
+};
 export declare function resolveCanonicalPath(filePath: string): string;
 export declare function isSensitiveSecretFile(filePath: string): boolean;
 export declare function isPathWithinRoot(rootDir: string, targetPath: string): boolean;
@@ -308,6 +365,10 @@ export {
   type ToolFirewallExecutionContext,
   type ToolFirewallReceipt,
   type CreateToolFirewallOptions,
+  type ApproverAuthenticationRequest,
+  type ResolveEffectRequest,
+  type UnresolvedEffect,
+  ToolFirewallConfigError,
 } from './firewall.js';
 
 export interface ActorContext {
@@ -389,6 +450,9 @@ export interface OutboxEffectRecord {
   createdAt: string;
   updatedAt: string;
   fencingToken?: number;
+  leaseHolder?: string;
+  leaseExpiresAt?: number;
+  resolutions?: Array<{ outcome: string; resolvedBy: string; reason: string; resolvedAt: string }>;
 }
 
 export interface KernelTransaction<TState = unknown> {
@@ -499,7 +563,7 @@ export interface KernelStore {
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
   loadTransactionById?<TState>(txId: string): KernelTransaction<TState> | undefined;
   saveOutboxEffect(effect: OutboxEffectRecord): void;
-  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus }): OutboxEffectRecord[];
+  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus; txId?: string }): OutboxEffectRecord[];
   loadOutboxEffectByKey?(
     domain: string,
     tenantId: string,
@@ -511,6 +575,7 @@ export interface KernelStore {
     expectedStatuses: readonly OutboxStatus[],
     nextRecord: OutboxEffectRecord,
   ): boolean;
+  rekeyOutboxEffect?(effectId: string, nextRecord: OutboxEffectRecord): boolean;
   allocateNextFencingToken?(
     domain: string,
     tenantId: string,
@@ -538,7 +603,7 @@ export declare class InMemoryKernelStore implements KernelStore {
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
   loadTransactionById<TState>(txId: string): KernelTransaction<TState> | undefined;
   saveOutboxEffect(effect: OutboxEffectRecord): void;
-  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus }): OutboxEffectRecord[];
+  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus; txId?: string }): OutboxEffectRecord[];
   loadOutboxEffectByKey(domain: string, tenantId: string, idempotencyKey: string): OutboxEffectRecord | undefined;
   loadOutboxEffectById(effectId: string): OutboxEffectRecord | undefined;
   transitionOutboxStatus(
@@ -546,9 +611,15 @@ export declare class InMemoryKernelStore implements KernelStore {
     expectedStatuses: readonly OutboxStatus[],
     nextRecord: OutboxEffectRecord,
   ): boolean;
+  rekeyOutboxEffect(effectId: string, nextRecord: OutboxEffectRecord): boolean;
   listDomains(): string[];
   close(): void;
   [key: string]: unknown;
+}
+
+/** The ledger file cannot be opened safely: written by a newer version, or holds records that cannot be read. */
+export declare class LedgerMigrationError extends Error {
+  readonly code: 'E_LEDGER_SCHEMA_TOO_NEW' | 'E_LEDGER_MIGRATION_FAILED';
 }
 
 export declare class SqliteKernelStore implements KernelStore {
@@ -571,7 +642,7 @@ export declare class SqliteKernelStore implements KernelStore {
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
   loadTransactionById<TState>(txId: string): KernelTransaction<TState> | undefined;
   saveOutboxEffect(effect: OutboxEffectRecord): void;
-  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus }): OutboxEffectRecord[];
+  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus; txId?: string }): OutboxEffectRecord[];
   loadOutboxEffectByKey(domain: string, tenantId: string, idempotencyKey: string): OutboxEffectRecord | undefined;
   loadOutboxEffectById(effectId: string): OutboxEffectRecord | undefined;
   transitionOutboxStatus(
@@ -579,6 +650,7 @@ export declare class SqliteKernelStore implements KernelStore {
     expectedStatuses: readonly OutboxStatus[],
     nextRecord: OutboxEffectRecord,
   ): boolean;
+  rekeyOutboxEffect(effectId: string, nextRecord: OutboxEffectRecord): boolean;
   allocateNextFencingToken(
     domain: string,
     tenantId: string,

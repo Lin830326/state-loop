@@ -666,6 +666,19 @@ export interface OutboxEffectRecord {
   /** 若為跨系統聯邦協商觸發之副作用，記錄 AL2A 會話 ID 與 Merkle 稽核根 */
   al2aSessionId?: string;
   transcriptMerkleRoot?: string;
+  /** 目前正在執行、對帳或補償此副作用的持有者；結束或釋放後清空 */
+  leaseHolder?: string;
+  /** 租約到期時間（epoch 毫秒）。到期前其他行程不得接手，到期代表持有者已中斷 */
+  leaseExpiresAt?: number;
+  /** 人工解鎖紀錄（誰、何時、依據什麼判定結果） */
+  resolutions?: OutboxManualResolution[];
+}
+
+export interface OutboxManualResolution {
+  outcome: 'executed' | 'not_executed' | 'compensated' | 'not_compensated' | 'assign_key';
+  resolvedBy: string;
+  reason: string;
+  resolvedAt: string;
 }
 
 /** 查詢 Outbox 事件的過濾條件 */
