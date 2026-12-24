@@ -1,13 +1,13 @@
 /**
- * scripts/build-dist.ts 的 .d.ts 是手寫字串：以文字比對成員名稱，讓它跟不上原始碼時立刻失敗。
- *   - interface（選項／結果型別）：成員必須與原始碼完全一致
- *   - class：不得宣告原始碼沒有的成員；例外類別的公開欄位必須齊全
- * 依賴專案的兩空格縮排慣例，不需要 TypeScript 編譯器，也不需要先 build。
+ * dist 的宣告分兩部分：interface / type 由 scripts/dts-types.ts 從原始碼逐字產生，
+ * class / function 是 scripts/build-dist.ts 的手寫字串。這裡用文字比對守住兩件事（不需要編譯器、不需要先 build）；
+ * 型別本身是否互相可指派，由 CI 的 `tsc -p typecheck` 檢查 typecheck/dist-parity.ts。
  */
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { exportedTypes, loadSources, renderTypesDts } from '../scripts/dts-types.ts';
 
 const ROOT = resolve(import.meta.dirname, '..');
 
@@ -67,23 +67,44 @@ const buildScript = readFileSync(join(ROOT, 'scripts/build-dist.ts'), 'utf8');
 const hand = collect([...buildScript.matchAll(/_DTS = `([\s\S]*?)(?<!\\)`;/g)].map((m) => m[1]!));
 const real = collect([...sources(join(ROOT, 'src')), ...sources(join(ROOT, 'generated'))].map((f) => readFileSync(f, 'utf8')));
 
+const sourceModules = loadSources(ROOT);
+const typesDts = renderTypesDts(sourceModules, './index.js');
+const fullExports = exportedTypes(sourceModules, 'src/index.ts');
+
 test('解析器確實讀到兩邊的宣告', () => {
-  assert.ok(hand.size > 30, `手寫宣告只解析到 ${hand.size} 個`);
+  assert.ok(hand.size > 20, `手寫宣告只解析到 ${hand.size} 個`);
   assert.ok(resolved(real, 'GuardToolOptions', 'members').includes('reconcileTimeoutMs'));
-  assert.ok(resolved(hand, 'GuardToolOptions', 'members').includes('name'));
+  assert.ok(fullExports.size > 200, `原始碼匯出型別只解析到 ${fullExports.size} 個`);
 });
 
-test('手寫 .d.ts 的 interface 成員與原始碼一致', () => {
-  const diffs: string[] = [];
-  for (const [name, d] of hand) {
-    if (d.kind !== 'interface' || real.get(name)?.kind !== 'interface') continue;
-    const a = resolved(hand, name, 'members');
-    const b = resolved(real, name, 'members');
-    const missing = b.filter((m) => !a.includes(m));
-    const invented = a.filter((m) => !b.includes(m));
-    if (missing.length || invented.length) diffs.push(`${name} 缺少[${missing}] 多出[${invented}]`);
+test('手寫字串不重複宣告原始碼已有的 interface / type（一律由原始碼產生）', () => {
+  const declared = new Set([...sourceModules.values()].flatMap((m) => [...m.decls.keys()]));
+  const duplicated = [...buildScript.matchAll(/^export (?:interface|type) (\w+)/gm)].map((m) => m[1]!)
+    .filter((name) => declared.has(name));
+  assert.deepEqual(duplicated, []);
+});
+
+test('產生的型別宣告包含每個匯出型別，逐字等於原始碼，且不依賴 Node 型別套件', () => {
+  for (const name of fullExports.keys()) {
+    assert.match(typesDts, new RegExp(`^export (?:interface|type) ${name}\\b`, 'm'), name);
   }
-  assert.deepEqual(diffs, []);
+  const source = readFileSync(join(ROOT, 'src/kernel/types.ts'), 'utf8').replace(/\r\n/g, '\n');
+  for (const name of ['EffectExtractor', 'AlangFlowPolicy']) {
+    const text = fullExports.get(name)!.text;
+    assert.ok(source.includes(text.slice(text.indexOf(name))), name);
+    assert.ok(typesDts.includes(text.slice(text.indexOf(name))), name);
+  }
+  assert.doesNotMatch(typesDts, /from 'node:|import\(['"]/);
+});
+
+test('型別比對檔列出每個匯出的選項／結果型別與 class', () => {
+  const parity = readFileSync(join(ROOT, 'typecheck/dist-parity.ts'), 'utf8');
+  const optionLike =
+    /(Options|Result|Context|Policy|Request|Response|Report|Resolution|Limits|Config|Input|Decision|Receipt|Meta|Spec|Envelope|Handle|Bundle|Extractor)$|^KernelStore$/;
+  const missing = [...fullExports.keys()].filter((n) => optionLike.test(n) && !parity.includes(`Diff<S.${n}`));
+  const classes = [...sourceModules.values()].flatMap((m) => [...m.classes]).filter((n) => parity.includes(n) === false
+    && new RegExp(`export (declare )?class ${n}\\b`).test(buildScript));
+  assert.deepEqual([...missing, ...classes], []);
 });
 
 test('手寫 .d.ts 的 class 不宣告不存在的成員，例外類別的欄位齊全', () => {
