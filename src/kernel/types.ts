@@ -688,7 +688,18 @@ export interface OutboxEffectRecord {
 }
 
 export interface OutboxManualResolution {
-  outcome: 'executed' | 'not_executed' | 'compensated' | 'not_compensated' | 'assign_key' | 'separate_request';
+  outcome:
+    | 'executed'
+    | 'not_executed'
+    | 'compensated'
+    | 'not_compensated'
+    | 'assign_key'
+    | 'separate_request'
+    | 'retire_legacy';
+  /** assign_key 與 separate_request 指定的單號 */
+  idempotencyKey?: string;
+  /** separate_request 比對過的舊紀錄 */
+  comparedWithTxId?: string;
   resolvedBy: string;
   reason: string;
   resolvedAt: string;

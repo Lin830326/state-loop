@@ -93,3 +93,19 @@
   (require (or (= status "pending") (= status "reconciling") (= status "compensating")) "E_EFFECT_NOT_UNRESOLVED")
   (require (implies (= status "compensating") (or (= outcome "compensated") (= outcome "not_compensated"))) "E_OUTCOME_MUST_DESCRIBE_COMPENSATION")
   (require (implies (or (= status "pending") (= status "reconciling")) (or (= outcome "executed") (= outcome "not_executed"))) "E_OUTCOME_MUST_DESCRIBE_EXECUTION"))
+
+; 7. 舊紀錄確認閘門：0.9.x 的紀錄沒有單號，由人工回答新請求與它的關係
+;    assign_key：是同一筆；separate_request：這個單號是新單；retire_legacy：該工具舊版時期的請求都不會再重送
+(rule legacy_answer_gate
+  (inputs
+    (answer (enum "assign_key" "separate_request" "retire_legacy"))
+    (is_keyless_legacy bool)
+    (resolver_authenticated bool)
+    (reason_present bool)
+    (request_key_present bool)
+    (request_key_in_use bool))
+  (require resolver_authenticated "E_APPROVER_NOT_AUTHENTICATED")
+  (require reason_present "E_RESOLUTION_REASON_REQUIRED")
+  (require is_keyless_legacy "E_LEGACY_EFFECT_EXPECTED")
+  (require (or request_key_present (= answer "retire_legacy")) "E_IDEMPOTENCY_KEY_REQUIRED")
+  (require (implies request_key_in_use (= answer "retire_legacy")) "E_IDEMPOTENCY_KEY_REUSED"))

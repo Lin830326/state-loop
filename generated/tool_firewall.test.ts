@@ -236,3 +236,39 @@ test("effect_resolution_gate：Z3 反例觸發錯誤碼 E_RESOLUTION_REASON_REQU
   assert.equal(res.ok, false);
   assert.ok(res.errors.includes("E_RESOLUTION_REASON_REQUIRED"), JSON.stringify(res));
 });
+
+// ---------- legacy_answer_gate ----------
+test("legacy_answer_gate：Z3 見證輸入通過驗證", () => {
+  const res = mod.check_legacy_answer_gate({"answer":"retire_legacy","is_keyless_legacy":true,"reason_present":true,"request_key_in_use":false,"request_key_present":false,"resolver_authenticated":true});
+  assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+test("legacy_answer_gate：Z3 反例觸發錯誤碼 E_APPROVER_NOT_AUTHENTICATED", () => {
+  const res = mod.check_legacy_answer_gate({"answer":"retire_legacy","is_keyless_legacy":true,"reason_present":true,"request_key_in_use":false,"request_key_present":false,"resolver_authenticated":false});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_APPROVER_NOT_AUTHENTICATED"), JSON.stringify(res));
+});
+
+test("legacy_answer_gate：Z3 反例觸發錯誤碼 E_IDEMPOTENCY_KEY_REQUIRED", () => {
+  const res = mod.check_legacy_answer_gate({"answer":"assign_key","is_keyless_legacy":true,"reason_present":true,"request_key_in_use":false,"request_key_present":false,"resolver_authenticated":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_IDEMPOTENCY_KEY_REQUIRED"), JSON.stringify(res));
+});
+
+test("legacy_answer_gate：Z3 反例觸發錯誤碼 E_IDEMPOTENCY_KEY_REUSED", () => {
+  const res = mod.check_legacy_answer_gate({"answer":"assign_key","is_keyless_legacy":true,"reason_present":true,"request_key_in_use":true,"request_key_present":true,"resolver_authenticated":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_IDEMPOTENCY_KEY_REUSED"), JSON.stringify(res));
+});
+
+test("legacy_answer_gate：Z3 反例觸發錯誤碼 E_LEGACY_EFFECT_EXPECTED", () => {
+  const res = mod.check_legacy_answer_gate({"answer":"retire_legacy","is_keyless_legacy":false,"reason_present":true,"request_key_in_use":false,"request_key_present":false,"resolver_authenticated":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_LEGACY_EFFECT_EXPECTED"), JSON.stringify(res));
+});
+
+test("legacy_answer_gate：Z3 反例觸發錯誤碼 E_RESOLUTION_REASON_REQUIRED", () => {
+  const res = mod.check_legacy_answer_gate({"answer":"retire_legacy","is_keyless_legacy":true,"reason_present":false,"request_key_in_use":false,"request_key_present":false,"resolver_authenticated":true});
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.includes("E_RESOLUTION_REASON_REQUIRED"), JSON.stringify(res));
+});

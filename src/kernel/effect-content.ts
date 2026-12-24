@@ -33,24 +33,45 @@ export function legacyContentHashKey(toolName: string, input: unknown): string {
   return `${toolName}:${sha256Hex(canonicalJson(input)).slice(0, 24)}`;
 }
 
-/**
- * 比對 0.9.x 舊紀錄用的欄位值（欄位名 → 正規化內容）。
- * 不可信欄位（信件內文等）重送時可能改寫，有其他欄位可比時不列入，寧可多問也不要重付；
- * 只有不可信欄位時才比對其雜湊，否則任何新內容都會被當成同一筆。
- */
-export function legacyFieldValues(input: unknown): Map<string, string> {
-  const entries = Object.entries(JSON.parse(JSON.stringify(input ?? {})) as Record<string, unknown>);
-  const isOpaque = (v: unknown): v is { sha256?: string } =>
-    (v as { __opaqueUntrustedRef?: unknown } | null)?.__opaqueUntrustedRef === true;
-  const trusted = entries.filter(([, v]) => !isOpaque(v));
+interface LegacyField {
+  type: string;
+  /** 字串一律用雜湊，欄位改為不可信（或改回可信）後仍能比對 */
+  token: string;
+  untrusted: boolean;
+}
+
+export function legacyFields(input: unknown): Map<string, LegacyField> {
+  const plain = JSON.parse(JSON.stringify(input ?? {})) as Record<string, unknown>;
   return new Map(
-    (trusted.length > 0 ? trusted : entries)
-      .map(([k, v]): [string, string] => [k, isOpaque(v) ? `sha256:${v.sha256}` : canonicalJson(v)])
-      .sort(([a], [b]) => (a < b ? -1 : 1)),
+    Object.entries(plain).map(([name, v]): [string, LegacyField] => {
+      const opaque = v as { __opaqueUntrustedRef?: unknown; sha256?: unknown } | null;
+      if (opaque?.__opaqueUntrustedRef === true) {
+        return [name, { type: 'string', token: String(opaque.sha256), untrusted: true }];
+      }
+      return [name, { type: typeof v, token: typeof v === 'string' ? sha256Hex(v) : canonicalJson(v), untrusted: false }];
+    }),
   );
+}
+
+/**
+ * 沒有單號的舊紀錄與新請求是否可能是同一筆；只有查得到的差異才算不同，其餘交由人工判斷。
+ * 改名、移除或改型別的欄位無從比較，不能當成差異；不可信欄位（信件內文等）重送時可能改寫，
+ * 只有在沒有其他欄位可比時才看它。
+ */
+export function mayBeSameRequest(old: Map<string, LegacyField>, next: Map<string, LegacyField>): boolean {
+  let trustedMatches = false;
+  let untrustedDiffers = false;
+  for (const [name, a] of old) {
+    const b = next.get(name);
+    if (!b || a.type !== b.type) continue;
+    if (a.untrusted || b.untrusted) untrustedDiffers ||= a.token !== b.token;
+    else if (a.token !== b.token) return false;
+    else trustedMatches = true;
+  }
+  return trustedMatches || !untrustedDiffers;
 }
 
 /** 帳本 legacy_match 欄位的值：以工具名開頭，之後是內容雜湊 */
 export function legacyMatchValue(toolName: string, input: unknown): string {
-  return `${toolName}\n${sha256Hex(JSON.stringify([...legacyFieldValues(input)]))}`;
+  return `${toolName}\n${sha256Hex(canonicalJson(JSON.parse(JSON.stringify(input ?? {}))))}`;
 }

@@ -919,32 +919,107 @@ test('升級：只有不可信內文的工具，新內容不會被舊紀錄擋�
   });
 });
 
-test('升級：確認是新單後，內容相符的舊紀錄一次處理完，同一個工具物件即可執行', async () => {
+test('升級：確認某個單號是新單後，只放行那個單號；舊單重送仍會被擋下', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
-    let sent = 0;
-    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
-    const mail = fw.guardTool({
-      name: 'mail',
-      inputSchema: { ref: { type: 'string' }, to: { type: 'string' }, body: { type: 'string', untrusted: true } },
-      idempotencyKey: (i: { ref: string }) => i.ref,
-      execute: () => (sent += 1),
-    });
-    const send = (ref: string) => mail({ ref, to: 'ann', body: 'third' });
+    const sent: string[] = [];
+    const open = () => {
+      const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
+      const mail = fw.guardTool({
+        name: 'mail',
+        inputSchema: { ref: { type: 'string' }, to: { type: 'string' }, body: { type: 'string', untrusted: true } },
+        idempotencyKey: (i: { ref: string }) => i.ref,
+        execute: (i: { ref: string }) => sent.push(i.ref),
+      });
+      return { fw, send: (ref: string) => mail({ ref, to: 'ann', body: 'third' }) };
+    };
+    const { fw, send } = open();
     const blocked = failure(await send('m-3'));
     assert.deepEqual(blocked.issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
-    assert.match(blocked.error, /separate_request/);
+    assert.match(blocked.error, /"m-3".*assign_key.*separate_request.*retire_legacy/s);
 
-    const answer = { effect: blocked.txId, outcome: 'separate_request' as const, reason: '寄件備份核對過' };
-    assert.equal((await fw.resolveEffect(answer, 'nobody')).ok, false, '身分不明者不得確認');
-    assert.equal((await fw.resolveEffect({ ...answer, reason: ' ' }, 's-bob')).ok, false, '必須寫明依據');
+    const answer = { effect: blocked.txId, outcome: 'separate_request' as const, idempotencyKey: 'm-3', reason: '寄件備份核對過' };
+    const refused = async (change: object, credential = 's-bob') => {
+      const r = await fw.resolveEffect({ ...answer, ...change }, credential);
+      return r.ok ? '' : r.error;
+    };
+    assert.match(await refused({}, 'nobody'), /E_APPROVER_NOT_AUTHENTICATED/);
+    assert.match(await refused({ reason: ' ' }), /E_RESOLUTION_REASON_REQUIRED/);
+    assert.match(await refused({ idempotencyKey: '' }), /E_IDEMPOTENCY_KEY_REQUIRED/);
     assert.ok((await fw.resolveEffect(answer, 's-bob')).ok);
-    assert.equal((await send('m-3')).ok, true);
-    assert.equal((await send('m-4')).ok, true, '兩筆內容相符的舊紀錄都已確認');
-    assert.equal(sent, 2);
-    const again = await fw.resolveEffect(answer, 's-bob');
-    assert.ok(!again.ok && again.error.startsWith('E_LEGACY_EFFECT_EXPECTED'));
     fw.close();
+
+    const again = open(); // 重新啟動後答案仍有效
+    assert.equal((await again.send('m-3')).ok, true);
+    const replay = await again.send('m-3');
+    assert.equal(replay.ok && replay.status, 'replayed_idempotent');
+    const original = failure(await again.send('m-1'));
+    assert.deepEqual(original.issues, ['E_LEGACY_EFFECT_AMBIGUOUS'], '舊單以真正的單號重送時仍須確認');
+    assert.ok((await again.fw.resolveEffect({ effect: original.txId, outcome: 'assign_key', idempotencyKey: 'm-1', reason: '寄過' }, 's-bob')).ok);
+    const old = await again.send('m-1');
+    assert.equal(old.ok && old.status, 'replayed_idempotent');
+    const reused = await again.fw.resolveEffect({ ...answer, effect: failure(await again.send('m-4')).txId }, 's-bob');
+    assert.ok(!reused.ok && reused.error.startsWith('E_IDEMPOTENCY_KEY_REUSED'));
+    assert.deepEqual(sent, ['m-3']);
+    again.fw.close();
+  });
+});
+
+test('升級：確認舊版請求都不會再重送後，該工具不再詢問，其他工具不受影響', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
+    const body = { type: 'string' as const, untrusted: true };
+    const define = (name: string, inputSchema: Record<string, { type: 'string'; untrusted?: boolean }>) =>
+      fw.guardTool({ name, inputSchema, idempotencyKey: 'caller', execute: () => 'sent' });
+    const mail = define('mail', { to: { type: 'string' }, body });
+    const notify = define('notify', { body });
+    const blocked = failure(await mail({ to: 'ann', body: 'first' }, { idempotencyKey: 'm-1' }));
+    const retire = { effect: blocked.txId, outcome: 'retire_legacy' as const, reason: '升級已滿一個月' };
+    assert.ok((await fw.resolveEffect(retire, 's-bob')).ok);
+    for (const key of ['m-1', 'm-2']) assert.equal((await mail({ to: 'ann', body: 'first' }, { idempotencyKey: key })).ok, true);
+    assert.deepEqual(failure(await notify({ body: 'hello' }, { idempotencyKey: 'n-1' })).issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
+    const repeated = await fw.resolveEffect(retire, 's-bob');
+    assert.ok(!repeated.ok && repeated.error.startsWith('E_LEGACY_EFFECT_EXPECTED'));
+    fw.close();
+  });
+});
+
+test('升級：工具同時改了欄位時，無法證明不同的舊紀錄一律先確認；有明確差異才直接執行', async () => {
+  const text = { type: 'string' as const };
+  const free = { type: 'string' as const, untrusted: true };
+  const cases: Array<[string, string, Record<string, unknown>, Record<string, unknown>, boolean]> = [
+    // 說明、舊紀錄的工具、新欄位定義、新輸入、是否須先確認
+    ['欄位改為可信，內容相同', 'notify', { body: text }, { body: 'hello' }, true],
+    ['欄位改為可信，內容不同', 'notify', { body: text }, { body: 'other' }, false],
+    ['移除欄位', 'mail', { to: text }, { to: 'ann' }, true],
+    ['移除欄位，對象不同', 'mail', { to: text }, { to: 'bob' }, false],
+    ['欄位改名', 'mail', { payee: text, body: free }, { payee: 'ann', body: 'first' }, true],
+    ['欄位改名，內文不同', 'mail', { payee: text, body: free }, { payee: 'ann', body: 'new' }, false],
+    ['對象改為不可信', 'mail', { to: free, body: free }, { to: 'ann', body: 'first' }, true],
+    ['對象改為不可信且不同', 'mail', { to: free, body: free }, { to: 'bob', body: 'first' }, false],
+    ['改型別', 'pay_crashed', { id: { type: 'number' } }, { id: 1 }, true],
+    ['新增選填欄位', 'mail', { to: text, body: free, cc: { ...text, required: false } }, { to: 'ann', body: 'x', cc: 'bob' }, true],
+  ];
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
+    for (const mode of ['caller', 'function'] as const) {
+      for (const [label, name, schema, input, mustAsk] of cases) {
+        const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath });
+        const byFunction = mode === 'function';
+        const tool = fw.guardTool({
+          name,
+          inputSchema: (byFunction ? { ...schema, ref: text } : schema) as Record<string, { type: 'string' }>,
+          idempotencyKey: byFunction ? (i: Record<string, unknown>) => String(i.ref ?? '') : 'caller',
+          execute: () => 'done',
+        });
+        const key = `${mode}/${label}`;
+        const r = await tool(byFunction ? { ...input, ref: key } : input, byFunction ? {} : { idempotencyKey: key });
+        const status = r.ok ? r.status : r.issues.join();
+        assert.equal(status, mustAsk ? 'E_LEGACY_EFFECT_AMBIGUOUS' : 'executed', key);
+        fw.close();
+      }
+    }
   });
 });
 
@@ -991,7 +1066,7 @@ test('升級：數千筆內容相同的舊紀錄不會拖住帳本', async () =>
     const blocked = failure(await mail({ ref: 'x', to: 'ann', body: 'third' }));
     assert.deepEqual(blocked.issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
     assert.ok(Date.now() - startedAt < 10_000, `比對花了 ${Date.now() - startedAt} 毫秒`);
-    assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'separate_request', reason: '核對過' }, 's-bob')).ok);
+    assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'separate_request', idempotencyKey: 'x', reason: '核對過' }, 's-bob')).ok);
     assert.equal((await mail({ ref: 'x', to: 'ann', body: 'third' })).ok, true);
     fw.close();
   });

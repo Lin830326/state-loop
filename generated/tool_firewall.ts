@@ -172,3 +172,30 @@ export function check_effect_resolution_gate(input: EffectResolutionGateInput): 
   if (!(!((input.status === "pending") || (input.status === "reconciling")) || ((input.outcome === "executed") || (input.outcome === "not_executed")))) errors.push("E_OUTCOME_MUST_DESCRIBE_EXECUTION");
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }
+
+// ---------- rule legacy_answer_gate ----------
+export interface LegacyAnswerGateInput {
+  answer: "assign_key" | "separate_request" | "retire_legacy";
+  is_keyless_legacy: boolean;
+  resolver_authenticated: boolean;
+  reason_present: boolean;
+  request_key_present: boolean;
+  request_key_in_use: boolean;
+}
+
+export function check_legacy_answer_gate(input: LegacyAnswerGateInput): RuleResult {
+  const errors: string[] = [];
+  if (!["assign_key", "separate_request", "retire_legacy"].includes(input.answer as string)) errors.push("answer:not_in_enum");
+  if (typeof input.is_keyless_legacy !== 'boolean') errors.push("is_keyless_legacy:not_boolean");
+  if (typeof input.resolver_authenticated !== 'boolean') errors.push("resolver_authenticated:not_boolean");
+  if (typeof input.reason_present !== 'boolean') errors.push("reason_present:not_boolean");
+  if (typeof input.request_key_present !== 'boolean') errors.push("request_key_present:not_boolean");
+  if (typeof input.request_key_in_use !== 'boolean') errors.push("request_key_in_use:not_boolean");
+  if (errors.length > 0) return { ok: false, errors };
+  if (!input.resolver_authenticated) errors.push("E_APPROVER_NOT_AUTHENTICATED");
+  if (!input.reason_present) errors.push("E_RESOLUTION_REASON_REQUIRED");
+  if (!input.is_keyless_legacy) errors.push("E_LEGACY_EFFECT_EXPECTED");
+  if (!(input.request_key_present || (input.answer === "retire_legacy"))) errors.push("E_IDEMPOTENCY_KEY_REQUIRED");
+  if (!(!input.request_key_in_use || (input.answer === "retire_legacy"))) errors.push("E_IDEMPOTENCY_KEY_REUSED");
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}

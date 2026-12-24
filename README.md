@@ -110,7 +110,13 @@ firewall.listUnresolvedEffects();
 await firewall.resolveEffect({ effect: txId, outcome: 'executed', reason: 'bank statement 07-03' }, approverSessionToken);
 ```
 
-**Upgrading a ledger from 0.9.x:** stop every process that uses the file, back it up, then start the new version. The first open converts the file, and 0.9.x can no longer record new actions in it. If an old record without a key looks like a new request, the call stops with `E_LEGACY_EFFECT_AMBIGUOUS`; answer once with `resolveEffect()` (`assign_key`: it is the same request, `separate_request`: it is a new one).
+**Upgrading a ledger from 0.9.x:** stop every process that uses the file, back it up, then start the new version. The first open converts the file, and 0.9.x can no longer record new actions in it. Old records have no business key. If your `idempotencyKey` function can compute one from the old input, this happens by itself (keep reading the old field name if you rename a field). Otherwise a call that may repeat an old one stops with `E_LEGACY_EFFECT_AMBIGUOUS` and names the old record. Answer with `resolveEffect({ effect, outcome, idempotencyKey, reason }, credential)`:
+
+| `outcome` | Meaning |
+| :--- | :--- |
+| `assign_key` | It is the old request. It will not run again. |
+| `separate_request` | This key is a new request. Send it again; other keys are still checked. |
+| `retire_legacy` | No request from before the upgrade will be sent again. The tool stops checking old records. |
 
 #### Persisting kernel state
 

@@ -5,6 +5,7 @@ import {
   check_effect_approval_gate,
   check_effect_claim_gate,
   check_effect_resolution_gate,
+  check_legacy_answer_gate,
   check_effect_transition_gate,
   check_tool_call_firewall_gate,
   type EffectTransitionGateInput,
@@ -12,8 +13,9 @@ import {
 import {
   canonicalJson,
   comparableInput,
-  legacyFieldValues,
+  legacyFields,
   legacyMatchValue,
+  mayBeSameRequest,
   sha256Hex,
 } from '../kernel/effect-content.ts';
 import { InMemoryKernelStore, SqliteKernelStore, legacyEvidenceRank } from '../kernel/store.ts';
@@ -202,14 +204,16 @@ export interface ResolveEffectRequest {
   /**
    * executed／not_executed：執行結果不明時的查證結論
    * compensated／not_compensated：補償結果不明時的查證結論
-   * assign_key：替 0.9.x 自動產生鍵值的舊紀錄補上真正的業務單號
-   * separate_request：查證後確認新的請求與內容相符的舊紀錄無關（這組舊紀錄一次處理完）
+   * 以下回答 E_LEGACY_EFFECT_AMBIGUOUS（effect 填錯誤訊息指出的舊紀錄）：
+   * assign_key：新請求就是那筆舊紀錄，之後以 idempotencyKey 辨認
+   * separate_request：idempotencyKey 這個單號是新單；其他單號仍會再問
+   * retire_legacy：這個工具在 0.9.x 時期的請求都不會再重送，舊紀錄不再與新請求比對
    */
   outcome: OutboxManualResolution['outcome'];
   reason: string;
   /** outcome 為 executed 時，之後重播要回傳的結果 */
   result?: unknown;
-  /** outcome 為 assign_key 時的業務單號 */
+  /** outcome 為 assign_key 或 separate_request 時的業務單號 */
   idempotencyKey?: string;
 }
 
@@ -620,13 +624,14 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     return store.rekeyOutboxEffect?.(effect.effectId, next) ? next : undefined;
   };
 
-  const loadUnkeyedLegacy = (toolName: string, match: string): OutboxEffectRecord[] =>
+  const loadUnkeyedLegacy = (toolName: string, match?: string): OutboxEffectRecord[] =>
     store.loadLegacyOutboxEffects?.(domain, tenantId, toolName, match) ?? [];
 
-  const loadLegacyGroup = (effect: OutboxEffectRecord): OutboxEffectRecord[] => {
+  const isUnkeyedLegacy = (effect: OutboxEffectRecord): boolean => {
     const input = (effect.payload as { input?: unknown }).input;
-    const group = loadUnkeyedLegacy(effect.effectName, legacyMatchValue(effect.effectName, input));
-    return group.some((e) => e.effectId === effect.effectId) ? group : [];
+    return loadUnkeyedLegacy(effect.effectName, legacyMatchValue(effect.effectName, input)).some(
+      (e) => e.effectId === effect.effectId,
+    );
   };
 
   /** 解除舊紀錄標記但保留原鍵：這筆不會再被拿來和新的請求比對 */
@@ -637,6 +642,16 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       effect.idempotencyKey,
       extra,
     );
+
+  const isSameInput = (previous: OutboxEffectRecord, safeInput: Record<string, unknown>): boolean => {
+    const input = (previous.payload as { input?: unknown }).input;
+    if (comparableInput(input) === comparableInput(safeInput)) return true;
+    // 已由人工認定為同一筆的舊紀錄：升級時增減的欄位不算內容不同
+    return (
+      previous.resolutions?.some((r) => r.outcome === 'assign_key') === true &&
+      mayBeSameRequest(legacyFields(input), legacyFields(safeInput))
+    );
+  };
 
   const loadTx = (txId: string): KernelTransaction<unknown> | undefined => {
     const tx = store.loadTransactionById
@@ -728,22 +743,23 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       }
     };
 
-    /** 算不出單號的 0.9.x 紀錄，依內容合併（legacy_match → 欄位值）；補單號的交易成功後才會有值 */
-    let unkeyedLegacy: Map<string, Map<string, string>> | undefined;
+    /** 算不出單號的 0.9.x 紀錄，相同內容只留一份（legacy_match → 欄位）；補單號的交易成功後才會有值 */
+    let unkeyedLegacy: Map<string, ReturnType<typeof legacyFields>> | undefined;
     /**
      * 0.9.x 的紀錄沒有單號。工具能由輸入算出單號時，替該工具的所有舊紀錄補上，
      * 之後以相同單號重送（即使金額或信件內文不同）都能認出這張單已經執行過。
      * 回傳仍算不出單號的內容。
      */
-    const assignLegacyKeys = (): Map<string, Map<string, string>> => {
-      const unkeyed = new Map<string, Map<string, string>>();
-      const rows = store.loadLegacyOutboxEffects?.(domain, tenantId, toolName) ?? [];
+    const assignLegacyKeys = (): NonNullable<typeof unkeyedLegacy> => {
+      const unkeyed: NonNullable<typeof unkeyedLegacy> = new Map();
+      const rows = loadUnkeyedLegacy(toolName);
       rows.sort((a, b) => legacyEvidenceRank(b.status) - legacyEvidenceRank(a.status));
       for (const row of rows) {
         const input = (row.payload as { input?: Record<string, unknown> }).input ?? {};
         const computed = computeKey(input);
         if (!('key' in computed)) {
-          unkeyed.set(legacyMatchValue(toolName, input), legacyFieldValues(input));
+          const match = legacyMatchValue(toolName, input);
+          if (!unkeyed.has(match)) unkeyed.set(match, legacyFields(input));
         } else if (!rekeyEffect(row, computed.key)) {
           detachLegacy(row); // 同一張單在舊版執行過不只一次：單號已由另一筆持有
         }
@@ -751,23 +767,18 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       return unkeyed;
     };
 
-    /** 內容相符、但不知道是哪一張單的舊紀錄；升級時才加上的新欄位不影響比對 */
+    /** 可能是同一筆、但不知道單號的舊紀錄 */
     const findUnkeyedLegacy = (
       safeInput: Record<string, unknown>,
-      unkeyed: Map<string, Map<string, string>> | undefined,
+      unkeyed: NonNullable<typeof unkeyedLegacy>,
     ): OutboxEffectRecord | undefined => {
-      let matches = [legacyMatchValue(toolName, safeInput)];
-      if (typeof keySource === 'function') {
-        const all = legacyFieldValues({ ...safeInput, __trusted: 0 });
-        const untrustedOnly = legacyFieldValues(
-          Object.fromEntries(Object.entries(safeInput).filter(([k]) => !all.has(k))),
-        );
-        matches = [...(unkeyed ?? [])]
-          .filter(([, fields]) => [...fields].every(([k, v]) => (all.get(k) ?? untrustedOnly.get(k)) === v))
-          .map(([match]) => match);
-      }
-      for (const match of matches) {
-        const found = loadUnkeyedLegacy(toolName, match).findLast((e) => e.status !== 'failed_retryable');
+      if (unkeyed.size === 0) return undefined;
+      const next = legacyFields(safeInput);
+      for (const [match, old] of unkeyed) {
+        if (!mayBeSameRequest(old, next)) continue;
+        const rows = loadUnkeyedLegacy(toolName, match);
+        if (rows.length === 0) unkeyed.delete(match); // 已由人工處理；舊版不能再寫入，不會再出現
+        const found = rows.findLast((e) => e.status !== 'failed_retryable');
         if (found) return found;
       }
       return undefined;
@@ -1262,12 +1273,12 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         let previous: OutboxEffectRecord | undefined;
         if (idempotencyKey) {
           previous = loadOutboxByKey(storageKey);
-          if (!previous && typeof keySource === 'function') {
+          if (!previous) {
             stillUnkeyed ??= assignLegacyKeys();
             previous = loadOutboxByKey(storageKey);
+            const legacy = previous ? undefined : findUnkeyedLegacy(safeInput, stillUnkeyed);
+            if (legacy) return { kind: 'legacy_ambiguous', record: legacy };
           }
-          const legacy = previous ? undefined : findUnkeyedLegacy(safeInput, stillUnkeyed);
-          if (legacy) return { kind: 'legacy_ambiguous', record: legacy };
         }
         const confirmedNotExecuted = previous?.status === 'failed_retryable';
         const gate = evaluateGate(previous === undefined || confirmedNotExecuted);
@@ -1276,9 +1287,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
 
         const claimGate = check_effect_claim_gate({
           has_previous_effect: previous !== undefined,
-          same_input_as_previous:
-            previous !== undefined &&
-            comparableInput((previous.payload as { input?: unknown }).input) === comparableInput(safeInput),
+          same_input_as_previous: previous !== undefined && isSameInput(previous, safeInput),
           previous_confirmed_not_executed: confirmedNotExecuted,
         });
         if (previous && !claimGate.ok) {
@@ -1362,9 +1371,10 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           idempotencyKey,
           issues: ['E_LEGACY_EFFECT_AMBIGUOUS'],
           error:
-            `E_LEGACY_EFFECT_AMBIGUOUS: 舊版曾執行過內容相同、但沒有單號的操作（${claim.record.txId}），無法判斷這次是重送還是新單。` +
-            `若是重送，請用 resolveEffect({ effect: "${claim.record.txId}", outcome: "assign_key", idempotencyKey: "${idempotencyKey}", reason }, credential) 指定單號；` +
-            `若是新單，請用 resolveEffect({ effect: "${claim.record.txId}", outcome: "separate_request", reason }, credential)，之後再送一次`,
+            `E_LEGACY_EFFECT_AMBIGUOUS: 舊版執行過可能相同、但沒有單號的操作（${claim.record.txId}），無法判斷這次是重送還是新單。` +
+            `查證後以 resolveEffect({ effect: "${claim.record.txId}", outcome, idempotencyKey: "${idempotencyKey}", reason }, credential) 回答：` +
+            '"assign_key"＝就是那一筆，不可再執行；"separate_request"＝這個單號是新單，請再送一次；' +
+            '"retire_legacy"＝此工具在舊版時期的請求都不會再重送，之後不再比對舊紀錄',
         };
       }
       if (claim.kind === 'existing') return settleExisting(claim.record, idempotencyKey);
@@ -1892,29 +1902,12 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           { outcome: request.outcome, resolvedBy: identity.approverId, reason, resolvedAt: now },
         ];
 
-        if (request.outcome === 'separate_request') {
-          if (!reason) return { ok: false, error: 'E_RESOLUTION_REASON_REQUIRED' };
-          const group = loadLegacyGroup(current);
-          if (group.length === 0) {
-            return { ok: false, error: 'E_LEGACY_EFFECT_EXPECTED: 這筆不是待確認的舊紀錄' };
-          }
-          // 內容相同的舊紀錄一次處理完，不必逐筆確認
-          for (const row of group) {
-            detachLegacy(row, { resolutions: [...(row.resolutions ?? []), resolutions.at(-1)!] });
-          }
-          return { ok: true, txId: current.txId, status: current.status };
-        }
-        if (request.outcome === 'assign_key') {
-          const newKey = typeof request.idempotencyKey === 'string' ? request.idempotencyKey.trim() : '';
-          if (!reason) return { ok: false, error: 'E_RESOLUTION_REASON_REQUIRED' };
-          if (!newKey) return { ok: false, error: 'E_IDEMPOTENCY_KEY_REQUIRED: assign_key 必須提供 idempotencyKey' };
-          if (loadLegacyGroup(current).length === 0) {
-            return { ok: false, error: 'E_LEGACY_EFFECT_EXPECTED: 這筆紀錄已有單號，不可更換' };
-          }
-          const rekeyed = rekeyEffect(current, newKey, undefined, { resolutions });
-          return rekeyed
-            ? { ok: true, txId: rekeyed.txId, status: rekeyed.status }
-            : { ok: false, error: `E_IDEMPOTENCY_KEY_REUSED: 單號 "${newKey}" 已有其他紀錄` };
+        if (
+          request.outcome === 'assign_key' ||
+          request.outcome === 'separate_request' ||
+          request.outcome === 'retire_legacy'
+        ) {
+          return answerLegacy(current, request.outcome, String(request.idempotencyKey ?? '').trim(), resolutions);
         }
 
         if (!isEffectStatus(current.status)) {
@@ -1971,6 +1964,71 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       }
     },
   };
+
+  /** 人工回答新請求與沒有單號的舊紀錄是什麼關係；須在交易內呼叫 */
+  function answerLegacy(
+    old: OutboxEffectRecord,
+    answer: 'assign_key' | 'separate_request' | 'retire_legacy',
+    key: string,
+    resolutions: OutboxManualResolution[],
+  ): { ok: true; txId: string; status: string } | { ok: false; error: string } {
+    const resolution: OutboxManualResolution = {
+      ...resolutions.at(-1)!,
+      ...(answer === 'retire_legacy' ? {} : { idempotencyKey: key }),
+    };
+    const withAnswer = (row: OutboxEffectRecord) => ({ resolutions: [...(row.resolutions ?? []), resolution] });
+    const storageKey = `${old.effectName}::${key}`;
+    const gate = check_legacy_answer_gate({
+      answer,
+      is_keyless_legacy: isUnkeyedLegacy(old),
+      resolver_authenticated: true,
+      reason_present: resolution.reason.length > 0,
+      request_key_present: key.length > 0,
+      request_key_in_use: key.length > 0 && loadOutboxByKey(storageKey) !== undefined,
+    });
+    if (!gate.ok) {
+      return { ok: false, error: `${gate.errors.join('; ')}: 舊紀錄 ${old.txId}，"${answer}"，單號 "${key}"` };
+    }
+    if (answer === 'assign_key') {
+      if (!rekeyEffect(old, key, undefined, withAnswer(old))) {
+        return { ok: false, error: `E_IDEMPOTENCY_KEY_REUSED: 單號 "${key}" 已有其他紀錄` };
+      }
+    } else if (answer === 'retire_legacy') {
+      for (const row of loadUnkeyedLegacy(old.effectName)) detachLegacy(row, withAnswer(row));
+    } else {
+      // 只替這個單號記下「確認未執行過」；舊紀錄維持待確認，真正的重送仍會被擋下
+      const at = resolution.resolvedAt;
+      const txId = `fw-${Date.now()}-${randomBytes(4).toString('hex')}`;
+      const effectId = `undo-${sha256Hex(`${txId}:${storageKey}`).slice(0, 16)}`;
+      store.saveOutboxEffect({
+        effectId,
+        idempotencyKey: storageKey,
+        txId,
+        domain,
+        tenantId,
+        version: 1,
+        effectName: old.effectName,
+        isCompensation: false,
+        status: 'failed_retryable',
+        attempts: 0,
+        maxAttempts: 1,
+        payload: {
+          txId,
+          undoToken: effectId,
+          toolName: old.effectName,
+          idempotencyKey: key,
+          input: {},
+          status: 'failed',
+          createdAt: at,
+          updatedAt: at,
+        },
+        createdAt: at,
+        updatedAt: at,
+        resolutions: [{ ...resolution, comparedWithTxId: old.txId }],
+      });
+    }
+    return { ok: true, txId: old.txId, status: old.status };
+  }
 
   function recordCompensation(target: OutboxEffectRecord, reason: string, at: string): void {
     store.saveOutboxEffect({
