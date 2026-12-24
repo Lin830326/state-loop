@@ -968,7 +968,7 @@ test('Hook：守衛設定所在資料夾被非唯讀指令指到即拒絕，只�
       'tar --exclude=.git -czf /tmp/s.tgz .', 'test -d .claude', 'realpath .claude', 'gh pr view 1',
     ]);
     expectAll(ws, 'PowerShell', true, [
-      'New-Item -ItemType Directory -Force .claude', 'robocopy .claude D:\\backup /E', 'Compress-Archive -Path .claude -DestinationPath c.zip',
+      'New-Item -ItemType Directory -Force .claude', 'robocopy .claude ..\\backup /E', 'Compress-Archive -Path .claude -DestinationPath c.zip',
       '$d = ".claude"',
     ]);
   } finally {
