@@ -243,6 +243,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
     const commitA = await call(mcpA, 'sl_commit', {
       workspaceDir: ws,
       goal: 'window_a_edit',
+      expectedVersion: 0,
       mergePatch: { title: 'from-A' },
     });
     assert.equal(commitA.ok, true);
@@ -252,6 +253,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
     const commitBStale = await call(mcpB, 'sl_commit', {
       workspaceDir: ws,
       goal: 'window_b_stale_edit',
+      expectedVersion: 0,
       mergePatch: { title: 'from-B' },
     });
     assert.equal(commitBStale.ok, false);
@@ -268,6 +270,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
     const commitBFresh = await call(mcpB, 'sl_commit', {
       workspaceDir: ws,
       goal: 'window_b_merged_edit',
+      expectedVersion: 1,
       mergePatch: { title: 'from-A+B' },
     });
     assert.equal(commitBFresh.ok, true);
@@ -452,19 +455,19 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
       domain: 'two-win-undo',
       initialState: { val: 'v0' },
     });
-    await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v1', mergePatch: { val: 'v1' } });
+    await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v1', expectedVersion: 0, mergePatch: { val: 'v1' } });
 
     // A 與 B 同讀 v1
     assert.equal((await call(mcpA, 'sl_get_context', { workspaceDir: ws })).currentVersion, 1);
     assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 1);
 
     // A 推進至 v2
-    const cA = await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v2', mergePatch: { val: 'v2' } });
+    const cA = await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v2', expectedVersion: 1, mergePatch: { val: 'v2' } });
     assert.equal(cA.ok, true);
     assert.equal(cA.currentVersion, 2);
 
     // 過期視窗 B 在沒看過 v2 的情況下呼叫 sl_undo → 必須回傳 conflict，絕不靜默撤銷 A 的 v2！
-    const staleUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'stale undo attempt' });
+    const staleUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'stale undo attempt', expectedVersion: 1 });
     assert.equal(staleUndo.ok, false);
     assert.equal(staleUndo.status, 'conflict');
     assert.equal(staleUndo.code, 'E_STALE_WORKSPACE_VERSION');
@@ -473,7 +476,7 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
 
     // B 重新 sl_get_context 看到 v2 後，再呼叫 sl_undo 即可單調遞增至 v3（內容還原 v1）
     assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 2);
-    const okUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'informed undo' });
+    const okUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'informed undo', expectedVersion: 2 });
     assert.equal(okUndo.ok, true);
     assert.equal(okUndo.currentVersion, 3);
     assert.equal((okUndo.restoredState as { val: string }).val, 'v1');
@@ -482,8 +485,8 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
     assert.equal((await call(mcpA, 'sl_get_context', { workspaceDir: ws })).currentVersion, 3);
     assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 3);
     const [raceA, raceB] = await Promise.all([
-      call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'raceA', mergePatch: { val: 'race-A' } }),
-      call(mcpB, 'sl_commit', { workspaceDir: ws, goal: 'raceB', mergePatch: { val: 'race-B' } }),
+      call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'raceA', expectedVersion: 3, mergePatch: { val: 'race-A' } }),
+      call(mcpB, 'sl_commit', { workspaceDir: ws, goal: 'raceB', expectedVersion: 3, mergePatch: { val: 'race-B' } }),
     ]);
     const okCount = [raceA, raceB].filter((r) => r.ok === true).length;
     const conflictCount = [raceA, raceB].filter((r) => r.status === 'conflict').length;

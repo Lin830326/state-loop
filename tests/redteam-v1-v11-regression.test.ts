@@ -543,6 +543,7 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
     const blockedAfterActivate = (await mcp.callTool('sl_commit', {
       workspaceDir: dstWs,
       goal: '驗證 activateSpec 後違規報價被硬護欄擋下',
+      expectedVersion: 0,
       appendToArray: {
         arrayPath: 'quotes',
         items: [{ id: 'q-bad', price: 19000, lead_days: 55 }],

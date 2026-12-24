@@ -200,6 +200,7 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
     const missingTagCommit = (await mcp.callTool('sl_commit', {
       workspaceDir: workDir,
       goal: '嘗試略過 declarativeRules 寫入缺少 tag 的項目',
+      expectedVersion: 0,
       appendToArray: { arrayPath: 'items', items: [{ id: 'I1', amount: 100 }] },
     })) as { ok: boolean; error?: string };
     assert.equal(missingTagCommit.ok, false);
