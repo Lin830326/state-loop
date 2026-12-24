@@ -29,7 +29,8 @@ export interface NarrativeReportSnapshot {
   metrics: NarrativeMetricRow[];
 }
 
-export interface NarrativeReportCommitMeta {
+// 用 type 而非 interface：interface 沒有隱含索引簽章，不能當 CommitRecord 的 Record<string, unknown>
+export type NarrativeReportCommitMeta = {
   period: string;
   department: string;
   title?: string;
@@ -37,7 +38,7 @@ export interface NarrativeReportCommitMeta {
     iframeSandbox: '';
     cspEnforced: true;
   };
-}
+};
 
 export interface NarrativeReportVersionState {
   version: number;

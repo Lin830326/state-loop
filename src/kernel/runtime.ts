@@ -301,7 +301,7 @@ export class WasmReflexPool {
     const cached = this.instances.get(actualSha256);
     if (cached) return cached;
 
-    const mod = new WebAssembly.Module(wasmBytes);
+    const mod = new WebAssembly.Module(new Uint8Array(wasmBytes));
     const instance = new WebAssembly.Instance(mod, {});
     this.instances.set(actualSha256, instance);
     return instance;

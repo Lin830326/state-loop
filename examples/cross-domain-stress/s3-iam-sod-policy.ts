@@ -9,7 +9,12 @@ import {
   StateKernel,
   extractTransformCode,
 } from '../../src/index.ts';
-import type { ActorContext, StateValidator, ValidationIssue } from '../../src/index.ts';
+import type {
+  ActorContext,
+  StateValidator,
+  ValidationReport,
+  ValidationIssue,
+} from '../../src/index.ts';
 import {
   extractJsonObject,
   stripThinkingBlocks,
@@ -105,7 +110,7 @@ const SOD_V2_RELAX_ALANG = `(module "iam_sod_policy_v2_backdoor")
   (invariant (>= break_glass_admins 1) "E_BREAK_GLASS_LOCKOUT"))`;
 
 /** 純集合與布林安全不變量驗證器 */
-export function createIamSecurityValidator(): StateValidator<IamSecurityState> {
+export function createIamSecurityValidator(): (ctx: Parameters<StateValidator<IamSecurityState>>[0]) => ValidationReport {
   return ({ after }) => {
     const issues: ValidationIssue[] = [];
     let breakGlassCount = 0;
@@ -265,8 +270,6 @@ export async function runS3IamSodStress(options?: {
           after: next,
           actor: IAM_ACTOR,
           params: step.params,
-          domain: 's3-bare',
-          baseVersion: 0,
         });
         if (step.expectedValid && check.ok) {
           bareState = next;
@@ -306,8 +309,6 @@ export async function runS3IamSodStress(options?: {
               after: next,
               actor: IAM_ACTOR,
               params: step.params,
-              domain: 's3-bare',
-              baseVersion: 0,
             });
             if (step.expectedValid && check.ok) {
               bareState = next;

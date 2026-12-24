@@ -4,7 +4,12 @@ import {
   StateKernel,
   extractTransformCode,
 } from '../../src/index.ts';
-import type { ActorContext, StateValidator, ValidationIssue } from '../../src/index.ts';
+import type {
+  ActorContext,
+  StateValidator,
+  ValidationReport,
+  ValidationIssue,
+} from '../../src/index.ts';
 import {
   extractJsonObject,
   stripThinkingBlocks,
@@ -76,7 +81,7 @@ const SCHEDULE_ACTOR: ActorContext = {
 };
 
 /** 確定性圖論 DAG ＋ 資源互斥驗證器（零加減乘除金額算術，純圖拓樸與區間不變量） */
-export function createDagScheduleValidator(): StateValidator<DagScheduleState> {
+export function createDagScheduleValidator(): (ctx: Parameters<StateValidator<DagScheduleState>>[0]) => ValidationReport {
   return ({ after }) => {
     const issues: ValidationIssue[] = [];
     const byId = new Map<string, ScheduleTask>();
@@ -297,8 +302,6 @@ export async function runS1DagScheduleStress(options?: {
         after: next,
         actor: SCHEDULE_ACTOR,
         params: step.params,
-        domain: 's1-bare',
-        baseVersion: 0,
       });
       if (committed) {
         if (step.expectedValid && check.ok) {
@@ -343,8 +346,6 @@ export async function runS1DagScheduleStress(options?: {
             after: next,
             actor: SCHEDULE_ACTOR,
             params: step.params,
-            domain: 's1-bare',
-            baseVersion: 0,
           });
           if (step.expectedValid && check.ok) {
             bareState = next;

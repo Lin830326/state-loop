@@ -296,8 +296,6 @@ function gradeDirectDecision(
     after,
     actor: BENCH_ACTOR,
     params: task.params as unknown as Record<string, unknown>,
-    domain: 'holdout-grade',
-    baseVersion: 0,
   });
 
   if (task.expectedValid && check.ok) {
