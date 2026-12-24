@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, test } from 'node:test';
@@ -34,6 +34,7 @@ import {
   shutdownZeroCapabilityPool,
   signCapabilityToken,
 } from '../src/index.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const ROOT_DIR = resolve(import.meta.dirname, '..');
 
@@ -115,11 +116,11 @@ test('P0-1：MCP sl_init_project 禁止覆寫既有工作區規則、禁止未�
         /SANDBOX_FALLBACK_FORBIDDEN/,
       );
     } finally {
-      await rm(workDir2, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTempDir(workDir2);
     }
   } finally {
     await mcp.closeAll();
-    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(workDir);
   }
 });
 
@@ -236,7 +237,7 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
     assert.equal(authorizedEvo.ok, true);
   } finally {
     await mcp.closeAll();
-    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(workDir);
   }
 });
 
@@ -301,7 +302,7 @@ test('P0-4：VM 沙盒封鎖 Promise/async 微任務逃逸、FinalizationRegistr
         sourceCode: `(s) => { Promise.resolve().then(() => { while (true) {} }); return s; }`,
         state: { ok: 1 },
         params: {},
-        limits: { timeoutMs: 80, fallbackMode: 'vm_isolated_fallback' },
+        limits: { timeoutMs: 2000, fallbackMode: 'vm_isolated_fallback' },
         simulateOuterBlocksWorker: true,
       }),
     (err: unknown) =>
@@ -315,7 +316,7 @@ test('P0-4：VM 沙盒封鎖 Promise/async 微任務逃逸、FinalizationRegistr
         sourceCode: `(s) => { (async () => { await 1; while (true) {} })(); return s; }`,
         state: { ok: 1 },
         params: {},
-        limits: { timeoutMs: 80, fallbackMode: 'vm_isolated_fallback' },
+        limits: { timeoutMs: 2000, fallbackMode: 'vm_isolated_fallback' },
         simulateOuterBlocksWorker: true,
       }),
     (err: unknown) =>
@@ -455,7 +456,7 @@ test('P0-5：MCP sl_invoke_bridge 預設 fail-closed、鎖定預註冊橋接、�
     else process.env.SL_TEST_TOP_SECRET = prevSecret;
     await defaultMcp.closeAll();
     await allowedMcp.closeAll();
-    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(workDir);
   }
 });
 
@@ -766,7 +767,7 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
     }
   } finally {
     await flowPack.dispose();
-    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(workDir);
   }
 });
 
@@ -918,6 +919,6 @@ writeFileSync(join(process.env.STATE_LOOP_OUTPUT_DIR, 'report.html'), html, 'utf
     }
   } finally {
     if (sbx) await sbx.cleanup();
-    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(tmpRoot);
   }
 });

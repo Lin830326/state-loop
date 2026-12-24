@@ -377,6 +377,7 @@ export interface ActorContext {
   roles: string[];
   permissions: string[];
   rlsScope?: Record<string, unknown>;
+  principalKind?: 'human' | 'agent' | 'service' | 'verifier';
 }
 
 export interface ValidationIssue {
@@ -961,6 +962,13 @@ export declare class AlangVerificationError extends Error {
   readonly diagnostics: Array<Record<string, unknown>>;
   constructor(fileOrName: string, diagnostics: Array<Record<string, unknown>>, rawOutput?: string);
 }
+
+export declare const MIN_ALANG_VERSION: string;
+export declare class AlangVersionError extends Error {
+  readonly code: 'E_ALANG_VERSION_UNSUPPORTED';
+  constructor(alangBin: string, reported: string);
+}
+export declare function assertAlangVersion(alangBin: string): Promise<void>;
 
 export declare class AlangRulePack {
   readonly name: string;

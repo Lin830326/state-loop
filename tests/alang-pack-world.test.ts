@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +9,7 @@ import { AlangCASClient, AlangRulePack } from '../src/kernel/alang-pack.ts';
 import type { CapabilityToken } from '../src/kernel/capability.ts';
 import { StateKernel } from '../src/kernel/kernel.ts';
 import { InMemoryStateDriver } from '../src/kernel/types.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 function runAlangJson(args: string[]): Promise<Record<string, unknown>> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -216,7 +217,7 @@ test('AlangRulePack SDK 升級：worlds 目錄、getWorldLens、auditDocument、
       assert.equal(sol.price, 9500);
       assert.equal(sol.lead_days, 5);
     } finally {
-      await rm(dealDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTempDir(dealDir);
     }
   } finally {
     await pack.dispose();
@@ -253,7 +254,19 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
     assert.equal(denied.ok, false);
     assert.equal(denied.error_code, 'E_CAPABILITY_TOKEN_REQUIRED');
 
-    // 以釘選人類私鑰簽發 CapabilityToken 後放行
+    // alang 2.4.1 起放寬憑證必須綁定目標規格雜湊
+    const unbound = await runAlangJson([
+      'a2a', 'sign-token', '--priv', privHex, '--principal', 'human', '--id', 'cfo',
+      '--gates', 'relax_memory', '--fencing', '1',
+    ]);
+    const unboundRes = await cas.commit(p3, {
+      author: 'cfo',
+      capabilityToken: (unbound.token ?? unbound) as CapabilityToken,
+    });
+    assert.equal(unboundRes.ok, false);
+    assert.equal(unboundRes.error_code, 'E_CAPABILITY_TOKEN_REQUIRED');
+
+    // 以釘選人類私鑰簽發綁定規格雜湊的 CapabilityToken 後放行
     const tokResp = await runAlangJson([
       'a2a',
       'sign-token',
@@ -264,9 +277,11 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
       '--id',
       'cfo',
       '--gates',
-      'relax_memory',
+      'relax_memory,*', // 本例同時放寬 world，需要 * 閘門
       '--fencing',
       '1',
+      '--spec-hash',
+      await p3.getModuleHash(),
     ]);
     const capTok = (tokResp.token ?? tokResp) as CapabilityToken;
     const allowed = await cas.commit(p3, { author: 'cfo', capabilityToken: capTok });
@@ -288,7 +303,7 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
     await p1.dispose();
     await p2.dispose();
     await p3.dispose();
-    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(dir);
   }
 });
 
@@ -348,6 +363,6 @@ test('alang 2.2.1 補丁驗證：UTF-8 BOM 容忍、CAS compact @rule 摘要與�
     await packFromSource.dispose();
     await packFromFile.dispose();
     await worldPack.dispose();
-    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(dir);
   }
 });

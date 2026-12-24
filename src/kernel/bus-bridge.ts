@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { assertAlangVersion } from './alang-pack.ts';
 
 export type BusPerformative =
   | 'PROPOSE'
@@ -56,10 +57,11 @@ export interface BusSendStepOptions {
   kind?: number;
 }
 
-function execAlang(
+async function execAlang(
   alangBin: string,
   args: string[],
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  await assertAlangVersion(alangBin);
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(alangBin, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -75,6 +77,15 @@ function execAlang(
       resolvePromise({ exitCode, stdout, stderr });
     });
   });
+}
+
+async function writeKeyFile(dir: string, privKeyHex: string): Promise<string> {
+  const keyFilePath = join(dir, 'role.key.json');
+  await writeFile(keyFilePath, JSON.stringify({ priv_key: privKeyHex }), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  return keyFilePath;
 }
 
 function parseOrThrowBusResult<T = Record<string, unknown>>(
@@ -171,12 +182,19 @@ export class AlangBusBridge {
     return parseOrThrowBusResult(res, 'bus open');
   }
 
-  /** 角色加入會話並釘選唯一 32-byte Ed25519 公鑰（防冒充與搶註） */
+  /**
+   * 角色加入會話並釘選唯一 32-byte Ed25519 公鑰（防冒充與搶註）。
+   * 強制簽章的會話須證明持有私鑰（PoP）：傳入 privKeyHex，私鑰只經 0600 暫存檔交給 alang，不出現在命令列。
+   */
   async joinSession(options: {
     sessionId: string;
     role: string;
-    pubKeyHex: string;
+    pubKeyHex?: string;
+    privKeyHex?: string;
   }): Promise<Record<string, unknown>> {
+    if (!options.pubKeyHex && !options.privKeyHex) {
+      throw new AlangBusError('E_JOIN_KEY_REQUIRED', 'joinSession 需要 privKeyHex 或 pubKeyHex');
+    }
     const args = [
       'bus',
       'join',
@@ -185,11 +203,27 @@ export class AlangBusBridge {
       options.sessionId,
       '--role',
       options.role,
-      '--pub',
-      options.pubKeyHex,
     ];
-    const res = await execAlang(this.alangBinary, args);
-    return parseOrThrowBusResult(res, 'bus join');
+    if (options.pubKeyHex) args.push('--pub', options.pubKeyHex);
+    const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-bus-join-'));
+    try {
+      if (options.privKeyHex) {
+        args.push('--key-file', await writeKeyFile(tmpDir, options.privKeyHex));
+      }
+      const res = await execAlang(this.alangBinary, args);
+      return parseOrThrowBusResult(res, 'bus join');
+    } catch (err) {
+      if (err instanceof AlangBusError && err.code === 'E_JOIN_POP_REQUIRED' && !options.privKeyHex) {
+        throw new AlangBusError(
+          err.code,
+          `此會話要求持鑰證明，請改以 joinSession({ sessionId, role, privKeyHex }) 加入角色 "${options.role}"`,
+          err.rawBody,
+        );
+      }
+      throw err;
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   }
 
   /** 推進 MPST 會話步驟（提供 privKeyHex 時自動封裝 128-byte AL2A Ed25519 簽章信封） */
@@ -222,13 +256,7 @@ export class AlangBusBridge {
       await attachJsonAtFile('--rule-inputs', 'rule_inputs', options.ruleInputs);
 
       if (options.privKeyHex) {
-        const keyFilePath = join(tmpDir, 'sender.key.json');
-        await writeFile(
-          keyFilePath,
-          JSON.stringify({ priv_key: options.privKeyHex }),
-          { encoding: 'utf8', mode: 0o600 },
-        );
-        args.push('--key-file', keyFilePath);
+        args.push('--key-file', await writeKeyFile(tmpDir, options.privKeyHex));
       }
       if (typeof options.fencingToken === 'number') {
         args.push('--fencing', String(options.fencingToken));

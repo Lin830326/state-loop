@@ -968,7 +968,7 @@ async function runStateLoopCurveArm(
     kernel.close();
     await packV1?.dispose();
     await packV2?.dispose();
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 

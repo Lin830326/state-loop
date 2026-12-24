@@ -61,6 +61,7 @@ test('SqliteRunStore 跨重啟持久化：重啟引擎後可續辦 Approve -> Co
     const adapter = new ReconciliationJsonAdapter() as HostStateAdapter<any, any>;
     const approver: ActorContext = {
       userId: 'cfo-1',
+      principalKind: 'human',
       tenantId: 'tenant-alpha',
       roles: ['approver'],
       permissions: ['snapshot:read', 'state:approve', 'state:commit', 'state:rollback'],

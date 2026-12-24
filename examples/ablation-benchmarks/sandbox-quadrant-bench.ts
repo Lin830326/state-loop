@@ -702,7 +702,7 @@ process.stdout.write(JSON.stringify(order));
       },
     };
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 
