@@ -825,6 +825,7 @@ test('升級 0.9.1 帳本：被重試、其他租戶或其他工具蓋掉的執�
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.1-shared');
     const executed: string[] = [];
+    const refunded: string[] = [];
     const open = (tenantId: string) => {
       const fw = createToolFirewall({ domain: 'pay', tenantId, dbPath, authenticateApprover });
       const define = (name: string, key: (i: { to: string; amount: number }) => string) =>
@@ -833,7 +834,7 @@ test('升級 0.9.1 帳本：被重試、其他租戶或其他工具蓋掉的執�
           inputSchema: { to: { type: 'string' }, amount: { type: 'number' } },
           idempotencyKey: key,
           execute: () => executed.push(`${tenantId}/${name}`),
-          compensate: () => undefined,
+          compensate: () => void refunded.push(name),
         });
       const pay = define('pay', (i) => `pay/${i.to}/${i.amount}`);
       return { fw, pay, ship: define('ship', () => 'order-1'), bill: define('bill', () => 'order-1') };
@@ -852,16 +853,25 @@ test('升級 0.9.1 帳本：被重試、其他租戶或其他工具蓋掉的執�
     assert.equal(await outcome(t2.bill({ to: 'x', amount: 5 })), `${seen} {"by":"t2/bill"}`);
     assert.equal(await outcome(t2.pay({ to: 'undone', amount: 4 })), `${seen} {"by":"t2/pay"}`);
     assert.equal(await outcome(t2.pay({ to: 'unknown', amount: 3 })), `${seen} {"by":"t2/pay"}`);
-    // HTTP 502：可能已付出去，必須先查證
+    // HTTP 502 與執行到一半中斷：可能已付出去，必須先查證
     const unknown = failure(await t1.pay({ to: 'unknown', amount: 3 }));
-    assert.equal(unknown.status, 'unknown_state_in_flight');
-    assert.deepEqual(t1.fw.listUnresolvedEffects().map((e) => e.txId), [unknown.txId]);
+    const crashed = failure(await t1.pay({ to: 'crash', amount: 7 }));
+    assert.deepEqual([unknown.status, crashed.status], ['unknown_state_in_flight', 'unknown_state_in_flight']);
+    assert.deepEqual(
+      t1.fw.listUnresolvedEffects().map((e) => e.txId).sort(),
+      [unknown.txId, crashed.txId].sort(),
+    );
     assert.deepEqual(t2.fw.listUnresolvedEffects(), []);
-    assert.deepEqual(executed, []);
-    // 已撤銷的不可再退一次
-    const undone = await t1.pay({ to: 'undone', amount: 4 });
-    assert.ok(!undone.ok, JSON.stringify(undone));
-    assert.deepEqual(executed, []);
+    // 已撤銷的不可再執行，也不可再退一次；0.9.1 只留下第一次與最後一次撤銷的線索
+    for (const to of ['undone', 'thrice']) failure(await t1.pay({ to, amount: to === 'undone' ? 4 : 6 }));
+    for (const tx of t1.fw.listTransactions()) {
+      const input = (tx.beforeState as { safeInput?: { to?: string } } | undefined)?.safeInput;
+      const token = (tx.afterState as { undoToken?: string } | undefined)?.undoToken;
+      if (token && (input?.to === 'thrice' || input?.to === 'undone')) await t1.fw.undo(token);
+    }
+    assert.deepEqual([executed, refunded], [[], []]);
+    // 只是被上限擋下、從未執行過的可以執行
+    assert.equal(await outcome(t2.pay({ to: 'capped', amount: 8 })), 'executed 1');
     t1.fw.close();
     t2.fw.close();
   });

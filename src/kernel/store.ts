@@ -793,7 +793,7 @@ export class SqliteKernelStore implements KernelStore {
       this.assertSupportedSchema(locked);
       if (locked === KERNEL_LEDGER_SCHEMA_VERSION) return; // 另一個行程剛完成遷移
       const keysWereGlobal = this.rebuildOutbox();
-      const unprefixedKeys = this.alignOutboxIdentity();
+      const unprefixedKeys = this.alignOutboxIdentity(keysWereGlobal);
       this.normalizeLegacyOutboxRows();
       if (keysWereGlobal) this.restoreOverwrittenEffects(unprefixedKeys);
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_kernel_outbox_legacy
@@ -830,19 +830,20 @@ export class SqliteKernelStore implements KernelStore {
    * 0.9.x 以同一把鍵再次寫入時只換掉內容，編號、工具、租戶等欄位仍是第一次的。
    * 內容才是最後一次執行的事實，因此以它改正欄位。回傳還沒有工具名前綴的鍵。
    */
-  private alignOutboxIdentity(): Set<string> {
+  private alignOutboxIdentity(keysWereGlobal: boolean): Set<string> {
     const rows = this.db
       .prepare(
-        `SELECT effect_id, idempotency_key, tx_id, domain, tenant_id, effect_name, status, payload_json
+        `SELECT effect_id, idempotency_key, tx_id, domain, tenant_id, effect_name, status, created_at, payload_json
          FROM kernel_outbox WHERE effect_id LIKE 'undo-%' ORDER BY rowid`,
       )
-      .all() as unknown as Array<LegacyOutboxRow & { tx_id: string }>;
+      .all() as unknown as Array<LegacyOutboxRow & { tx_id: string; created_at: string }>;
     const update = this.db.prepare(
       `UPDATE kernel_outbox SET effect_id = ?, tx_id = ?, domain = ?, tenant_id = ?, effect_name = ? WHERE effect_id = ?`,
     );
+    const findTx = this.db.prepare('SELECT 1 FROM kernel_transactions WHERE tx_id = ?');
     const keys = new Set<string>();
     for (const row of rows) {
-      const { record, needsPrefix } = this.readLegacyOutboxRow(row);
+      const { record, userKey, needsPrefix } = this.readLegacyOutboxRow(row);
       if (needsPrefix) keys.add(row.idempotency_key);
       const actual = [record.effectId, record.txId, record.domain, record.tenantId, record.effectName];
       if (actual.some((v) => typeof v !== 'string' || !v) || !record.effectId.startsWith('undo-')) {
@@ -852,7 +853,26 @@ export class SqliteKernelStore implements KernelStore {
         );
       }
       const stored = [row.effect_id, row.tx_id, row.domain, row.tenant_id, row.effect_name];
-      if (actual.some((v, i) => v !== stored[i])) update.run(...actual, row.effect_id);
+      if (actual.every((v, i) => v === stored[i])) continue;
+      update.run(...actual, row.effect_id);
+
+      // 第一次的執行沒有留下交易紀錄：執行到一半就中斷，之後被別的租戶或工具蓋掉，結果不明
+      const otherOwner = [2, 3, 4].some((i) => actual[i] !== stored[i]);
+      if (!keysWereGlobal || !needsPrefix || !otherOwner || findTx.get(row.tx_id)) continue;
+      const input = (record.payload as { input?: unknown }).input;
+      const isContentKey = userKey === legacyContentHashKey(record.effectName, input);
+      this.insertRestoredEffect({
+        effectId: row.effect_id,
+        txId: row.tx_id,
+        domain: row.domain,
+        tenantId: row.tenant_id,
+        toolName: row.effect_name,
+        userKey: isContentKey ? legacyContentHashKey(row.effect_name, input) : userKey!,
+        input: isContentKey ? input : {},
+        status: 'pending',
+        createdAt: row.created_at,
+        updatedAt: row.created_at,
+      });
     }
     return keys;
   }
@@ -865,81 +885,137 @@ export class SqliteKernelStore implements KernelStore {
     interface LegacyToolTx extends KernelTransaction<Record<string, unknown>> {
       afterState?: { undoToken?: unknown; idempotencyKey?: unknown; result?: unknown };
     }
-    const effects = this.db
-      .prepare('SELECT effect_id, tx_id, is_compensation, payload_json FROM kernel_outbox')
-      .all() as Array<{ effect_id: string; tx_id: string; is_compensation: number; payload_json: string }>;
-    const recordedTx = new Set(effects.filter((e) => !e.is_compensation).map((e) => e.tx_id));
-    const compensated = new Set<unknown>();
-    for (const e of effects) {
-      if (!e.is_compensation) continue;
-      compensated.add(e.effect_id);
-      compensated.add((JSON.parse(e.payload_json) as { effectId?: unknown }).effectId);
-    }
-    const findByKey = this.db.prepare(
-      'SELECT effect_id, status FROM kernel_outbox WHERE domain = ? AND tenant_id = ? AND idempotency_key = ?',
+    const recordedTx = new Set(
+      (this.db.prepare('SELECT tx_id FROM kernel_outbox WHERE is_compensation = 0').all() as Array<{ tx_id: string }>).map(
+        (r) => r.tx_id,
+      ),
     );
-    const mark = this.db.prepare('UPDATE kernel_outbox SET legacy_match = ? WHERE effect_id = ?');
-
     // 由新到舊，且先處理已完成的執行：同一把鍵以最近一次執行過的為準
     const txs = (
       this.db
         .prepare(
-          `SELECT payload_json FROM kernel_transactions
+          `SELECT tx_id, payload_json FROM kernel_transactions
            WHERE status IN ('committed', 'failed') ORDER BY status ASC, created_at DESC, rowid DESC`,
         )
-        .all() as Array<{ payload_json: string }>
-    ).map((r) => JSON.parse(r.payload_json) as LegacyToolTx);
-    for (const tx of txs) {
-      if (recordedTx.has(tx.txId) || !String(tx.goal).startsWith('tool:')) continue;
+        .all() as Array<{ tx_id: string; payload_json: string }>
+    ).map((r) => {
+      try {
+        return JSON.parse(r.payload_json) as LegacyToolTx;
+      } catch {
+        throw new LedgerMigrationError(
+          'E_LEDGER_MIGRATION_FAILED',
+          `交易紀錄 ${r.tx_id} 的內容不是有效 JSON，無法確認是否執行過，因此拒絕開啟。帳本未被修改`,
+        );
+      }
+    });
+    const ageByToken = new Map(txs.map((tx, i) => [tx.afterState?.undoToken, i]));
+
+    // 0.9.1 每把鍵只留一筆補償紀錄：欄位是第一次撤銷的，內容是最後一次撤銷的，中間的無從得知
+    const undone = new Map<string, { first: string; last: string }>();
+    for (const r of this.db
+      .prepare('SELECT effect_id, idempotency_key, payload_json FROM kernel_outbox WHERE is_compensation = 1')
+      .all() as Array<{ effect_id: string; idempotency_key: string; payload_json: string }>) {
+      const last = String((JSON.parse(r.payload_json) as { effectId?: unknown }).effectId);
+      undone.set(r.idempotency_key, { first: r.effect_id.replace(/^comp-/, ''), last: last.replace(/^comp-/, '') });
+    }
+    const statusOf = (undoToken: string, userKey: string, age: number): OutboxStatus => {
+      const undos = undone.get(`comp:${userKey}`);
+      if (!undos) return 'delivered';
+      if (undoToken === undos.first || undoToken === undos.last) return 'compensated';
+      const newerThanLast = age < (ageByToken.get(undos.last) ?? -1);
+      const olderThanFirst = age > (ageByToken.get(undos.first) ?? Infinity);
+      return undos.first === undos.last || newerThanLast || olderThanFirst ? 'delivered' : 'compensating';
+    };
+    const findByKey = this.db.prepare(
+      'SELECT effect_id, status FROM kernel_outbox WHERE domain = ? AND tenant_id = ? AND idempotency_key = ?',
+    );
+
+    txs.forEach((tx, age) => {
+      if (recordedTx.has(tx.txId) || !String(tx.goal).startsWith('tool:')) return;
+      if (tx.validation?.ok === false) return; // 被規則擋下，沒有執行
       const toolName = tx.goal.slice('tool:'.length);
       const input = (tx.beforeState as { safeInput?: unknown } | undefined)?.safeInput ?? {};
-      const contentKey = legacyContentHashKey(toolName, input);
       const after = tx.afterState;
       const executed =
         tx.status === 'committed' && typeof after?.undoToken === 'string' && typeof after.idempotencyKey === 'string'
           ? { undoToken: after.undoToken, key: after.idempotencyKey }
           : undefined;
+      if (!executed && tx.status === 'committed') return;
       // 失敗的交易沒有記下鍵，只能認出自動產生的鍵
-      if (!executed && tx.status === 'committed') continue;
-      const userKey = executed?.key ?? contentKey;
-      if (!unprefixedKeys.has(userKey)) continue;
+      const userKey = executed?.key ?? legacyContentHashKey(toolName, input);
+      if (!unprefixedKeys.has(userKey)) return;
 
-      const status = !executed ? 'pending' : compensated.has(`comp-${executed.undoToken}`) ? 'compensated' : 'delivered';
+      const status = executed ? statusOf(executed.undoToken, userKey, age) : 'pending';
       const key = `${toolName}::${userKey}`;
       const holder = findByKey.get(tx.domain, tx.tenantId, key) as { effect_id: string; status: string } | undefined;
       if (holder) {
-        if (legacyEvidenceRank(status) <= legacyEvidenceRank(holder.status)) continue;
+        // 現有紀錄較新；只有它結果不明、而這筆確定執行過時才換手
+        const replaces = executed && status !== 'compensated' && ['pending', 'reconciling', 'failed_retryable'].includes(holder.status);
+        if (!replaces) return;
         this.parkOutboxKey(holder.effect_id, `${key}#0.9.1-${holder.effect_id}`);
       }
-      const effectId = executed?.undoToken ?? `undo-${sha256Hex(tx.txId).slice(0, 16)}`;
-      this.saveOutboxEffect({
-        effectId,
-        idempotencyKey: key,
+      this.insertRestoredEffect({
+        effectId: executed?.undoToken ?? `undo-${sha256Hex(tx.txId).slice(0, 16)}`,
         txId: tx.txId,
         domain: tx.domain,
         tenantId: tx.tenantId,
-        version: 1,
-        effectName: toolName,
-        isCompensation: false,
+        toolName,
+        userKey,
+        input,
         status,
-        attempts: 1,
-        maxAttempts: 1,
+        ...(executed ? { result: after?.result } : {}),
         ...(tx.error ? { lastError: tx.error } : {}),
-        payload: {
-          txId: tx.txId,
-          undoToken: effectId,
-          toolName,
-          idempotencyKey: userKey,
-          input,
-          ...(executed ? { result: after?.result } : {}),
-          status: !executed ? 'in_flight' : status === 'compensated' ? 'compensated' : 'executed',
-          createdAt: tx.createdAt,
-          updatedAt: tx.updatedAt,
-        },
         createdAt: tx.createdAt,
         updatedAt: tx.updatedAt,
       });
-      if (userKey === contentKey) mark.run(legacyMatchValue(toolName, input), effectId);
+    });
+  }
+
+  private insertRestoredEffect(e: {
+    effectId: string;
+    txId: string;
+    domain: string;
+    tenantId: string;
+    toolName: string;
+    userKey: string;
+    input: unknown;
+    status: OutboxStatus;
+    result?: unknown;
+    lastError?: string;
+    createdAt: string;
+    updatedAt: string;
+  }): void {
+    this.saveOutboxEffect({
+      effectId: e.effectId,
+      idempotencyKey: `${e.toolName}::${e.userKey}`,
+      txId: e.txId,
+      domain: e.domain,
+      tenantId: e.tenantId,
+      version: 1,
+      effectName: e.toolName,
+      isCompensation: false,
+      status: e.status,
+      attempts: 1,
+      maxAttempts: 1,
+      ...(e.lastError ? { lastError: e.lastError } : {}),
+      payload: {
+        txId: e.txId,
+        undoToken: e.effectId,
+        toolName: e.toolName,
+        idempotencyKey: e.userKey,
+        input: e.input,
+        ...('result' in e ? { result: e.result } : {}),
+        status: e.status === 'pending' ? 'in_flight' : e.status === 'compensated' ? 'compensated' : 'executed',
+        createdAt: e.createdAt,
+        updatedAt: e.updatedAt,
+      },
+      createdAt: e.createdAt,
+      updatedAt: e.updatedAt,
+    });
+    if (e.userKey === legacyContentHashKey(e.toolName, e.input)) {
+      this.db
+        .prepare('UPDATE kernel_outbox SET legacy_match = ? WHERE effect_id = ?')
+        .run(legacyMatchValue(e.toolName, e.input), e.effectId);
     }
   }
 
