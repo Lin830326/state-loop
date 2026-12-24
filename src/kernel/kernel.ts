@@ -1339,6 +1339,9 @@ export class StateKernel<TState = unknown> {
           break;
         }
       } catch (err) {
+        if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError) {
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         previousErrors.push({
           attempt,
@@ -2576,6 +2579,9 @@ export class StateKernel<TState = unknown> {
           });
         }
       } catch (err) {
+        if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError) {
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         effect.lastError = msg;
         effect.status =

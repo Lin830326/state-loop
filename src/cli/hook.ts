@@ -62,50 +62,52 @@ function detectDangerousDestructiveDelete(cmd: string): string | null {
     const seg = rawSeg.trim();
     if (!seg) continue;
 
-    // POSIX rm：旗標順序不拘（-rf / -fr / -Rf / -r -f / --recursive --force）
-    if (/(?:^|\s)(?:sudo\s+)?rm(?:\s|$)/i.test(seg)) {
-      const tokens = seg.split(/\s+/).filter(Boolean);
-      const rmIdx = tokens.findIndex((t) => t.toLowerCase() === 'rm');
-      if (rmIdx !== -1) {
-        let hasRecursive = false;
-        let hasForce = false;
-        const targets: string[] = [];
-        let endOfFlags = false;
-        for (let i = rmIdx + 1; i < tokens.length; i += 1) {
-          const tok = tokens[i]!;
-          if (!endOfFlags && tok === '--') {
-            endOfFlags = true;
-            continue;
-          }
-          if (!endOfFlags && tok.startsWith('--')) {
-            if (tok === '--recursive') hasRecursive = true;
-            if (tok === '--force') hasForce = true;
-            continue;
-          }
-          if (!endOfFlags && tok.startsWith('-') && tok.length > 1) {
-            if (/[rR]/.test(tok.slice(1))) hasRecursive = true;
-            if (/f/.test(tok.slice(1))) hasForce = true;
-            continue;
-          }
-          targets.push(tok.replace(/^['"]|['"]$/g, ''));
+    // POSIX rm：支援完整路徑（/bin/rm、/usr/bin/rm）、sudo/command/env 前綴與任意旗標順序（-rf / -fr / -Rf / -r -f / --recursive --force）
+    const tokens = seg.split(/\s+/).filter(Boolean);
+    const rmIdx = tokens.findIndex((t) => {
+      const clean = t.replace(/^['"]|['"]$/g, '');
+      const base = (clean.split(/[\\/]/).pop() ?? clean).toLowerCase();
+      return base === 'rm';
+    });
+    if (rmIdx !== -1) {
+      let hasRecursive = false;
+      let hasForce = false;
+      const targets: string[] = [];
+      let endOfFlags = false;
+      for (let i = rmIdx + 1; i < tokens.length; i += 1) {
+        const tok = tokens[i]!;
+        if (!endOfFlags && tok === '--') {
+          endOfFlags = true;
+          continue;
         }
-        if (hasRecursive) {
-          for (const target of targets) {
-            const isCriticalRoot =
-              target === '/' ||
-              target === '/*' ||
-              target === '~' ||
-              target === '~/' ||
-              target === '~/*' ||
-              target === '$HOME' ||
-              target === '${HOME}' ||
-              target === '*' ||
-              target === '..' ||
-              target === '../' ||
-              /^[A-Za-z]:[\\/]?$/.test(target);
-            if (isCriticalRoot && (hasForce || target === '/' || target === '/*' || target === '~' || target === '$HOME')) {
-              return `高危遞迴刪除指令（rm 針對關鍵路徑 "${target}"）`;
-            }
+        if (!endOfFlags && tok.startsWith('--')) {
+          if (tok === '--recursive') hasRecursive = true;
+          if (tok === '--force') hasForce = true;
+          continue;
+        }
+        if (!endOfFlags && tok.startsWith('-') && tok.length > 1) {
+          if (/[rR]/.test(tok.slice(1))) hasRecursive = true;
+          if (/f/.test(tok.slice(1))) hasForce = true;
+          continue;
+        }
+        targets.push(tok.replace(/^['"]|['"]$/g, ''));
+      }
+      if (hasRecursive) {
+        for (const target of targets) {
+          const isCriticalRoot =
+            target === '/' ||
+            target === '/*' ||
+            target === '~' ||
+            target === '~/' ||
+            target === '~/*' ||
+            target === '$HOME' ||
+            target === '${HOME}' ||
+            target === '*' ||
+            target === '..' ||
+            target === '../' ||
+            /^[A-Za-z]:[\\/]?$/.test(target);
+          if (isCriticalRoot && (hasForce || target === '/' || target === '/*' || target === '~' || target === '$HOME')) {
+            return `高危遞迴刪除指令（rm 針對關鍵路徑 "${target}"）`;
           }
         }
       }
@@ -140,22 +142,22 @@ const DANGEROUS_SHELL_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; label:
   },
   {
     code: 'FORCE_PUSH_MAIN',
-    rx: /\bgit\s+push\b[^\n]*(?:--force(?!-with-lease)|-f\b)/i,
+    rx: /\bgit\b(?:\s+(?:-[A-Za-z](?:\s+\S+)?|--[\w-]+(?:=\S+)?))*\s+push\b[^\n]*(?:--force(?!-with-lease)|-f\b)/i,
     label: '強制覆寫遠端 Git 歷史（git push --force）',
   },
   {
     code: 'GIT_RESET_HARD',
-    rx: /\bgit\s+reset\b[^\n]*--hard\b/i,
+    rx: /\bgit\b(?:\s+(?:-[A-Za-z](?:\s+\S+)?|--[\w-]+(?:=\S+)?))*\s+reset\b[^\n]*--hard\b/i,
     label: '不可逆清除工作目錄與暫存變更（git reset --hard）',
   },
   {
     code: 'GIT_CLEAN_FORCE',
-    rx: /\bgit\s+clean\b[^\n]*(?:\s-[a-z]*f|\s--force\b)/i,
+    rx: /\bgit\b(?:\s+(?:-[A-Za-z](?:\s+\S+)?|--[\w-]+(?:=\S+)?))*\s+clean\b[^\n]*(?:\s-[a-z]*f|\s--force\b)/i,
     label: '不可逆強制刪除未追蹤檔案（git clean -f）',
   },
   {
     code: 'GIT_DISCARD_ALL_WORKTREE',
-    rx: /\bgit\s+(?:checkout|restore)\b[^\n]*\s--\s+\.(?:\s|$)/i,
+    rx: /\bgit\b(?:\s+(?:-[A-Za-z](?:\s+\S+)?|--[\w-]+(?:=\S+)?))*\s+(?:checkout|restore)\b[^\n]*\s--\s+\.(?:\s|$)/i,
     label: '不可逆整批捨棄工作目錄修改（git checkout/restore -- .）',
   },
   {

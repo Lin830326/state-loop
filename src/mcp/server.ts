@@ -52,7 +52,7 @@ import {
 // ============================================================================
 
 export const STATE_LOOP_MCP_SERVER_NAME = 'state-loop';
-export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.2';
+export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.3';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
 
 export interface McpJsonRpcRequest {
@@ -470,13 +470,22 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'sl_undo',
-    description: '一鍵回滾狀態至上一版本（或指定 targetVersion），並完整寫入稽核紀錄。',
+    description:
+      '一鍵單調遞增回滾狀態至上一版本（或指定 targetVersion），不刪除歷史或重用版號；預設比對本視窗最後觀測版本，防止誤撤銷其他視窗之新提交。',
     inputSchema: {
       type: 'object',
       properties: {
         workspaceDir: { type: 'string' },
         targetVersion: { type: 'number', description: '選配：指定回滾版本號；省略時回滾至上一版' },
         reason: { type: 'string', description: '回滾原因說明' },
+        expectedVersion: {
+          type: 'number',
+          description: '選配：樂觀鎖預期基底版本號；省略時採用本視窗最後觀測版本',
+        },
+        forceOverwrite: {
+          type: 'boolean',
+          description: '選配：明確設為 true 時才跳過本視窗版本比對（預設 false）',
+        },
       },
     },
   },
@@ -1260,10 +1269,51 @@ export class StateLoopMcpServer {
     const reason =
       typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'MCP 一鍵回滾';
 
-    const restored =
-      typeof args.targetVersion === 'number'
-        ? await handle.kernel.rollbackTo(args.targetVersion, actor, reason)
-        : await handle.kernel.undo(actor, reason);
+    const explicitExpected =
+      typeof args.expectedVersion === 'number' && Number.isInteger(args.expectedVersion)
+        ? args.expectedVersion
+        : undefined;
+    const expectedVersion =
+      explicitExpected !== undefined
+        ? explicitExpected
+        : args.forceOverwrite === true
+          ? undefined
+          : handle.lastObservedVersion;
+
+    const liveVersion = handle.driver.getCurrentVersion();
+    if (expectedVersion !== undefined && liveVersion !== expectedVersion) {
+      return {
+        ok: false,
+        status: 'conflict',
+        code: 'E_STALE_WORKSPACE_VERSION',
+        expectedVersion,
+        actualVersion: liveVersion,
+        currentVersion: liveVersion,
+        error: `回滾版本衝突：本視窗最後觀測版本為 v${expectedVersion}，但其他視窗或進程已將狀態推進至 v${liveVersion}。請先呼叫 sl_get_context 確認最新狀態後再決定是否回滾。`,
+      };
+    }
+
+    let restored: Record<string, unknown>;
+    try {
+      restored =
+        typeof args.targetVersion === 'number'
+          ? await handle.kernel.rollbackTo(args.targetVersion, actor, reason)
+          : await handle.kernel.undo(actor, reason);
+    } catch (err) {
+      if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError) {
+        const latestVer = handle.driver.getCurrentVersion();
+        return {
+          ok: false,
+          status: 'conflict',
+          code: 'E_STALE_WORKSPACE_VERSION',
+          expectedVersion: expectedVersion ?? liveVersion,
+          actualVersion: latestVer,
+          currentVersion: latestVer,
+          error: `併發回滾衝突：其他視窗已推進至 v${latestVer}（${err.message}）。請先呼叫 sl_get_context 後再重試。`,
+        };
+      }
+      throw err;
+    }
 
     const afterUndoVersion = handle.driver.getCurrentVersion();
     handle.lastObservedVersion = afterUndoVersion;

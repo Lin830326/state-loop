@@ -4,6 +4,16 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [0.9.3] - 2026-12-24
+
+### Security & CI Hardening
+- **MCP `sl_undo` Multi-Window Optimistic Lock (`src/mcp/server.ts`)** — Extends `lastObservedVersion` / `expectedVersion` conflict detection to `sl_undo`, preventing a stale window from inadvertently reverting a newer commit made by another window.
+- **Shell Hook Evasion Hardening (`src/cli/hook.ts`)** — Closes `/bin/rm -fr /`, `/usr/bin/rm -r -f ~`, `git -C <dir> reset --hard`, `git -C <dir> push --force`, `git --git-dir=... clean -fd`, and `git -C <dir> checkout -- .` evasion variants.
+- **CI Hygiene & Pure Node 22 ESM Verification (`.github/workflows/ci.yml`)** — Adds top-level `concurrency: cancel-in-progress: true` (via PreFlight Kit Pro), `timeout-minutes: 10`, and `node --no-experimental-strip-types` pure ESM verification against compiled `dist/*.mjs` modules.
+- **Multi-Process Stress Regression Coverage (`tests/external_review_v092_regression.test.ts`)** — Adds 4-process concurrent `ToolFirewall` SQLite double-payment stress test, 2-process real stdio MCP race test (both `sl_commit` and `sl_undo`), shell evasion tests, and `--no-experimental-strip-types` Node 22 LTS pure ESM runtime verification.
+
+---
+
 ## [0.9.2] - 2026-12-24
 
 ### Security & Reliability Fixes (Hardening Release)

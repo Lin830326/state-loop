@@ -9,10 +9,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   node-core-tests:
     name: Node 24 Zero-Dependency Core & Red-Team Benchmark
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,6 +40,9 @@ jobs:
 
       - name: Build zero-dependency dist/*.mjs and run OSS hygiene check
         run: npm run oss:check
+
+      - name: Verify pure ESM dist/*.mjs without TypeScript stripping (Node 22 LTS compat)
+        run: node --no-experimental-strip-types dist/src/cli.mjs --version && node --no-experimental-strip-types dist/src/cli.mjs demo
 
       - name: Run pure Node 24 core test suites
         run: npm run test:node

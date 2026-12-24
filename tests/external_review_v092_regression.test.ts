@@ -346,8 +346,188 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
     const audit = auditSkillTarget(join(ws, '.env.example'));
     assert.equal(audit.verdict, 'no_known_patterns_found');
     assert.ok(audit.caveat.length > 20);
+
+    // 7. v0.9.3 高階 Shell 繞過變體（/bin/rm -fr /、git -C <dir> reset --hard / push --force / clean -fd）
+    for (const evasionCmd of [
+      '/bin/rm -fr /',
+      '/usr/bin/rm -r -f ~',
+      'sudo /bin/rm --recursive --force /',
+      'git -C /tmp/repo reset --hard HEAD~1',
+      'git --git-dir=.git push --force origin main',
+      'git -C subdir clean -fd',
+      'git -C subdir checkout -- .',
+    ]) {
+      const dec = evaluatePreToolHook({ tool_name: 'Bash', tool_input: { command: evasionCmd } }, { workspaceRoot: ws });
+      assert.equal(dec.allow, false, `預期攔截繞過變體：${evasionCmd}`);
+    }
   } finally {
     rmSync(ws, { recursive: true, force: true });
     rmSync(outsideFile, { force: true });
   }
+});
+
+test('v0.9.3 回歸 6：4 個獨立子行程併發撞擊同一 ToolFirewall idempotencyKey，嚴格只扣款 1 次零 SQLITE_BUSY', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sl-v093-fw-mp-'));
+  const dbPath = join(dir, 'shared-pay.sqlite');
+  const chargeLog = join(dir, 'charges.log');
+  const fwUrl = pathToFileURL(join(REPO_ROOT, 'src', 'firewall', 'tool-firewall.ts')).href;
+
+  const workerCode = `
+import { appendFileSync } from 'node:fs';
+import { createToolFirewall } from ${JSON.stringify(fwUrl)};
+const workerId = process.argv[2];
+const dbPath = process.argv[3];
+const chargeLog = process.argv[4];
+const fw = createToolFirewall({ domain: 'mp-pay', dbPath });
+const pay = fw.guardTool({
+  name: 'charge_order',
+  inputSchema: { orderId: { type: 'string' }, amount: { type: 'number', min: 1 } },
+  execute: async (input) => {
+    appendFileSync(chargeLog, workerId + '\\n', 'utf8');
+    await new Promise((r) => setTimeout(r, 40));
+    return { paidBy: workerId, amount: input.amount };
+  },
+});
+const res = await pay({ orderId: 'ORD-MP-1', amount: 900 }, { idempotencyKey: 'mp-pay:ORD-MP-1' });
+fw.close();
+console.log(JSON.stringify({ workerId, ok: res.ok, status: res.status }));
+`;
+
+  const workerScript = join(dir, 'pay-worker.mjs');
+  writeFileSync(workerScript, workerCode, 'utf8');
+
+  try {
+    const { spawn } = await import('node:child_process');
+    const runWorker = (id: string) =>
+      new Promise<{ workerId: string; ok: boolean; status: string }>((resolvePromise, rejectPromise) => {
+        const child = spawn(process.execPath, [workerScript, id, dbPath, chargeLog], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (c) => (stdout += String(c)));
+        child.stderr.on('data', (c) => (stderr += String(c)));
+        child.on('exit', (code) => {
+          if (code !== 0) {
+            rejectPromise(new Error(`Worker ${id} exited ${code}: ${stderr}`));
+            return;
+          }
+          resolvePromise(JSON.parse(stdout.trim()));
+        });
+      });
+
+    const outcomes = await Promise.all(['w1', 'w2', 'w3', 'w4'].map(runWorker));
+    const { readFileSync } = await import('node:fs');
+    const lines = readFileSync(chargeLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(lines.length, 1, `4 個併發進程只允許實際扣款 1 次，實測 ${lines.length} 次 (${lines.join(',')})`);
+    const executedCount = outcomes.filter((o) => o.status === 'executed').length;
+    assert.equal(executedCount, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同時競寫零靜默覆寫', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sl-v093-mcp-undo-'));
+  const ws = join(dir, 'ws');
+  mkdirSync(ws, { recursive: true });
+
+  const mcpA = createStateLoopMcpServer({ allowedRootDirs: [dir] });
+  const mcpB = createStateLoopMcpServer({ allowedRootDirs: [dir] });
+
+  const call = async (srv: ReturnType<typeof createStateLoopMcpServer>, name: string, args: Record<string, unknown>) => {
+    const resp = await srv.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    const text = ((resp?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ?? '{}');
+    return JSON.parse(text) as Record<string, unknown>;
+  };
+
+  try {
+    await call(mcpA, 'sl_init_project', {
+      workspaceDir: ws,
+      domain: 'two-win-undo',
+      initialState: { val: 'v0' },
+    });
+    await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v1', mergePatch: { val: 'v1' } });
+
+    // A 與 B 同讀 v1
+    assert.equal((await call(mcpA, 'sl_get_context', { workspaceDir: ws })).currentVersion, 1);
+    assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 1);
+
+    // A 推進至 v2
+    const cA = await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v2', mergePatch: { val: 'v2' } });
+    assert.equal(cA.ok, true);
+    assert.equal(cA.currentVersion, 2);
+
+    // 過期視窗 B 在沒看過 v2 的情況下呼叫 sl_undo → 必須回傳 conflict，絕不靜默撤銷 A 的 v2！
+    const staleUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'stale undo attempt' });
+    assert.equal(staleUndo.ok, false);
+    assert.equal(staleUndo.status, 'conflict');
+    assert.equal(staleUndo.code, 'E_STALE_WORKSPACE_VERSION');
+    assert.equal(staleUndo.expectedVersion, 1);
+    assert.equal(staleUndo.actualVersion, 2);
+
+    // B 重新 sl_get_context 看到 v2 後，再呼叫 sl_undo 即可單調遞增至 v3（內容還原 v1）
+    assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 2);
+    const okUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'informed undo' });
+    assert.equal(okUndo.ok, true);
+    assert.equal(okUndo.currentVersion, 3);
+    assert.equal((okUndo.restoredState as { val: string }).val, 'v1');
+
+    // A 與 B 同時在 v3 發起併發提交（Promise.all 毫秒級競寫）→ 嚴格只能有一方成功、另一方 conflict！
+    assert.equal((await call(mcpA, 'sl_get_context', { workspaceDir: ws })).currentVersion, 3);
+    assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 3);
+    const [raceA, raceB] = await Promise.all([
+      call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'raceA', mergePatch: { val: 'race-A' } }),
+      call(mcpB, 'sl_commit', { workspaceDir: ws, goal: 'raceB', mergePatch: { val: 'race-B' } }),
+    ]);
+    const okCount = [raceA, raceB].filter((r) => r.ok === true).length;
+    const conflictCount = [raceA, raceB].filter((r) => r.status === 'conflict').length;
+    assert.equal(okCount, 1, `併發競寫只允許一方成功，實得 A=${JSON.stringify(raceA)} B=${JSON.stringify(raceB)}`);
+    assert.equal(conflictCount, 1);
+  } finally {
+    await mcpA.closeAll();
+    await mcpB.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.9.3 回歸 8：編譯產物 dist/*.mjs 通過 --no-experimental-strip-types 純 ESM 相容性壓測（模擬 Node 22 LTS）', () => {
+  const distCli = join(REPO_ROOT, 'dist', 'src', 'cli.mjs');
+  const distCore = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'core.mjs')).href;
+  const distFw = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'firewall.mjs')).href;
+  const distMcp = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'mcp.mjs')).href;
+
+  // 若尚未建置則略過（CI 與 oss:check 均會先執行 npm run build）
+  const probe = spawnSync(
+    process.execPath,
+    [
+      '--no-experimental-strip-types',
+      '--input-type=module',
+      '-e',
+      `
+        const core = await import(${JSON.stringify(distCore)});
+        const fw = await import(${JSON.stringify(distFw)});
+        const mcp = await import(${JSON.stringify(distMcp)});
+        if (typeof core.StateKernel !== 'function' || typeof fw.evaluatePreToolHook !== 'function' || typeof mcp.createStateLoopMcpServer !== 'function') {
+          process.exit(1);
+        }
+        console.log('PURE_ESM_OK');
+      `,
+    ],
+    { encoding: 'utf8', timeout: 15000 },
+  );
+  assert.equal(probe.status, 0, `Pure ESM load failed: ${probe.stderr}`);
+  assert.equal(probe.stdout.trim(), 'PURE_ESM_OK');
+
+  const cliVer = spawnSync(process.execPath, ['--no-experimental-strip-types', distCli, '--version'], {
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  assert.equal(cliVer.status, 0, `Pure ESM CLI failed: ${cliVer.stderr}`);
+  assert.match(cliVer.stdout.trim(), /^\d+\.\d+\.\d+$/);
 });
