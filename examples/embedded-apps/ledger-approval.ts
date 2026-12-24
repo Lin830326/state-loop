@@ -3,8 +3,9 @@ import { fileURLToPath } from 'node:url';
 import { AlangRulePack } from '../../src/kernel/alang-pack.ts';
 import { StateKernel } from '../../src/kernel/kernel.ts';
 import type { StateValidator } from '../../src/kernel/types.ts';
-import { InMemoryStateDriver } from '../../src/kernel/types.ts';
 import type { ValidationIssue, ValidationReport } from '../../src/core/types.ts';
+import { durableState } from '../shared/durable-state.ts';
+import type { DurableStateDriver } from '../shared/durable-state.ts';
 
 export interface ClaimItem {
   itemId: string;
@@ -119,7 +120,7 @@ export async function createLedgerApprovalKernel(
   optionsOrThreshold: number | LedgerApprovalOptions = 3,
 ): Promise<{
   kernel: StateKernel<LedgerProjectState>;
-  driver: InMemoryStateDriver<LedgerProjectState>;
+  driver: DurableStateDriver<LedgerProjectState>;
   rulePack: AlangRulePack;
   dispose: () => Promise<void>;
 }> {
@@ -128,7 +129,7 @@ export async function createLedgerApprovalKernel(
       ? { crystallizationThreshold: optionsOrThreshold }
       : optionsOrThreshold;
   const rulePack = await AlangRulePack.compileFromFile(opts.specPath ?? SPEC_PATH);
-  const driver = new InMemoryStateDriver<LedgerProjectState>({
+  const { driver, store } = durableState<LedgerProjectState>({
     domain: 'ledger-approval',
     initialState,
     scopeFilter: (full, actor) => {
@@ -137,18 +138,18 @@ export async function createLedgerApprovalKernel(
       }
       return full;
     },
-  });
+  }, opts.dbPath);
 
   let kernel: StateKernel<LedgerProjectState>;
   try {
     kernel = new StateKernel<LedgerProjectState>({
       driver,
+      store,
       governanceMode: 'approval_gate',
       rulePacks: [rulePack],
       validators: buildLedgerValidators(rulePack),
       crystallizationMode: 'suggest',
       crystallizationThreshold: opts.crystallizationThreshold ?? 3,
-      dbPath: opts.dbPath,
     });
   } catch (err) {
     await rulePack.dispose();

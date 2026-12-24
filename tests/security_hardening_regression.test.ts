@@ -3,6 +3,8 @@ import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, test } from 'node:test';
+import { durableState } from '../examples/shared/durable-state.ts';
+import type { HostStateAdapter } from '../src/core/adapter.ts';
 import type { ActorContext } from '../src/core/types.ts';
 import {
   AlangRulePack,
@@ -622,9 +624,8 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
     // 2. 釘選 trustedPublicKeys：驗證空 spec_hash 拒絕、跨事務重放拒絕、以及 CRL 跨重啟持久生效
     const makeKernel = () =>
       new StateKernel<{ total: number }>({
-        driver: new InMemoryStateDriver({ domain: 'cap-pinned', initialState: { total: 1 } }),
+        ...durableState({ domain: 'cap-pinned', initialState: { total: 1 } }, dbPath),
         governanceMode: 'alang_flow',
-        dbPath,
         flowPolicy: {
           pack: flowPack,
           flowName: 'three_stage_approval',
@@ -865,7 +866,7 @@ test('P1-3：ToolRegistry 禁止原地覆寫 active 工具；SandboxRunner 強�
     }
 
     // 3. StateLoopEngine.finalizeSession 必須保留 snapshot.baseVersion，不可靜默 rebase 覆寫中間變更
-    const adapter = new NarrativeReportAdapter();
+    const adapter = new NarrativeReportAdapter() as HostStateAdapter<any, any>;
     const engine = new StateLoopEngine({ workspaceDir: join(tmpRoot, 'eng-sbx') });
     const reportActor: ActorContext = {
       ...EDITOR,

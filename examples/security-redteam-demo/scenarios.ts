@@ -26,6 +26,7 @@ import type {
   StateValidator,
   ValidationIssue,
 } from '../../src/index.ts';
+import { durableState } from '../shared/durable-state.ts';
 
 // ============================================================================
 // State-Loop AI 資安攻防實測引擎（100% 離線可重現、零外部 API Key 依賴）
@@ -729,16 +730,16 @@ async function runCase5IncidentUndoAndCompensation(workDir: string): Promise<Sec
     orders: [],
   };
 
-  const driver = new InMemoryStateDriver<ProcurementErpState>({
-    domain: 'security-demo-case5',
-    initialState,
-  });
+  const { driver, store } = durableState<ProcurementErpState>(
+    { domain: 'security-demo-case5', initialState },
+    dbPath,
+  );
 
   const kernel = new StateKernel<ProcurementErpState>({
     driver,
+    store,
     governanceMode: 'direct_tx',
     validators: [createDeterministicProcurementValidator()],
-    dbPath,
     effectExtractor: ({ tx }) => {
       if (!tx.afterState) return [];
       const latest = tx.afterState.orders[tx.afterState.orders.length - 1];
@@ -878,16 +879,16 @@ async function runCase6ZeroTokenCrystallization(workDir: string): Promise<Securi
     orders: [],
   };
 
-  const driver = new InMemoryStateDriver<ProcurementErpState>({
-    domain: 'security-demo-case6',
-    initialState,
-  });
+  const { driver, store } = durableState<ProcurementErpState>(
+    { domain: 'security-demo-case6', initialState },
+    dbPath,
+  );
 
   const kernel = new StateKernel<ProcurementErpState>({
     driver,
+    store,
     governanceMode: 'direct_tx',
     validators: [createDeterministicProcurementValidator()],
-    dbPath,
     crystallizationMode: 'auto',
     crystallizationThreshold: 3,
     actionMatchStrategy: 'param_keys_unique',

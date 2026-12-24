@@ -3,7 +3,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AlangRulePack,
-  InMemoryStateDriver,
   StateKernel,
   computeBehavioralSignature,
 } from '../../../src/index.ts';
@@ -21,6 +20,8 @@ import type {
   StateValidator,
   ValidationIssue,
 } from '../../../src/index.ts';
+import { durableState } from '../../shared/durable-state.ts';
+import type { DurableStateDriver } from '../../shared/durable-state.ts';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 export const SITE_SPEC_V1_PATH = resolve(CURRENT_DIR, 'specs/site_change_v1.alang');
@@ -203,7 +204,7 @@ function renderSiteReportMarkdown(state: SiteChangeOrderState, version: number):
  * - SL-AESA v3 全閉環：Canary 確定性分流、fulfill() 自動遙測、Probation 反事實消融重考
  */
 export class SiteChangeOrderApp {
-  readonly driver: InMemoryStateDriver<SiteChangeOrderState>;
+  readonly driver: DurableStateDriver<SiteChangeOrderState>;
   readonly kernel: StateKernel<SiteChangeOrderState>;
   readonly outDir?: string;
   readonly tenantId: string;
@@ -212,7 +213,7 @@ export class SiteChangeOrderApp {
   private v2Pack?: AlangRulePack;
 
   private constructor(input: {
-    driver: InMemoryStateDriver<SiteChangeOrderState>;
+    driver: DurableStateDriver<SiteChangeOrderState>;
     kernel: StateKernel<SiteChangeOrderState>;
     activePack: AlangRulePack;
     outDir?: string;
@@ -236,10 +237,10 @@ export class SiteChangeOrderApp {
       orders: options.initialOrders ?? [],
     };
 
-    const driver = new InMemoryStateDriver<SiteChangeOrderState>({
+    const { driver, store } = durableState<SiteChangeOrderState>({
       domain: 'site-change-order',
       initialState,
-    });
+    }, options.dbPath);
 
     // 將外部工班備註標記為 untrusted，預設在 getAgentContext() 自動啟用 CaMeL 汙點隔離
     const fieldLabels: FieldLabelMap = {
@@ -257,12 +258,12 @@ export class SiteChangeOrderApp {
 
     const kernel = new StateKernel<SiteChangeOrderState>({
       driver,
+      store,
       governanceMode: 'direct_tx',
       rulePacks: [activePack],
       validators: createSiteValidators(activePack),
       crystallizationMode: 'auto',
       crystallizationThreshold: options.crystallizationThreshold ?? 3,
-      dbPath: options.dbPath,
       fieldLabels,
       canaryTrafficRatio: options.canaryTrafficRatio ?? 0.25,
       autoTelemetry: options.autoTelemetry ?? true,

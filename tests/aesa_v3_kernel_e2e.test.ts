@@ -10,7 +10,7 @@ import { computeBehavioralSignature } from '../src/kernel/assets.ts';
 import { StateKernel } from '../src/kernel/kernel.ts';
 import { shutdownSSIRuntimePool } from '../src/kernel/ssi-runtime.ts';
 import { ToolIntegrityError } from '../src/kernel/store.ts';
-import { InMemoryStateDriver } from '../src/kernel/types.ts';
+import { durableState } from '../examples/shared/durable-state.ts';
 
 after(async () => {
   await shutdownSSIRuntimePool();
@@ -84,13 +84,12 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
     // 第一階段：啟動 Kernel 1，走完「工具觀察 → 歸併 → Holdout 驗收 → e-Process 轉正 → 因果睡眠打包技能」
     // ------------------------------------------------------------------------
     const kernel1 = new StateKernel<BillingState>({
-      driver: new InMemoryStateDriver<BillingState>({
+      ...durableState<BillingState>({
         domain: 'billing-e2e',
         initialState,
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
       rulePacks: [packV1],
-      dbPath,
       fieldLabels,
       toolPromotionThreshold: { minDistinctSessions: 3, minDistinctTasks: 3 },
     });
@@ -308,13 +307,12 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
     // 第二階段：冷重啟 Kernel 2（同一 SQLite 檔），驗證跨重啟完整恢復、上下文自動注入與規格升級連動
     // ------------------------------------------------------------------------
     const kernel2 = new StateKernel<BillingState>({
-      driver: new InMemoryStateDriver<BillingState>({
+      ...durableState<BillingState>({
         domain: 'billing-e2e',
         initialState,
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
       rulePacks: [packV1],
-      dbPath,
       fieldLabels,
     });
 
@@ -374,13 +372,12 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
     assert.throws(
       () =>
         new StateKernel<BillingState>({
-          driver: new InMemoryStateDriver<BillingState>({
+          ...durableState<BillingState>({
             domain: 'billing-e2e',
             initialState,
-          }),
+          }, dbPath),
           governanceMode: 'direct_tx',
           rulePacks: [packV2],
-          dbPath,
         }),
       (err: unknown) => err instanceof ToolIntegrityError && err.code === 'TOOL_CODE_INTEGRITY_VIOLATION',
     );

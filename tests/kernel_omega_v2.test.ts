@@ -27,12 +27,14 @@ import { StateKernel } from '../src/kernel/kernel.ts';
 import { RuntimeSecurityError, WasmReflexPool } from '../src/kernel/runtime.ts';
 import { ActionIntegrityError } from '../src/kernel/store.ts';
 import { InMemoryStateDriver } from '../src/kernel/types.ts';
+import { durableState } from '../examples/shared/durable-state.ts';
 
 const ROOT_DIR = resolve(import.meta.dirname, '..');
 
 const ADMIN_ACTOR: ActorContext = {
   tenantId: 'tenant-omega',
   userId: 'chief-architect',
+  rlsScope: {},
   roles: ['admin'],
   permissions: [
     'snapshot:read',
@@ -479,13 +481,12 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
   try {
     const signer = generateEd25519KeyPairHex();
     const kernel = new StateKernel<{ retentionAmount: number; netPayable: number }>({
-      driver: new InMemoryStateDriver({
+      ...durableState({
         domain: 'omega-wasm-reflex',
         initialState: { retentionAmount: 0, netPayable: 0 },
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
       rulePacks: [pack],
-      dbPath,
     });
 
     const action = await kernel.registerWasmReflexAction({
@@ -561,12 +562,11 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
     assert.throws(
       () =>
         new StateKernel({
-          driver: new InMemoryStateDriver({
+          ...durableState({
             domain: 'omega-wasm-reflex',
             initialState: { retentionAmount: 0, netPayable: 0 },
-          }),
+          }, dbPath),
           governanceMode: 'direct_tx',
-          dbPath,
         }),
       (err: unknown) => err instanceof ActionIntegrityError,
     );
@@ -638,12 +638,11 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
     const compensatedLog: Array<{ effectId: string; rollbackFencingToken?: number }> = [];
 
     const kernel = new StateKernel<{ value: number }>({
-      driver: new InMemoryStateDriver({
+      ...durableState({
         domain: 'omega-fenced-aba',
         initialState: { value: 0 },
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
-      dbPath,
       effectExtractor: ({ tx }) => [
         { effectName: 'fast_webhook', payload: { value: tx.afterState?.value } },
         { effectName: 'slow_erp_sync', payload: { value: tx.afterState?.value } },
@@ -717,12 +716,11 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
     // 3. 跨重啟恢復水位：重開 Kernel 後舊 fencingToken=15 依然被拒，16 才放行
     kernel.close();
     const restarted = new StateKernel<{ value: number }>({
-      driver: new InMemoryStateDriver({
+      ...durableState({
         domain: 'omega-fenced-aba',
         initialState: { value: 0 },
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
-      dbPath,
     });
     await assert.rejects(
       () =>

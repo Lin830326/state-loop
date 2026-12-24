@@ -9,7 +9,7 @@ import {
   ReconciliationJsonAdapter,
   StateLoopEngine,
 } from '../src/index.ts';
-import type { ActorContext } from '../src/index.ts';
+import type { ActorContext, HostStateAdapter } from '../src/index.ts';
 
 const VALID_RECON_SCRIPT = `
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -58,7 +58,7 @@ test('SqliteRunStore 跨重啟持久化：重啟引擎後可續辦 Approve -> Co
   let engine2: StateLoopEngine | undefined;
 
   try {
-    const adapter = new ReconciliationJsonAdapter();
+    const adapter = new ReconciliationJsonAdapter() as HostStateAdapter<any, any>;
     const approver: ActorContext = {
       userId: 'cfo-1',
       tenantId: 'tenant-alpha',

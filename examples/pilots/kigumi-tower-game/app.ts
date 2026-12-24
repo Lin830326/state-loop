@@ -3,7 +3,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AlangRulePack,
-  InMemoryStateDriver,
   StateKernel,
 } from '../../../src/index.ts';
 import type {
@@ -25,6 +24,8 @@ import type { MentorCoachingBundleReport } from './mentor-coaching.ts';
 import { renderKigumiTowerHtml } from './renderer.ts';
 import { createInitialKigumiState } from './types.ts';
 import type { CoachingDialogueEntry, KigumiGameState, KigumiTierConfig } from './types.ts';
+import { durableState } from '../../shared/durable-state.ts';
+import type { DurableStateDriver } from '../../shared/durable-state.ts';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 export const KIGUMI_SPEC_V1_PATH = resolve(CURRENT_DIR, 'specs/kigumi_game_v1.alang');
@@ -77,7 +78,7 @@ export interface FullGraduationRunReport {
  * 並透過 Outbox 產出可即時切換「菜鳥版 v1 vs 導師調教版 v2」的可玩小遊戲網頁。
  */
 export class KigumiTowerApp {
-  readonly driver: InMemoryStateDriver<KigumiGameState>;
+  readonly driver: DurableStateDriver<KigumiGameState>;
   readonly kernel: StateKernel<KigumiGameState>;
   readonly outDir?: string;
   readonly tenantId: string;
@@ -85,7 +86,7 @@ export class KigumiTowerApp {
   private packV2?: AlangRulePack;
 
   private constructor(input: {
-    driver: InMemoryStateDriver<KigumiGameState>;
+    driver: DurableStateDriver<KigumiGameState>;
     kernel: StateKernel<KigumiGameState>;
     packV1: AlangRulePack;
     outDir?: string;
@@ -105,20 +106,20 @@ export class KigumiTowerApp {
   } = {}): Promise<KigumiTowerApp> {
     const tenantId = options.tenantId ?? 'tenant-kigumi-studio';
     const packV1 = await AlangRulePack.compileFromFile(KIGUMI_SPEC_V1_PATH);
-    const driver = new InMemoryStateDriver<KigumiGameState>({
+    const { driver, store } = durableState<KigumiGameState>({
       domain: 'kigumi-tower-game',
       initialState: createInitialKigumiState(),
-    });
+    }, options.dbPath);
 
     const kernel = new StateKernel<KigumiGameState>({
       driver,
+      store,
       governanceMode: 'direct_tx',
       rulePacks: [packV1],
       validators: createKigumiValidators(packV1),
       crystallizationMode: 'auto',
       crystallizationThreshold: 3,
       actionMatchStrategy: 'param_keys_unique',
-      dbPath: options.dbPath,
       canaryTrafficRatio: 1,
       autoTelemetry: true,
       currentModelEpoch: 'kigumi-model-v1',

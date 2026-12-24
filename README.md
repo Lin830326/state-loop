@@ -82,6 +82,20 @@ export const updateOrder = firewall.guardTool({
 // deduplicates retries via SQLite UNIQUE idempotency_key; returns 1-second undoToken.
 ```
 
+#### Persisting kernel state
+
+```ts
+import { createGuardedKernel } from 'state-loop';
+
+// With dbPath, state and audit records share one SQLite store (safe across processes).
+const { kernel, close } = await createGuardedKernel({
+  initialState: { items: [] },
+  dbPath: './.state-loop/kernel.sqlite',
+});
+```
+
+Wiring `StateKernel` by hand: pair a file-backed store with `SqliteStateDriver`. `InMemoryStateDriver` plus a persistent store throws `E_VOLATILE_STATE_WITH_PERSISTENT_STORE`, because concurrent processes would silently lose committed changes. `allowVolatileState: true` opts out, for a single process that only needs lessons and actions to persist.
+
 ### Subpath Exports (Modular Zero-Dependency Surface)
 
 | Subpath | Audience | Key Exports |

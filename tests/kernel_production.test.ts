@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import {
   AlangRulePack,
   FlowTransitionError,
-  InMemoryStateDriver,
   PermissionDeniedError,
   StaleTransactionError,
   StateKernel,
@@ -20,6 +19,7 @@ import {
 } from '../examples/embedded-apps/ledger-approval.ts';
 import type { LedgerProjectState } from '../examples/embedded-apps/ledger-approval.ts';
 import { create_run_lifecycle, step_run_lifecycle } from '../generated/run_lifecycle.ts';
+import { durableState } from '../examples/shared/durable-state.ts';
 
 const MULTISTAGE_FLOW_SPEC = resolve(
   fileURLToPath(new URL('../examples/embedded-apps/specs/multistage_approval.alang', import.meta.url)),
@@ -165,10 +165,10 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
   const createKernelWithDb = async () => {
     const rulePack = await AlangRulePack.compileFromFile(LEDGER_RULES_SPEC);
     const flowPack = await AlangRulePack.compileFromFile(MULTISTAGE_FLOW_SPEC);
-    const driver = new InMemoryStateDriver<LedgerProjectState>({
-      domain: 'ledger-multistage',
-      initialState: DEFAULT_LEDGER_STATE,
-    });
+    const { driver, store } = durableState<LedgerProjectState>(
+      { domain: 'ledger-multistage', initialState: DEFAULT_LEDGER_STATE },
+      dbPath,
+    );
 
     const flowPolicy: AlangFlowPolicy<LedgerProjectState> = {
       pack: flowPack,
@@ -189,6 +189,7 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
 
     const kernel = new StateKernel<LedgerProjectState>({
       driver,
+      store,
       governanceMode: 'alang_flow',
       flowPolicy,
       rulePacks: [rulePack, flowPack],
@@ -205,7 +206,6 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
           maxAttempts: 2,
         },
       ],
-      dbPath,
     });
 
     return {
@@ -354,20 +354,25 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
   }
 });
 
+function ctxOf<T>(step: { ok: true; ctx: T } | { ok: false; error: string }): T {
+  assert.ok(step.ok, step.ok ? '' : step.error);
+  return step.ctx;
+}
+
 test('A-Lang v0.6.1：clears_gates / clears_rules、共享 rework_budget 與 AlangRulePack.explain()', async () => {
   // 1. run_lifecycle.alang 的 revise_draft 必須清除驗證與草稿憑證
   let rCtx = create_run_lifecycle();
-  rCtx = step_run_lifecycle(rCtx, 'start').ctx as typeof rCtx;
-  rCtx = step_run_lifecycle(rCtx, 'verify_pass', {
+  rCtx = ctxOf(step_run_lifecycle(rCtx, 'start')) as typeof rCtx;
+  rCtx = ctxOf(step_run_lifecycle(rCtx, 'verify_pass', {
     verify_gate_rule: { verify_passed: true, error_count: 0, attempt: 1, max_attempts: 3 },
-  }).ctx as typeof rCtx;
-  rCtx = step_run_lifecycle(rCtx, 'stage_draft').ctx as typeof rCtx;
+  })) as typeof rCtx;
+  rCtx = ctxOf(step_run_lifecycle(rCtx, 'stage_draft')) as typeof rCtx;
   assert.ok(rCtx.passedGates.includes('deterministic_validate'));
   assert.ok(rCtx.passedGates.includes('draft_staged'));
   assert.ok(rCtx.passedRules.includes('verify_gate_rule'));
 
   const revised = step_run_lifecycle(rCtx, 'revise_draft');
-  assert.equal(revised.ok, true);
+  assert.ok(revised.ok);
   assert.deepEqual(revised.ctx.passedGates, []);
   assert.deepEqual(revised.ctx.passedRules, []);
 
@@ -376,21 +381,21 @@ test('A-Lang v0.6.1：clears_gates / clears_rules、共享 rework_budget 與 Ala
   const rulesPack = await AlangRulePack.compileFromFile(LEDGER_RULES_SPEC);
   try {
     let fCtx: any = flowPack.createFlow('three_stage_approval');
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'submit').ctx;
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'site_back').ctx; // budget 1
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'submit').ctx;
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'site_back').ctx; // budget 2
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'submit').ctx;
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve').ctx;
+    fCtx = ctxOf(flowPack.stepFlow('three_stage_approval', fCtx, 'submit'));
+    fCtx = ctxOf(flowPack.stepFlow('three_stage_approval', fCtx, 'site_back')); // budget 1
+    fCtx = ctxOf(flowPack.stepFlow('three_stage_approval', fCtx, 'submit'));
+    fCtx = ctxOf(flowPack.stepFlow('three_stage_approval', fCtx, 'site_back')); // budget 2
+    fCtx = ctxOf(flowPack.stepFlow('three_stage_approval', fCtx, 'submit'));
+    fCtx = ctxOf(flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve'));
     assert.ok(fCtx.passedGates.includes('site_ok'));
 
     const pmBack1 = flowPack.stepFlow('three_stage_approval', fCtx, 'pm_back'); // budget 3，清除 site_ok
-    assert.equal(pmBack1.ok, true);
+    assert.ok(pmBack1.ok);
     fCtx = pmBack1.ctx;
     assert.equal(fCtx.passedGates.includes('site_ok'), false);
 
     // 再度送審核准後，即使 pm_back 單邊只走過 1 次 (< max_loops 2)，也應被共享 rework_budget=3 攔截
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve').ctx;
+    fCtx = ctxOf(flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve'));
     const pmBack2 = flowPack.stepFlow('three_stage_approval', fCtx, 'pm_back');
     assert.equal(pmBack2.ok, false);
     assert.equal(pmBack2.error, 'loop_limit_exceeded');

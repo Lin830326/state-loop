@@ -11,9 +11,10 @@ import type {
 } from '../../../src/index.ts';
 import {
   AlangRulePack,
-  InMemoryStateDriver,
   StateKernel,
 } from '../../../src/index.ts';
+import { durableState } from '../../shared/durable-state.ts';
+import type { DurableStateDriver } from '../../shared/durable-state.ts';
 
 export interface PotaoStoryPage {
   type: string;
@@ -162,7 +163,7 @@ export async function createPotaoDeckKernel(
   options: PotaoDeckKernelOptions = {},
 ): Promise<{
   kernel: StateKernel<PotaoStoryState>;
-  driver: InMemoryStateDriver<PotaoStoryState>;
+  driver: DurableStateDriver<PotaoStoryState>;
   rulePack: AlangRulePack;
   potao: PotaoDeckModule;
   dispose: () => Promise<void>;
@@ -174,7 +175,7 @@ export async function createPotaoDeckKernel(
     : await loadPotaoSampleDeck(repoDir);
 
   const rulePack = await AlangRulePack.compileFromFile(options.specPath ?? DEFAULT_SPEC_PATH);
-  const driver = new InMemoryStateDriver<PotaoStoryState>({
+  const { driver, store } = durableState<PotaoStoryState>({
     domain: 'potao-deck',
     initialState: seedState,
     scopeFilter: options.tenantId
@@ -185,7 +186,7 @@ export async function createPotaoDeckKernel(
           return full;
         }
       : undefined,
-  });
+  }, options.dbPath);
 
   const targetOutDir = options.outDir ? resolve(options.outDir) : undefined;
   let kernel: StateKernel<PotaoStoryState>;
@@ -193,12 +194,12 @@ export async function createPotaoDeckKernel(
   try {
     kernel = new StateKernel<PotaoStoryState>({
       driver,
+      store,
       governanceMode: options.governanceMode ?? 'direct_tx',
       rulePacks: [rulePack],
       validators: buildPotaoValidators(rulePack, potao),
       crystallizationMode: options.crystallizationMode ?? 'auto',
       crystallizationThreshold: options.crystallizationThreshold ?? 3,
-      dbPath: options.dbPath,
       effectExtractor: targetOutDir
         ? ({ tx }) => [
             {

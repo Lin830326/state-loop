@@ -411,6 +411,7 @@ export interface KernelTransaction<TState = unknown> {
   approval?: { approvedBy: string; approvedAt: string; note?: string };
   validation: ValidationReport;
   beforeState: TState;
+  baseStateDigest?: string;
   afterState?: TState;
   diffPaths: string[];
   tokensUsed: number;
@@ -476,7 +477,7 @@ export declare class StaleTransactionError extends Error {
   readonly txId: string;
   readonly expectedBaseVersion: number;
   readonly actualVersion: number;
-  constructor(txId: string, expectedBaseVersion: number, actualVersion: number);
+  constructor(txId: string, expectedBaseVersion: number, actualVersion: number, detail?: string);
 }
 
 export declare class FlowTransitionError extends Error {
@@ -642,12 +643,15 @@ export declare class InMemoryStateDriver<TState = unknown> implements StateDrive
   ): Promise<TState>;
   getVersionState(version: number): TState | undefined;
   restoreVersions(versions: Array<{ version: number; state: TState }>): void;
+  revertUncommitted(version: number): void;
 }
 
 export interface StateKernelOptions<TState = unknown> {
   driver: StateDriver<TState>;
   store?: KernelStore;
   dbPath?: string;
+  /** InMemoryStateDriver 搭配持久化儲存需明確開啟（僅限單一行程） */
+  allowVolatileState?: boolean;
   governanceMode?: 'direct_tx' | 'approval_gate' | 'alang_flow';
   validators?: StateValidator<TState>[];
   crystallizationMode?: 'suggest' | 'auto';
