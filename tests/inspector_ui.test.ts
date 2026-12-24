@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
 import type { ActorContext } from '../src/core/types.ts';
 import { startStateKernelInspector } from '../src/inspector/inspector-server.ts';
@@ -82,6 +84,8 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
 
   const inspector = await startStateKernelInspector({ dbPath, port: 0 });
   try {
+    const cookie = await login(inspector);
+
     // 1. 偽造 Host 標頭防 DNS Rebinding 必回 403
     const rebind = await rawHttpRequest({
       port: inspector.port,
@@ -91,14 +95,14 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
     assert.equal(rebind.statusCode, 403);
 
     // 2. HTML 主頁可正常載入
-    const htmlRes = await fetch(`${inspector.url}/`);
+    const htmlRes = await fetch(`${inspector.url}/`, { headers: { cookie } });
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.ok(html.includes('State-Loop Inspector'));
     assert.ok(html.includes('1-Second Undo'));
 
     // 3. /api/overview 回傳正確版本、Diff、交易與 VeteranLessons
-    const ovRes = await fetch(`${inspector.url}/api/overview`);
+    const ovRes = await fetch(`${inspector.url}/api/overview`, { headers: { cookie } });
     assert.equal(ovRes.status, 200);
     const ov = (await ovRes.json()) as {
       ok: boolean;
@@ -118,7 +122,7 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
     // 4. 缺少或錯誤 CSRF Token 呼叫 /api/undo 必回 403
     const noCsrf = await fetch(`${inspector.url}/api/undo`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', cookie },
       body: JSON.stringify({ domain: 'inspector-demo' }),
     });
     assert.equal(noCsrf.status, 403);
@@ -129,8 +133,9 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
       headers: {
         'Content-Type': 'application/json',
         'X-SL-CSRF-Token': inspector.csrfToken,
+        cookie,
       },
-      body: JSON.stringify({ domain: 'inspector-demo', reason: 'test undo' }),
+      body: JSON.stringify({ domain: 'inspector-demo', reason: 'test undo', expectedVersion: 1 }),
     });
     assert.equal(undoOk.status, 200);
     const undoData = (await undoOk.json()) as {
@@ -144,6 +149,224 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
     assert.equal(undoData.restoredState.budget, 1000);
   } finally {
     await inspector.stop();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 0.10.0：啟動密鑰、簽核身分、decision 白名單、Undo 版本鎖、請求本文錯誤
+// ---------------------------------------------------------------------------
+
+type Handle = Awaited<ReturnType<typeof startStateKernelInspector>>;
+
+/** 以啟動網址換取 cookie（與瀏覽器首次開頁相同） */
+async function login(inspector: Handle): Promise<string> {
+  const res = await fetch(inspector.launchUrl ?? inspector.url, { redirect: 'manual' });
+  await res.arrayBuffer();
+  return (res.headers.get('set-cookie') ?? '').split(';')[0]!;
+}
+
+async function withInspector(
+  options: { approverId?: string },
+  run: (ctx: {
+    inspector: Handle;
+    dbPath: string;
+    txId: string;
+    cookie: string;
+    post: (path: string, body: unknown) => Promise<{ status: number; data: Record<string, unknown>; text: string }>;
+    staged: () => { status: string; approval?: { approvedBy: string } };
+  }) => Promise<void>,
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'sl-insp-'));
+  const dbPath = join(dir, 'kernel.sqlite');
+  const store = new SqliteKernelStore(dbPath);
+  const driver = new SqliteStateDriver({ domain: 'gate', store, initialState: { n: 0 } });
+  const direct = new StateKernel({ driver, store, governanceMode: 'direct_tx' });
+  await direct.evolveState({ actor: ACTOR, goal: 'one', transformCode: '(s) => ({ n: 1 })' });
+  const gated = new StateKernel({ driver, store, governanceMode: 'approval_gate' });
+  const { txId } = await gated.evolveState({ actor: ACTOR, goal: 'two', transformCode: '(s) => ({ n: 2 })' });
+  const inspector = await startStateKernelInspector({ dbPath, port: 0, ...options });
+  try {
+    const cookie = await login(inspector);
+    await run({
+      inspector,
+      dbPath,
+      txId,
+      cookie,
+      staged: () => store.loadTransactionById(txId) as ReturnType<Parameters<typeof run>[0]['staged']>,
+      async post(path, body) {
+        const res = await fetch(`${inspector.url}${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-SL-CSRF-Token': inspector.csrfToken, cookie },
+          body: typeof body === 'string' ? body : JSON.stringify(body),
+        });
+        const text = await res.text();
+        return { status: res.status, data: JSON.parse(text) as Record<string, unknown>, text };
+      },
+    });
+  } finally {
+    await inspector.stop();
+    store.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+}
+
+test('Inspector：沒有啟動密鑰的本機行程拿不到任何資料與 CSRF Token', async () => {
+  await withInspector({ approverId: 'boss' }, async ({ inspector, cookie, txId }) => {
+    const token = new URL(inspector.launchUrl ?? inspector.url).searchParams.get('token') ?? '';
+    const wrong = `${cookie.split('=')[0]}=${'0'.repeat(48)}`;
+    for (const headers of [{}, { cookie: wrong }] as Array<Record<string, string>>) {
+      for (const [method, path] of [['GET', '/'], ['GET', '/api/overview'], ['GET', `/?token=${'0'.repeat(48)}`], ['GET', '/nope'], ['POST', '/api/undo'], ['POST', '/api/approve']]) {
+        const res = await fetch(`${inspector.url}${path}`, {
+          method,
+          headers: { ...headers, 'X-SL-CSRF-Token': inspector.csrfToken },
+          ...(method === 'POST' ? { body: JSON.stringify({ txId, decision: 'approve', expectedVersion: 1 }) } : {}),
+          redirect: 'manual',
+        });
+        const text = await res.text();
+        assert.equal(res.status, 401, `${method} ${path}`);
+        assert.equal(text.includes(inspector.csrfToken), false);
+        assert.equal(text.includes('gate'), false);
+        assert.equal(res.headers.get('set-cookie'), null);
+      }
+    }
+    assert.ok(token.length >= 32);
+    assert.equal(inspector.url.includes(token), false);
+    const first = await fetch(inspector.launchUrl, { redirect: 'manual' });
+    assert.equal(first.status, 302);
+    assert.equal(first.headers.get('location'), '/');
+    const setCookie = first.headers.get('set-cookie') ?? '';
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    const page = await fetch(`${inspector.url}/`, { headers: { cookie } });
+    assert.equal(page.status, 200);
+    assert.ok((await page.text()).includes(inspector.csrfToken));
+    assert.equal((await fetch(`${inspector.url}/api/overview`, { headers: { cookie } })).status, 200);
+  });
+});
+
+test('Inspector /api/approve：decision 只接受 approve / reject，簽核人只來自伺服器設定', async () => {
+  await withInspector({ approverId: 'boss' }, async ({ post, txId, staged }) => {
+    for (const decision of [undefined, 'rejekt', 'Approve', ' approve', 'deny', '', true, ['approve'], null]) {
+      const res = await post('/api/approve', { txId, decision });
+      assert.equal(res.status, 400, `decision=${JSON.stringify(decision)}`);
+      assert.equal(staged().status, 'staged');
+      assert.equal(staged().approval, undefined);
+    }
+    const ok = await post('/api/approve', { txId, decision: 'approve', approvedBy: 'someone-else' });
+    assert.equal(ok.status, 200);
+    assert.equal(staged().approval?.approvedBy, 'boss');
+  });
+  await withInspector({ approverId: 'boss' }, async ({ post, txId, staged }) => {
+    assert.equal((await post('/api/approve', { txId, decision: 'reject' })).status, 200);
+    assert.equal(staged().status, 'rejected');
+  });
+});
+
+test('Inspector /api/approve：未設定簽核人、或簽核人即發起人時拒絕', async () => {
+  for (const [options, code] of [[{}, 'E_APPROVER_NOT_CONFIGURED'], [{ approverId: 'tester' }, 'E_SELF_APPROVAL']] as const) {
+    await withInspector(options, async ({ post, txId, staged }) => {
+      for (const decision of ['approve', 'reject']) {
+        const res = await post('/api/approve', { txId, decision, approvedBy: 'boss' });
+        assert.equal(res.status, 403, JSON.stringify(res.data));
+        assert.equal(res.data.error, code);
+        assert.equal(staged().status, 'staged');
+        assert.equal(staged().approval, undefined);
+      }
+    });
+  }
+});
+
+test('Inspector /api/undo：必須帶頁面顯示的版本，版本不符回 409', async () => {
+  await withInspector({}, async ({ post, inspector, cookie }) => {
+    for (const bad of [{}, { expectedVersion: '1' }, { expectedVersion: 1.5 }, { expectedVersion: -1 }]) {
+      const res = await post('/api/undo', { domain: 'gate', ...bad });
+      assert.equal(res.status, 400, JSON.stringify(bad));
+      assert.equal(res.data.error, 'E_EXPECTED_VERSION_REQUIRED');
+    }
+    const stale = await post('/api/undo', { domain: 'gate', expectedVersion: 0 });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.data.error, 'E_STALE_WORKSPACE_VERSION');
+    assert.equal(stale.data.currentVersion, 1);
+
+    // 在假 DOM 中執行頁面腳本，確認按下 Undo 送出的是畫面上的版本
+    const html = await (await fetch(`${inspector.url}/`, { headers: { cookie } })).text();
+    const script = /<script>([\s\S]*)<\/script>/.exec(html)![1]!;
+    const elements = new Map<string, Record<string, unknown>>();
+    const listeners = new Map<string, () => Promise<void>>();
+    const element = (id: string): Record<string, unknown> => {
+      let el = elements.get(id);
+      if (!el) {
+        el = {
+          style: {},
+          children: [],
+          appendChild() {},
+          setAttribute() {},
+          addEventListener: (_type: string, fn: () => Promise<void>) => listeners.set(id, fn),
+        };
+        elements.set(id, el);
+      }
+      return el;
+    };
+    const sent: Array<{ expectedVersion?: number; domain?: string }> = [];
+    runInNewContext(script, {
+      document: { getElementById: element, createElement: () => element(`new-${elements.size}`) },
+      setTimeout,
+      clearTimeout,
+      fetch: async (path: string, init?: { body?: string }) => {
+        if (init?.body) sent.push(JSON.parse(init.body) as { expectedVersion?: number });
+        return fetch(`${inspector.url}${path}`, {
+          ...(init ?? {}),
+          headers: { ...((init as { headers?: Record<string, string> })?.headers ?? {}), cookie },
+        });
+      },
+    });
+    const end = Date.now() + 5000;
+    while (element('kpiVersion').textContent !== 'v1' && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    await listeners.get('undoBtn')!();
+    assert.equal(sent[0]?.expectedVersion, 1);
+    assert.equal(sent[0]?.domain, 'gate');
+    assert.equal(element('kpiVersion').textContent, 'v2');
+    assert.equal((await post('/api/undo', { domain: 'gate', expectedVersion: 1 })).status, 409);
+  });
+});
+
+test('Inspector：JSON 格式錯誤回 400、本文過大回 413，且不回聲本文', async () => {
+  await withInspector({ approverId: 'boss' }, async ({ post }) => {
+    for (const path of ['/api/approve', '/api/undo']) {
+      for (const body of ['{"secret-marker', 'secret-marker', '["secret-marker"]']) {
+        const res = await post(path, body);
+        assert.equal(res.status, 400, `${path} ${body}`);
+        assert.equal(res.text.includes('secret'), false);
+      }
+      const big = await post(path, JSON.stringify({ pad: 'secret-marker'.repeat(100000) }));
+      assert.equal(big.status, 413);
+      assert.equal(big.text.includes('secret'), false);
+    }
+  });
+});
+
+test('state-loop ui：印出含啟動密鑰的網址並支援 --approver', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sl-insp-cli-'));
+  const cli = join(import.meta.dirname, '..', 'src', 'cli.ts');
+  const child = spawn(
+    process.execPath,
+    ['--no-warnings', cli, 'ui', '--db', join(dir, 'k.sqlite'), '--port', '0', '--approver', 'boss'],
+    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+  );
+  const exited = new Promise<void>((done) => child.once('close', () => done()));
+  try {
+    let out = '';
+    child.stdout.on('data', (c: Buffer) => (out += c.toString('utf8')));
+    const end = Date.now() + 8000;
+    while (!out.includes('Ctrl+C') && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+    const url = /http:\/\/\S+/.exec(out)![0];
+    assert.match(url, /\/\?token=[0-9a-f]{32,}$/);
+    assert.match(out, /Approver: boss/);
+    assert.equal((await fetch(url, { redirect: 'manual' })).status, 302);
+  } finally {
+    child.kill();
+    await exited;
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

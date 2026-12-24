@@ -55,7 +55,7 @@ npx state-loop audit-skill ./path/to/skill
 npx state-loop init --agent claude-code
 
 # 4. Inspect live diffs, blocked tool calls, VeteranLessons & click 1-Second Undo locally (127.0.0.1 + CSRF)
-npx state-loop ui --db ./.state-loop/kernel.sqlite
+npx state-loop ui --db ./.state-loop/kernel.sqlite   # open the printed URL (carries a launch token); add --approver <id> to allow approve/reject
 ```
 
 #### Path 2 — For Node.js / TypeScript AI Backends (5-Line Tool Firewall)

@@ -47,7 +47,7 @@ Usage:
   state-loop mcp
   state-loop hook pre-tool [--workspace <dir>] [--audit-db <sqlitePath>] [--format auto|claude|gemini] [--strict-read-root] [--exit-code-2]
   state-loop audit-skill <path-to-skill-dir-or-SKILL.md> [--json]
-  state-loop ui [--db <sqlitePath>] [--domain <name>] [--port <4320>]
+  state-loop ui [--db <sqlitePath>] [--domain <name>] [--port <4320>] [--approver <id>]
   state-loop demo
   state-loop --version | --help
 `);
@@ -252,8 +252,15 @@ async function main(): Promise<void> {
     const dbPath = resolve(parseFlag(args, '--db') ?? '.state-loop/kernel.sqlite');
     const domain = parseFlag(args, '--domain');
     const port = Number.parseInt(parseFlag(args, '--port') ?? '4320', 10);
-    const srv = await startStateKernelInspector({ dbPath, domain, port });
-    console.log(`State-Loop Inspector UI listening at ${srv.url}`);
+    const approverId = parseFlag(args, '--approver')?.trim();
+    if (args.some((a) => a === '--approver' || a.startsWith('--approver=')) && (!approverId || approverId.startsWith('-'))) {
+      console.error('E_APPROVER_VALUE_REQUIRED: --approver needs an approver id, e.g. --approver alice');
+      process.exitCode = 2;
+      return;
+    }
+    const srv = await startStateKernelInspector({ dbPath, domain, port, approverId });
+    console.log(`State-Loop Inspector UI listening at ${srv.launchUrl}`);
+    console.log(approverId ? `Approver: ${approverId}` : 'Approver: not set (approve/reject disabled; use --approver <id>)');
     console.log(`Database: ${dbPath}`);
     console.log('Press Ctrl+C to stop.');
     return;

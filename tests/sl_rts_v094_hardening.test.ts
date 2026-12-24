@@ -500,15 +500,17 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
     });
     xssKernel.close();
 
-    const insp = await startStateKernelInspector({ dbPath, domain: xssDomain, port: 0 });
+    const insp = await startStateKernelInspector({ dbPath, domain: xssDomain, port: 0, approverId: 'reviewer' });
     try {
-      const html = await (await fetch(`${insp.url}/`)).text();
+      const launch = await fetch(insp.launchUrl, { redirect: 'manual' });
+      const cookie = launch.headers.get('set-cookie')!.split(';')[0]!;
+      const html = await (await fetch(`${insp.url}/`, { headers: { cookie } })).text();
       assert.equal(html.includes('</script><img'), false, 'Inline script JSON must escape </script>');
 
       // /api/approve 缺少 CSRF 必回 403
       const noCsrf = await fetch(`${insp.url}/api/approve`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', cookie },
         body: JSON.stringify({ txId: stagedTx.txId, decision: 'reject' }),
       });
       assert.equal(noCsrf.status, 403);
@@ -519,6 +521,7 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
         headers: {
           'content-type': 'application/json',
           'x-sl-csrf-token': insp.csrfToken,
+          cookie,
         },
         body: JSON.stringify({ txId: stagedTx.txId, decision: 'reject' }),
       });
