@@ -292,7 +292,7 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '      if (proto !== _objectProto && proto !== null) return false;' +
   '      const keys = _keys(v);' +
   '      for (let i = 0; i < keys.length; i++) {' +
-  '        if (!fits(v[keys[i]], depth + 1)) return false;' +
+  '        if ((left -= keys[i].length) < 0 || !fits(v[keys[i]], depth + 1)) return false;' +
   '      }' +
   '      return true;' +
   '    };' +
@@ -1021,7 +1021,7 @@ parentPort.on('message', (req) => {
       '        if (out === undefined || out === null || typeof out !== "object") {' +
       '          throw new _TypeError("轉換函式必須回傳新狀態物件");' +
       '        }' +
-            '        const resultJson = _boundedStringify(out, outputBudget);' +
+      '        const resultJson = _boundedStringify(out, outputBudget);' +
       '        if (typeof resultJson !== "string") {' +
       '          const e = new Error("轉換函式未能序列化為有效 JSON 字串");' +
       '          e.code = "RUNTIME_INVALID_OUTPUT";' +

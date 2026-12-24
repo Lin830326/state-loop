@@ -40,6 +40,8 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - `ArrayBuffer` allocations count toward `maxMemoryMb`; `WebAssembly.Memory` is refused inside transforms.
 - `maxMemoryMb` is now the allowance of the transform itself. The worker's heap limit adds what the input and output need, about 60 MB by default and up to 1-2 GB for states near 10 MiB made of many small objects. Take this into account when you set a container memory limit.
 - A state that could be written can always be read again: input and output share one size rule. States and `params` above the limit are refused (`RUNTIME_INPUT_LIMIT_EXCEEDED`, `RUNTIME_OUTPUT_LIMIT_EXCEEDED`); an older oversized state can still be read by a transform that makes it smaller.
+- TypeScript: declarations match the source. The loose index signatures are gone from option and result types, so a misspelled member is a compile error, and the constructors of `AlangRulePack` and `SandboxRunner` are private.
+- `sl_init_project` refuses an initial state that a transform could not read, and the runner accepts request bodies up to 24 MiB.
 - Node.js `^22.13.0 || >=23.4.0`. Node 22.12 never loaded the package.
 
 ### Upgrading

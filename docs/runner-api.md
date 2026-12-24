@@ -126,7 +126,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 64
-    mem_limit: 512m
+    mem_limit: 2g
     cpus: "1.0"
     networks: [sl_sandbox]
     environment:
@@ -156,7 +156,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 64
-    mem_limit: 512m
+    mem_limit: 2g
     environment:
       SL_RUNNER_SOCKET_PATH: /run/sl-runner/runner.sock
     volumes:

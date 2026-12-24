@@ -101,16 +101,18 @@ export const HOOK_PATTERNS = {
   dotNetWrite: /::\s{0,4}(?:WriteAll|AppendAll|Delete|Move|Copy|Create|OpenWrite|Replace)/i,
   inPlace: /^(?:-[a-z]{0,4}i|--in-place)/i,
   tempSub: /^\$(?:env:te?mp|\{env:te?mp\}|env:localappdata\/temp|\{env:localappdata\}\/temp)\/[^/*?]/i,
-  catHeredoc: /\$\(\s{0,8}cat\s{1,8}<<-?\s{0,8}(['"])([A-Za-z_]\w{0,63})\1[ \t]{0,8}\r?\n/y,
+  catHeredoc: /\$\(\s{0,8}cat\s{1,8}<<(-?)\s{0,8}(['"])([A-Za-z_]\w{0,63})\2[ \t]{0,8}\r?\n/y,
   closeParen: /\s{0,200}\)/y,
   emptyParen: /[ \t]{0,8}\)/y,
   plainSub: /^\s{0,8}(?:cat|git|date|pwd|basename|dirname|whoami|hostname)\b[^;|&<>`$()\n]{0,400}$/,
-  runVariable: /^(?:PATH|ENV|IFS|BASH\w{0,40}|LD_\w{0,40}|GIT_\w{0,40}|\w{0,40}(?:EDITOR|PAGER))\+?=/,
+  runVariable: /^(?:PATH|ENV|IFS|BASH\w{0,40}|LD_\w{0,40}|GIT_\w{0,40}|PROMPT_COMMAND|PS\d|\w{0,40}(?:EDITOR|PAGER))\+?=/,
   systemConfig: /^(?:\/etc\/|~\/\.[^/]{0,100}$)/,
   documentFile:
     /[^/]\.(?:md|markdown|mdx|txt|rst|adoc|jsonc?|json5|ya?ml|toml|ini|csv|tsv|html?|s?css|svg|xml|log|sql|py|[cm]?[jt]s|[jt]sx|java|kt|go|rs|c|h|cpp|hpp|cs|rb|php|swift|lua|vue|svelte|alang)$/i,
   codeRunsInput:
-    /\b(?:exec\w{0,10}|eval|Function|iex|Invoke-Expression|popen[23]?|system|subprocess|spawn\w{0,6}|fork|child_process|vm|runIn\w{1,12}|run_\w{1,8}|runpy|compile|__import__|importlib|pickle|marshal|ctypes|pty|shell|Interactive\w{1,14}|runsource|runcode|require\s{0,4}\(\s{0,4}[^'"\s])\b/i,
+    /\b(?:exec\w{0,10}|eval|Function|iex|Invoke-Expression|popen[23]?|system|subprocess|spawn\w{0,6}|fork|child_process|vm|runIn\w{1,12}|run_\w{1,8}|runpy|(?<!\bre\.)_?compile|startfile|import(?=\s{0,4}\()|__import__|importlib|pickle|marshal|ctypes|pty|shell(?=\s{0,4}=)|Interactive\w{1,14}|runsource|runcode|require\s{0,4}\(\s{0,4}[^'"\s])\b/i,
+  downloadedCode: /^\s{0,8}(?:\$\(|`)\s{0,8}(?:sudo\s{1,8})?(?:curl|wget|fetch)\b/i,
+  shellCodeFlag: /^-[a-zA-Z]{0,6}c$/,
   downloader: /\b(?:curl|wget|fetch)\b/i,
   pipedShell: /^\s{0,64}(?:ba?sh|zsh|sh|pwsh|powershell|node|python3?)\b/i,
   psDownloader: /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b/i,
@@ -130,6 +132,7 @@ export const HOOK_PATTERNS = {
     /^(?:[a-z]:|\/[a-z]|\/mnt\/[a-z])?\/(?:etc|usr|var|home|root|boot|bin|sbin|lib|lib64|opt|srv|dev|sys|proc|mnt|media|users|system|library|applications|windows|program files|program files \(x86\)|programdata)$/i,
   driveRoot: /^(?:[a-z]:|\/[a-z]|\/mnt\/[a-z])$/i,
   parentDirs: /^\.\.(?:\/\.\.){0,32}$/,
+  versionSuffix: /^(python|pypy|ruby|perl|php|node|bash|zsh|ksh)-?\d[\d.]{0,8}$/,
   homeDir: /^(?:~|\$home|\$\{home\}|\$env:(?:userprofile|home)|%userprofile%)$/i,
   homePrefixed: /^(?:~|\$home\b|\$\{home\}|\$env:(?:userprofile|home|homedrive|systemdrive|systemroot|windir|programfiles|programdata|appdata|localappdata)\b)/i,
   urlValue: /^(?!file:)[a-z][a-z0-9+.-]{1,30}:\/\//i,
@@ -152,6 +155,8 @@ interface Segment {
   stage: number;
   /** 餵給直譯器的 heredoc 本文 */
   code: string[];
+  /** 這段在 <( ) 或 $( ) 裡：輸出成為 outer 的第 at 個字詞 */
+  feeds?: { outer: Segment; at: number; file: boolean; prefix: string };
   /** 這段指令裡有 shell 或直譯器 */
   runs: boolean;
   /** 整串指令都只搬動文字 */
@@ -216,7 +221,7 @@ function movesTextOnly(words: string[]): boolean {
   const args = words.slice(at + 1);
   if (isCommand(head, GIT)) {
     const sub = args[0] === '-C' ? args[2] : args[0];
-    return sub !== undefined && GIT_TEXT_COMMANDS.has(sub);
+    return sub !== undefined && GIT_TEXT_COMMANDS.has(sub) && !args.some((a) => /^--(?:output|exec|ext-diff|textconv|\w{1,8}-pack)/.test(a));
   }
   if (isCommand(head, set('gh glab'))) return /^(?:pr|issue|release|gist|api|mr|repo)$/.test(args[0] ?? '');
   if (isCommand(head, set('sort'))) return args.every((a) => /^-[nru]{1,3}$/.test(a));
@@ -225,7 +230,7 @@ function movesTextOnly(words: string[]): boolean {
 
 /** 寫進去不會被系統自動執行的檔案：文件、資料與原始碼；設定檔、腳本與沒有副檔名的不算 */
 const isDocumentFile = (path: string): boolean =>
-  path.startsWith('/dev/') || (!RX.systemConfig.test(path) && (RX.documentFile.test(path) || /^\/tmp\/[\w-]{1,100}$/.test(path)));
+  /^\/dev\/(?:null|stdout|stderr|tty)$/.test(path) || (!RX.systemConfig.test(path) && (RX.documentFile.test(path) || /^\/tmp\/[\w-]{1,100}$/.test(path)));
 
 /**
  * 整串指令都只搬動文字、寫出的也都是文件，heredoc 本文才當作資料。
@@ -279,7 +284,19 @@ function lexShell(
   let redirectNext = false;
   let heredocNext = false;
   let heredocQuoted = false;
-  const pending: Array<{ delim: string; quoted: boolean }> = [];
+  let heredocTabs = false;
+  const pending: Array<{ delim: string; quoted: boolean; tabs: boolean }> = [];
+  /** 結尾在哪一行看法不只一種（多了空白、右括號、換行格式混用、沒有結尾）：本文一律掃描 */
+  let unclearEnd = /\r\n/.test(cmd) && /(?:^|[^\r])\n/.test(cmd);
+  /** 這一行是不是 heredoc 的結尾 */
+  const endsDoc = (line: string, delim: string, tabs: boolean): boolean => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith(delim)) return false;
+    const raw = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if ((tabs ? raw.replace(/^\t+/, '') : raw) === delim) return true;
+    if (trimmed === delim || trimmed[delim.length] === ')') unclearEnd = true;
+    return false;
+  };
   let noSingle = false;
   let noDouble = false;
   let noEscapedClose = false;
@@ -292,7 +309,7 @@ function lexShell(
     count.words += 1;
     if (count.words > MAX_LEXED_WORDS) throw new TooManyWords();
     if (heredocNext) {
-      pending.push({ delim: word, quoted: heredocQuoted });
+      pending.push({ delim: word.replace(/\\/g, ''), quoted: heredocQuoted, tabs: heredocTabs });
       heredocNext = false;
     } else if (redirectNext) {
       seg.redirects.push(word);
@@ -330,18 +347,19 @@ function lexShell(
     // 用索引走訪：逐次 shift() 在幾萬個 heredoc 時是二次方
     let at = 0;
     for (; at < pending.length && i < n; at += 1) {
-      const { delim, ...doc } = pending[at]!;
+      const { delim, tabs, quoted } = pending[at]!;
       const start = i;
       let stop = n;
-      while (i < n) {
+      let closed = false;
+      while (i < n && !closed) {
         let end = cmd.indexOf('\n', i);
         if (end === -1) end = n;
-        const done = cmd.slice(i, end).trim() === delim;
-        if (done) stop = i;
+        closed = endsDoc(cmd.slice(i, end), delim, tabs);
+        if (closed) stop = i;
         i = end + 1;
-        if (done) break;
       }
-      docs.push({ ...doc, body: cmd.slice(start, stop), at: out.length, interpreter });
+      unclearEnd ||= !closed;
+      docs.push({ quoted, body: cmd.slice(start, stop), at: out.length, interpreter });
     }
     pending.splice(0, at);
     return i;
@@ -357,7 +375,7 @@ function lexShell(
     while (i < n) {
       let end = cmd.indexOf('\n', i);
       if (end === -1) end = n;
-      const done = cmd.slice(i, end).trim() === m[2];
+      const done = endsDoc(cmd.slice(i, end), m[3]!, m[1] === '-');
       const stop = i;
       i = end + 1;
       if (!done) continue;
@@ -492,7 +510,9 @@ function lexShell(
       i = stop;
     } else if (c === '$' && next === '(') {
       noteCommandSub();
+      const feeds = { outer: seg, at: seg.words.length, file: false, prefix: word };
       endSegment();
+      seg.feeds = feeds;
       group += 1;
       i += 2;
     } else if (c === '>') {
@@ -514,7 +534,8 @@ function lexShell(
         i += 3;
       } else if (next === '<') {
         heredocNext = true;
-        i += cmd[i + 2] === '-' ? 3 : 2;
+        heredocTabs = cmd[i + 2] === '-';
+        i += heredocTabs ? 3 : 2;
         while (cmd[i] === ' ' || cmd[i] === '\t') i += 1;
         heredocQuoted = cmd[i] === "'" || cmd[i] === '"' || cmd[i] === '\\';
       } else i += 1;
@@ -527,7 +548,9 @@ function lexShell(
     } else if (c === '(' || c === '{') {
       RX.emptyParen.lastIndex = i + 1;
       if (c === '(' && (has || seg.words.length > 0) && RX.emptyParen.test(cmd)) redefined = true;
+      const feeds = c === '(' && cmd[i - 1] === '<' ? { outer: seg, at: seg.words.length, file: true, prefix: '' } : undefined;
       endSegment();
+      if (feeds) seg.feeds = feeds;
       group += 1;
       i += 1;
     } else if (c === ')' || c === '}') {
@@ -545,7 +568,7 @@ function lexShell(
   endSegment();
 
   if (docs.length === 0 && !out.some((s) => s.subs.length > 0)) return out;
-  const textOnly = !ps && !executed && !redefined && !runsOutput && onlyMovesText(out);
+  const textOnly = !ps && !executed && !redefined && !runsOutput && !unclearEnd && onlyMovesText(out);
   for (const s of out) s.textOnly = textOnly;
   if (docs.length === 0) return out;
   // 沒有 shell 會執行文字時，本文裡的反引號是 Markdown，不是子指令
@@ -597,7 +620,9 @@ function isCommand(word: string, names: ReadonlySet<string>): boolean {
   const slash = Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\'));
   if (word.length - slash > 64) return false;
   const base = word.slice(slash + 1).toLowerCase();
-  return names.has(base.replace(/\.exe$/, '')) || (word.length <= 260 && names.has(word.replace(/\\/g, '').toLowerCase()));
+  const plain = base.replace(/\.exe$/, '');
+  // python3.12、ruby3.2、bash-5.2
+  return names.has(plain) || names.has(plain.replace(RX.versionSuffix, '$1')) || (word.length <= 260 && names.has(word.replace(/\\/g, '').toLowerCase()));
 }
 
 const set = (s: string): ReadonlySet<string> => new Set(s.split(' '));
@@ -605,7 +630,7 @@ const SHELL_RUNNERS = set('sh bash zsh dash ksh eval ssh cmd powershell pwsh su 
 const BARE_SHELLS = set('sh bash zsh dash ksh pwsh powershell iex invoke-expression');
 const READERS = set('cat head tail less more type get-content gc sed awk grep printenv base64 xxd od strings cp copy tar zip');
 const FED_SHELLS = set('sh bash zsh dash ksh eval ssh cmd powershell pwsh su wsl iex invoke-expression source .');
-const PIPE_TARGETS = set('sh bash zsh dash ksh pwsh powershell node python python3 py iex invoke-expression');
+const PIPE_TARGETS = set('sh bash zsh dash ksh ash fish pwsh powershell node nodejs deno bun python python3 pypy py perl ruby php iex invoke-expression');
 const PS_HOSTS = set('powershell pwsh cmd');
 const DOWNLOADERS = set('curl wget fetch');
 const PS_DOWNLOADERS = set('irm iwr invoke-restmethod invoke-webrequest');
@@ -650,7 +675,11 @@ function parseCommands(cmd: string, ps: boolean, count: WordCount): Segment[] {
     const segs = lexShell(text, count, asPs, false, true, executed);
     // 不同層的陳述句編號不可混在一起
     unit += 1;
-    for (const s of segs) s.stmt += (s.stmt < 0 ? -unit : unit) * 1_000_000_000;
+    for (const s of segs) {
+      s.stmt += (s.stmt < 0 ? -unit : unit) * 1_000_000_000;
+      // 內層文字可能只是腳本的參數，開頭的 $(curl …) 不一定是指令
+      if (depth > 0 && s.feeds && !s.feeds.file && s.feeds.at === 0) s.feeds = undefined;
+    }
     const feedsShell = segs.some(
       (s) => (s.piped || s.herestring) && s.words.length <= 3 && s.words.some((w) => isCommand(w, BARE_SHELLS)),
     );
@@ -855,7 +884,7 @@ function stdinIsData(words: string[]): boolean {
     if (w.startsWith('-m')) return DATA_MODULES.has(w.slice(2) || (words[i + 1] ?? ''));
     if (VALUE_FLAGS.test(w)) i += 1;
     // 只有第一個非旗標參數可能是腳本；不認得的旗標（例如 -i）不放行
-    else return !w.startsWith('-') && /\.(?:py|js|mjs|cjs|ts)$/i.test(w);
+    else return !w.startsWith('-') && /\.(?:py|js|mjs|cjs|ts|pl|rb|php)$/i.test(w);
   }
   return false;
 }
@@ -863,11 +892,26 @@ function stdinIsData(words: string[]): boolean {
 /** 這個指令（已去掉 sudo、env 之類的前綴）會把標準輸入當程式執行 */
 const runsStdin = (words: string[]): boolean => isCommand(words[0]!, PIPE_TARGETS) && !stdinIsData(words);
 
+/** 接在這些字詞後面的那個字詞會被執行；file：它是檔案，否則是程式碼本身 */
+function runsWordAt(before: string[], file: boolean): boolean {
+  const { head, args } = headOf(before);
+  if (file) return (isCommand(head, PIPE_TARGETS) || isCommand(head, set('source .'))) && args.every((w) => w.startsWith('-'));
+  return before.length === 0 || isCommand(head, set('eval iex invoke-expression')) || (isCommand(head, PIPE_TARGETS) && RX.shellCodeFlag.test(args.at(-1) ?? ''));
+}
+
 /** 遠端下載／編碼執行類：依斷詞後的管線段判斷，引號內的文字是資料 */
 function detectPipelines(segs: Segment[], hit: (code: string, label: string) => void): void {
   const stages = new Map<string, { download: boolean; psDownload: boolean; decode: boolean }>();
-  for (const { words, redirects, stmt, stage } of segs) {
+  for (const { words, redirects, stmt, stage, feeds } of segs) {
     const has = (names: ReadonlySet<string>): boolean => words.some((w) => isCommand(w, names));
+    const fedTo = feeds ? [...feeds.outer.words.slice(0, feeds.at), feeds.prefix].filter(Boolean) : [];
+    if (feeds && has(DOWNLOADERS) && runsWordAt(fedTo, feeds.file)) {
+      hit('REMOTE_PIPE_EXEC', '遠端下載直接執行（bash <(curl …)、eval $(curl …)）');
+    }
+    const code = words.findIndex((w) => RX.downloadedCode.test(w));
+    if (code !== -1 && runsWordAt(words.slice(0, code), false)) {
+      hit('REMOTE_PIPE_EXEC', '遠端下載直接執行（bash -c "$(curl …)"）');
+    }
     const head = words[0] ?? '';
     const before = stage > 0 ? stages.get(`${stmt}:${stage - 1}`) : undefined;
     const target = before && (before.download || before.decode) ? headOf(words) : undefined;
@@ -877,7 +921,7 @@ function detectPipelines(segs: Segment[], hit: (code: string, label: string) => 
     }
     if (before?.psDownload && isCommand(head, IEX)) hit('POWERSHELL_IEX_EXEC', 'PowerShell 遠端載入執行（irm | iex）');
     const key = `${stmt}:${stage}`;
-    const info = stages.get(key) ?? { download: false, psDownload: false, decode: before?.decode ?? false };
+    const info = stages.get(key) ?? { download: before?.download ?? false, psDownload: false, decode: before?.decode ?? false };
     info.download ||= has(DOWNLOADERS);
     info.psDownload ||= has(PS_DOWNLOADERS);
     info.decode ||= has(set('base64')) && words.some((w) => RX.decodeFlag.test(w));
@@ -1034,7 +1078,7 @@ function detectGovernance(seg: Segment, prefix: string, hit: (code: string, labe
     if (code.some(names)) deny();
   }
   if (isCommand(head, GIT)) {
-    const sub = args.findIndex((w) => /^(?:checkout|restore|rm|mv|apply|stash|reset|config)$/.test(w));
+    const sub = args.findIndex((w) => /^(?:checkout|restore|rm|mv|apply|stash|reset|config|clone)$/.test(w));
     if (sub === -1) return prefix;
     const rest = args.slice(sub + 1);
     if (args[sub] === 'config') {
@@ -1059,11 +1103,11 @@ function detectGovernance(seg: Segment, prefix: string, hit: (code: string, labe
     if (dest && file(dest)) deny();
     if (moving && sources.some((w) => file(w) || dir(w))) deny();
     // 複製或搬進設定目錄：只有可能成為設定檔的來源才算
-    const settingsLike = sources.some((w) => /(?:\.json|\.toml)$|[*?]/i.test(w));
+    const settingsLike = sources.some((w) => /(?:\.json|\.toml|\{\})$|[*?]|\$[^.]{0,200}$/i.test(w));
     if (dest && forms(dest).some((p) => isGovernanceDir(p) && (settingsLike || /hooks$/i.test(p)))) deny();
     // 整個資料夾複製或搬進去，裡面可能就有設定檔
     const recursive = moving
-      ? sources.some((w) => /\/\.?$/.test(w))
+      ? sources.some((w) => /\/\.?$/.test(w) || !/\.[^./\\]{1,12}$/.test(w))
       : args.some((w) => /^(?:-[a-zA-Z]{0,6}[rRa][a-zA-Z]{0,6}|--recursive|--archive|-recurse)$/i.test(w)) ||
         sources.some((w) => /\/\.?$/.test(w));
     if (recursive && dest && folder(dest)) deny();
@@ -1124,7 +1168,10 @@ function detectTransfer(
   const into = (dest: string | undefined): boolean => (dest === undefined ? inside : folder(dest));
   if (isCommand(head, set('rsync scp'))) {
     const moves = args.includes('--remove-source-files');
-    return into(operands.at(-1)) || (moves && operands.some(folder));
+    const takesValue = isCommand(head, set('scp')) ? /^-[PiolFcSJDX]$/ : /^(?:-[efMBT]|--[a-z]{1,8}(?:-[a-z]{1,8})?)$/;
+    const paths = args.filter((w, i) => !w.startsWith('-') && !takesValue.test(args[i - 1] ?? ''));
+    // --delete 之類不帶值的長旗標後面就是路徑，兩種讀法都要看
+    return into(paths.at(-1)) || into(operands.at(-1)) || (moves && operands.some(folder));
   }
   if (isCommand(head, set('robocopy xcopy'))) {
     const paths = args.filter((w) => !/^\/[a-zA-Z]{1,8}(?::.{0,40})?$/.test(w));
@@ -1142,7 +1189,7 @@ function detectTransfer(
     const mode = args.filter((w, i) => w.startsWith('-') && !w.startsWith('--') ? true : i === 0).join('');
     const extracting = args.includes('--extract') || args.includes('--get') || /x/.test(mode);
     if (!extracting) return args.includes('--remove-files') && operands.some(folder);
-    const to = after(/^(?:-C|--directory)$/) ?? args.find((w) => /^(?:-C.|--directory=)/.test(w))?.replace(/^(?:-C|--directory=)/, '');
+    const to = after(/^(?:-C|--directory)$/) ?? args.find((w) => /^(?:-C.|--directory=|--one-top-level=)/.test(w))?.replace(/^(?:-C|--[a-z-]{1,16}=)/, '');
     const archive = after(/^(?:-[a-zA-Z]{0,6}f|[a-zA-Z]{0,6}f|--file)$/);
     return into(to) || operands.slice(1).some((w) => w !== archive && w !== to && folder(w));
   }

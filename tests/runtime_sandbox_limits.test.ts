@@ -206,6 +206,25 @@ test('記憶體吃重的狀態不會中止行程（子行程、maxMemoryMb 256�
   assert.match(stdout, /done 1/);
 });
 
+test('重複的長鍵名計入輸出上限，行程不中止（子行程）', async () => {
+  const url = (file: string): string => pathToFileURL(resolve(import.meta.dirname, '../src/kernel', file)).href;
+  const script = `
+    const { executeIsolatedTransform } = await import(${JSON.stringify(url('runtime.ts'))});
+    const { executeTransformWithSSIWitness } = await import(${JSON.stringify(url('ssi-runtime.ts'))});
+    const input = {
+      sourceCode: "(s) => { const o = { ['k'.repeat(1000000)]: 1 }; return { a: new Array(500).fill(o) }; }",
+      state: { n: 0 }, params: {}, limits: { timeoutMs: 20000 },
+    };
+    const vmLimits = { ...input.limits, fallbackMode: 'vm_isolated_fallback' };
+    for (const run of [
+      () => executeIsolatedTransform(input),
+      () => executeIsolatedTransform({ ...input, limits: vmLimits, simulateOuterBlocksWorker: true }),
+      () => executeTransformWithSSIWitness(input),
+    ]) console.log(await run().then(() => 'accepted', (e) => e.code));`;
+  const { stdout } = await promisify(execFile)(process.execPath, ['--no-warnings', '--input-type=module', '-e', script]);
+  assert.deepEqual(stdout.trim().split(/\r?\n/), Array(3).fill('RUNTIME_OUTPUT_LIMIT_EXCEEDED'));
+});
+
 test('跳脫後放大的字串只回錯誤，行程不中止', async () => {
   await assert.rejects(
     transform(`() => ({ b: '\\u0001'.repeat(${10 * MB - 100}) })`, {}),
