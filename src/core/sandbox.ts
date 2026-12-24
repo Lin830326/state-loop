@@ -225,7 +225,7 @@ export class SandboxRunner implements SandboxHandle {
 
   /** 建立並初始化受控沙盒 */
   static async create(options: CreateSandboxOptions): Promise<SandboxRunner> {
-    // Windows 暫存路徑可能是 8.3 縮寫（C:\\Users\\RUNNER~1）：Node 權限模型以字串比對路徑，
+    // Windows 暫存路徑可能是 8.3 縮寫（RUNNER~1）：Node 權限模型以字串比對路徑，
     // 腳本拿到的目錄必須和允許清單寫法一致
     const requestedRoot = resolve(options.baseDir, options.runId);
     await mkdir(requestedRoot, { recursive: true });
