@@ -99,6 +99,7 @@ import {
 } from './security-engine.ts';
 import {
   DISPATCH_LEASE_EXPIRED,
+  commitOutcomeUnknown,
   compensationsOf,
   decisionRefusal,
   isAbandonedDispatch,
@@ -190,7 +191,7 @@ export class StaleTransactionError extends Error {
 
 /**
  * 事務決策或回滾無法完成：code 為
- * TX_NOT_STAGED / TX_ALREADY_DECIDED / TX_CONCURRENT_UPDATE / TX_COMMIT_IN_PROGRESS /
+ * TX_NOT_STAGED / TX_ALREADY_DECIDED / TX_CONCURRENT_UPDATE / TX_COMMIT_IN_PROGRESS / TX_COMMIT_OUTCOME_UNKNOWN /
  * E_AGENT_APPROVAL_FORBIDDEN / E_ROLLBACK_UNRECORDED
  */
 export class TransactionDecisionError extends Error {
@@ -1772,6 +1773,9 @@ export class StateKernel<TState = unknown> {
     const snapshot = await this.readDriverSnapshot(actor);
     const currentVersion = snapshot.version;
     const beforeState = snapshot.state;
+    if (txSnapshot.commitClaim && currentVersion !== prevBase) {
+      throw new TransactionDecisionError('TX_COMMIT_OUTCOME_UNKNOWN', commitOutcomeUnknown(txSnapshot, currentVersion));
+    }
     const draftInputState = this.driver.cloneState(beforeState);
     const availableActions = this.actionRegistry.getSourceMap(
       this.driver.domain,
@@ -2474,7 +2478,6 @@ export class StateKernel<TState = unknown> {
     return this.atomic(() => {
       const tx = { ...this.requireTx(txId, approver.tenantId) };
       this.assertDecidable(tx, 'approve', approver.principalKind);
-      tx.commitClaim = undefined;
       tx.approval = {
         approvedBy: approver.userId,
         approvedAt: new Date().toISOString(),
@@ -2493,12 +2496,19 @@ export class StateKernel<TState = unknown> {
     reason: string,
   ): Promise<KernelTransaction<TState>> {
     assertPermission(actor, 'state:approve');
+    const seen = this.requireTx(txId, actor.tenantId);
+    // 曾開始提交卻沒有留下結果：狀態若已前進，就不能宣稱這筆變更沒有生效
+    const head = seen.commitClaim ? (await this.resolveDriverVersion(actor)).version : seen.baseVersion;
     return this.atomic(() => {
       const tx = { ...this.requireTx(txId, actor.tenantId) };
       this.assertDecidable(tx, 'reject');
+      if (tx.commitClaim && !seen.commitClaim) {
+        throw new TransactionDecisionError('TX_CONCURRENT_UPDATE', `事務 ${txId} 剛開始提交，請重新讀取後再試`);
+      }
+      const unknown = tx.commitClaim !== undefined && head !== tx.baseVersion;
+      tx.error = unknown ? `${commitOutcomeUnknown(tx, head)}；駁回原因：${reason}` : `事務已被駁回：${reason}`;
       tx.commitClaim = undefined;
-      tx.status = 'rejected';
-      tx.error = `事務已被駁回：${reason}`;
+      tx.status = unknown ? 'failed' : 'rejected';
       tx.updatedAt = new Date().toISOString();
       this.persistTx(tx);
       return tx;
@@ -3776,6 +3786,7 @@ export class StateKernel<TState = unknown> {
     } else {
       // 驅動器提交需要 await：先佔用事務，期間其他決策與提交一律拒絕
       const releaseClaim = this.claimForCommit(tx.txId, loadedRevision);
+      let mayBeApplied = true;
       try {
         try {
           await this.driver.commitState(tx.afterState, {
@@ -3787,6 +3798,7 @@ export class StateKernel<TState = unknown> {
           });
         } catch (err) {
           if (err instanceof RemoteVersionConflictError) {
+            mayBeApplied = false;
             throw new StaleTransactionError(
               tx.txId,
               tx.baseVersion,
@@ -3836,12 +3848,13 @@ export class StateKernel<TState = unknown> {
           // 記憶體狀態沒有交易可回滾：撤回剛寫入的版本，避免呼叫端重試時套用兩次
           if (this.driver instanceof InMemoryStateDriver) {
             this.driver.revertUncommitted(targetVersion);
+            mayBeApplied = false;
             restoreTx();
           }
           throw err;
         }
       } finally {
-        releaseClaim();
+        releaseClaim(mayBeApplied);
       }
     }
 
@@ -4709,8 +4722,11 @@ export class StateKernel<TState = unknown> {
     return stored;
   }
 
-  /** 佔用事務供非原子的驅動器提交；回傳解除函式（提交成功時紀錄已覆寫，解除為無作用） */
-  private claimForCommit(txId: string, loadedRevision: string): () => void {
+  /**
+   * 佔用事務供非原子的驅動器提交；回傳解除函式（提交成功時紀錄已覆寫，解除為無作用）。
+   * 變更可能已生效卻沒有記錄到時，留下已過期的標記，之後的駁回與重算才不會當作沒發生。
+   */
+  private claimForCommit(txId: string, loadedRevision: string): (mayBeApplied: boolean) => void {
     const holder = `${this.leaseHolderId}-${randomBytes(4).toString('hex')}`;
     const write = (): boolean =>
       this.atomic(() => {
@@ -4728,13 +4744,13 @@ export class StateKernel<TState = unknown> {
     });
     if (!claimed) return () => {};
     const stop = keepRenewing(write, COMMIT_CLAIM_MS);
-    return () => {
+    return (mayBeApplied) => {
       stop();
       try {
         this.atomic(() => {
           const stored = this.store.loadTransactionById?.<TState>(txId);
           if (stored?.commitClaim?.holder === holder) {
-            this.store.saveTransaction({ ...stored, commitClaim: undefined });
+            this.store.saveTransaction({ ...stored, commitClaim: mayBeApplied ? { holder, expiresAt: 0 } : undefined });
           }
         });
       } catch {

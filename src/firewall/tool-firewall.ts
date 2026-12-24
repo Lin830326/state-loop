@@ -643,9 +643,13 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       extra,
     );
 
+  /** 升級時只剩下鍵的舊紀錄：結果可以查證，內容無從得知 */
+  const isContentUnknown = (effect: OutboxEffectRecord): boolean =>
+    (effect.payload as { inputUnknown?: boolean }).inputUnknown === true;
+
   const isSameInput = (previous: OutboxEffectRecord, safeInput: Record<string, unknown>): boolean => {
-    const { input, inputUnknown } = previous.payload as { input?: unknown; inputUnknown?: boolean };
-    if (inputUnknown || comparableInput(input) === comparableInput(safeInput)) return true;
+    const { input } = previous.payload as { input?: unknown };
+    if (isContentUnknown(previous) || comparableInput(input) === comparableInput(safeInput)) return true;
     // 已由人工認定為同一筆的舊紀錄：升級時增減的欄位不算內容不同
     return (
       previous.resolutions?.some((r) => r.outcome === 'assign_key') === true &&
@@ -1597,6 +1601,19 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       });
       const howToUnlock = `查證外部系統後，以 resolveEffect({ effect: "${record.txId}", outcome, reason }, credential) 記錄真正的結果`;
 
+      const contentUnknown = isContentUnknown(record);
+      if (record.status === 'delivered' && contentUnknown) {
+        return {
+          ok: false,
+          status: 'blocked',
+          txId: record.txId,
+          idempotencyKey,
+          issues: ['E_EFFECT_CONTENT_UNKNOWN'],
+          error:
+            `E_EFFECT_CONTENT_UNKNOWN: 冪等鍵 "${idempotencyKey}" 在舊版已執行過一次（${record.txId}），但當時的內容沒有留下紀錄，` +
+            '無法確認是不是這次的請求，因此不回傳舊結果，也不再執行。請到外部系統核對；若這是另一張單，請使用它自己的單號',
+        };
+      }
       if (record.status === 'delivered') return replay(record, idempotencyKey);
       if (record.status !== 'pending' && record.status !== 'reconciling' && record.status !== 'compensating') {
         return {
@@ -1618,7 +1635,8 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       if (record.status === 'compensating') {
         return unknownState('E_COMPENSATION_UNKNOWN_STATE', `前次補償的結果不明，禁止重送。${howToUnlock}`);
       }
-      if (!toolOpts.reconcile) {
+      // 不知道當時的內容就無從自動對帳，只能由人查證
+      if (!toolOpts.reconcile || contentUnknown) {
         return unknownState(
           'E_IDEMPOTENCY_IN_FLIGHT_UNKNOWN_STATE',
           `冪等鍵 "${idempotencyKey}" 前次執行結果不明，為避免重複執行拒絕重送。${howToUnlock}`,
@@ -1793,6 +1811,12 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       }
       if (target.status !== 'delivered') {
         return { ok: false, error: `執行紀錄狀態為 "${target.status}"，無法補償` };
+      }
+      if (isContentUnknown(target)) {
+        return {
+          ok: false,
+          error: `E_EFFECT_CONTENT_UNKNOWN: 舊紀錄 "${undoToken}" 沒有留下當時的內容，無法自動補償；請直接在外部系統處理`,
+        };
       }
 
       // 先搶鎖（delivered -> compensating）再呼叫外部補償，避免同時退款兩次

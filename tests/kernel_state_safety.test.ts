@@ -576,6 +576,47 @@ test('提交進行中（非共享儲存的驅動器）不可駁回，已提交�
   assert.deepEqual(driver.getFullState().items, ['x']);
 });
 
+test('外部儲存已套用、紀錄卻沒寫成：之後不可重算再套用一次，駁回也不會宣稱沒有生效', async () => {
+  for (const applied of [true, false]) {
+    await withDir(async (dir) => {
+      const stateStore = new SqliteKernelStore(join(dir, 'state.sqlite'));
+      const driver = new SqliteStateDriver<Items>({ domain: 'd', store: stateStore, initialState: { items: [] } });
+      const store = new InMemoryKernelStore();
+      const kernel = new StateKernel<Items>({ driver, store, governanceMode: 'approval_gate' });
+      const txId = await stagedIn(kernel);
+      await kernel.approveTransaction(txId, ACTOR);
+      const save = store.saveTransaction.bind(store);
+      const commit = driver.commitState.bind(driver);
+      if (applied) {
+        store.saveTransaction = (tx) => {
+          if (tx.status === 'committed') throw new Error('disk full');
+          save(tx);
+        };
+      } else {
+        driver.commitState = async () => {
+          throw new Error('network');
+        };
+      }
+      await assert.rejects(kernel.commitTransaction(txId, ACTOR), applied ? /disk full/ : /network/);
+      store.saveTransaction = save;
+      driver.commitState = commit;
+      if (applied) {
+        await assert.rejects(kernel.rebaseTransaction(txId, ACTOR), { code: 'TX_COMMIT_OUTCOME_UNKNOWN' });
+        await assert.rejects(kernel.commitTransaction(txId, ACTOR), StaleTransactionError);
+        const closed = await kernel.rejectTransaction(txId, ACTOR, 'no');
+        assert.equal(closed.status, 'failed');
+        assert.match(closed.error ?? '', /TX_COMMIT_OUTCOME_UNKNOWN/);
+        assert.deepEqual(driver.getFullState().items, ['x']);
+      } else {
+        assert.equal((await kernel.rejectTransaction(txId, ACTOR, 'no')).status, 'rejected');
+        assert.deepEqual(driver.getFullState().items, []);
+      }
+      kernel.close();
+      stateStore.close();
+    });
+  }
+});
+
 test('alang_flow 併發推進同一事務：駁回不會被另一個推進悄悄蓋掉', async () => {
   const pack = {
     getFlowGatePrincipals: () => ({}),

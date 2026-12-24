@@ -802,6 +802,13 @@ export async function startStateKernelInspector(
           const current = store.loadTransactionById?.(txId) ?? targetTx;
           const no = decisionRefusal(current, decision);
           if (no) return { ok: false, error: no.code, message: no.message };
+          if (current.commitClaim) {
+            return {
+              ok: false,
+              error: 'TX_COMMIT_OUTCOME_UNKNOWN',
+              message: 'A commit of this transaction started but left no result. Decide in the application, which can check the state.',
+            };
+          }
           if (txRevision(current) !== txRevision(targetTx)) return changed;
           store.saveTransaction(nextTx);
           return undefined;

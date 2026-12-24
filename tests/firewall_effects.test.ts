@@ -899,7 +899,40 @@ test('升級：0.9.1 中斷的執行不會蓋掉同一租戶後來在 0.9.4 完�
       const token = (tx.afterState as { undoToken?: string } | undefined)?.undoToken;
       if (token && input?.to === 'undone') assert.equal((await fw.undo(token)).ok, false);
     }
+    // 0.9.4 那次確認沒送出，不代表 0.9.1 中斷的那次也沒送出
+    assert.equal(failure(await pay({ to: 'unsent', amount: 3 })).status, 'unknown_state_in_flight');
     assert.deepEqual([paid, refunded], [0, 0]);
+    fw.close();
+  });
+});
+
+test('升級：只留下鍵、沒有內容的舊執行不會拿來回答別的請求，也不自動對帳或補償', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.1-interrupted-then-0.9.4');
+    const seen: string[] = [];
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
+    const pay = fw.guardTool({
+      name: 'pay',
+      inputSchema: { to: { type: 'string' }, amount: { type: 'number' } },
+      idempotencyKey: 'caller',
+      execute: () => seen.push('execute'),
+      compensate: () => void seen.push('compensate'),
+      reconcile: async () => {
+        seen.push('reconcile');
+        return { resolved: true as const, result: 1 };
+      },
+    });
+    const send = (amount: number) => pay({ to: 'other-tool', amount }, { idempotencyKey: 'order-9' });
+    const blocked = failure(await send(4));
+    assert.equal(blocked.status, 'unknown_state_in_flight');
+    assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'executed', reason: '銀行查證' }, 's-bob')).ok);
+    for (const amount of [4, 9000]) {
+      assert.deepEqual(failure(await send(amount)).issues, ['E_EFFECT_CONTENT_UNKNOWN']);
+    }
+    const effect = fw.store.loadOutboxEffects('pay').find((e) => e.txId === blocked.txId)!;
+    const undone = await fw.undo(effect.effectId);
+    assert.match(undone.ok ? '' : undone.error, /E_EFFECT_CONTENT_UNKNOWN/);
+    assert.deepEqual(seen, []);
     fw.close();
   });
 });

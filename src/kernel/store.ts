@@ -996,9 +996,13 @@ export class SqliteKernelStore implements KernelStore {
         updatedAt: tx.updatedAt,
       });
     });
-    // 同一租戶、同一工具之後若有其他紀錄，以後來的為準
+    // 同一租戶、同一工具之後若有其他紀錄，以後來的為準；但「後來那次確認沒執行」不代表中斷的這次也沒執行
     for (const e of interrupted) {
-      if (!findByKey.get(e.domain, e.tenantId, `${e.toolName}::${e.userKey}`)) this.insertRestoredEffect(e);
+      const key = `${e.toolName}::${e.userKey}`;
+      const later = findByKey.get(e.domain, e.tenantId, key) as { effect_id: string; status: string } | undefined;
+      if (later && later.status !== 'failed_retryable') continue;
+      if (later) this.parkOutboxKey(later.effect_id, `${key}#0.9.1-${later.effect_id}`);
+      this.insertRestoredEffect(e);
     }
   }
 

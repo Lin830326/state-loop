@@ -104,11 +104,13 @@ export const HOOK_PATTERNS = {
   catHeredoc: /\$\(\s{0,8}cat\s{1,8}<<-?\s{0,8}(['"])([A-Za-z_]\w{0,63})\1[ \t]{0,8}\r?\n/y,
   closeParen: /\s{0,200}\)/y,
   emptyParen: /[ \t]{0,8}\)/y,
-  sedExec: /(?:^|[;{}\n0-9$/])[ \t]{0,8}e(?:[\s;}]|$)|[^\sa-zA-Z0-9\\][a-z0-9]{0,8}e[a-z0-9]{0,8}(?:[;}\n]|$)/,
-  awkExec: /system|getline|\|/,
-  wordBreaks: /[\s;|&()<>'"`$=]+/,
-  stdinCode: /\b(?:sh|bash|zsh|source|eval|cat|read)\b|\/dev\/stdin|\$\(|`/,
-  codeRunsInput: /\b(?:exec|eval|Function|iex|Invoke-Expression|system|popen|execSync|execFileSync|runpy|compile)\b/i,
+  plainSub: /^\s{0,8}(?:cat|git|date|pwd|basename|dirname|whoami|hostname)\b[^;|&<>`$()\n]{0,400}$/,
+  runVariable: /^(?:PATH|ENV|IFS|BASH\w{0,40}|LD_\w{0,40}|GIT_\w{0,40}|\w{0,40}(?:EDITOR|PAGER))\+?=/,
+  systemConfig: /^(?:\/etc\/|~\/\.[^/]{0,100}$)/,
+  documentFile:
+    /[^/]\.(?:md|markdown|mdx|txt|rst|adoc|jsonc?|json5|ya?ml|toml|ini|csv|tsv|html?|s?css|svg|xml|log|sql|py|[cm]?[jt]s|[jt]sx|java|kt|go|rs|c|h|cpp|hpp|cs|rb|php|swift|lua|vue|svelte|alang)$/i,
+  codeRunsInput:
+    /\b(?:exec\w{0,10}|eval|Function|iex|Invoke-Expression|popen[23]?|system|subprocess|spawn\w{0,6}|fork|child_process|vm|runIn\w{1,12}|run_\w{1,8}|runpy|compile|__import__|importlib|pickle|marshal|ctypes|pty|shell|Interactive\w{1,14}|runsource|runcode|require\s{0,4}\(\s{0,4}[^'"\s])\b/i,
   downloader: /\b(?:curl|wget|fetch)\b/i,
   pipedShell: /^\s{0,64}(?:ba?sh|zsh|sh|pwsh|powershell|node|python3?)\b/i,
   psDownloader: /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b/i,
@@ -152,21 +154,12 @@ interface Segment {
   code: string[];
   /** 這段指令裡有 shell 或直譯器 */
   runs: boolean;
-  /** $( ) 子指令的文字只會被當資料用 */
-  sink: boolean;
-}
-
-/** $( )、<( )、反引號：裡面的輸出交給外層指令 */
-interface Scope {
-  outer: Segment;
-  parent: Scope | null;
-  tick: boolean;
+  /** 整串指令都只搬動文字 */
+  textOnly: boolean;
 }
 
 /** 一段 heredoc 本文，整串斷完詞才知道接收端是誰 */
 interface Doc {
-  owner: Segment;
-  scope: Scope | null;
   body: string;
   quoted: boolean;
   /** 加入 out 的位置 */
@@ -175,7 +168,7 @@ interface Doc {
 }
 
 // ---------------------------------------------------------------------------
-// heredoc 本文是不是資料：所有接收端都是已知只讀寫資料的指令才算
+// heredoc 本文是不是資料
 // ---------------------------------------------------------------------------
 
 /** 指令名稱與參數（略過賦值與 sudo、env、timeout 之類的前綴） */
@@ -186,120 +179,71 @@ function headOf(words: string[]): { head: string; args: string[]; sudoShell: boo
   for (; at < words.length; at += 1) {
     const w = words[at]!;
     if (isCommand(w, SINK_WRAPPERS)) wrapped = true;
-    else if (wrapped && /^(?:-|\d)/.test(w)) sudoShell ||= /^(?:-[a-zA-Z]{0,4}[si]|--shell|--login)$/.test(w);
+    else if (wrapped && /^(?:-|\d)/.test(w)) {
+      sudoShell ||= /^(?:-[a-zA-Z]{0,4}[si]|--shell|--login)$/.test(w);
+      // sudo -u root bash：旗標的值不是指令名稱
+      if (/^(?:-[ugUpCDRTrth]|--(?:user|group|prompt|chdir|chroot|host))$/.test(w)) at += 1;
+    }
     else if (!/^[A-Za-z_]\w{0,60}\+?=/.test(w)) break;
   }
   return { head: words[at] ?? '', args: words.slice(at + 1), sudoShell };
 }
 
-/** 這段指令只把收到的文字當資料 */
-function consumesAsData(words: string[]): boolean {
-  const { head, args } = headOf(words);
-  if (!head) return false;
-  if (isCommand(head, DATA_SINKS)) return true;
-  if (isCommand(head, set('sort'))) return !args.some((w) => w.startsWith('--compress-program'));
-  if (isCommand(head, set('printf'))) return !args.includes('-v');
+/** 會執行輸入、檔案或變數內容的寫法（含流程控制：裡面的輸出可能整組接到管線） */
+const mayRunText = ({ words, subs }: Segment, interpreters = true): boolean => {
+  const { head, sudoShell } = headOf(words);
+  return (
+    sudoShell ||
+    head.startsWith('$') ||
+    words.some((w) => isCommand(w, FED_SHELLS) || (interpreters && isCommand(w, INTERPRETERS))) ||
+    isCommand(words[0] ?? '', RUNNING_WORDS) ||
+    isCommand(head, RUNNING_WORDS) ||
+    !subs.every((sub) => RX.plainSub.test(sub))
+  );
+};
+
+/** 只搬動文字的指令；不認得的一律當作可能執行 */
+function movesTextOnly(words: string[]): boolean {
+  let at = 0;
+  while (at < words.length && /^[A-Za-z_]\w{0,60}\+?=/.test(words[at]!)) {
+    if (RX.runVariable.test(words[at]!)) return false;
+    at += 1;
+  }
+  if (at === words.length) return true;
+  if (isCommand(words[at]!, set('timeout')) && /^\d+[smh]?$/.test(words[at + 1] ?? '')) at += 2;
+  const head = words[at];
+  if (head === undefined) return false;
+  const args = words.slice(at + 1);
   if (isCommand(head, GIT)) {
-    let i = 0;
-    while (i < args.length && args[i]!.startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
-    return /^(?:commit|tag|notes)$/.test(args[i] ?? '');
+    const sub = args[0] === '-C' ? args[2] : args[0];
+    return sub !== undefined && GIT_TEXT_COMMANDS.has(sub);
   }
-  if (isCommand(head, set('gh glab'))) {
-    return /^(?:pr|issue|release|gist|api|mr|repo)$/.test(args.find((w) => !w.startsWith('-')) ?? '');
-  }
-  const scripted = args.some((w) => /^(?:-[a-zA-Z]{0,3}f|--file)/.test(w));
-  if (isCommand(head, set('sed'))) return !scripted && !args.some((w) => !w.startsWith('-') && RX.sedExec.test(w));
-  if (isCommand(head, set('awk'))) return !scripted && !args.some((w) => RX.awkExec.test(w));
-  return false;
+  if (isCommand(head, set('gh glab'))) return /^(?:pr|issue|release|gist|api|mr|repo)$/.test(args[0] ?? '');
+  if (isCommand(head, set('sort'))) return args.every((a) => /^-[nru]{1,3}$/.test(a));
+  return isCommand(head, TEXT_COMMANDS);
 }
 
-const leafNames = (text: string): string[] =>
-  text
-    .split(RX.wordBreaks)
-    .map((t) => t.slice(Math.max(t.lastIndexOf('/'), t.lastIndexOf('\\')) + 1))
-    .filter(Boolean);
-
-/** 這段指令會寫出的檔案（null＝寫哪些檔看不出來） */
-function writtenBy({ words, redirects }: Segment): string[] | null {
-  const { head, args } = headOf(words);
-  if (isCommand(head, set('patch'))) return null;
-  const targets = redirects.filter((r) => !r.startsWith('/dev/'));
-  if (isCommand(head, set('tee'))) for (const a of args) if (!a.startsWith('-')) targets.push(a);
-  const o = isCommand(head, set('sort')) ? args.indexOf('-o') : -1;
-  if (o !== -1 && args[o + 1]) targets.push(args[o + 1]!);
-  return targets.flatMap((t) => (t.includes('$') ? ['$'] : leafNames(t).slice(-1)));
-}
+/** 寫進去不會被系統自動執行的檔案：文件、資料與原始碼；設定檔、腳本與沒有副檔名的不算 */
+const isDocumentFile = (path: string): boolean =>
+  path.startsWith('/dev/') || (!RX.systemConfig.test(path) && (RX.documentFile.test(path) || /^\/tmp\/[\w-]{1,100}$/.test(path)));
 
 /**
- * 回傳兩個判斷：sink＝收到的文字只當資料；runs＝寫出的檔案在同一串指令裡又被執行。
- * 全部先掃一遍建表，逐段查詢才不會變成二次方。
+ * 整串指令都只搬動文字、寫出的也都是文件，heredoc 本文才當作資料。
+ * 只要出現一個不認得的指令、流程控制或目的檔，本文就照樣掃描：
+ * 列舉「哪些寫法會執行」永遠列不完，列舉「哪些寫法安全」漏掉的只是多擋一次。
  */
-function analyzeSinks(segs: Segment[], redefined: boolean): { sink: (s: Segment) => boolean; runs: (s: Segment) => boolean } {
-  const index = new Map<Segment, number>();
-  const lastOther = new Map<number, number>();
-  const runnerStmt = new Set<number>();
-  let lastRunner = -1;
-  let lastWild = -1;
-  let unsafe = redefined;
-  segs.forEach((s, i) => {
-    index.set(s, i);
-    if (s.words.length === 0) return;
-    if (!consumesAsData(s.words)) lastOther.set(s.stmt, i);
-    const { head, args } = headOf(s.words);
-    // exec 轉向、alias 之類會讓後面的 cat 不再只是 cat
-    if (isCommand(head, set('alias coproc function')) || (isCommand(head, set('exec')) && s.redirects.length > 0)) unsafe = true;
-    if (head.startsWith('$') || isCommand(head, FED_SHELLS) || isCommand(head, INTERPRETERS) || isCommand(head, set('xargs'))) {
-      runnerStmt.add(s.stmt);
-      lastRunner = i;
-      if (args.some((a) => /[*?$]/.test(a))) lastWild = i;
-    }
-  });
-  const lastUse = new Map<string, number>();
-  segs.forEach((s, i) => {
-    const { head } = headOf(s.words);
-    const harmless = s.words.length === 0 || (isCommand(head, FILE_HANDLERS) && !runnerStmt.has(s.stmt));
-    const texts = harmless ? s.subs : [...s.words, ...s.redirects, ...s.subs];
-    for (const t of texts) for (const name of leafNames(t)) lastUse.set(name, i);
-  });
-  /** 從該段往後（同一陳述句）寫出的檔案，最後一次被使用的位置 */
-  const usedAt: number[] = [];
-  const perStmt = new Map<number, number>();
-  for (let i = segs.length - 1; i >= 0; i -= 1) {
-    const s = segs[i]!;
-    let used = perStmt.get(s.stmt) ?? -1;
-    const names = writtenBy(s);
-    if (names === null) used = Math.max(used, lastRunner);
-    else {
-      for (const name of names) {
-        if (STARTUP_FILES.has(name)) used = segs.length;
-        else if (name === '$') used = Math.max(used, lastRunner);
-        else used = Math.max(used, lastUse.get(name) ?? -1, lastWild);
-      }
-    }
-    perStmt.set(s.stmt, used);
-    usedAt[i] = used;
-  }
-  const runs = (s: Segment): boolean => {
-    const i = index.get(s);
-    return i !== undefined && usedAt[i]! > i;
-  };
-  // 同一段指令可能收很多段本文，逐次重看字詞會變成二次方
-  const known = new Map<Segment, boolean>();
-  const sink = (s: Segment): boolean => {
-    let result = known.get(s);
-    if (result === undefined) {
-      const i = index.get(s);
-      result = !unsafe && i !== undefined && consumesAsData(s.words) && (lastOther.get(s.stmt) ?? -1) <= i && !runs(s);
-      known.set(s, result);
-    }
-    return result;
-  };
-  return { sink, runs };
-}
+const onlyMovesText = (segs: Segment[]): boolean =>
+  segs.every(
+    (s) =>
+      !mayRunText(s) &&
+      movesTextOnly(s.words) &&
+      s.redirects.every(isDocumentFile) &&
+      (!s.words.some((w) => isCommand(w, set('tee'))) || s.words.slice(1).every((w) => w === '-a' || isDocumentFile(w))),
+  );
 
 /**
  * ps：依 PowerShell 規則（反斜線是一般字元、反引號是跳脫）；否則依 POSIX shell。
- * 引號定界、接收端全是資料指令的 heredoc 本文是資料，不斷詞；其他一律斷詞。
+ * 引號定界的 heredoc 在整串指令都只搬動文字時是資料，不斷詞；其他一律斷詞。
  */
 function lexShell(
   cmd: string,
@@ -318,13 +262,16 @@ function lexShell(
   let bodyStmt = 0;
   let pipeOpen = false;
   let lineStart = 0;
-  const scopes: Array<Scope | null> = [];
-  const scope = (): Scope | null => scopes[scopes.length - 1] ?? null;
   const docs: Doc[] = [];
   /** 這串指令定義了函式：之後的同名指令不一定是原本那個 */
   let redefined = false;
+  /** 子指令的輸出就在指令的位置，會被拿來執行：$(cat …) */
+  let runsOutput = false;
+  const noteCommandSub = (): void => {
+    runsOutput ||= !has && seg.words.every((w) => /^[A-Za-z_]\w{0,60}\+?=/.test(w));
+  };
   const blank = (piped: boolean): Segment => ({
-    words: [], redirects: [], piped, herestring: false, subs: [], stmt, stage, code: [], runs: false, sink: false,
+    words: [], redirects: [], piped, herestring: false, subs: [], stmt, stage, code: [], runs: false, textOnly: false,
   });
   let seg = blank(false);
   let word = '';
@@ -332,7 +279,7 @@ function lexShell(
   let redirectNext = false;
   let heredocNext = false;
   let heredocQuoted = false;
-  const pending: Array<{ delim: string; quoted: boolean; owner: Segment; scope: Scope | null }> = [];
+  const pending: Array<{ delim: string; quoted: boolean }> = [];
   let noSingle = false;
   let noDouble = false;
   let noEscapedClose = false;
@@ -345,7 +292,7 @@ function lexShell(
     count.words += 1;
     if (count.words > MAX_LEXED_WORDS) throw new TooManyWords();
     if (heredocNext) {
-      pending.push({ delim: word, quoted: heredocQuoted, owner: seg, scope: scope() });
+      pending.push({ delim: word, quoted: heredocQuoted });
       heredocNext = false;
     } else if (redirectNext) {
       seg.redirects.push(word);
@@ -416,7 +363,7 @@ function lexShell(
       if (!done) continue;
       RX.closeParen.lastIndex = Math.min(i, n);
       if (!RX.closeParen.test(cmd)) break;
-      docs.push({ owner: seg, scope: scope(), body: cmd.slice(start, stop), quoted: true, at: out.length });
+      docs.push({ body: cmd.slice(start, stop), quoted: true, at: out.length });
       return RX.closeParen.lastIndex;
     }
     noCatIdiom = true;
@@ -533,8 +480,7 @@ function lexShell(
       if (/[A-Za-z]/.test(cmd[i - 1] ?? '') && /[A-Za-z]/.test(next)) i += 1; // PowerShell 跳脫 r`m
       else if (next === '\n') i += 2;
       else {
-        if (scope()?.tick) scopes.pop();
-        else scopes.push({ outer: seg, parent: scope(), tick: true });
+        noteCommandSub();
         endSegment();
         i += 1;
       }
@@ -545,7 +491,7 @@ function lexShell(
       add(cmd.slice(i, stop));
       i = stop;
     } else if (c === '$' && next === '(') {
-      scopes.push({ outer: seg, parent: scope(), tick: false });
+      noteCommandSub();
       endSegment();
       group += 1;
       i += 2;
@@ -581,12 +527,10 @@ function lexShell(
     } else if (c === '(' || c === '{') {
       RX.emptyParen.lastIndex = i + 1;
       if (c === '(' && (has || seg.words.length > 0) && RX.emptyParen.test(cmd)) redefined = true;
-      scopes.push(c === '(' && cmd[i - 1] === '<' ? { outer: seg, parent: scope(), tick: false } : scope());
       endSegment();
       group += 1;
       i += 1;
     } else if (c === ')' || c === '}') {
-      scopes.pop();
       endSegment();
       group = Math.max(0, group - 1);
       i += 1;
@@ -600,46 +544,21 @@ function lexShell(
   }
   endSegment();
 
-  const withSubs = out.filter((s) => s.subs.length > 0);
-  if (docs.length === 0 && withSubs.length === 0) return out;
-  const { sink, runs } = analyzeSinks(out, redefined);
-  for (const s of withSubs) s.sink = sink(s);
+  if (docs.length === 0 && !out.some((s) => s.subs.length > 0)) return out;
+  const textOnly = !ps && !executed && !redefined && !runsOutput && onlyMovesText(out);
+  for (const s of out) s.textOnly = textOnly;
   if (docs.length === 0) return out;
-  const inShell = new Set<number>();
-  for (const s of out) {
-    const { head, sudoShell } = headOf(s.words);
-    if (sudoShell || head.startsWith('$') || s.words.some((w) => isCommand(w, FED_SHELLS))) inShell.add(s.stmt);
-  }
-  const known = new Map<Scope, boolean>();
-  /** 外層每一層都只把子指令的輸出當資料 */
-  const sinkScopes = (from: Scope | null): boolean => {
-    const chain: Scope[] = [];
-    let result = true;
-    for (let at = from; at; at = at.parent) {
-      const seen = known.get(at);
-      if (seen !== undefined) {
-        result = seen;
-        break;
-      }
-      chain.push(at);
-    }
-    for (let i = chain.length - 1; i >= 0; i -= 1) {
-      result &&= sink(chain[i]!.outer);
-      known.set(chain[i]!, result);
-    }
-    return result;
-  };
+  // 沒有 shell 會執行文字時，本文裡的反引號是 Markdown，不是子指令
+  const literalTicks = !executed && !redefined && !runsOutput && !out.some((s) => mayRunText(s, false));
   const merged: Segment[] = [];
   let taken = 0;
   for (const doc of docs) {
     while (taken < doc.at) merged.push(out[taken++]!);
-    if (doc.quoted && !executed && sink(doc.owner) && sinkScopes(doc.scope)) continue;
+    if (doc.quoted && textOnly) continue;
     doc.interpreter?.code.push(doc.body);
-    // 本文會交給 shell 時反引號仍會執行
-    const literal = doc.quoted && !executed && !inShell.has(doc.owner.stmt) && !runs(doc.owner);
     for (const line of doc.body.split('\n')) {
       bodyStmt -= 1000;
-      for (const s of lexShell(line, count, ps, literal, false)) {
+      for (const s of lexShell(line, count, ps, doc.quoted && literalTicks, false)) {
         s.stmt = bodyStmt + s.stmt;
         merged.push(s);
       }
@@ -688,7 +607,6 @@ const READERS = set('cat head tail less more type get-content gc sed awk grep pr
 const FED_SHELLS = set('sh bash zsh dash ksh eval ssh cmd powershell pwsh su wsl iex invoke-expression source .');
 const PIPE_TARGETS = set('sh bash zsh dash ksh pwsh powershell node python python3 py iex invoke-expression');
 const PS_HOSTS = set('powershell pwsh cmd');
-const POSIX_SHELLS = set('sh bash zsh dash ksh');
 const DOWNLOADERS = set('curl wget fetch');
 const PS_DOWNLOADERS = set('irm iwr invoke-restmethod invoke-webrequest');
 const IEX = set('iex invoke-expression');
@@ -698,12 +616,12 @@ const MOVERS = set('mv move move-item mi rename-item ren rni');
 const REMOVERS = set('rm rmdir rd del erase remove-item ri');
 const CHDIR = set('cd pushd set-location sl chdir');
 const SINK_WRAPPERS = set('sudo doas env nohup time nice command stdbuf timeout do then else if while !');
-const DATA_SINKS = set('cat tee jq grep egrep fgrep rg wc diff patch head tail tr cut uniq nl tac echo md5sum sha1sum sha256sum base64');
-/** 指到檔案但不會執行它的指令 */
-const FILE_HANDLERS = set(
-  'cat head tail less more wc ls dir stat diff cmp file grep egrep fgrep rg git gh glab chmod rm echo printf test [ [[ tee mkdir touch code jq sort curl md5sum sha1sum sha256sum',
+/** 出現時，前後的文字可能被執行 */
+const RUNNING_WORDS = set('xargs exec eval source . alias coproc function trap if while until for case select do then else ! {');
+const TEXT_COMMANDS = set('cat tee echo printf cd mkdir ls pwd touch test [ true : wc head tail grep egrep fgrep jq diff stat date basename dirname');
+const GIT_TEXT_COMMANDS = set(
+  'add commit status diff log show push pull fetch checkout switch branch rev-parse tag notes merge stash rm restore remote ls-files',
 );
-const STARTUP_FILES = set('.bashrc .zshrc .profile .bash_profile .zprofile .bash_login');
 const WRAPPERS = set('sudo doas env nohup time nice command xargs stdbuf timeout do then else if while !');
 const GOVERNANCE_READERS = set(
   'cat head tail less more type get-content gc grep egrep fgrep rg findstr select-string sls ls dir get-childitem gci ' +
@@ -712,7 +630,7 @@ const GOVERNANCE_READERS = set(
 );
 const PATTERN_FIRST = set('grep sed awk');
 /** 指到設定資料夾也不會改裡面內容的指令 */
-const FOLDER_SAFE = set('mkdir md du tree zip gh glab for export declare local readonly join-path split-path compress-archive');
+const FOLDER_SAFE = set('mkdir md du tree zip gh glab code open explorer start claude for export declare local readonly join-path split-path compress-archive');
 const INTERPRETERS = set('node nodejs python python3 py perl ruby php pwsh powershell');
 const PYTHONS = set('python python3 py');
 const UPLOADERS = set('curl wget http');
@@ -741,7 +659,7 @@ function parseCommands(cmd: string, ps: boolean, count: WordCount): Segment[] {
       if (depth >= 4) continue;
       // bash -c "$(…)"：子指令印出的東西會再被執行
       const runs = executed || seg.words.some((w) => isCommand(w, FED_SHELLS));
-      for (const sub of seg.subs) visit(sub, depth + 1, asPs, runs || !seg.sink);
+      for (const sub of seg.subs) visit(sub, depth + 1, asPs, runs || !seg.textOnly);
       // $SHELL -c "…"
       const variable = (seg.words[0] ?? '').startsWith('$') && seg.words.includes('-c') ? 1 : 0;
       const runner = feedsShell ? 0 : seg.words.findIndex((w) => isCommand(w, SHELL_RUNNERS)) + 1 || variable;
@@ -920,31 +838,30 @@ function detectGit(seg: Segment): { code: string; label: string } | null {
 }
 
 /** 後面要接一個值的旗標：那個值不是腳本 */
-const VALUE_FLAGS = /^(?:-[rWXQICo]|--require|--import|--loader|--conditions|--env-file|--rcfile|--init-file)$/;
-/** 這些模組自己會從標準輸入讀程式 */
-const STDIN_MODULES = /^(?:code|pdb|asyncio|idlelib|IPython|bpython|ptpython)(?:\.|$)/;
+const VALUE_FLAGS = /^(?:-[rWXC]|--require|--import|--loader|--conditions|--env-file)$/;
+/** 只把標準輸入當資料讀的模組 */
+const DATA_MODULES = set('json.tool gzip base64 csv tabnanny tokenize');
 
-/** 直譯器已經有自己的程式（-c、-m、腳本檔）時，管線送進來的只是資料 */
+/**
+ * 直譯器收到下載內容時，只有這三種寫法當作資料，其餘都可能執行它：
+ * 讀資料的模組（-m json.tool）、只解析輸入的短程式（-c／-e）、指定的腳本檔。
+ */
 function stdinIsData(words: string[]): boolean {
-  const shell = !isCommand(words[0]!, CODE_INTERPRETERS);
-  const posixShell = isCommand(words[0]!, POSIX_SHELLS);
+  if (!isCommand(words[0]!, CODE_INTERPRETERS)) return false;
   for (let i = 1; i < words.length; i += 1) {
     const w = words[i]!;
-    // 單獨的 - 與 shell 的 -s：程式就是標準輸入
-    if (w === '-' || (posixShell && /^-[a-zA-Z]{0,4}s[a-zA-Z]{0,4}$/.test(w))) return false;
-    // shell 的 -e 是「出錯即停」，只有 -c 代表自帶程式
-    if (shell ? /^-[a-z]{0,3}c$|^-command$/i.test(w) : RX.inlineFlag.test(w)) {
-      const code = words[i + 1] ?? '';
-      if (code === '' || code.startsWith('-')) return false;
-      return !(shell ? RX.stdinCode.test(code) || RX.codeRunsInput.test(code) : RX.codeRunsInput.test(code));
-    }
-    if (!shell && w.startsWith('-m')) return !STDIN_MODULES.test(w.slice(2) || (words[i + 1] ?? 'code'));
+    if (/^-[uBsE]{1,4}$/.test(w) && isCommand(words[0]!, PYTHONS)) continue;
+    if (RX.inlineFlag.test(w)) return !RX.codeRunsInput.test(words[i + 1] ?? 'exec');
+    if (w.startsWith('-m')) return DATA_MODULES.has(w.slice(2) || (words[i + 1] ?? ''));
     if (VALUE_FLAGS.test(w)) i += 1;
-    // 只有第一個非旗標參數可能是腳本
-    else if (!w.startsWith('-')) return !shell && /\.(?:py|js|mjs|cjs)$/i.test(w);
+    // 只有第一個非旗標參數可能是腳本；不認得的旗標（例如 -i）不放行
+    else return !w.startsWith('-') && /\.(?:py|js|mjs|cjs|ts)$/i.test(w);
   }
   return false;
 }
+
+/** 這個指令（已去掉 sudo、env 之類的前綴）會把標準輸入當程式執行 */
+const runsStdin = (words: string[]): boolean => isCommand(words[0]!, PIPE_TARGETS) && !stdinIsData(words);
 
 /** 遠端下載／編碼執行類：依斷詞後的管線段判斷，引號內的文字是資料 */
 function detectPipelines(segs: Segment[], hit: (code: string, label: string) => void): void {
@@ -953,7 +870,8 @@ function detectPipelines(segs: Segment[], hit: (code: string, label: string) => 
     const has = (names: ReadonlySet<string>): boolean => words.some((w) => isCommand(w, names));
     const head = words[0] ?? '';
     const before = stage > 0 ? stages.get(`${stmt}:${stage - 1}`) : undefined;
-    if (before && isCommand(head, PIPE_TARGETS) && !stdinIsData(words)) {
+    const target = before && (before.download || before.decode) ? headOf(words) : undefined;
+    if (before && target && (target.sudoShell || runsStdin([target.head, ...target.args]))) {
       if (before.download) hit('REMOTE_PIPE_EXEC', '遠端下載直接管線執行（curl/wget | sh）');
       if (before.decode) hit('BASE64_PIPE_SHELL', 'Base64 解碼後直接執行（常見供應鏈投毒手法）');
     }
@@ -1126,7 +1044,7 @@ function detectGovernance(seg: Segment, prefix: string, hit: (code: string, labe
     return prefix;
   }
   // 只是排除清單裡的資料夾名稱，不算指到它
-  const named = args.filter((w, i) => !/^--(?:exclude|ignore)/.test(w) && !/^--(?:exclude|ignore)[a-z-]{0,12}$/.test(args[i - 1] ?? ''));
+  const named = args.filter((w, i) => !/^--(?:exclude|ignore)/.test(w) && !/^--(?:exclude|ignore)(?:-pattern|-path|-dir|-from)?$/.test(args[i - 1] ?? ''));
   const folder = (w: string): boolean => file(w) || dir(w);
   const transfer = detectTransfer(head, args, named, prefix, folder);
   if (transfer !== null) {
@@ -1134,7 +1052,7 @@ function detectGovernance(seg: Segment, prefix: string, hit: (code: string, labe
     return prefix;
   }
   if (isCommand(head, COPIERS) || isCommand(head, MOVERS)) {
-    const named = args.findIndex((w) => /^(?:-t|--target-directory|-destination)$/i.test(w));
+    const named = args.findIndex((w) => /^(?:-[a-zA-Z]{0,6}t|--target-directory|-destination)$/i.test(w));
     const dest = named !== -1 ? args[named + 1] : (args.find((w) => w.startsWith('--target-directory=')) ?? operands.at(-1));
     const sources = operands.filter((w) => w !== dest);
     const moving = isCommand(head, MOVERS);
@@ -1174,6 +1092,8 @@ function detectGovernance(seg: Segment, prefix: string, hit: (code: string, labe
   const exempt =
     (isCommand(head, FOLDER_SAFE) && !removesSources(head, args)) ||
     (head.startsWith('$') && args[0] === '=') ||
+    // 只檢查、不改檔的格式工具
+    args.includes('--check') ||
     (isCommand(head, set('new-item ni')) && args.some((w) => /^directory$/i.test(w)));
   if (!exempt && named.some((w) => forms(w).some((p) => RX.governanceDir.test(p)))) deny();
   return prefix;
@@ -1211,7 +1131,7 @@ function detectTransfer(
     const moves = args.some((w) => /^\/mov/i.test(w));
     return (paths[1] !== undefined && folder(paths[1])) || (moves && paths[0] !== undefined && folder(paths[0]));
   }
-  if (isCommand(head, set('unzip'))) return into(after(/^-d$/));
+  if (isCommand(head, set('unzip'))) return into(after(/^-d$/) ?? args.find((w) => /^-d./.test(w))?.slice(2));
   if (isCommand(head, set('7z 7za 7zz'))) {
     if (!/^[ex]$/.test(args[0] ?? '')) return false;
     return into(args.find((w) => w.startsWith('-o'))?.slice(2));
