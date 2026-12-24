@@ -174,6 +174,8 @@ volumes:
 | `SL_RUNNER_SOCKET_PATH` | （未設） | 設定時改監聽 Unix Domain Socket，優先於 TCP |
 | `SL_RUNNER_HOST` | `127.0.0.1`（容器內 `0.0.0.0`） | TCP 監聽位址 |
 | `SL_RUNNER_PORT` | `8787` | TCP 監聽埠 |
+| `SL_RUNNER_ALLOWED_HOSTS` | （未設） | 以逗號分隔的額外允許 `Host` 主機名稱（例如 compose 服務名 `sl-runner`）；迴環名稱一律保留 |
+| `SL_RUNNER_AUTH_TOKEN` | （未設） | Bearer Token；監聽非迴環位址時必填 |
 | `SL_RUNNER_MAX_BODY_BYTES` | `12582912` (12 MiB) | 請求 Body 上限 |
 | `SL_RUNNER_MAX_CONCURRENCY` | `4` | 同時執行隔離 Worker 數上限 |
 | `SL_RUNNER_MAX_TIMEOUT_MS` | `5000` | 單次轉換硬超時上限（ms） |

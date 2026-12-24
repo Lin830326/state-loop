@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { request as httpRequest } from 'node:http';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer, request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -342,5 +345,60 @@ test('sl-runner：/v1/execute 與 /v1/regress 原生支援沙盒內 structuredCl
     assert.equal(regRes.data.totalCount, 2);
   } finally {
     await runner.stop();
+  }
+});
+
+function healthWithHost(port: number, host: string): Promise<number> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = httpRequest(
+      { host: '127.0.0.1', port, path: '/health', headers: { Host: host } },
+      (res) => {
+        res.resume();
+        resolvePromise(res.statusCode ?? 0);
+      },
+    );
+    req.on('error', rejectPromise);
+    req.end();
+  });
+}
+
+test('sl-runner：allowedHosts 接受含底線的主機名稱（docker compose 服務名）', async () => {
+  const runner = createTransformRunnerServer({ allowedHosts: ['sl_runner'] });
+  await runner.start();
+  try {
+    const port = Number(new URL(runner.address).port);
+    assert.equal(await healthWithHost(port, `sl_runner:${port}`), 200);
+    assert.equal(await healthWithHost(port, 'sl_runner'), 200);
+    assert.notEqual(await healthWithHost(port, 'other_host'), 200);
+  } finally {
+    await runner.stop();
+  }
+});
+
+test('sl-runner CLI：SL_RUNNER_ALLOWED_HOSTS 以逗號設定允許的 Host', async () => {
+  const probe = createServer();
+  await new Promise<void>((done) => probe.listen(0, '127.0.0.1', done));
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise((done) => probe.close(done));
+
+  const child = spawn(process.execPath, [join(import.meta.dirname, '..', 'src', 'runner', 'cli.ts')], {
+    env: {
+      ...process.env,
+      SL_RUNNER_HOST: '127.0.0.1',
+      SL_RUNNER_PORT: String(port),
+      SL_RUNNER_SOCKET_PATH: '',
+      SL_RUNNER_AUTH_TOKEN: '',
+      SL_RUNNER_ALLOWED_HOSTS: ' sl_runner , runner.internal ',
+    },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  try {
+    await once(child.stdout, 'data');
+    assert.equal(await healthWithHost(port, `sl_runner:${port}`), 200);
+    assert.equal(await healthWithHost(port, 'runner.internal'), 200);
+    assert.equal(await healthWithHost(port, '127.0.0.1'), 200);
+    assert.notEqual(await healthWithHost(port, 'other.internal'), 200);
+  } finally {
+    child.kill();
   }
 });

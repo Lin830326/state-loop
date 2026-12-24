@@ -373,9 +373,9 @@ function extractHostHeaderName(hostHeader: string | undefined): string | null {
     const portPart = trimmed.slice(firstColon + 1);
     if (!isValidPortString(portPart)) return null;
     const hostPart = trimmed.slice(0, firstColon);
-    return hostPart && /^[a-z0-9.-]+$/.test(hostPart) ? hostPart : null;
+    return hostPart && /^[a-z0-9._-]+$/.test(hostPart) ? hostPart : null;
   }
-  return /^[a-z0-9.-]+$/.test(trimmed) ? trimmed : null;
+  return /^[a-z0-9._-]+$/.test(trimmed) ? trimmed : null;
 }
 
 function constantTimeTokenMatch(actual: string, expected: string): boolean {

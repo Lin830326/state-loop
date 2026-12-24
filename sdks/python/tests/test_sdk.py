@@ -181,6 +181,39 @@ def test_sync_client_error_mapping_and_safe_logging(caplog: pytest.LogCaptureFix
         unhealthy_client.health()
 
 
+def test_auth_token_is_sent_as_bearer_and_never_printed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen: list[str | None] = []
+    secret = "unit-test-token-value"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(
+            401,
+            json={"ok": False, "error": {"code": "RUNNER_UNAUTHORIZED", "message": "no"}},
+        )
+
+    def call(config: SLRunnerConfig) -> Exception:
+        client = SLRunnerClient(config, transport=_mock_transport(handler))
+        with pytest.raises(Exception) as exc_info:
+            client.execute("(s) => s", {})
+        return exc_info.value
+
+    monkeypatch.delenv("SL_RUNNER_AUTH_TOKEN", raising=False)
+    call(SLRunnerConfig(base_url="http://mock.local"))
+    explicit = SLRunnerConfig(base_url="http://mock.local", auth_token=secret)
+    with caplog.at_level(logging.DEBUG):
+        error = call(explicit)
+    monkeypatch.setenv("SL_RUNNER_AUTH_TOKEN", secret + "-env")
+    from_env = SLRunnerConfig(base_url="http://mock.local")
+    call(from_env)
+
+    assert seen == [None, f"Bearer {secret}", f"Bearer {secret}-env"]
+    for text in (repr(explicit), repr(from_env), str(error), caplog.text):
+        assert secret not in text
+
+
 @pytest.mark.anyio
 async def test_async_client_context_manager() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
