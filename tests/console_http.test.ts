@@ -72,6 +72,7 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
     },
     approver: {
       userId: 'cfo-1',
+      principalKind: 'human',
       tenantId: 'tenant-alpha',
       roles: ['approver'],
       permissions: ['snapshot:read', 'state:approve', 'state:commit', 'state:rollback'],

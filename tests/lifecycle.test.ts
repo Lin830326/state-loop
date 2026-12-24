@@ -22,7 +22,7 @@ test('run_lifecycle：完整合法路徑 queued -> running -> validated -> stage
       attempt: 1,
       max_attempts: 5,
     },
-  });
+  }, { principal: 'verifier' });
   assert.equal(s2.ok, true);
   if (!s2.ok) return;
   ctx = s2.ctx;
@@ -43,7 +43,7 @@ test('run_lifecycle：完整合法路徑 queued -> running -> validated -> stage
       base_version: 0,
       draft_version: 1,
     },
-  });
+  }, { principal: 'human' });
   assert.equal(s4.ok, true);
   if (!s4.ok) return;
   ctx = s4.ctx;
@@ -107,12 +107,18 @@ test('run_lifecycle：commit_policy_rule 攔截無權限、未核准與過期版
   if (!s1.ok) return;
   const s2 = step_run_lifecycle(s1.ctx, 'verify_pass', {
     verify_gate_rule: { verify_passed: true, error_count: 0, attempt: 1, max_attempts: 5 },
-  });
+  }, { principal: 'verifier' });
   assert.equal(s2.ok, true);
   if (!s2.ok) return;
   const s3 = step_run_lifecycle(s2.ctx, 'stage_draft');
   assert.equal(s3.ok, true);
   if (!s3.ok) return;
+
+  const agentCommit = step_run_lifecycle(s3.ctx, 'commit');
+  assert.equal(agentCommit.ok, false);
+  if (!agentCommit.ok) {
+    assert.equal(agentCommit.error, 'principal_forbidden:approval_gate:requires_human');
+  }
 
   const noApproval = step_run_lifecycle(s3.ctx, 'commit', {
     commit_policy_rule: {
@@ -122,7 +128,7 @@ test('run_lifecycle：commit_policy_rule 攔截無權限、未核准與過期版
       base_version: 0,
       draft_version: 1,
     },
-  });
+  }, { principal: 'human' });
   assert.equal(noApproval.ok, false);
   if (!noApproval.ok) {
     assert.equal(noApproval.error, 'rule_failed:commit_policy_rule');
@@ -137,7 +143,7 @@ test('run_lifecycle：commit_policy_rule 攔截無權限、未核准與過期版
       base_version: 2,
       draft_version: 2,
     },
-  });
+  }, { principal: 'human' });
   assert.equal(staleDraft.ok, false);
   if (!staleDraft.ok) {
     assert.deepEqual(staleDraft.ruleErrors, ['rbac_write_denied', 'stale_draft_version']);
@@ -151,7 +157,7 @@ test('run_lifecycle：commit_policy_rule 攔截無權限、未核准與過期版
       base_version: 0,
       draft_version: 1,
     },
-  });
+  }, { principal: 'human' });
   assert.equal(okCommit.ok, true);
   if (!okCommit.ok) return;
 

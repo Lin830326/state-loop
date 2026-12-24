@@ -219,6 +219,7 @@ test('領域 2 E2E（異常數據對帳 JSON）：數值平衡閉環 + 強制人
 
     const approver: ActorContext = {
       userId: 'cfo-approver',
+      principalKind: 'human',
       tenantId: 'tenant-alpha',
       roles: ['approver'],
       permissions: ['snapshot:read', 'state:approve', 'state:commit', 'state:rollback'],

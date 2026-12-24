@@ -127,7 +127,7 @@ Verified live on `qwen3:30b-a3b` with Ed25519-signed receipts (full scripts & da
 
 ## Get started (30 seconds)
 
-Requires **Node >= 24** only. (`alang` on `PATH` is optional and only needed for `spec:check` / `spec:build`.)
+Requires **Node >= 24** only. (`alang` is optional: the core runs without it; `.alang` rule packs, `alang_flow` governance and `spec:check` / `spec:build` need **alang >= 2.4.1** on `PATH`.)
 
 ```bash
 # 1. Run pure Node 24 core test suite (zero external binaries needed)
@@ -164,7 +164,7 @@ Add `state-loop` to any MCP-compatible desktop client or multi-CLI agent runner 
 
 > If your host runs inside a strict outer OS/container sandbox that blocks Node `worker_threads`, verify with `sl_probe_sandbox` and optionally set `"SL_SANDBOX_FALLBACK": "vm_isolated_fallback"` in `env`.
 
-Optional formal spec checks (when `alang` + Z3 MIT are installed):
+Optional formal spec checks (when `alang` >= 2.4.1 and Z3 (MIT) are installed). `human` / `verifier` gates in an `.alang` flow only open for a principal the host declared (`ActorContext.principalKind`, default `'agent'`) or proved with a trusted `CapabilityToken`:
 
 ```bash
 npm run spec:check   # Compile-time Z3 verification on specs/run_lifecycle.alang

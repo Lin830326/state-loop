@@ -125,6 +125,7 @@ async function main(): Promise<void> {
 
     const controller: ActorContext = {
       userId: 'finance-lead',
+      principalKind: 'human',
       tenantId: 'tenant-alpha',
       roles: ['approver'],
       permissions: [

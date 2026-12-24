@@ -178,8 +178,8 @@ export class FlowTransitionError extends Error {
   readonly flowError: string;
   readonly ruleErrors: string[];
 
-  constructor(flowError: string, ruleErrors: string[] = []) {
-    const suffix = ruleErrors.length > 0 ? ` (${ruleErrors.join(', ')})` : '';
+  constructor(flowError: string, ruleErrors: string[] = [], hint = '') {
+    const suffix = (ruleErrors.length > 0 ? ` (${ruleErrors.join(', ')})` : '') + hint;
     super(`A-Lang 流程閘門拒絕推進：${flowError}${suffix}`);
     this.name = 'FlowTransitionError';
     this.flowError = flowError;
@@ -1769,6 +1769,7 @@ export class StateKernel<TState = unknown> {
     const restrictedGates = passedGates.filter(
       (g) => gatePrincipals[g] === 'human' || gatePrincipals[g] === 'verifier',
     );
+    const tokenVerifiedGates = new Set<string>();
     if (
       restrictedGates.length > 0 &&
       (this.flowPolicy.enforceCapabilityTokens || capabilityToken !== undefined)
@@ -1810,6 +1811,7 @@ export class StateKernel<TState = unknown> {
           requiredGate: gate,
           expectedSpecHash,
         });
+        tokenVerifiedGates.add(gate);
       }
       const flowFenceTenantKey = `${actor.tenantId}::flow`;
       const flowFenceScope = `${this.driver.domain}::${flowFenceTenantKey}`;
@@ -1840,15 +1842,27 @@ export class StateKernel<TState = unknown> {
     // 可信 ruleInputsExtractor 欄位具最高優先權，禁止被呼叫端 extraRuleInputs 覆寫
     const ruleInputs = { ...(extraRuleInputs ?? {}), ...(extracted ?? {}) };
 
+    // 主體只來自已驗簽的憑證或宿主提供的 ActorContext；extraRuleInputs 無法影響
+    const principalKind = actor.principalKind ?? 'agent';
+    const enforceTokens = Boolean(this.flowPolicy.enforceCapabilityTokens);
     const step = this.flowPolicy.pack.stepFlow<AlangFlowContextShape>(
       this.flowPolicy.flowName,
       tx.flowContext,
       action,
       Object.keys(ruleInputs).length > 0 ? ruleInputs : undefined,
+      {
+        authorizeGate: (gate, required) =>
+          tokenVerifiedGates.has(gate) ||
+          (!(enforceTokens && (required === 'human' || required === 'verifier')) &&
+            principalKind === required),
+      },
     );
 
     if (!step.ok) {
-      throw new FlowTransitionError(step.error, step.ruleErrors ?? []);
+      const hint = step.error.startsWith('principal_forbidden:')
+        ? `。目前主體為 '${principalKind}'：請由宿主在 ActorContext.principalKind 宣告已驗證的主體類別，或提供受信任公鑰簽發的 CapabilityToken`
+        : '';
+      throw new FlowTransitionError(step.error, step.ruleErrors ?? [], hint);
     }
 
     const isCommitStep = step.effects.includes(this.flowPolicy.commitEffect);

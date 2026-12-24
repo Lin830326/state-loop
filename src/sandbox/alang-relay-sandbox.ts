@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -273,6 +274,8 @@ export async function runNovelFiveHopRelay(): Promise<NovelRelayComparisonReport
     validators: [validateRelayTransition],
     crystallizationMode: 'auto',
     crystallizationThreshold: 3,
+    // 風洞會同時跑多個 alang 子程序，預設 1 秒的隔離上限在忙碌主機上會誤判逾時
+    runtimeLimits: { timeoutMs: 10_000 },
   });
 
   interface HopScript {
@@ -536,6 +539,7 @@ export async function runNovelFiveHopRelay(): Promise<NovelRelayComparisonReport
 
     // 驗證外迴圈：退步演化可透過 StateKernel.rollbackTo() 無損回滾
     const versionBeforeRegress = driver.getCurrentVersion();
+    const stateBeforeRegress = structuredClone(driver.getFullState());
     const regressSpec = buildNovelWorldSpec({
       epoch: 17,
       parent: 'ch16',
@@ -562,10 +566,12 @@ export async function runNovelFiveHopRelay(): Promise<NovelRelayComparisonReport
         handoffCard: regressLens,
       },
     });
+    const versionAfterRegress = driver.getCurrentVersion();
     await kernel.rollbackTo(versionBeforeRegress, RELAY_ACTOR, '候選分支指標退步，回滾至最佳版本');
+    // 回滾以更高的新版本追加寫入（單調版號），比對的是內容
     const rollbackVerified =
-      driver.getCurrentVersion() === versionBeforeRegress &&
-      driver.getFullState().currentEpoch === 16;
+      driver.getCurrentVersion() > versionAfterRegress &&
+      isDeepStrictEqual(driver.getFullState(), stateBeforeRegress);
 
     const finalMdBytes = Buffer.byteLength(mdCarryBuffer, 'utf8');
     const finalLensBytes = Buffer.byteLength(driver.getFullState().currentHandoffCard, 'utf8');

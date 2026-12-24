@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -20,6 +20,7 @@ import {
 } from '../examples/embedded-apps/ledger-approval.ts';
 import type { LedgerProjectState } from '../examples/embedded-apps/ledger-approval.ts';
 import { create_run_lifecycle, step_run_lifecycle } from '../generated/run_lifecycle.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const MULTISTAGE_FLOW_SPEC = resolve(
   fileURLToPath(new URL('../examples/embedded-apps/specs/multistage_approval.alang', import.meta.url)),
@@ -27,6 +28,12 @@ const MULTISTAGE_FLOW_SPEC = resolve(
 const LEDGER_RULES_SPEC = resolve(
   fileURLToPath(new URL('../examples/embedded-apps/specs/ledger_rules.alang', import.meta.url)),
 );
+
+/** 斷言轉移成功並取出新 context */
+function okCtx<T>(step: { ok: true; ctx: T } | { ok: false; error: string }): T {
+  if (!step.ok) assert.fail(step.error);
+  return step.ctx;
+}
 
 const EDITOR: ActorContext = {
   userId: 'eng-1',
@@ -38,6 +45,7 @@ const EDITOR: ActorContext = {
 
 const SITE_LEAD: ActorContext = {
   userId: 'site-lead',
+  principalKind: 'human',
   tenantId: 'tenant-alpha',
   roles: ['site'],
   permissions: ['snapshot:read', 'flow:site'],
@@ -46,6 +54,7 @@ const SITE_LEAD: ActorContext = {
 
 const PM_LEAD: ActorContext = {
   userId: 'pm-lead',
+  principalKind: 'human',
   tenantId: 'tenant-alpha',
   roles: ['pm'],
   permissions: ['snapshot:read', 'flow:pm'],
@@ -54,6 +63,7 @@ const PM_LEAD: ActorContext = {
 
 const FINANCE_LEAD: ActorContext = {
   userId: 'fin-lead',
+  principalKind: 'verifier',
   tenantId: 'tenant-alpha',
   roles: ['finance'],
   permissions: ['snapshot:read', 'state:approve', 'state:commit', 'state:rollback', 'flow:finance'],
@@ -280,7 +290,8 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
         execute: () => {
           erpCalls += 1;
           if (failFirstErp && erpCalls === 1) {
-            throw new Error('ERP 暫時逾時 503');
+            // 503 屬「結果未知」，kernel 預設不重試；handler 須明示可安全重試
+            throw Object.assign(new Error('ERP 暫時逾時 503'), { retryable: true });
           }
         },
         compensate: () => {
@@ -350,47 +361,50 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
       await app2.dispose();
     }
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(tmpRoot);
   }
 });
 
 test('A-Lang v0.6.1：clears_gates / clears_rules、共享 rework_budget 與 AlangRulePack.explain()', async () => {
   // 1. run_lifecycle.alang 的 revise_draft 必須清除驗證與草稿憑證
   let rCtx = create_run_lifecycle();
-  rCtx = step_run_lifecycle(rCtx, 'start').ctx as typeof rCtx;
-  rCtx = step_run_lifecycle(rCtx, 'verify_pass', {
-    verify_gate_rule: { verify_passed: true, error_count: 0, attempt: 1, max_attempts: 3 },
-  }).ctx as typeof rCtx;
-  rCtx = step_run_lifecycle(rCtx, 'stage_draft').ctx as typeof rCtx;
+  rCtx = okCtx(step_run_lifecycle(rCtx, 'start'));
+  rCtx = okCtx(
+    step_run_lifecycle(
+      rCtx,
+      'verify_pass',
+      { verify_gate_rule: { verify_passed: true, error_count: 0, attempt: 1, max_attempts: 3 } },
+      { principal: 'verifier' },
+    ),
+  );
+  rCtx = okCtx(step_run_lifecycle(rCtx, 'stage_draft'));
   assert.ok(rCtx.passedGates.includes('deterministic_validate'));
   assert.ok(rCtx.passedGates.includes('draft_staged'));
   assert.ok(rCtx.passedRules.includes('verify_gate_rule'));
 
-  const revised = step_run_lifecycle(rCtx, 'revise_draft');
-  assert.equal(revised.ok, true);
-  assert.deepEqual(revised.ctx.passedGates, []);
-  assert.deepEqual(revised.ctx.passedRules, []);
+  const revised = okCtx(step_run_lifecycle(rCtx, 'revise_draft'));
+  assert.deepEqual(revised.passedGates, []);
+  assert.deepEqual(revised.passedRules, []);
 
   // 2. multistage_approval.alang 的 pm_back 清除 site_ok，且 site_back + pm_back 共用 rework_budget=3
   const flowPack = await AlangRulePack.compileFromFile(MULTISTAGE_FLOW_SPEC);
   const rulesPack = await AlangRulePack.compileFromFile(LEDGER_RULES_SPEC);
   try {
     let fCtx: any = flowPack.createFlow('three_stage_approval');
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'submit').ctx;
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'site_back').ctx; // budget 1
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'submit').ctx;
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'site_back').ctx; // budget 2
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'submit').ctx;
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve').ctx;
+    fCtx = okCtx(flowPack.stepFlow('three_stage_approval', fCtx, 'submit'));
+    fCtx = okCtx(flowPack.stepFlow('three_stage_approval', fCtx, 'site_back')); // budget 1
+    fCtx = okCtx(flowPack.stepFlow('three_stage_approval', fCtx, 'submit'));
+    fCtx = okCtx(flowPack.stepFlow('three_stage_approval', fCtx, 'site_back')); // budget 2
+    fCtx = okCtx(flowPack.stepFlow('three_stage_approval', fCtx, 'submit'));
+    fCtx = okCtx(flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve', undefined, { principal: 'human' }));
     assert.ok(fCtx.passedGates.includes('site_ok'));
 
     const pmBack1 = flowPack.stepFlow('three_stage_approval', fCtx, 'pm_back'); // budget 3，清除 site_ok
-    assert.equal(pmBack1.ok, true);
-    fCtx = pmBack1.ctx;
+    fCtx = okCtx(pmBack1);
     assert.equal(fCtx.passedGates.includes('site_ok'), false);
 
     // 再度送審核准後，即使 pm_back 單邊只走過 1 次 (< max_loops 2)，也應被共享 rework_budget=3 攔截
-    fCtx = flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve').ctx;
+    fCtx = okCtx(flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve', undefined, { principal: 'human' }));
     const pmBack2 = flowPack.stepFlow('three_stage_approval', fCtx, 'pm_back');
     assert.equal(pmBack2.ok, false);
     assert.equal(pmBack2.error, 'loop_limit_exceeded');

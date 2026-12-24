@@ -34,6 +34,7 @@ async function main(): Promise<void> {
     },
     approver: {
       userId: 'cfo-approver',
+      principalKind: 'human',
       tenantId: 'tenant-alpha',
       roles: ['approver'],
       permissions: [

@@ -376,6 +376,7 @@ export class StateLoopEngine {
 
     run.draft.approval = {
       approvedBy: approver.userId,
+      approverKind: approver.principalKind ?? 'agent',
       approvedAt: new Date().toISOString(),
       note,
     };
@@ -442,6 +443,13 @@ export class StateLoopEngine {
         base_version: currentVersion,
         draft_version: run.draft.draftVersion,
       },
+    }, {
+      // approval_gate 為 human 閘門：要求人工核准時，非 human 主體的核准紀錄一律拒絕。
+      // 不要求核准、或尚無核准紀錄時交給 commit_policy_rule 判定（後者回報 human_approval_required）
+      authorizeGate: () =>
+        !run.draft?.requiresHumanApproval ||
+        !run.draft.approval ||
+        run.draft.approval.approverKind === 'human',
     });
 
     if (!step.ok) {
@@ -853,7 +861,7 @@ export class StateLoopEngine {
       return runRecord;
     }
 
-    // 4. 通過 verify_gate_rule，推進至 validated
+    // 4. 通過 verify_gate_rule，推進至 validated（驗證器由本 Engine 執行，故主體為 verifier）
     const verifyPassStep = step_run_lifecycle(runRecord.lifecycle, 'verify_pass', {
       verify_gate_rule: {
         verify_passed: true,
@@ -861,7 +869,7 @@ export class StateLoopEngine {
         attempt: finalState.verifyAttempts,
         max_attempts: session.maxVerifyAttempts,
       },
-    });
+    }, { principal: 'verifier' });
     if (!verifyPassStep.ok) {
       const prevState = runRecord.lifecycle.state;
       const failStep = step_run_lifecycle(runRecord.lifecycle, 'fail_run');
