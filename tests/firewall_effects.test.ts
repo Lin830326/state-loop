@@ -871,6 +871,132 @@ for (const version of ['0.9.1', '0.9.4']) {
   });
 }
 
+test('核可後執行失敗：草稿紀錄註明結果不明與實際執行的編號', async () => {
+  await withDir(async (dir) => {
+    const store = new SqliteKernelStore(join(dir, 'fw.sqlite'));
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', store, authenticateApprover });
+    const pay = fw.guardTool({
+      name: 'pay',
+      inputSchema: invoice,
+      idempotencyKey: (i: Invoice) => i.vendor,
+      approvalThreshold: { field: 'amount', maxWithoutApproval: 10 },
+      execute: () => {
+        throw new Error('HTTP 502');
+      },
+    });
+    const draft = await pay({ vendor: 'A', amount: 50 }, { actorId: 'alice' });
+    const run = failure(await pay.approveAndExecute(draft.txId, 's-bob'));
+    const saved = store.loadTransactionById(draft.txId);
+    assert.match(String(saved?.error), new RegExp(run.txId));
+    assert.match(String(saved?.error), /結果不明/);
+    fw.close();
+    store.close();
+  });
+});
+
+test('升級：只有不可信內文的工具，新內容不會被舊紀錄擋下；相同內容仍須確認', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
+    let sent = 0;
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
+    const body = { type: 'string' as const, untrusted: true };
+    const notify = fw.guardTool({ name: 'notify', inputSchema: { body }, idempotencyKey: 'caller', execute: () => (sent += 1) });
+    assert.equal((await notify({ body: 'something else' }, { idempotencyKey: 'n-2' })).ok, true);
+    assert.deepEqual(failure(await notify({ body: 'hello' }, { idempotencyKey: 'n-1' })).issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
+    assert.equal(sent, 1);
+
+    // 工具同時改版加上單號欄位時，結果相同
+    const byOrder = fw.guardTool({
+      name: 'notify',
+      inputSchema: { orderId: { type: 'string' }, body },
+      idempotencyKey: (i: { orderId: string }) => i.orderId,
+      execute: () => (sent += 1),
+    });
+    assert.equal((await byOrder({ orderId: '7', body: 'a new text' })).ok, true);
+    assert.deepEqual(failure(await byOrder({ orderId: '8', body: 'hello' })).issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
+    assert.equal(sent, 2);
+    fw.close();
+  });
+});
+
+test('升級：確認是新單後，內容相符的舊紀錄一次處理完，同一個工具物件即可執行', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
+    let sent = 0;
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
+    const mail = fw.guardTool({
+      name: 'mail',
+      inputSchema: { ref: { type: 'string' }, to: { type: 'string' }, body: { type: 'string', untrusted: true } },
+      idempotencyKey: (i: { ref: string }) => i.ref,
+      execute: () => (sent += 1),
+    });
+    const send = (ref: string) => mail({ ref, to: 'ann', body: 'third' });
+    const blocked = failure(await send('m-3'));
+    assert.deepEqual(blocked.issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
+    assert.match(blocked.error, /separate_request/);
+
+    const answer = { effect: blocked.txId, outcome: 'separate_request' as const, reason: '寄件備份核對過' };
+    assert.equal((await fw.resolveEffect(answer, 'nobody')).ok, false, '身分不明者不得確認');
+    assert.equal((await fw.resolveEffect({ ...answer, reason: ' ' }, 's-bob')).ok, false, '必須寫明依據');
+    assert.ok((await fw.resolveEffect(answer, 's-bob')).ok);
+    assert.equal((await send('m-3')).ok, true);
+    assert.equal((await send('m-4')).ok, true, '兩筆內容相符的舊紀錄都已確認');
+    assert.equal(sent, 2);
+    const again = await fw.resolveEffect(answer, 's-bob');
+    assert.ok(!again.ok && again.error.startsWith('E_LEGACY_EFFECT_EXPECTED'));
+    fw.close();
+  });
+});
+
+test('升級：舊版中斷已久的執行可立即對帳，不會因補單號而重新等待', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath });
+    const pay = fw.guardTool({
+      name: 'pay_crashed',
+      inputSchema: { id: { type: 'string' } },
+      idempotencyKey: (i: { id: string }) => i.id,
+      execute: () => 'paid again',
+      reconcile: async () => ({ resolved: true as const, result: 'found at bank' }),
+    });
+    const r = await pay({ id: '1' });
+    assert.equal(r.ok && r.result, 'found at bank');
+    fw.close();
+  });
+});
+
+test('升級：數千筆內容相同的舊紀錄不會拖住帳本', async () => {
+  await withDir(async (dir) => {
+    const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
+    const db = new DatabaseSync(dbPath);
+    const row = db.prepare("SELECT * FROM kernel_outbox WHERE effect_name = 'mail' LIMIT 1").get() as Record<string, string | number | null>;
+    const insert = db.prepare(`INSERT INTO kernel_outbox (${Object.keys(row).join(', ')}) VALUES (${Object.keys(row).map(() => '?').join(', ')})`);
+    db.exec('BEGIN');
+    for (let i = 0; i < 3000; i += 1) {
+      const id = `copy-${i}`;
+      const payload = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
+      const columns = { ...row, effect_id: id, idempotency_key: `mail::${id}`, payload_json: JSON.stringify({ ...payload, effectId: id, idempotencyKey: `mail::${id}` }) };
+      insert.run(...Object.keys(row).map((k) => (columns as typeof row)[k]!));
+    }
+    db.exec('COMMIT');
+    db.close();
+    const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
+    const mail = fw.guardTool({
+      name: 'mail',
+      inputSchema: { ref: { type: 'string' }, to: { type: 'string' }, body: { type: 'string', untrusted: true } },
+      idempotencyKey: (i: { ref: string }) => i.ref,
+      execute: () => 'sent',
+    });
+    const startedAt = Date.now();
+    const blocked = failure(await mail({ ref: 'x', to: 'ann', body: 'third' }));
+    assert.deepEqual(blocked.issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
+    assert.ok(Date.now() - startedAt < 10_000, `比對花了 ${Date.now() - startedAt} 毫秒`);
+    assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'separate_request', reason: '核對過' }, 's-bob')).ok);
+    assert.equal((await mail({ ref: 'x', to: 'ann', body: 'third' })).ok, true);
+    fw.close();
+  });
+});
+
 test('升級：補單號的交易失敗後重送，仍認得已付過的舊單', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4');

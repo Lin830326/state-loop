@@ -33,7 +33,24 @@ export function legacyContentHashKey(toolName: string, input: unknown): string {
   return `${toolName}:${sha256Hex(canonicalJson(input)).slice(0, 24)}`;
 }
 
+/**
+ * 比對 0.9.x 舊紀錄用的欄位值（欄位名 → 正規化內容）。
+ * 不可信欄位（信件內文等）重送時可能改寫，有其他欄位可比時不列入，寧可多問也不要重付；
+ * 只有不可信欄位時才比對其雜湊，否則任何新內容都會被當成同一筆。
+ */
+export function legacyFieldValues(input: unknown): Map<string, string> {
+  const entries = Object.entries(JSON.parse(JSON.stringify(input ?? {})) as Record<string, unknown>);
+  const isOpaque = (v: unknown): v is { sha256?: string } =>
+    (v as { __opaqueUntrustedRef?: unknown } | null)?.__opaqueUntrustedRef === true;
+  const trusted = entries.filter(([, v]) => !isOpaque(v));
+  return new Map(
+    (trusted.length > 0 ? trusted : entries)
+      .map(([k, v]): [string, string] => [k, isOpaque(v) ? `sha256:${v.sha256}` : canonicalJson(v)])
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
+  );
+}
+
 /** 帳本 legacy_match 欄位的值：以工具名開頭，之後是內容雜湊 */
 export function legacyMatchValue(toolName: string, input: unknown): string {
-  return `${toolName}\n${sha256Hex(comparableInput(input))}`;
+  return `${toolName}\n${sha256Hex(JSON.stringify([...legacyFieldValues(input)]))}`;
 }

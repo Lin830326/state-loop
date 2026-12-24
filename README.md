@@ -110,7 +110,7 @@ firewall.listUnresolvedEffects();
 await firewall.resolveEffect({ effect: txId, outcome: 'executed', reason: 'bank statement 07-03' }, approverSessionToken);
 ```
 
-**Upgrading a ledger from 0.9.x:** stop every process that uses the file, back it up, then start the new version. The first open converts the file, and 0.9.x can no longer record new actions in it.
+**Upgrading a ledger from 0.9.x:** stop every process that uses the file, back it up, then start the new version. The first open converts the file, and 0.9.x can no longer record new actions in it. If an old record without a key looks like a new request, the call stops with `E_LEGACY_EFFECT_AMBIGUOUS`; answer once with `resolveEffect()` (`assign_key`: it is the same request, `separate_request`: it is a new one).
 
 #### Persisting kernel state
 

@@ -688,7 +688,7 @@ export interface OutboxEffectRecord {
 }
 
 export interface OutboxManualResolution {
-  outcome: 'executed' | 'not_executed' | 'compensated' | 'not_compensated' | 'assign_key';
+  outcome: 'executed' | 'not_executed' | 'compensated' | 'not_compensated' | 'assign_key' | 'separate_request';
   resolvedBy: string;
   reason: string;
   resolvedAt: string;

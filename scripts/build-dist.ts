@@ -180,7 +180,7 @@ export interface ApproverAuthenticationRequest {
 export interface ResolveEffectRequest {
   /** txId or undoToken of the effect */
   effect: string;
-  outcome: 'executed' | 'not_executed' | 'compensated' | 'not_compensated' | 'assign_key';
+  outcome: 'executed' | 'not_executed' | 'compensated' | 'not_compensated' | 'assign_key' | 'separate_request';
   reason: string;
   result?: unknown;
   idempotencyKey?: string;

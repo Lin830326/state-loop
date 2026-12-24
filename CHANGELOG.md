@@ -34,7 +34,7 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 ### Upgrading
 - Stop every process that uses a ledger file, back the file up, then start 0.10.0. The first open converts the file in one transaction. A record that cannot be read stops the conversion (`E_LEDGER_MIGRATION_FAILED`) and leaves the file unchanged.
 - 0.9.x cannot record new tool actions in a converted ledger, so an old process that is still running fails before it acts.
-- Records made without a key receive one from your `idempotencyKey` function. If that is not possible, a request with matching content waits for `resolveEffect({ outcome: 'assign_key', ... })`.
+- Records made without a key receive one from your `idempotencyKey` function. If that is not possible, a request with matching content waits for `resolveEffect()`: `assign_key` when it repeats the old request, `separate_request` when it is a new one. Fields marked `untrusted` are compared only when the record has no other field.
 - Downgrading is not supported for undo and rollback: releases up to 0.9.1 do not understand the append-only rollback versions, so an undo after a downgrade can restore the change that had just been undone.
 
 ### Added
