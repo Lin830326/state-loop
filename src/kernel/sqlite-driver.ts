@@ -138,9 +138,19 @@ export class SqliteStateDriver<TState = unknown> implements StateDriver<TState> 
   async rollbackState(
     targetVersion: number,
     actor: ActorContext,
-    _reason: string,
+    reason: string,
     expectedCurrentVersion?: number,
   ): Promise<TState> {
+    return this.rollbackStateSync(targetVersion, actor, reason, expectedCurrentVersion);
+  }
+
+  /** 同步回滾：供 StateKernel 與回滾紀錄、水位、Outbox 合併於同一個交易 */
+  rollbackStateSync(
+    targetVersion: number,
+    actor: ActorContext,
+    _reason: string,
+    expectedCurrentVersion?: number,
+  ): TState {
     const res = this.store.runAtomic(() => {
       const currentVersion = this.store.getLatestVersionNumber(this.domain);
       if (expectedCurrentVersion !== undefined && currentVersion !== expectedCurrentVersion) {

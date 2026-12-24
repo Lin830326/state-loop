@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import type { ActorContext } from '../src/core/types.ts';
 import { StateKernel, StaleTransactionError } from '../src/kernel/kernel.ts';
 import { createGuardedKernel } from '../src/kernel/presets.ts';
@@ -238,32 +240,407 @@ test('回滾後其他行程立刻提交：回滾紀錄仍對應自己的版本�
   await withDir(async (dir) => {
     const store = new SqliteKernelStore(join(dir, 'k.sqlite'));
     const other = new SqliteStateDriver<Items>({ domain: 'd', initialState: { items: [] }, store });
-    let interfere = false;
-    class RacingDriver extends SqliteStateDriver<Items> {
-      override async rollbackState(
-        ...args: Parameters<SqliteStateDriver<Items>['rollbackState']>
-      ): Promise<Items> {
-        const restored = await super.rollbackState(...args);
-        if (interfere) {
-          interfere = false;
-          const version = other.getCurrentVersion();
-          await other.commitState({ items: ['other'] }, { version: version + 1, actor: ACTOR, summary: 'other process' });
-        }
-        return restored;
-      }
-    }
     const kernel = new StateKernel<Items>({
-      driver: new RacingDriver({ domain: 'd', initialState: { items: [] }, store }),
+      driver: new SqliteStateDriver<Items>({ domain: 'd', initialState: { items: [] }, store }),
       store,
       governanceMode: 'direct_tx',
     });
     await addItem(kernel, 'a'); // v1
     await addItem(kernel, 'b'); // v2
-    interfere = true;
-    assert.deepEqual((await kernel.undo(ACTOR)).items, ['a']); // v3，其他行程隨即提交 v4
+    assert.deepEqual((await kernel.undo(ACTOR)).items, ['a']); // v3
+    await other.commitState({ items: ['other'] }, { version: 4, actor: ACTOR, summary: 'other process' });
     const rollback = store.loadTransactions('d').find((t) => t.mode === 'rollback');
     assert.equal(rollback?.nextVersion, 3);
     assert.deepEqual((await kernel.undo(ACTOR)).items, ['a'], 'v4 的前一版是 v3 的內容');
     kernel.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// undo／rollback 原子性、補償唯一性、決策併發、agent 核准、派發租約
+// ---------------------------------------------------------------------------
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** 在交易中同步停住，讓另一個行程有時間插入 */
+const block = (ms: number) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+const src = (rel: string) => pathToFileURL(resolve(import.meta.dirname, '..', 'src', rel)).href;
+
+/** 以真實子行程開啟同一個資料庫；body 可用 kernel/store/ACTOR/addItem 與 marker（讓父行程知道已走到） */
+function child(dir: string, body: string, mode = 'direct_tx') {
+  const file = join(dir, `child-${Math.random().toString(36).slice(2)}.mjs`);
+  writeFileSync(
+    file,
+    `import { writeFileSync } from 'node:fs';
+import { StateKernel } from ${JSON.stringify(src('kernel/kernel.ts'))};
+import { SqliteStateDriver } from ${JSON.stringify(src('kernel/sqlite-driver.ts'))};
+import { SqliteKernelStore } from ${JSON.stringify(src('kernel/store.ts'))};
+const ACTOR = ${JSON.stringify(ACTOR)};
+const store = new SqliteKernelStore(${JSON.stringify(join(dir, 'p.sqlite'))});
+const driver = new SqliteStateDriver({ domain: 'd', store, initialState: { items: [] } });
+const kernel = new StateKernel({ driver, store, governanceMode: ${JSON.stringify(mode)},
+  effectExtractor: () => [{ effectName: 'mail', payload: {} }] });
+const marker = () => writeFileSync(${JSON.stringify(join(dir, 'marker'))}, '1');
+const block = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+${body}
+`,
+  );
+  const proc = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  let err = '';
+  proc.stdout.on('data', (d) => (out += d));
+  proc.stderr.on('data', (d) => (err += d));
+  const done = new Promise<{ code: number | null; signal: string | null; out: string; err: string }>((res) =>
+    proc.on('close', (code, signal) => res({ code, signal, out, err })),
+  );
+  return done;
+}
+
+async function waitMarker(dir: string): Promise<void> {
+  for (let i = 0; i < 600; i += 1) {
+    if (existsSync(join(dir, 'marker'))) return;
+    await sleep(20);
+  }
+  throw new Error('子行程未到達注入點');
+}
+
+function fileKernel(
+  dir: string,
+  extra: Partial<ConstructorParameters<typeof StateKernel<Items>>[0]> = {},
+  mode: 'direct_tx' | 'approval_gate' = 'direct_tx',
+) {
+  const store = new SqliteKernelStore(join(dir, 'p.sqlite'));
+  const driver = new SqliteStateDriver<Items>({ domain: 'd', store, initialState: { items: [] } });
+  const kernel = new StateKernel<Items>({ driver, store, governanceMode: mode, ...extra });
+  return { store, driver, kernel };
+}
+
+const failOnceOnRollbackRecord = (store: { saveTransaction: (tx: any) => void }) => {
+  const save = store.saveTransaction.bind(store);
+  let armed = true;
+  store.saveTransaction = (tx) => {
+    if (armed && tx.mode === 'rollback') {
+      armed = false;
+      throw new Error('injected: disk full');
+    }
+    save(tx);
+  };
+};
+
+test('undo 的回滾紀錄寫入失敗時狀態不變，重試不會把撤銷掉的變更放回來', async () => {
+  await withDir(async (dir) => {
+    const { store, driver, kernel } = fileKernel(dir);
+    for (const id of ['a', 'b', 'c']) await addItem(kernel, id);
+    failOnceOnRollbackRecord(store);
+    await assert.rejects(kernel.undo(ACTOR), /injected/);
+    assert.equal(driver.getCurrentVersion(), 3);
+    assert.deepEqual(driver.getFullState().items, ['a', 'b', 'c']);
+    assert.equal(kernel.listTransactions('local').filter((t) => t.status !== 'committed').length, 0);
+    assert.deepEqual((await kernel.undo(ACTOR)).items, ['a', 'b']);
+    assert.deepEqual((await kernel.undo(ACTOR)).items, ['a']);
+    kernel.close();
+  });
+});
+
+test('記憶體狀態驅動器：回滾紀錄寫不進去時狀態也不回滾', async () => {
+  const store = new InMemoryKernelStore();
+  const driver = memoryDriver();
+  const kernel = new StateKernel<Items>({ driver, store, governanceMode: 'direct_tx' });
+  for (const id of ['a', 'b']) await addItem(kernel, id);
+  failOnceOnRollbackRecord(store);
+  await assert.rejects(kernel.undo(ACTOR), /injected/);
+  assert.equal(driver.getCurrentVersion(), 2);
+  assert.deepEqual(driver.getFullState().items, ['a', 'b']);
+  assert.deepEqual((await kernel.undo(ACTOR)).items, ['a']);
+  assert.deepEqual((await kernel.undo(ACTOR)).items, []);
+});
+
+test('無法撤回的遠端型驅動器：明確回報未記錄，重試 undo 只補寫紀錄、不再多退一步', async () => {
+  const inner = memoryDriver();
+  const remote = {
+    domain: 'd',
+    getCurrentVersion: () => inner.getCurrentVersion(),
+    readState: (a: ActorContext) => inner.readState(a),
+    cloneState: (s: Items) => inner.cloneState(s),
+    commitState: inner.commitState.bind(inner),
+    rollbackState: inner.rollbackState.bind(inner),
+    getVersionState: (v: number) => inner.getVersionState(v),
+  };
+  const store = new InMemoryKernelStore();
+  const kernel = new StateKernel<Items>({ driver: remote, store, governanceMode: 'direct_tx' });
+  for (const id of ['a', 'b', 'c']) await addItem(kernel, id);
+  failOnceOnRollbackRecord(store);
+  await assert.rejects(kernel.undo(ACTOR), { code: 'E_ROLLBACK_UNRECORDED' });
+  assert.deepEqual((await kernel.undo(ACTOR)).items, ['a', 'b'], '重試完成同一次 undo');
+  assert.deepEqual((await kernel.undo(ACTOR)).items, ['a']);
+});
+
+test('undo 途中行程被強制終止：狀態與紀錄要嘛都寫入、要嘛都沒有', async () => {
+  await withDir(async (dir) => {
+    const seed = fileKernel(dir);
+    for (const id of ['a', 'b', 'c']) await addItem(seed.kernel, id);
+    seed.kernel.close();
+    const res = await child(
+      dir,
+      `const save = store.saveTransaction.bind(store);
+store.saveTransaction = (tx) => { if (tx.mode === 'rollback') process.kill(process.pid, 'SIGKILL'); save(tx); };
+await kernel.undo(ACTOR);`,
+    );
+    assert.ok(res.signal === 'SIGKILL' || res.code !== 0, res.err);
+    const { driver, kernel } = fileKernel(dir);
+    assert.equal(driver.getCurrentVersion(), 3);
+    assert.deepEqual((await kernel.undo(ACTOR)).items, ['a', 'b']);
+    kernel.close();
+  });
+});
+
+test('另一個行程在 undo 進行中也按 undo，不會把剛撤銷的變更還原回來', async () => {
+  await withDir(async (dir) => {
+    const seed = fileKernel(dir);
+    for (const id of ['a', 'b', 'c']) await addItem(seed.kernel, id);
+    const done = child(
+      dir,
+      `const save = store.saveTransaction.bind(store);
+store.saveTransaction = (tx) => { if (tx.mode === 'rollback') { marker(); block(1500); } save(tx); };
+await kernel.undo(ACTOR); kernel.close();`,
+    );
+    await waitMarker(dir);
+    try {
+      await seed.kernel.undo(ACTOR);
+    } catch (err) {
+      assert.ok(err instanceof StaleTransactionError, String(err));
+      await seed.kernel.undo(ACTOR);
+    }
+    const res = await done;
+    assert.equal(res.code, 0, res.err);
+    assert.deepEqual(seed.driver.getFullState().items, ['a']);
+    seed.kernel.close();
+  });
+});
+
+function effectKernel(dir?: string) {
+  const sent: string[] = [];
+  const store = dir ? new SqliteKernelStore(join(dir, 'p.sqlite')) : new InMemoryKernelStore();
+  const driver = dir
+    ? new SqliteStateDriver<Items>({ domain: 'd', store: store as SqliteKernelStore, initialState: { items: [] } })
+    : memoryDriver();
+  const kernel = new StateKernel<Items>({
+    driver,
+    store,
+    governanceMode: 'direct_tx',
+    effectExtractor: ({ tx }) => [{ effectName: 'charge', payload: { item: tx.params.id }, maxAttempts: 1 }],
+  });
+  const fail = { refund: false };
+  kernel.registerEffectHandler('charge', {
+    execute: async (e) => void sent.push(`charge ${e.payload.item}`),
+    compensate: async (e) => {
+      if (fail.refund) throw new Error('refund rejected');
+      sent.push(`refund ${e.payload.item}`);
+    },
+  });
+  return { store, kernel, sent, fail };
+}
+
+const refunds = (sent: string[]) => sent.filter((s) => s.startsWith('refund')).sort();
+
+test('不論 undo／重做順序，每筆正向副作用只補償一次', async () => {
+  await withDir(async (dir) => {
+    const { kernel, sent } = effectKernel(dir);
+    await addItem(kernel, 'a');
+    await addItem(kernel, 'b');
+    await kernel.dispatchPendingEffects();
+    await kernel.undo(ACTOR);
+    await kernel.undo(ACTOR); // 補償尚未派發時再 undo 一次
+    await kernel.dispatchPendingEffects();
+    assert.deepEqual(refunds(sent), ['refund a', 'refund b']);
+    await addItem(kernel, 'c'); // 重做：新的副作用
+    await kernel.dispatchPendingEffects();
+    await kernel.undo(ACTOR);
+    await kernel.dispatchPendingEffects();
+    await kernel.rollbackTo(0, ACTOR);
+    await kernel.dispatchPendingEffects();
+    assert.deepEqual(refunds(sent), ['refund a', 'refund b', 'refund c']);
+    kernel.close();
+  });
+});
+
+test('補償進了 dead_letter 之後，再 undo 不會另開一筆補償', async () => {
+  const { kernel, sent, fail } = effectKernel();
+  await addItem(kernel, 'a');
+  await addItem(kernel, 'b');
+  await kernel.dispatchPendingEffects();
+  fail.refund = true;
+  await kernel.undo(ACTOR);
+  await kernel.dispatchPendingEffects();
+  fail.refund = false;
+  await kernel.undo(ACTOR);
+  await kernel.dispatchPendingEffects();
+  assert.deepEqual(refunds(sent), ['refund a']);
+  assert.equal(kernel.listOutboxEffects('local').filter((e) => e.isCompensation).length, 2);
+});
+
+test('舊鍵格式的補償紀錄：不再新增，已排入的重複補償也只執行一次', async () => {
+  const { store, kernel, sent } = effectKernel();
+  await addItem(kernel, 'a');
+  await addItem(kernel, 'b');
+  await kernel.dispatchPendingEffects();
+  const forward = kernel.listOutboxEffects('local').find((e) => e.payload.item === 'b')!;
+  for (const n of [1, 2]) {
+    store.saveOutboxEffect({
+      ...forward,
+      effectId: `old-${n}`,
+      idempotencyKey: `compensate:${forward.idempotencyKey}:v${n}:f${n}`,
+      isCompensation: true,
+      status: 'pending',
+      attempts: 0,
+    });
+  }
+  await kernel.undo(ACTOR);
+  await kernel.dispatchPendingEffects();
+  assert.deepEqual(refunds(sent), ['refund b']);
+  assert.equal(kernel.listOutboxEffects('local').filter((e) => e.isCompensation).length, 2);
+});
+
+const stagedIn = async (kernel: StateKernel<Items>) => (await addItem(kernel, 'x')).tx.txId;
+
+test('兩個行程同時核准與駁回同一筆事務：只有一方成功', async () => {
+  await withDir(async (dir) => {
+    const main = fileKernel(dir, {}, 'approval_gate');
+    const txId = await stagedIn(main.kernel);
+    const done = child(
+      dir,
+      `const save = store.saveTransaction.bind(store);
+store.saveTransaction = (tx) => { marker(); block(1500); save(tx); };
+await kernel.approveTransaction(${JSON.stringify(txId)}, ACTOR); kernel.close();`,
+      'approval_gate',
+    );
+    await waitMarker(dir);
+    await assert.rejects(main.kernel.rejectTransaction(txId, ACTOR, 'no'), { code: 'TX_ALREADY_DECIDED' });
+    const res = await done;
+    assert.equal(res.code, 0, res.err);
+    assert.equal(main.kernel.getTransaction(txId)?.status, 'staged');
+    assert.ok(main.kernel.getTransaction(txId)?.approval);
+    main.kernel.close();
+  });
+});
+
+test('提交進行中（非共享儲存的驅動器）不可駁回，已提交的事務不會倒回', async () => {
+  const driver = memoryDriver();
+  const commit = driver.commitState.bind(driver);
+  driver.commitState = async (s, m) => {
+    await sleep(100);
+    await commit(s, m);
+  };
+  const kernel = new StateKernel<Items>({ driver, store: new InMemoryKernelStore(), governanceMode: 'approval_gate' });
+  const txId = await stagedIn(kernel);
+  await kernel.approveTransaction(txId, ACTOR);
+  const results = await Promise.allSettled([
+    kernel.commitTransaction(txId, ACTOR),
+    sleep(20).then(() => kernel.rejectTransaction(txId, ACTOR, 'late')),
+    sleep(20).then(() => kernel.commitTransaction(txId, ACTOR)),
+  ]);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'rejected']);
+  assert.equal(kernel.getTransaction(txId)?.status, 'committed');
+  assert.deepEqual(driver.getFullState().items, ['x']);
+});
+
+test('alang_flow 併發推進同一事務：駁回不會被另一個推進悄悄蓋掉', async () => {
+  const pack = {
+    getFlowGatePrincipals: () => ({}),
+    getFlowEdgePassedGates: () => [],
+    getModuleHash: async () => 'h',
+    createFlow: () => ({ state: 'draft' }),
+    stepFlow: (_f: string, _c: unknown, action: string) => ({ ok: true, ctx: { state: action }, effects: [] }),
+  };
+  const kernel = new StateKernel<Items>({
+    driver: memoryDriver(),
+    store: new InMemoryKernelStore(),
+    governanceMode: 'alang_flow',
+    flowPolicy: { pack: pack as never, flowName: 'f', commitEffect: 'commit_state' },
+  });
+  const tx = await kernel.evolveState({ actor: ACTOR, goal: 'g', transformCode: '(s) => s' });
+  const results = await Promise.allSettled([
+    kernel.advanceTransaction(tx.txId, 'rejected', ACTOR),
+    kernel.advanceTransaction(tx.txId, 'pm_pending', ACTOR),
+  ]);
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+  const loser = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+  assert.equal(loser.reason.code, 'TX_CONCURRENT_UPDATE');
+  const winner = results.findIndex((r) => r.status === 'fulfilled');
+  assert.equal(kernel.getTransaction(tx.txId)?.flowContext?.state, ['rejected', 'pm_pending'][winner]);
+});
+
+test('宿主宣告為 agent 的主體不可核准事務', async () => {
+  const made = await guarded({ governanceMode: 'approval_gate' });
+  const { tx } = await addItem(made.kernel, 'X');
+  await assert.rejects(made.kernel.approveTransaction(tx.txId, { ...ACTOR, principalKind: 'agent' }), {
+    code: 'E_AGENT_APPROVAL_FORBIDDEN',
+  });
+  assert.equal(made.kernel.getTransaction(tx.txId)?.approval, undefined);
+  await made.kernel.approveTransaction(tx.txId, { ...ACTOR, principalKind: 'human' });
+  await made.close();
+});
+
+const mailKernel = (dir: string, leaseMs: number) =>
+  fileKernel(dir, { effectExtractor: () => [{ effectName: 'mail', payload: {} }], outboxLeaseMs: leaseMs });
+
+test('派發中的行程死亡：租約到期後轉 dead_letter 並標明結果不明，絕不重送', async () => {
+  await withDir(async (dir) => {
+    const res = await child(
+      dir,
+      `kernel.registerEffectHandler('mail', { execute: async () => process.kill(process.pid, 'SIGKILL') });
+await kernel.fulfill({ actor: ACTOR, goal: 'g', planner: async () => ({ transformCode: '(s) => ({ items: ["x"] })' }) });
+await kernel.dispatchPendingEffects();`,
+    );
+    assert.ok(res.signal === 'SIGKILL' || res.code !== 0, res.err);
+    const { store, kernel } = mailKernel(dir, 300);
+    const [stuck] = kernel.listOutboxEffects('local');
+    assert.equal(stuck.status, 'dispatching');
+    assert.ok(stuck.leaseHolder && stuck.leaseExpiresAt);
+    let calls = 0;
+    kernel.registerEffectHandler('mail', { execute: async () => void (calls += 1) });
+    await kernel.dispatchPendingEffects();
+    assert.equal(kernel.listOutboxEffects('local')[0].status, 'dispatching', '租約未到期前不可接手');
+    store.transitionOutboxStatus(stuck.effectId, ['dispatching'], { ...stuck, leaseExpiresAt: Date.now() - 1 });
+    const report = await kernel.dispatchPendingEffects();
+    const [dead] = kernel.listOutboxEffects('local');
+    assert.equal(dead.status, 'dead_letter');
+    assert.match(dead.lastError ?? '', /UNKNOWN_STATE/);
+    assert.deepEqual(report.deadLettered, [stuck.effectId]);
+    assert.equal(calls, 0);
+    kernel.close();
+  });
+});
+
+test('派發期間持續續租；租約仍被判過期時，晚到的成功照樣記為 delivered', async () => {
+  await withDir(async (dir) => {
+    const a = mailKernel(dir, 300);
+    const b = mailKernel(dir, 300);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    a.kernel.registerEffectHandler('mail', {
+      execute: async () => {
+        calls += 1;
+        await gate;
+      },
+    });
+    b.kernel.registerEffectHandler('mail', { execute: async () => void (calls += 1) });
+    await addItem(a.kernel, 'x');
+    const running = a.kernel.dispatchPendingEffects();
+    await sleep(900);
+    await b.kernel.dispatchPendingEffects();
+    const [held] = b.kernel.listOutboxEffects('local');
+    assert.equal(held.status, 'dispatching');
+    b.store.transitionOutboxStatus(held.effectId, ['dispatching'], { ...held, leaseExpiresAt: 0 });
+    await b.kernel.dispatchPendingEffects();
+    assert.equal(b.kernel.listOutboxEffects('local')[0].status, 'dead_letter');
+    release();
+    const report = await running;
+    assert.deepEqual(report.delivered, [held.effectId]);
+    assert.equal(b.kernel.listOutboxEffects('local')[0].status, 'delivered');
+    assert.equal(calls, 1);
+    a.kernel.close();
+    b.kernel.close();
   });
 });

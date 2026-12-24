@@ -161,6 +161,7 @@ await pack.dispose();
 - **開源授權**：全倉採 **Apache License 2.0**（見 `LICENSE` 與 `NOTICE`），所有核心安全防線（CaMeL 雙域隔離、多模型共識、Ed25519 委派吊銷）與 SL-AESA v3 自主演化引擎皆完整開源。
 - **alang 版本**：需 `alang >= 2.4.1`（常數 `MIN_ALANG_VERSION`，舊版回 `E_ALANG_VERSION_UNSUPPORTED`）。
 - **flow 閘門主體**：`human` / `verifier` 閘門只認宿主填入的 `ActorContext.principalKind`（預設 `'agent'`）或受信任公鑰簽發的 `CapabilityToken`；不可取自 agent 參數。
+- **agent 不可自己核准**：宿主必須為 agent 填 `ActorContext.principalKind: 'agent'`，且不得授予 `state:approve`。`approveTransaction()` 只拒絕明確標為 `'agent'` 者（`E_AGENT_APPROVAL_FORBIDDEN`）；未填視為宿主自行把關。每筆事務只接受一次決策，改判須先 `rebaseTransaction()`。
 - **必跑驗證指令**：
   - `npm run spec:check`（驗證 `specs/run_lifecycle.alang` Z3 `--strict`）
   - `alang cas status --store .alang-cas --compact`（檢視結晶記憶帳本紅線）

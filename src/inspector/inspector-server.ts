@@ -5,6 +5,7 @@ import type { ActorContext } from '../core/types.ts';
 import { StaleTransactionError, StateKernel } from '../kernel/kernel.ts';
 import { SqliteStateDriver } from '../kernel/sqlite-driver.ts';
 import { SqliteKernelStore } from '../kernel/store.ts';
+import { decisionRefusal, txRevision } from '../kernel/tx-engine.ts';
 import { RemoteVersionConflictError } from '../kernel/types.ts';
 
 // ============================================================================
@@ -687,7 +688,19 @@ export async function startStateKernelInspector(
                 },
                 updatedAt: now,
               };
-        store.saveTransaction(nextTx);
+        // 讀取、判定、寫入須原子：另一個行程可能同時決定同一筆事務
+        const refusal = store.runAtomic(() => {
+          const current = store.loadTransactionById?.(txId) ?? targetTx;
+          const no = decisionRefusal(current, decision);
+          if (no) return no.code;
+          if (txRevision(current) !== txRevision(targetTx)) return 'TX_CONCURRENT_UPDATE';
+          store.saveTransaction(nextTx);
+          return undefined;
+        });
+        if (refusal) {
+          sendJson(res, 409, { ok: false, error: refusal });
+          return;
+        }
         sendJson(res, 200, {
           ok: true,
           txId,

@@ -485,6 +485,7 @@ export interface KernelTransaction<TState = unknown> {
   updatedAt: string;
   error?: string;
   fencingToken?: number;
+  commitClaim?: { holder: string; expiresAt: number };
 }
 
 export interface VeteranLesson {
@@ -546,6 +547,11 @@ export declare class StaleTransactionError extends Error {
   constructor(txId: string, expectedBaseVersion: number, actualVersion: number, detail?: string);
 }
 
+export declare class TransactionDecisionError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string, options?: { cause?: unknown });
+}
+
 export declare class FlowTransitionError extends Error {
   readonly ruleErrors: string[];
   constructor(message: string, ruleErrors?: string[]);
@@ -595,7 +601,6 @@ export interface KernelStore {
     state: TState,
   ): { ok: true } | { ok: false; actualVersion: number };
   close(): void;
-  [key: string]: unknown;
 }
 
 export declare class InMemoryKernelStore implements KernelStore {
@@ -617,7 +622,6 @@ export declare class InMemoryKernelStore implements KernelStore {
   rekeyOutboxEffect(effectId: string, nextRecord: OutboxEffectRecord): boolean;
   listDomains(): string[];
   close(): void;
-  [key: string]: unknown;
 }
 
 /** The ledger file cannot be opened safely: written by a newer version, or holds records that cannot be read. */
@@ -663,7 +667,6 @@ export declare class SqliteKernelStore implements KernelStore {
   ): number;
   listDomains(): string[];
   close(): void;
-  [key: string]: unknown;
 }
 
 export interface SqliteStateDriverOptions<TState> {
@@ -687,6 +690,7 @@ export declare class SqliteStateDriver<TState = unknown> implements StateDriver<
   cloneState(state: TState): TState;
   commitState(nextState: TState, meta: StateCommitMeta): Promise<void>;
   commitStateSync(nextState: TState, meta: StateCommitMeta): void;
+  rollbackStateSync(targetVersion: number, actor: ActorContext, reason: string, expectedCurrentVersion?: number): TState;
   rollbackState(
     targetVersion: number,
     actor: ActorContext,
@@ -730,6 +734,7 @@ export interface StateKernelOptions<TState = unknown> {
   validators?: StateValidator<TState>[];
   crystallizationMode?: 'suggest' | 'auto';
   crystallizationThreshold?: number;
+  outboxLeaseMs?: number;
   [key: string]: unknown;
 }
 
