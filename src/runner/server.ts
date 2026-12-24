@@ -640,9 +640,13 @@ export function createTransformRunnerServer(
                 break;
               }
             } catch (err) {
-              const code =
-                err instanceof RuntimeSecurityError ? err.code : 'RUNTIME_EXECUTION_ERROR';
-              const message = err instanceof Error ? err.message : String(err);
+              let code = err instanceof RuntimeSecurityError ? err.code : 'RUNTIME_EXECUTION_ERROR';
+              let message = err instanceof Error ? err.message : String(err);
+              // 時限是被批次剩餘預算縮短的：用完的是預算，不是這個樣本自己的時限
+              if (code === 'RUNTIME_TIMEOUT' && effectiveCaseTimeoutMs < payload.limits.timeoutMs) {
+                code = 'REGRESSION_BUDGET_EXCEEDED';
+                message = `回歸批次總耗時超過預算上限 (${maxRegressDurationMs}ms)`;
+              }
               results.push({
                 caseId: item.caseId,
                 matched: false,

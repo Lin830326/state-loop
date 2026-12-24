@@ -72,6 +72,7 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - Undo, redo and undo again repeated a compensating action such as a refund.
 - Approve, reject, rebase, commit and flow steps from two processes could overwrite each other without an error.
 - An oversized commit or transform result ended the MCP server or runner process; it now returns an error.
+- `/v1/regress` reported `RUNTIME_TIMEOUT` when the time budget of the whole batch had run out during a case; it now reports `REGRESSION_BUDGET_EXCEEDED`.
 - The runner Docker image did not start because a source file was missing, and its Compose example had no auth token.
 - TypeScript declarations missed options and declared a method that does not exist. Interfaces and types are now copied from the source, and CI compares the rest. The Python client's `health()` reported wrong concurrency values.
 - An undo while another process committed could later restore the wrong version.

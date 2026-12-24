@@ -530,6 +530,15 @@ test('CB-7：sl-runner 強制非迴環認證、Bearer Token、Host/Content-Type 
     const regJson = (await rReg.json()) as { ok: boolean; failureCode?: string };
     assert.equal(regJson.ok, false);
     assert.equal(regJson.failureCode, 'REGRESSION_BUDGET_EXCEEDED');
+
+    // 第一個樣本就用完整批預算：原因是預算，不是樣本自己的時限
+    const rFirst = await fetch(`${runner.address}/v1/regress`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer runner-secret-tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourceCode: '(s) => { for (;;) s.n; }', cases: cases.slice(0, 1) }),
+    });
+    const first = (await rFirst.json()) as { ok: boolean; failureCode?: string };
+    assert.deepEqual([first.ok, first.failureCode], [false, 'REGRESSION_BUDGET_EXCEEDED']);
   } finally {
     await runner.stop();
   }

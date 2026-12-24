@@ -42,6 +42,14 @@ test('npm run test:node 只略過明列的 alang 測試檔，且清單中的檔�
   assert.throws(() => selectTests(ROOT, true, ['tests/已移除.test.ts']), /不存在.*已移除/);
 });
 
+test('並行的測試檔數有上限，明確指定時以指定的為準', async () => {
+  const { concurrencyArgs } = await import('../scripts/run-tests.ts');
+  assert.deepEqual([1, 2, 4, 64].map((cpus) => concurrencyArgs([], cpus)[0]), [
+    '--test-concurrency=1', '--test-concurrency=1', '--test-concurrency=3', '--test-concurrency=4',
+  ]);
+  assert.deepEqual(concurrencyArgs(['--test-concurrency=9'], 64), []);
+});
+
 test('test:node 執行時 PATH 上看不到 alang，誤放的 alang 測試在本機就會失敗', async () => {
   const { envWithoutAlang } = await import('../scripts/run-tests.ts');
   const root = mkdtempSync(join(tmpdir(), 'sl-path-'));

@@ -2,6 +2,7 @@
 // 用法：node scripts/run-tests.ts [--node-only] [--list] [其他 node --test 參數]
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -50,6 +51,12 @@ export function envWithoutAlang(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+/** 每個測試檔都會再開沙箱執行緒與子行程：核心多的機器用 node 預設的並行數，會把沙箱 1 秒的時限擠爆 */
+export function concurrencyArgs(args: readonly string[], cpus: number = availableParallelism()): string[] {
+  if (args.some((arg) => arg.startsWith('--test-concurrency'))) return [];
+  return [`--test-concurrency=${Math.max(1, Math.min(4, cpus - 1))}`];
+}
+
 export function selectTests(
   root: string,
   nodeOnly: boolean,
@@ -77,7 +84,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log(files.join('\n'));
   } else {
     const passThrough = args.filter((arg) => arg !== '--node-only');
-    const result = spawnSync(process.execPath, ['--test', ...passThrough, ...files], {
+    const result = spawnSync(process.execPath, ['--test', ...concurrencyArgs(passThrough), ...passThrough, ...files], {
       cwd: root,
       stdio: 'inherit',
       env: args.includes('--node-only') ? envWithoutAlang(process.env) : process.env,
