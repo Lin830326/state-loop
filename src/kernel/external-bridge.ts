@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { readFile, realpath, stat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmod, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { dirname, extname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { DeclassifierSchema } from './aesa-types.ts';
 import { declassifyExtractedValue } from './dual-llm.ts';
@@ -159,28 +159,74 @@ function buildMinimalBridgeEnv(extra?: Record<string, string>): NodeJS.ProcessEn
   return env;
 }
 
-function buildBridgeArgs(spec: AttestedExternalBridgeSpec, canonicalScriptPath?: string): string[] {
-  const effectiveScriptPath = canonicalScriptPath ?? spec.scriptPath;
+function isNodeLikeExecutable(executable: string): boolean {
+  const base = (executable.trim().split(/[\\/]/).pop() ?? '').toLowerCase();
+  return base === 'node' || base === 'node.exe';
+}
+
+function buildBridgeArgs(
+  spec: AttestedExternalBridgeSpec,
+  canonicalScriptPath?: string,
+  executionScriptPath?: string,
+): string[] {
+  const effectiveScriptPath = executionScriptPath ?? canonicalScriptPath ?? spec.scriptPath;
   if (!effectiveScriptPath) return [...spec.fixedArgs];
 
   const origNormalized = spec.scriptPath ? normalizeExecPath(spec.scriptPath) : '';
-  const canonicalNormalized = normalizeExecPath(effectiveScriptPath);
-  let replaced = false;
-  const args = spec.fixedArgs.map((arg) => {
-    if (
+  const canonicalNormalized = canonicalScriptPath ? normalizeExecPath(canonicalScriptPath) : '';
+  const filteredFlags: string[] = [];
+  const trailingArgs: string[] = [];
+  let sawScriptPosition = false;
+
+  for (const arg of spec.fixedArgs) {
+    const trimmed = arg.trim();
+    const isThisScript =
       (spec.scriptPath && arg === spec.scriptPath) ||
       (origNormalized && normalizeExecPath(arg) === origNormalized) ||
-      normalizeExecPath(arg) === canonicalNormalized
-    ) {
-      replaced = true;
-      return effectiveScriptPath;
+      (canonicalNormalized && normalizeExecPath(arg) === canonicalNormalized);
+    if (isThisScript) {
+      sawScriptPosition = true;
+      continue;
     }
-    return arg;
-  });
-  if (!replaced) {
-    args.push(effectiveScriptPath);
+    if (!sawScriptPosition && !trimmed.startsWith('-')) {
+      // 嚴禁在受驗腳本之前塞入未驗雜湊之位置腳本路徑（防 fixedArgs[0] 頂替執行）
+      throw new ExternalBridgeError(
+        'BRIDGE_EXECUTABLE_DENIED',
+        spec.bridgeId,
+        `禁止於已驗真腳本之前傳入非旗標位置參數 "${arg}"（請將額外業務參數放在腳本路徑之後或透過 stdinPayload 傳入）`,
+      );
+    }
+    if (sawScriptPosition) {
+      trailingArgs.push(arg);
+    } else {
+      filteredFlags.push(arg);
+    }
   }
-  return args;
+  return [...filteredFlags, effectiveScriptPath, ...trailingArgs];
+}
+
+function killProcessTree(pid: number | undefined): void {
+  if (!pid || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        timeout: 2000,
+      });
+    } catch {
+      // fallback to direct kill
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // ignore already exited
+    }
+  }
 }
 
 /**
@@ -247,123 +293,185 @@ export async function invokeAttestedBridge(
     }
   }
 
-  const verifiedScriptSha256 = await verifyBridgeScriptAttestation(
-    spec.bridgeId,
-    canonicalScriptPath ?? spec.scriptPath,
-    spec.expectedScriptSha256,
-  );
+  // TOCTOU 防護：讀取驗真位元組後立即以原子受控快照（同目錄唯讀隨機檔）交付子行程執行，
+  // 確保執行前磁碟原路徑遭替換絕無法篡改實際執行的程式碼，並於執行後自動清理並二次核對摘要
+  let verifiedScriptSha256: string | undefined;
+  let attestedSnapshotPath: string | undefined;
+  if (canonicalScriptPath || spec.expectedScriptSha256) {
+    if (!canonicalScriptPath) {
+      throw new ExternalBridgeError(
+        'BRIDGE_DIGEST_MISMATCH',
+        spec.bridgeId,
+        '已指定 expectedScriptSha256，但未提供 scriptPath，拒絕執行',
+      );
+    }
+    let scriptBytes: Buffer;
+    try {
+      scriptBytes = await readFile(canonicalScriptPath);
+    } catch (err) {
+      throw new ExternalBridgeError(
+        'BRIDGE_DIGEST_MISMATCH',
+        spec.bridgeId,
+        `無法讀取待驗真腳本 "${canonicalScriptPath}"：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    verifiedScriptSha256 = createHash('sha256').update(scriptBytes).digest('hex');
+    if (spec.expectedScriptSha256) {
+      const expected = spec.expectedScriptSha256.trim().toLowerCase();
+      if (verifiedScriptSha256 !== expected) {
+        throw new ExternalBridgeError(
+          'BRIDGE_DIGEST_MISMATCH',
+          spec.bridgeId,
+          `腳本 "${canonicalScriptPath}" SHA-256 驗真失敗（預期 ${expected}，實際 ${verifiedScriptSha256}），疑似遭外部修改或毀損`,
+        );
+      }
+      // 寫出僅供本次執行之不可變快照（保留原副檔名與目錄以便相對 import 運作，徹底消除 readFile->spawn TOCTOU）
+      const ext = extname(canonicalScriptPath) || (isNodeLikeExecutable(spec.executable) ? '.mjs' : '');
+      const snapName = `.sl-attested-${process.pid}-${randomBytes(8).toString('hex')}${ext}`;
+      const snapCandidate = join(dirname(canonicalScriptPath), snapName);
+      try {
+        await writeFile(snapCandidate, scriptBytes, { flag: 'wx', mode: 0o400 });
+        attestedSnapshotPath = snapCandidate;
+      } catch {
+        // 若目錄唯讀無法寫入快照，退回原路徑並於執行結束後二次雜湊核驗
+        attestedSnapshotPath = undefined;
+      }
+    }
+  }
 
   const timeoutMs = Math.max(1, Math.floor(spec.timeoutMs));
   const maxOutputBytes = Math.max(
     1,
     Math.floor(spec.maxOutputBytes ?? DEFAULT_BRIDGE_MAX_OUTPUT_BYTES),
   );
-  const args = buildBridgeArgs(spec, canonicalScriptPath);
+  const args = buildBridgeArgs(spec, canonicalScriptPath, attestedSnapshotPath);
   const startedAtMs = performance.now();
 
-  const rawRun = await new Promise<{
+  let rawRun: {
     exitCode: number | null;
-    stdoutText: string;
+    stdoutBuf: Buffer;
     stderrText: string;
     timedOut: boolean;
     outputExceeded: boolean;
     spawnError?: Error;
-  }>((resolveRun) => {
-    let settled = false;
-    let timedOut = false;
-    let outputExceeded = false;
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let killEscalationTimer: NodeJS.Timeout | undefined;
+  };
+  try {
+    rawRun = await new Promise((resolveRun) => {
+      let settled = false;
+      let timedOut = false;
+      let outputExceeded = false;
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
 
-    const child = spawn(spec.executable, args, {
-      shell: false,
-      windowsHide: true,
-      cwd: spec.cwd,
-      env: buildMinimalBridgeEnv(options?.env),
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    const terminateChild = (): void => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // 忽略行程已結束之錯誤
-      }
-      killEscalationTimer = setTimeout(() => {
-        try {
-          if (child.exitCode === null && !child.killed) {
-            child.kill('SIGKILL');
-          } else if (child.exitCode === null) {
-            child.kill('SIGKILL');
-          }
-        } catch {
-          // 忽略行程已結束之錯誤
-        }
-      }, 120);
-      killEscalationTimer.unref();
-    };
-
-    const timeoutTimer = setTimeout(() => {
-      if (settled) return;
-      timedOut = true;
-      terminateChild();
-    }, timeoutMs);
-    timeoutTimer.unref();
-
-    const finish = (exitCode: number | null, spawnError?: Error): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      if (killEscalationTimer) clearTimeout(killEscalationTimer);
-      resolveRun({
-        exitCode,
-        stdoutText: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderrText: Buffer.concat(stderrChunks).toString('utf8'),
-        timedOut,
-        outputExceeded,
-        spawnError,
+      const child = spawn(spec.executable, args, {
+        shell: false,
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+        cwd: spec.cwd,
+        env: buildMinimalBridgeEnv(options?.env),
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
-    };
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdoutBytes += chunk.length;
-      if (stdoutBytes > maxOutputBytes) {
-        outputExceeded = true;
-        terminateChild();
-        return;
+      const finish = (exitCode: number | null, spawnError?: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        resolveRun({
+          exitCode,
+          stdoutBuf: Buffer.concat(stdoutChunks),
+          stderrText: Buffer.concat(stderrChunks).toString('utf8'),
+          timedOut,
+          outputExceeded,
+          spawnError,
+        });
+      };
+
+      const terminateChildTree = (): void => {
+        killProcessTree(child.pid);
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        // 立即銷毀 stdio 管線，防止繼承管線的孫行程把 child.on('close') 永遠卡死
+        try { child.stdout?.destroy(); } catch { /* ignore */ }
+        try { child.stderr?.destroy(); } catch { /* ignore */ }
+        try { child.stdin?.destroy(); } catch { /* ignore */ }
+        finish(null);
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        terminateChildTree();
+      }, timeoutMs);
+      timeoutTimer.unref();
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > maxOutputBytes) {
+          outputExceeded = true;
+          terminateChildTree();
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        if (settled || stderrBytes >= MAX_STDERR_CAPTURE_BYTES) return;
+        const remain = MAX_STDERR_CAPTURE_BYTES - stderrBytes;
+        const slice = chunk.length > remain ? chunk.subarray(0, remain) : chunk;
+        stderrBytes += slice.length;
+        stderrChunks.push(slice);
+      });
+
+      child.on('error', (err) => {
+        finish(null, err);
+      });
+
+      child.on('close', (code) => {
+        finish(code);
+      });
+
+      child.stdin.on('error', () => {
+        // 子行程提前結束或被中止時可能觸發 EPIPE，交由 close 事件統一處理
+      });
+
+      try {
+        child.stdin.end(JSON.stringify(stdinPayload), 'utf8');
+      } catch {
+        // 若寫入時子行程已關閉，交由 close/error 事件處理
       }
-      stdoutChunks.push(chunk);
     });
-
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= MAX_STDERR_CAPTURE_BYTES) return;
-      const remain = MAX_STDERR_CAPTURE_BYTES - stderrBytes;
-      const slice = chunk.length > remain ? chunk.subarray(0, remain) : chunk;
-      stderrBytes += slice.length;
-      stderrChunks.push(slice);
-    });
-
-    child.on('error', (err) => {
-      finish(null, err);
-    });
-
-    child.on('close', (code) => {
-      finish(code);
-    });
-
-    child.stdin.on('error', () => {
-      // 子行程提前結束或被中止時可能觸發 EPIPE，交由 close 事件統一處理
-    });
-
-    try {
-      child.stdin.end(JSON.stringify(stdinPayload), 'utf8');
-    } catch {
-      // 若寫入時子行程已關閉，交由 close/error 事件處理
+  } finally {
+    if (attestedSnapshotPath) {
+      try {
+        await chmod(attestedSnapshotPath, 0o600);
+      } catch {
+        // ignore chmod errors on Windows
+      }
+      try {
+        await unlink(attestedSnapshotPath);
+      } catch {
+        // ignore cleanup error
+      }
     }
-  });
+  }
+
+  // 若因目錄唯讀未能使用快照，執行後再核驗一次原檔雜湊防 TOCTOU
+  if (!attestedSnapshotPath && canonicalScriptPath && spec.expectedScriptSha256) {
+    const postHash = await computeFileSha256(canonicalScriptPath).catch(() => '');
+    if (postHash !== spec.expectedScriptSha256.trim().toLowerCase()) {
+      throw new ExternalBridgeError(
+        'BRIDGE_DIGEST_MISMATCH',
+        spec.bridgeId,
+        `腳本 "${canonicalScriptPath}" 在執行期間發生磁碟竄改（TOCTOU），已拒絕採用輸出`,
+      );
+    }
+  }
 
   const durationMs = Math.max(0, Math.round(performance.now() - startedAtMs));
 
@@ -415,23 +523,49 @@ export async function invokeAttestedBridge(
     };
   }
 
-  const trimmedStdout = rawRun.stdoutText.trim();
+  // 嚴格 UTF-8 驗證（fatal: true），杜絕非 UTF-8 二進位輸出被靜默替換為 U+FFFD 汙染業務 JSON
+  let stdoutText: string;
+  try {
+    stdoutText = new TextDecoder('utf-8', { fatal: true }).decode(rawRun.stdoutBuf);
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: rawRun.exitCode,
+      stderr: `BRIDGE_INVALID_JSON: 外部橋接 "${spec.bridgeId}" 輸出包含非法 UTF-8 位元組序列：${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      durationMs,
+      verifiedScriptSha256,
+      errorCode: 'BRIDGE_INVALID_JSON',
+    };
+  }
+
+  const trimmedStdout = stdoutText.trim();
+  if (trimmedStdout.length === 0) {
+    return {
+      ok: false,
+      exitCode: rawRun.exitCode,
+      stderr: `BRIDGE_INVALID_JSON: 外部橋接 "${spec.bridgeId}" 回傳空白 stdout（預期合法 JSON 輸出）`,
+      durationMs,
+      verifiedScriptSha256,
+      errorCode: 'BRIDGE_INVALID_JSON',
+    };
+  }
+
   let parsedJson: unknown;
-  if (trimmedStdout.length > 0) {
-    try {
-      parsedJson = JSON.parse(trimmedStdout);
-    } catch (err) {
-      return {
-        ok: false,
-        exitCode: rawRun.exitCode,
-        stderr: `BRIDGE_INVALID_JSON: 外部橋接 "${spec.bridgeId}" 回傳非合法 JSON：${
-          err instanceof Error ? err.message : String(err)
-        }`,
-        durationMs,
-        verifiedScriptSha256,
-        errorCode: 'BRIDGE_INVALID_JSON',
-      };
-    }
+  try {
+    parsedJson = JSON.parse(trimmedStdout);
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: rawRun.exitCode,
+      stderr: `BRIDGE_INVALID_JSON: 外部橋接 "${spec.bridgeId}" 回傳非合法 JSON：${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      durationMs,
+      verifiedScriptSha256,
+      errorCode: 'BRIDGE_INVALID_JSON',
+    };
   }
 
   if (spec.outputDeclassifier) {

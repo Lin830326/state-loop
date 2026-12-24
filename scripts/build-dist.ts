@@ -2,12 +2,13 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // ============================================================================
 // State-Loop 零依賴 dist/*.mjs 與標準 .d.ts 建構腳本（Node >= 24 內建 stripTypeScriptTypes）
 // 解決 Node.js 24 拒絕執行 node_modules/ 內 .ts 檔（ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING），
-// 同時輸出不含 .ts 副檔名與 @types/node 依賴之乾淨 .d.ts 宣告，讓標準 tsc --noEmit（含 skipLibCheck:false）
+// 同時輸出不含 .ts 副檔名與 @types/node 依賴之乾淨 .d.ts 宣告，並自動執行 Runtime Export Parity
+// 驗證（0 缺漏匯出、0 幽靈宣告、0 TS2308 重複 re-export），讓標準 tsc --noEmit（含 skipLibCheck:false）
 // 零報錯相容，並維持 package.json dependencies: {} 與 devDependencies: {}。
 // ============================================================================
 
@@ -99,20 +100,20 @@ export interface ToolFirewallExecutionContext {
     refId: string,
     constraint:
       | { kind: 'enum'; allowedValues: readonly string[] }
-      | { kind: 'pattern'; pattern: RegExp; maxLength: number },
+      | { kind: 'regex_bounded'; pattern: RegExp; maxLength: number },
   ): string;
 }
 
 export interface ToolFirewallReceipt<TInput = Record<string, unknown>, TResult = unknown> {
-  txId: string;
-  undoToken: string;
-  toolName: string;
-  idempotencyKey: string;
-  input: TInput;
-  result?: TResult;
-  status: 'in_flight' | 'executed' | 'compensated' | 'failed';
-  createdAt: string;
-  updatedAt: string;
+  readonly txId: string;
+  readonly undoToken: string;
+  readonly toolName: string;
+  readonly idempotencyKey: string;
+  readonly input: TInput;
+  readonly result?: TResult;
+  readonly status: 'in_flight' | 'executed' | 'compensated' | 'failed';
+  readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
 export interface GuardToolOptions<
@@ -129,7 +130,10 @@ export interface GuardToolOptions<
   compensate?: (receipt: ToolFirewallReceipt<TInput, TResult>) => Promise<void> | void;
   reconcile?: (
     receipt: ToolFirewallReceipt<TInput, TResult>,
-  ) => Promise<{ resolved: true; result: TResult } | { resolved: false; reason: string }>;
+  ) => Promise<
+    | { resolved: true; result: TResult }
+    | { resolved: false; reason: string; confirmedNotExecuted?: boolean }
+  >;
   isSafeToRetryWithoutReconcile?: (err: unknown) => boolean;
   cacheable?: boolean;
 }
@@ -202,6 +206,7 @@ export declare function guardTool<
     workspaceRoot?: string;
   },
 ): GuardedToolHandle<TInput, TResult> & { close(): void; undo: ToolFirewall['undo'] };
+export declare function resolveCanonicalPath(filePath: string): string;
 export declare function isSensitiveSecretFile(filePath: string): boolean;
 export declare function isPathWithinRoot(rootDir: string, targetPath: string): boolean;
 
@@ -347,12 +352,25 @@ export interface StateDriver<TState = unknown> {
   resolveCurrentVersion?(actor: ActorContext): Promise<{ version: number; revisionTag?: string }>;
   cloneState(state: TState): TState;
   commitState(nextState: TState, meta: StateCommitMeta): Promise<void>;
-  rollbackState(targetVersion: number, actor: ActorContext, reason: string): Promise<TState>;
+  rollbackState(
+    targetVersion: number,
+    actor: ActorContext,
+    reason: string,
+    expectedCurrentVersion?: number,
+  ): Promise<TState>;
   getVersionState(version: number): TState | undefined;
   restoreVersions?(versions: Array<{ version: number; state: TState }>): void;
 }
 
-export type OutboxStatus = 'pending' | 'delivered' | 'failed_retryable' | 'dead_letter' | 'compensated';
+export type OutboxStatus =
+  | 'pending'
+  | 'dispatching'
+  | 'reconciling'
+  | 'compensating'
+  | 'delivered'
+  | 'failed_retryable'
+  | 'dead_letter'
+  | 'compensated';
 
 export interface OutboxEffectRecord {
   effectId: string;
@@ -378,7 +396,7 @@ export interface KernelTransaction<TState = unknown> {
   domain: string;
   tenantId: string;
   actorUserId: string;
-  mode: 'agent_code' | 'crystallized_action' | 'direct_tx' | 'approval_gate';
+  mode: 'agent_code' | 'crystallized_action' | 'direct_tx' | 'approval_gate' | 'rollback';
   actionName?: string;
   goal: string;
   sourceCode: string;
@@ -479,15 +497,35 @@ export interface KernelStore {
   pruneVersionsAfter(domain: string, maxVersion: number): void;
   saveTransaction<TState>(tx: KernelTransaction<TState>): void;
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
+  loadTransactionById?<TState>(txId: string): KernelTransaction<TState> | undefined;
   saveOutboxEffect(effect: OutboxEffectRecord): void;
   loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus }): OutboxEffectRecord[];
+  loadOutboxEffectByKey?(
+    domain: string,
+    tenantId: string,
+    idempotencyKey: string,
+  ): OutboxEffectRecord | undefined;
+  loadOutboxEffectById?(effectId: string): OutboxEffectRecord | undefined;
+  transitionOutboxStatus?(
+    effectId: string,
+    expectedStatuses: readonly OutboxStatus[],
+    nextRecord: OutboxEffectRecord,
+  ): boolean;
+  allocateNextFencingToken?(
+    domain: string,
+    tenantId: string,
+    currentVersion: number,
+    activeSpecHash: string,
+    casMerkleRoot: string,
+  ): number;
+  listDomains?(): string[];
   runAtomic?<T>(fn: () => T): T;
   saveVersionCas?<TState>(
     domain: string,
     expectedVersion: number,
     nextVersion: number,
     state: TState,
-  ): { ok: true; version: number } | { ok: false; actualVersion: number };
+  ): { ok: true } | { ok: false; actualVersion: number };
   close(): void;
   [key: string]: unknown;
 }
@@ -498,8 +536,17 @@ export declare class InMemoryKernelStore implements KernelStore {
   pruneVersionsAfter(domain: string, maxVersion: number): void;
   saveTransaction<TState>(tx: KernelTransaction<TState>): void;
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
+  loadTransactionById<TState>(txId: string): KernelTransaction<TState> | undefined;
   saveOutboxEffect(effect: OutboxEffectRecord): void;
   loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus }): OutboxEffectRecord[];
+  loadOutboxEffectByKey(domain: string, tenantId: string, idempotencyKey: string): OutboxEffectRecord | undefined;
+  loadOutboxEffectById(effectId: string): OutboxEffectRecord | undefined;
+  transitionOutboxStatus(
+    effectId: string,
+    expectedStatuses: readonly OutboxStatus[],
+    nextRecord: OutboxEffectRecord,
+  ): boolean;
+  listDomains(): string[];
   close(): void;
   [key: string]: unknown;
 }
@@ -516,14 +563,30 @@ export declare class SqliteKernelStore implements KernelStore {
     expectedVersion: number,
     nextVersion: number,
     state: TState,
-  ): { ok: true; version: number } | { ok: false; actualVersion: number };
+  ): { ok: true } | { ok: false; actualVersion: number };
   runAtomic<T>(fn: () => T): T;
   loadVersions<TState>(domain: string): Array<{ version: number; state: TState }>;
   pruneVersionsAfter(domain: string, maxVersion: number): void;
   saveTransaction<TState>(tx: KernelTransaction<TState>): void;
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
+  loadTransactionById<TState>(txId: string): KernelTransaction<TState> | undefined;
   saveOutboxEffect(effect: OutboxEffectRecord): void;
   loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus }): OutboxEffectRecord[];
+  loadOutboxEffectByKey(domain: string, tenantId: string, idempotencyKey: string): OutboxEffectRecord | undefined;
+  loadOutboxEffectById(effectId: string): OutboxEffectRecord | undefined;
+  transitionOutboxStatus(
+    effectId: string,
+    expectedStatuses: readonly OutboxStatus[],
+    nextRecord: OutboxEffectRecord,
+  ): boolean;
+  allocateNextFencingToken(
+    domain: string,
+    tenantId: string,
+    currentVersion: number,
+    activeSpecHash: string,
+    casMerkleRoot: string,
+  ): number;
+  listDomains(): string[];
   close(): void;
   [key: string]: unknown;
 }
@@ -538,6 +601,7 @@ export interface SqliteStateDriverOptions<TState> {
 
 export declare class SqliteStateDriver<TState = unknown> implements StateDriver<TState> {
   readonly domain: string;
+  readonly store: SqliteKernelStore;
   readonly storeBackedVersions: true;
   constructor(options: SqliteStateDriverOptions<TState>);
   getCurrentVersion(): number;
@@ -547,7 +611,13 @@ export declare class SqliteStateDriver<TState = unknown> implements StateDriver<
   resolveCurrentVersion(actor: ActorContext): Promise<{ version: number; revisionTag?: string }>;
   cloneState(state: TState): TState;
   commitState(nextState: TState, meta: StateCommitMeta): Promise<void>;
-  rollbackState(targetVersion: number, actor: ActorContext, reason: string): Promise<TState>;
+  commitStateSync(nextState: TState, meta: StateCommitMeta): void;
+  rollbackState(
+    targetVersion: number,
+    actor: ActorContext,
+    reason: string,
+    expectedCurrentVersion?: number,
+  ): Promise<TState>;
   getVersionState(version: number): TState | undefined;
 }
 
@@ -564,7 +634,12 @@ export declare class InMemoryStateDriver<TState = unknown> implements StateDrive
   readState(actor: ActorContext): Promise<TState>;
   cloneState(state: TState): TState;
   commitState(nextState: TState, meta: StateCommitMeta): Promise<void>;
-  rollbackState(targetVersion: number, actor: ActorContext, reason: string): Promise<TState>;
+  rollbackState(
+    targetVersion: number,
+    actor: ActorContext,
+    reason: string,
+    expectedCurrentVersion?: number,
+  ): Promise<TState>;
   getVersionState(version: number): TState | undefined;
   restoreVersions(versions: Array<{ version: number; state: TState }>): void;
 }
@@ -582,12 +657,14 @@ export interface StateKernelOptions<TState = unknown> {
 
 export declare class StateKernel<TState = unknown> {
   readonly driver: StateDriver<TState>;
+  readonly store: KernelStore;
   constructor(options: StateKernelOptions<TState>);
   getAgentContext(actor: ActorContext, options?: Record<string, unknown>): Promise<Record<string, unknown>>;
   evolveState(options: Record<string, unknown>): Promise<KernelTransaction<TState>>;
   fulfill(options: Record<string, unknown>): Promise<{ tx: KernelTransaction<TState>; route: string; [key: string]: unknown }>;
   approveTransaction(txId: string, actor: ActorContext, note?: string): Promise<KernelTransaction<TState>>;
   commitTransaction(txId: string, actor: ActorContext): Promise<KernelTransaction<TState>>;
+  rebaseTransaction(txId: string, actor: ActorContext): Promise<KernelTransaction<TState>>;
   undo(actor: ActorContext, reason?: string): Promise<TState>;
   rollbackTo(targetVersion: number, actor: ActorContext, reason?: string, incomingFencingToken?: number): Promise<TState>;
   recordLesson(options: { actor: ActorContext; guidance: string; triggerCodes?: string[]; goalPattern?: string; paramKeys?: string[] }): VeteranLesson;
@@ -601,19 +678,43 @@ export type GuardPresetName = 'strict_write_guard' | 'fast_cache_workflow' | 'mc
 export type SandboxFallbackMode = 'fail_closed' | 'vm_isolated_fallback';
 
 export interface DeclarativeRuleSpec {
-  id: string;
-  description?: string;
+  collectionPath: string;
+  idField?: string;
+  uniqueKey?: boolean | string;
+  requiredFields?: string[];
+  numericBounds?: Array<{ field: string; min?: number; max?: number; code?: string; message?: string }>;
+  requireFlagAbove?: Array<{
+    field: string;
+    threshold?: number;
+    thresholdStatePath?: string;
+    flagField: string;
+    code?: string;
+    message?: string;
+  }>;
+  sumCap?: { field: string; maxTotal?: number; maxTotalStatePath?: string; code?: string; message?: string };
+  allowedValues?: Array<{ field: string; values: ReadonlyArray<string | number | boolean>; code?: string; message?: string }>;
   [key: string]: unknown;
 }
 
 export interface CreateGuardedKernelOptions<TState = Record<string, unknown>> {
-  domain: string;
-  initialState: TState;
+  domain?: string;
+  tenantId?: string;
+  initialState?: TState;
+  driver?: StateDriver<TState>;
   preset?: GuardPresetName;
   dbPath?: string;
+  governanceMode?: 'direct_tx' | 'approval_gate' | 'alang_flow';
+  crystallizationMode?: 'suggest' | 'auto';
+  crystallizationThreshold?: number;
+  declarativeRules?: DeclarativeRuleSpec[];
   rules?: DeclarativeRuleSpec[];
+  validators?: StateValidator<TState>[];
   untrustedPaths?: string[];
+  excludeUntrustedPaths?: string[];
   autoDetectUntrusted?: boolean;
+  verifyRulesWithAlang?: boolean;
+  requireAlang?: boolean;
+  sandboxFallbackMode?: SandboxFallbackMode;
   [key: string]: unknown;
 }
 
@@ -621,7 +722,14 @@ export interface GuardedKernelBundle<TState = Record<string, unknown>> {
   kernel: StateKernel<TState>;
   driver: StateDriver<TState>;
   store: KernelStore;
-  close(): void;
+  preset: GuardPresetName;
+  fieldLabels: Record<string, unknown>;
+  detectedUntrustedPaths: string[];
+  defaultActor: ActorContext;
+  approverActor: ActorContext;
+  generatedAlangSpecs: Array<{ name: string; source: string }>;
+  alangVerificationStatus: 'not_requested' | 'verified_with_z3' | 'skipped_no_numeric_rules' | 'skipped_binary_unavailable';
+  close(): Promise<void>;
   [key: string]: unknown;
 }
 
@@ -640,7 +748,7 @@ export declare const DEFAULT_UNTRUSTED_KEY_PATTERNS: readonly RegExp[];
 export declare function computeCodeDigest(code: string): string;
 export declare function createGuardedKernel<TState = Record<string, unknown>>(
   options: CreateGuardedKernelOptions<TState>,
-): GuardedKernelBundle<TState>;
+): Promise<GuardedKernelBundle<TState>>;
 export declare function createDeclarativeRuleValidator<TState = Record<string, unknown>>(
   rules: DeclarativeRuleSpec[],
 ): StateValidator<TState>;
@@ -648,7 +756,12 @@ export declare function inferFieldLabelsFromSampleState(
   sampleState: unknown,
   options?: Record<string, unknown>,
 ): Record<string, unknown>;
-export declare function emitAlangSpecFromDeclarativeRule(rule: DeclarativeRuleSpec): string;
+export declare function emitAlangSpecFromDeclarativeRule(options: {
+  moduleName?: string;
+  ruleName?: string;
+  spec: DeclarativeRuleSpec;
+  sampleState?: unknown;
+}): string | null;
 export declare function executeIsolatedTransform<TState = unknown>(request: {
   sourceCode: string;
   state: TState;
@@ -714,7 +827,7 @@ export interface StateLoopMcpServerOptions {
 
 export declare class StateLoopMcpServer {
   constructor(options?: StateLoopMcpServerOptions);
-  handleMessage(req: McpJsonRpcRequest): Promise<McpJsonRpcResponse | null>;
+  handleMessage(req: McpJsonRpcRequest | McpJsonRpcRequest[]): Promise<McpJsonRpcResponse | McpJsonRpcResponse[] | null>;
   closeAll(): Promise<void>;
 }
 
@@ -730,6 +843,7 @@ export interface InitWorkspaceOptions {
 
 export interface InitWorkspaceResult {
   workspaceDir: string;
+  agent: SupportedAgentClient;
   projectJsonPath: string;
   dbPath: string;
   created: boolean;
@@ -742,7 +856,9 @@ export declare function initWorkspaceConfig(options: InitWorkspaceOptions): Init
 export interface InspectorServerOptions {
   dbPath: string;
   domain?: string;
+  host?: string;
   port?: number;
+  csrfToken?: string;
 }
 
 export interface InspectorServerHandle {
@@ -764,10 +880,26 @@ export {
   type AlangGateCheckResult,
 } from './firewall.js';
 
+export declare class AlangVerificationError extends Error {
+  readonly code: 'ALANG_VERIFICATION_FAILED';
+  readonly diagnostics: Array<Record<string, unknown>>;
+  constructor(fileOrName: string, diagnostics: Array<Record<string, unknown>>, rawOutput?: string);
+}
+
 export declare class AlangRulePack {
   readonly name: string;
-  static fromSource(name: string, source: string, options?: Record<string, unknown>): Promise<AlangRulePack>;
-  static fromFile(name: string, filePath: string, options?: Record<string, unknown>): Promise<AlangRulePack>;
+  static compileFromSource(name: string, source: string, options?: Record<string, unknown>): Promise<AlangRulePack>;
+  static compileFromFile(filePath: string, options?: Record<string, unknown>): Promise<AlangRulePack>;
+  static loadWithFarkasFallback(
+    filePath: string,
+    certPath: string,
+    options?: Record<string, unknown>,
+  ): Promise<AlangRulePack>;
+  checkRule(unitName: string, input: Record<string, unknown>): { ok: true } | { ok: false; errors: string[] };
+  runTransform(
+    unitName: string,
+    input: Record<string, unknown>,
+  ): { ok: true; value: Record<string, unknown> } | { ok: false; errors: string[] };
   dispose(): Promise<void>;
   [key: string]: unknown;
 }
@@ -826,7 +958,61 @@ export * from './entries/runner.js';
 export * from './entries/legacy.js';
 `;
 
-function build(): void {
+/** 萃取一份 .d.ts 內所有已宣告或具名 re-export 的值級符號名稱 */
+function extractDeclaredValueExports(dtsSource: string): {
+  declaredHere: Set<string>;
+  reexportedHere: Set<string>;
+} {
+  const declaredHere = new Set<string>();
+  const reexportedHere = new Set<string>();
+
+  for (const m of dtsSource.matchAll(/^export\s+declare\s+(?:const|let|var|function|class|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm)) {
+    declaredHere.add(m[1]!);
+  }
+  for (const m of dtsSource.matchAll(/export\s*\{([\s\S]*?)\}\s*from\s*['"][^'"]+['"]/g)) {
+    const body = m[1]!;
+    for (const rawItem of body.split(',')) {
+      const cleaned = rawItem.replace(/\/\/[^\n]*/g, '').trim();
+      if (!cleaned || cleaned.startsWith('type ')) continue;
+      const asParts = cleaned.split(/\s+as\s+/);
+      const exportName = (asParts[1] ?? asParts[0] ?? '').trim();
+      if (exportName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(exportName)) {
+        reexportedHere.add(exportName);
+      }
+    }
+  }
+  return { declaredHere, reexportedHere };
+}
+
+function formatAutoDeclaration(name: string, value: unknown): string {
+  if (typeof value === 'function') {
+    const src = Function.prototype.toString.call(value);
+    const isErrorSub =
+      value.prototype instanceof Error || /Error$/.test(name);
+    const isClass =
+      /^\s*class\b/.test(src) ||
+      isErrorSub ||
+      (/^[A-Z]/.test(name) && value.prototype && Object.getOwnPropertyNames(value.prototype).length > 1);
+    if (isErrorSub) {
+      return `export declare class ${name} extends Error {\n  [key: string]: unknown;\n  constructor(...args: unknown[]);\n}`;
+    }
+    if (isClass) {
+      return `export declare class ${name} {\n  [key: string]: unknown;\n  constructor(...args: unknown[]);\n}`;
+    }
+    return `export declare function ${name}(...args: unknown[]): unknown;`;
+  }
+  return `export declare const ${name}: unknown;`;
+}
+
+interface DtsEntrySpec {
+  id: string;
+  dtsFile: string;
+  mjsFile: string;
+  baseContent: string;
+  isFullIndex?: boolean;
+}
+
+async function build(): Promise<void> {
   if (typeof stripTypeScriptTypes !== 'function') {
     throw new Error('建構 dist/*.mjs 需要 Node.js >= 24（內建 node:module stripTypeScriptTypes）');
   }
@@ -876,28 +1062,99 @@ function build(): void {
     builtCount += 1;
   }
 
-  // 輸出零 .ts 副檔名引用、零 @types/node 外部依賴之標準 TypeScript .d.ts 宣告檔
-  const dtsEntries: Array<{ file: string; content: string }> = [
-    { file: 'src/entries/firewall.d.ts', content: FIREWALL_DTS },
-    { file: 'src/entries/core.d.ts', content: CORE_DTS },
-    { file: 'src/entries/mcp.d.ts', content: MCP_DTS },
-    { file: 'src/entries/alang.d.ts', content: ALANG_DTS },
-    { file: 'src/entries/evolution.d.ts', content: EVOLUTION_DTS },
-    { file: 'src/entries/runner.d.ts', content: RUNNER_DTS },
-    { file: 'src/entries/legacy.d.ts', content: LEGACY_DTS },
-    { file: 'src/index.d.ts', content: FULL_INDEX_DTS },
+  // 輸出零 .ts 副檔名引用、零 @types/node 外部依賴之標準 TypeScript .d.ts 宣告檔，
+  // 並針對每個真實 dist/*.mjs 執行自動 Runtime Export Parity 補齊與幽靈宣告 Fail-Closed 檢核
+  const dtsEntries: DtsEntrySpec[] = [
+    { id: 'firewall', dtsFile: 'src/entries/firewall.d.ts', mjsFile: 'src/entries/firewall.mjs', baseContent: FIREWALL_DTS },
+    { id: 'core', dtsFile: 'src/entries/core.d.ts', mjsFile: 'src/entries/core.mjs', baseContent: CORE_DTS },
+    { id: 'mcp', dtsFile: 'src/entries/mcp.d.ts', mjsFile: 'src/entries/mcp.mjs', baseContent: MCP_DTS },
+    { id: 'alang', dtsFile: 'src/entries/alang.d.ts', mjsFile: 'src/entries/alang.mjs', baseContent: ALANG_DTS },
+    { id: 'evolution', dtsFile: 'src/entries/evolution.d.ts', mjsFile: 'src/entries/evolution.mjs', baseContent: EVOLUTION_DTS },
+    { id: 'runner', dtsFile: 'src/entries/runner.d.ts', mjsFile: 'src/entries/runner.mjs', baseContent: RUNNER_DTS },
+    { id: 'legacy', dtsFile: 'src/entries/legacy.d.ts', mjsFile: 'src/entries/legacy.mjs', baseContent: LEGACY_DTS },
+    { id: 'full', dtsFile: 'src/index.d.ts', mjsFile: 'src/index.mjs', baseContent: FULL_INDEX_DTS, isFullIndex: true },
   ];
+
+  // 記錄每個值級匯出的唯一宣告來源（entries/<id>.js），避免 export * 觸發 TS2308 衝突
+  const canonicalOwnerBySymbol = new Map<string, string>();
+  const allSubpathCoveredSymbols = new Set<string>();
+  let autoAddedCount = 0;
+
   for (const item of dtsEntries) {
-    const normalized = item.content.replace(/\r\n?/g, '\n');
-    if (/from\s+['"][^'"]+\.ts['"]/.test(normalized)) {
-      throw new Error(`Declaration ${item.file} must not import .ts specifiers (breaks standard tsc without allowImportingTsExtensions)`);
+    const modUrl = pathToFileURL(join(DIST_DIR, item.mjsFile)).href;
+    const mod = (await import(modUrl)) as Record<string, unknown>;
+    const runtimeKeys = Object.keys(mod).filter((k) => k !== 'default' && k !== '__esModule').sort();
+    const runtimeKeySet = new Set(runtimeKeys);
+
+    const { declaredHere, reexportedHere } = extractDeclaredValueExports(item.baseContent);
+
+    // 1. Fail-Closed 幽靈宣告防線：手寫 .d.ts 宣告的每個 value export 必須真實存在於執行期模組
+    for (const sym of declaredHere) {
+      if (!runtimeKeySet.has(sym)) {
+        throw new Error(`Phantom .d.ts declaration "${sym}" in ${item.dtsFile} does not exist at runtime in ${item.mjsFile}`);
+      }
+      if (!item.isFullIndex && !canonicalOwnerBySymbol.has(sym)) {
+        canonicalOwnerBySymbol.set(sym, item.id);
+      }
     }
-    const p = join(DIST_DIR, item.file);
+    for (const sym of reexportedHere) {
+      if (!runtimeKeySet.has(sym)) {
+        throw new Error(`Phantom .d.ts re-export "${sym}" in ${item.dtsFile} does not exist at runtime in ${item.mjsFile}`);
+      }
+    }
+
+    const alreadyPresent = new Set<string>([...declaredHere, ...reexportedHere]);
+    if (item.isFullIndex) {
+      for (const sym of allSubpathCoveredSymbols) {
+        alreadyPresent.add(sym);
+      }
+    }
+
+    // 2. 自動補齊所有缺漏的真實執行期匯出，達到 100% Runtime Export Parity
+    const reexportsByOwner = new Map<string, string[]>();
+    const newDecls: string[] = [];
+
+    for (const key of runtimeKeys) {
+      if (alreadyPresent.has(key)) {
+        if (!item.isFullIndex) allSubpathCoveredSymbols.add(key);
+        continue;
+      }
+      const existingOwner = canonicalOwnerBySymbol.get(key);
+      if (existingOwner && !item.isFullIndex) {
+        const list = reexportsByOwner.get(existingOwner) ?? [];
+        list.push(key);
+        reexportsByOwner.set(existingOwner, list);
+      } else {
+        newDecls.push(formatAutoDeclaration(key, mod[key]));
+        if (!item.isFullIndex) {
+          canonicalOwnerBySymbol.set(key, item.id);
+        }
+      }
+      if (!item.isFullIndex) allSubpathCoveredSymbols.add(key);
+      autoAddedCount += 1;
+    }
+
+    const extraLines: string[] = [];
+    if (reexportsByOwner.size > 0 || newDecls.length > 0) {
+      extraLines.push('', '// Auto-generated runtime export parity declarations');
+      for (const [ownerId, names] of reexportsByOwner.entries()) {
+        extraLines.push(`export { ${names.join(', ')} } from './${ownerId}.js';`);
+      }
+      extraLines.push(...newDecls);
+    }
+
+    const normalized = `${item.baseContent.trimEnd()}${extraLines.length > 0 ? `\n${extraLines.join('\n')}` : ''}\n`.replace(/\r\n?/g, '\n');
+    if (/from\s+['"][^'"]+\.ts['"]/.test(normalized)) {
+      throw new Error(`Declaration ${item.dtsFile} must not import .ts specifiers (breaks standard tsc without allowImportingTsExtensions)`);
+    }
+    const p = join(DIST_DIR, item.dtsFile);
     mkdirSync(dirname(p), { recursive: true });
     writeFileSync(p, normalized, 'utf8');
   }
 
-  console.log(`Built ${builtCount} zero-dependency ESM modules + ${dtsEntries.length} standalone .d.ts files into dist/ (Node >= 22.12 compatible).`);
+  console.log(
+    `Built ${builtCount} zero-dependency ESM modules + ${dtsEntries.length} parity-verified .d.ts files (${autoAddedCount} auto-synced runtime exports) into dist/ (Node >= 22.12 compatible).`,
+  );
 }
 
-build();
+await build();

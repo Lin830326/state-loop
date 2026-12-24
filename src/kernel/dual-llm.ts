@@ -77,8 +77,20 @@ function findMatchingUntrustedLabel(
   if (!path) return undefined;
   const direct = fieldLabels[path];
   if (direct && direct.integrityLevel === 'untrusted') return direct;
-  const wildcard = fieldLabels[normalizePathForWildcard(path)];
+  const normalizedPath = normalizePathForWildcard(path);
+  const wildcard = fieldLabels[normalizedPath];
   if (wildcard && wildcard.integrityLevel === 'untrusted') return wildcard;
+  for (const [pattern, label] of Object.entries(fieldLabels)) {
+    if (label.integrityLevel !== 'untrusted') continue;
+    if (
+      path.startsWith(`${pattern}.`) ||
+      path.startsWith(`${pattern}[`) ||
+      normalizedPath.startsWith(`${pattern}.`) ||
+      normalizedPath.startsWith(`${pattern}[`)
+    ) {
+      return label;
+    }
+  }
   return undefined;
 }
 
@@ -181,17 +193,28 @@ export function declassifyExtractedValue<T = unknown>(input: {
         `去汙點閘口拒絕 ${refId}：輸出長度 (${rawExtraction.length}) 超過上限 (${schema.maxLength})`,
       );
     }
-    if (/[\r\n\u0000-\u001f]/.test(rawExtraction)) {
+    if (
+      /[\r\n\u0000-\u001f\u007f\u0085\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/u.test(
+        rawExtraction,
+      ) ||
+      /[\u{E0000}-\u{E007F}]/u.test(rawExtraction)
+    ) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        `去汙點閘口拒絕 ${refId}：偵測到非法控制字元或換行注入`,
+        `去汙點閘口拒絕 ${refId}：偵測到非法控制字元、換行或隱形 Unicode 注入`,
       );
     }
-    const regex = new RegExp(schema.pattern);
+    const rawPattern =
+      schema.pattern instanceof RegExp ? schema.pattern.source : String(schema.pattern);
+    const flags =
+      schema.pattern instanceof RegExp
+        ? schema.pattern.flags.replace(/[gy]/g, '')
+        : '';
+    const regex = new RegExp(`^(?:${rawPattern})$`, flags);
     if (!regex.test(rawExtraction)) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        `去汙點閘口拒絕 ${refId}：輸出不符合正規語法限制 ${schema.pattern}`,
+        `去汙點閘口拒絕 ${refId}：輸出不符合正規語法限制 ${rawPattern}`,
       );
     }
   } else {

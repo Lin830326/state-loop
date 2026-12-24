@@ -128,16 +128,22 @@ export function assertCleanTextField(
       `拆解輸出欄位 "${fieldName}" 不可為空`,
     );
   }
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value)) {
+  if (
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f]/u.test(
+      value,
+    ) ||
+    /[\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/u.test(value)
+  ) {
     throw new EpistemicSecurityError(
       'E_EPISTEMIC_TAINT_VIOLATION',
-      `拆解輸出欄位 "${fieldName}" 含非法控制字元`,
+      `拆解輸出欄位 "${fieldName}" 含非法控制字元或隱形 Unicode 注入（含 U+00AD / BiDi / Variation Selector）`,
     );
   }
-  // 剝除零寬與格式控制字元並 NFKC 正規化後再掃描，防範零寬字元拆詞繞過
+  // 剝除零寬、軟連字元與格式控制字元並 NFKC 正規化後再掃描，防範隱形字元拆詞繞過
   const normalizedForScan = value
     .normalize('NFKC')
-    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '');
+    .replace(/[\u00ad\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFE00-\uFE0F]/gu, '')
+    .replace(/[\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu, '');
   for (const re of PROMPT_INJECTION_PATTERNS) {
     if (re.test(normalizedForScan)) {
       throw new EpistemicSecurityError(

@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { types as utilTypes } from 'node:util';
+import vm from 'node:vm';
 import { Worker } from 'node:worker_threads';
 import type {
   DeterministicExecutionEnv,
@@ -16,11 +19,20 @@ import type {
 } from './aesa-types.ts';
 import type { EpistemicLevel } from './epistemic.ts';
 import {
+  DEFAULT_MAX_JSON_DEPTH,
   DEFAULT_MAX_MEMORY_MB,
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_TIMEOUT_MS,
+  LOCKED_VM_DETERMINISM_BLOCK_SCRIPT,
+  LOCKED_VM_SAFE_CLONE_SCRIPT,
   RuntimeSecurityError,
+  assertMaxJsonDepth,
+  assertSyncPureSourceCode,
   getNodePermissionExecArgv,
+  isOuterSandboxWorkerBlockError,
+  quantizeMemoryBucket,
+  resolveSandboxFallbackMode,
+  type SandboxFallbackMode,
 } from './runtime.ts';
 
 // ============================================================================
@@ -48,13 +60,18 @@ const RANK_TO_EPISTEMIC: EpistemicLevel[] = [
 /**
  * 規範化確定性 JSON 序列化：遞迴排序物件鍵，確保不同屬性插入順序產出完全一致的雜湊。
  */
-export function canonicalJsonStringify(value: unknown): string {
+export function canonicalJsonStringify(value: unknown, _depth = 0): string {
+  if (_depth === 0) {
+    assertMaxJsonDepth(value, DEFAULT_MAX_JSON_DEPTH, 'canonicalJson');
+  }
   if (value === undefined) return 'undefined';
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    const items = value.map((item) => (item === undefined ? 'null' : canonicalJsonStringify(item)));
+    const items = value.map((item) =>
+      item === undefined ? 'null' : canonicalJsonStringify(item, _depth + 1),
+    );
     return `[${items.join(',')}]`;
   }
   const obj = value as Record<string, unknown>;
@@ -63,9 +80,14 @@ export function canonicalJsonStringify(value: unknown): string {
   for (const key of keys) {
     const v = obj[key];
     if (v === undefined) continue;
-    pairs.push(`${JSON.stringify(key)}:${canonicalJsonStringify(v)}`);
+    pairs.push(`${JSON.stringify(key)}:${canonicalJsonStringify(v, _depth + 1)}`);
   }
   return `{${pairs.join(',')}}`;
+}
+
+/** 對含點號／中括號／反斜線的物件鍵名進行跳脫，避免與路徑分隔符混淆 */
+function escapePathSegment(seg: string): string {
+  return seg.replace(/\\/g, '\\\\').replace(/\./g, '\\.').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
 }
 
 /** 計算任意 JSON 值之規範化 SHA-256 十六進位雜湊 */
@@ -75,25 +97,54 @@ export function computeCanonicalDigest(value: unknown): string {
 
 /** 將路徑中的精確陣列索引 `[0]`、`[12]` 正規化為萬用路徑 `[*]` */
 export function normalizePathForWildcard(path: string): string {
-  return path.replace(/\[\d+\]/g, '[*]');
+  return path.replace(/(?<!\\)\[\d+\]/g, '[*]');
 }
 
-/** 將點號與中括號混合路徑（如 `orders[0].items[2].price`）拆解為安全區段陣列 */
+/** 將點號與中括號混合路徑（支援 `\.` / `\[` 跳脫鍵名）拆解為安全區段陣列 */
 function parseCanonicalPath(canonicalPath: string): string[] {
   if (!canonicalPath) return [];
   const segments: string[] = [];
-  const tokenRe = /([^.[\]]+)|\[(\d+)\]/g;
-  let match: RegExpExecArray | null = tokenRe.exec(canonicalPath);
-  while (match !== null) {
-    const seg = match[1] ?? match[2];
-    if (seg !== undefined) {
-      if (DANGEROUS_PATH_KEYS.has(seg)) {
-        throw new RuntimeSecurityError('RUNTIME_DANGEROUS_PATH', `禁止存取危險屬性路徑：${seg}`);
-      }
-      segments.push(seg);
+  let cur = '';
+  let i = 0;
+  const pushCur = (): void => {
+    if (!cur) return;
+    if (DANGEROUS_PATH_KEYS.has(cur)) {
+      throw new RuntimeSecurityError('RUNTIME_DANGEROUS_PATH', `禁止存取危險屬性路徑：${cur}`);
     }
-    match = tokenRe.exec(canonicalPath);
+    segments.push(cur);
+    cur = '';
+  };
+  while (i < canonicalPath.length) {
+    const ch = canonicalPath[i]!;
+    if (ch === '\\' && i + 1 < canonicalPath.length) {
+      cur += canonicalPath[i + 1]!;
+      i += 2;
+      continue;
+    }
+    if (ch === '.') {
+      pushCur();
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      pushCur();
+      const close = canonicalPath.indexOf(']', i + 1);
+      if (close === -1) {
+        cur += canonicalPath.slice(i);
+        break;
+      }
+      const idxSeg = canonicalPath.slice(i + 1, close);
+      if (DANGEROUS_PATH_KEYS.has(idxSeg)) {
+        throw new RuntimeSecurityError('RUNTIME_DANGEROUS_PATH', `禁止存取危險屬性路徑：${idxSeg}`);
+      }
+      if (idxSeg.length > 0) segments.push(idxSeg);
+      i = close + 1;
+      continue;
+    }
+    cur += ch;
+    i += 1;
   }
+  pushCur();
   return segments;
 }
 
@@ -129,6 +180,8 @@ export function readPathAt(root: unknown, canonicalPath: string): { exists: bool
  * 計算兩個狀態物件間的精確差異路徑（保留陣列索引 `[0]`、`[1]`，供 SSI 衝突檢測使用）。
  */
 export function computeExactDiffPaths(before: unknown, after: unknown): string[] {
+  assertMaxJsonDepth(before, DEFAULT_MAX_JSON_DEPTH, 'beforeState');
+  assertMaxJsonDepth(after, DEFAULT_MAX_JSON_DEPTH, 'afterState');
   const paths = new Set<string>();
 
   const walk = (a: unknown, b: unknown, prefix: string): void => {
@@ -161,7 +214,8 @@ export function computeExactDiffPaths(before: unknown, after: unknown): string[]
     const objB = b as Record<string, unknown>;
     const keys = new Set([...Object.keys(objA), ...Object.keys(objB)]);
     for (const key of keys) {
-      const nextPrefix = prefix ? `${prefix}.${key}` : key;
+      const escaped = escapePathSegment(key);
+      const nextPrefix = prefix ? `${prefix}.${escaped}` : escaped;
       walk(objA[key], objB[key], nextPrefix);
     }
   };
@@ -442,6 +496,322 @@ export function checkSSIConflict(
 // 4. 零能力 SSI Worker 執行緒池（含 Read/Write/Absence/Keyset Proxy）
 // ============================================================================
 
+const SSI_HARNESS_SCRIPT = `(function() {
+  const _JSONParse = JSON.parse;
+  const _JSONStringify = JSON.stringify;
+  const _ObjectCreate = Object.create;
+  const _ObjectFreeze = Object.freeze;
+  const _ObjectKeys = Object.keys;
+  const _HasOwn = Object.prototype.hasOwnProperty;
+  const _ArrayIsArray = Array.isArray;
+  const _ArrayFrom = Array.from;
+  const _ArraySort = Array.prototype.sort;
+  const _ArrayPush = Array.prototype.push;
+  const _ArrayJoin = Array.prototype.join;
+  const _Map = Map;
+  const _MapSet = Map.prototype.set;
+  const _MapGet = Map.prototype.get;
+  const _MapHas = Map.prototype.has;
+  const _MapForEach = Map.prototype.forEach;
+  const _Set = Set;
+  const _SetAdd = Set.prototype.add;
+  const _SetHas = Set.prototype.has;
+  const _WeakMap = WeakMap;
+  const _WeakMapGet = WeakMap.prototype.get;
+  const _WeakMapSet = WeakMap.prototype.set;
+  const _Proxy = Proxy;
+  const _ReflectGet = Reflect.get;
+  const _ReflectOwnKeys = Reflect.ownKeys;
+  const _ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+  const _ReflectSet = Reflect.set;
+  const _ReflectDeleteProperty = Reflect.deleteProperty;
+  const _ReflectDefineProperty = Reflect.defineProperty;
+  const _ReflectSetPrototypeOf = Reflect.setPrototypeOf;
+  const _ReflectPreventExtensions = Reflect.preventExtensions;
+  const _String = String;
+  const _FromCharCode = String.fromCharCode;
+  const _Error = Error;
+  const _TypeError = TypeError;
+  const _RegExpTest = RegExp.prototype.test;
+  const _INDEX_RE = /^(0|[1-9]\\d*)$/;
+  const MUTATING_ARRAY_METHODS = new _Set(["push","pop","shift","unshift","splice","sort","reverse","fill","copyWithin"]);
+  const IGNORED_PROPS = new _Set(["toJSON","then","valueOf","toString"]);
+  let armedJob = null;
+  function canonicalJson(val) {
+    if (val === undefined) return "undefined";
+    if (val === null || typeof val !== "object") return _JSONStringify(val);
+    if (_ArrayIsArray(val)) {
+      const parts = [];
+      for (let i = 0; i < val.length; i++) _ArrayPush.call(parts, val[i] === undefined ? "null" : canonicalJson(val[i]));
+      return "[" + _ArrayJoin.call(parts, ",") + "]";
+    }
+    const keys = _ArraySort.call(_ObjectKeys(val));
+    const pairs = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (val[k] === undefined) continue;
+      _ArrayPush.call(pairs, _JSONStringify(k) + ":" + canonicalJson(val[k]));
+    }
+    return "{" + _ArrayJoin.call(pairs, ",") + "}";
+  }
+  function escapeSeg(seg) {
+    const s = _String(seg);
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      if (code === 92 || code === 46 || code === 91 || code === 93) out += _FromCharCode(92) + s[i];
+      else out += s[i];
+    }
+    return out;
+  }
+  function joinPath(base, prop, isArray) {
+    if (isArray && _RegExpTest.call(_INDEX_RE, prop)) {
+      return base ? base + "[" + prop + "]" : "[" + prop + "]";
+    }
+    const seg = escapeSeg(prop);
+    return base ? base + "." + seg : seg;
+  }
+  function throwReadOnlyError(op, path) {
+    const e = new _Error("唯讀工具禁止對狀態執行 " + op + " 操作：" + (path || "<root>"));
+    e.name = "ReadOnlyMutationError";
+    e.code = "RUNTIME_READONLY_MUTATION_VIOLATION";
+    throw e;
+  }
+  function serializeErr(err) {
+    let errorName = "Error";
+    let errorCode = "RUNTIME_EXECUTION_ERROR";
+    let errorMessage = "Execution error";
+    try {
+      if (err && typeof err.name === "string" && err.name) errorName = err.name;
+      else if (err && err.name !== undefined) errorName = _String(err.name);
+    } catch (_) {}
+    try {
+      if (err && typeof err.code === "string" && err.code) errorCode = err.code;
+      else if (err && err.code !== undefined) errorCode = _String(err.code);
+    } catch (_) {}
+    try {
+      if (err && typeof err.message === "string") errorMessage = err.message;
+      else if (err && err.message !== undefined) errorMessage = _String(err.message);
+      else errorMessage = _String(err);
+    } catch (_) { errorMessage = "Unserializable guest exception"; }
+    const env = _ObjectCreate(null);
+    env.ok = false;
+    env.errorName = errorName;
+    env.errorCode = errorCode;
+    env.errorMessage = errorMessage;
+    return _JSONStringify(env);
+  }
+  const trampolineKey = "__sl_ssi_exec";
+  Object.defineProperty(globalThis, trampolineKey, {
+    value: function() {
+      const job = armedJob;
+      armedJob = null;
+      if (!job) throw new _TypeError("NOT_ARMED");
+      try {
+        return job();
+      } catch (err) {
+        return serializeErr(err);
+      }
+    },
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+  return {
+    trampolineKey: trampolineKey,
+    arm: function(fn, sJson, pJson, eJson, readOnly, actionsObj) {
+      const __rawState = _JSONParse(sJson);
+      const __params = _JSONParse(pJson);
+      const __env = _ObjectFreeze(_JSONParse(eJson));
+      const __actions = actionsObj ? _ObjectFreeze(actionsObj) : null;
+      const __pointReads = new _Map();
+      const __absenceReads = new _Set();
+      const __containerKeysets = new _Map();
+      const __vmWritePaths = new _Set();
+      const __proxyCache = new _WeakMap();
+      let __trackingEnabled = true;
+      function recordContainerKeyset(target, path) {
+        if (!__trackingEnabled) return;
+        const keys = _ArraySort.call(_ObjectKeys(target));
+        const entry = _ObjectCreate(null);
+        entry.keysJson = canonicalJson(keys);
+        if (_ArrayIsArray(target)) entry.length = target.length;
+        _MapSet.call(__containerKeysets, path, entry);
+      }
+      function wrapProxy(target, path, isReadOnly) {
+        if (target === null || typeof target !== "object") return target;
+        let byPath = _WeakMapGet.call(__proxyCache, target);
+        if (byPath && _MapHas.call(byPath, path)) return _MapGet.call(byPath, path);
+        const isArr = _ArrayIsArray(target);
+        const proxy = new _Proxy(target, {
+          get(t, prop, receiver) {
+            if (typeof prop === "symbol") {
+              return _ReflectGet(t, prop, receiver);
+            }
+            if (isArr) {
+              if (isReadOnly && _SetHas.call(MUTATING_ARRAY_METHODS, prop)) {
+                return function() { throwReadOnlyError("Array." + prop, path); };
+              }
+              if (prop === "length") {
+                recordContainerKeyset(t, path);
+                return t.length;
+              }
+              if (!_HasOwn.call(t, prop) && typeof t[prop] === "function") {
+                return _ReflectGet(t, prop, receiver);
+              }
+            }
+            const childPath = joinPath(path, prop, isArr);
+            if (!_HasOwn.call(t, prop)) {
+              if (_SetHas.call(IGNORED_PROPS, prop)) {
+                return _ReflectGet(t, prop, receiver);
+              }
+              if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);
+              const protoVal = _ReflectGet(t, prop, receiver);
+              return typeof protoVal === "function" ? protoVal : undefined;
+            }
+            const val = t[prop];
+            if (val === undefined) {
+              if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);
+              return undefined;
+            }
+            if (val === null || typeof val !== "object") {
+              if (__trackingEnabled) _MapSet.call(__pointReads, childPath, canonicalJson(val));
+              return val;
+            }
+            return wrapProxy(val, childPath, isReadOnly);
+          },
+          getOwnPropertyDescriptor(t, prop) {
+            const desc = _ReflectGetOwnPropertyDescriptor(t, prop);
+            if (typeof prop === "symbol") {
+              return desc;
+            }
+            if (isArr && prop === "length") {
+              recordContainerKeyset(t, path);
+              return desc;
+            }
+            const childPath = joinPath(path, prop, isArr);
+            if (!desc) {
+              if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);
+              return undefined;
+            }
+            if ("value" in desc) {
+              const val = desc.value;
+              if (val === undefined) {
+                if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);
+                return desc;
+              }
+              if (val === null || typeof val !== "object") {
+                if (__trackingEnabled) _MapSet.call(__pointReads, childPath, canonicalJson(val));
+                return desc;
+              }
+              return {
+                configurable: desc.configurable,
+                enumerable: desc.enumerable,
+                writable: desc.writable,
+                value: wrapProxy(val, childPath, isReadOnly),
+              };
+            }
+            return desc;
+          },
+          has(t, prop) {
+            if (typeof prop === "string" && __trackingEnabled) {
+              const childPath = joinPath(path, prop, isArr);
+              if (_HasOwn.call(t, prop) && t[prop] !== undefined) {
+                const v = t[prop];
+                if (v === null || typeof v !== "object") _MapSet.call(__pointReads, childPath, canonicalJson(v));
+              } else {
+                _SetAdd.call(__absenceReads, childPath);
+              }
+            }
+            return _HasOwn.call(t, prop);
+          },
+          ownKeys(t) {
+            recordContainerKeyset(t, path);
+            return _ReflectOwnKeys(t);
+          },
+          set(t, prop, val) {
+            const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;
+            if (isReadOnly) throwReadOnlyError("set", childPath);
+            if (__trackingEnabled && typeof prop === "string") _SetAdd.call(__vmWritePaths, childPath);
+            return _ReflectSet(t, prop, val);
+          },
+          deleteProperty(t, prop) {
+            const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;
+            if (isReadOnly) throwReadOnlyError("delete", childPath);
+            if (__trackingEnabled && typeof prop === "string") _SetAdd.call(__vmWritePaths, childPath);
+            return _ReflectDeleteProperty(t, prop);
+          },
+          defineProperty(t, prop, desc) {
+            const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;
+            if (isReadOnly) throwReadOnlyError("defineProperty", childPath);
+            if (__trackingEnabled && typeof prop === "string") _SetAdd.call(__vmWritePaths, childPath);
+            return _ReflectDefineProperty(t, prop, desc);
+          },
+          setPrototypeOf(t, proto) {
+            if (isReadOnly) throwReadOnlyError("setPrototypeOf", path);
+            return _ReflectSetPrototypeOf(t, proto);
+          },
+          preventExtensions(t) {
+            if (isReadOnly) throwReadOnlyError("preventExtensions", path);
+            return _ReflectPreventExtensions(t);
+          },
+        });
+        if (!byPath) {
+          byPath = new _Map();
+          _WeakMapSet.call(__proxyCache, target, byPath);
+        }
+        _MapSet.call(byPath, path, proxy);
+        return proxy;
+      }
+      const stateProxy = wrapProxy(__rawState, "", readOnly);
+      armedJob = function() {
+        if (typeof fn !== "function") {
+          throw new _TypeError(readOnly ? "唯讀工具必須是一個函式 (state, params, env) => result" : "轉換程式必須是一個函式 (state, params, actions, env) => nextState");
+        }
+        const out = readOnly ? fn(stateProxy, __params, __env) : fn(stateProxy, __params, __actions, __env);
+        __trackingEnabled = false;
+        let resultJson;
+        if (readOnly) {
+          resultJson = out === undefined ? "null" : _JSONStringify(out);
+          if (typeof resultJson !== "string") { throw new _TypeError("唯讀工具回傳值無法序列化為 JSON"); }
+        } else {
+          if (out === undefined || out === null || typeof out !== "object") { throw new _TypeError("轉換函式必須回傳新狀態物件"); }
+          resultJson = _JSONStringify(out);
+          if (typeof resultJson !== "string") { throw new _TypeError("轉換函式回傳值無法序列化為 JSON"); }
+        }
+        const pointReads = [];
+        _MapForEach.call(__pointReads, function(canonicalVal, p) {
+          const item = _ObjectCreate(null);
+          item.path = p;
+          item.canonicalVal = canonicalVal;
+          _ArrayPush.call(pointReads, item);
+        });
+        const containerKeysetReads = [];
+        _MapForEach.call(__containerKeysets, function(entry, p) {
+          const item = _ObjectCreate(null);
+          item.path = p;
+          item.keysJson = entry.keysJson;
+          if (entry.length !== undefined) item.length = entry.length;
+          _ArrayPush.call(containerKeysetReads, item);
+        });
+        const witnessObj = _ObjectCreate(null);
+        witnessObj.pointReads = pointReads;
+        witnessObj.absenceReads = _ArrayFrom(__absenceReads);
+        witnessObj.containerKeysetReads = containerKeysetReads;
+        witnessObj.vmWritePaths = _ArrayFrom(__vmWritePaths);
+        const env = _ObjectCreate(null);
+        env.ok = true;
+        env.resultJson = resultJson;
+        env.rawWitnessJson = _JSONStringify(witnessObj);
+        return _JSONStringify(env);
+      };
+    },
+    armError: function(errVal) {
+      armedJob = function() { throw errVal; };
+    },
+  };
+})();`;
+
 const SSI_WORKER_SCRIPT = `
 'use strict';
 const { parentPort } = require('node:worker_threads');
@@ -539,7 +909,7 @@ parentPort.on('message', (req) => {
       { timeout: timeoutMs },
     );
 
-    // 注入安全結構化深拷貝（structuredClone）
+    // 注入完整安全結構化深拷貝（structuredClone：保留 RegExp / Map / Set / ArrayBuffer / TypedArray）
     vm.runInContext(
       '(function() {' +
       '  function cloneValue(val, seen) {' +
@@ -560,6 +930,33 @@ parentPort.on('message', (req) => {
       '      }' +
       '      return arr;' +
       '    }' +
+      '    if (val instanceof RegExp) {' +
+      '      const re = new RegExp(val.source, val.flags);' +
+      '      seen.set(val, re);' +
+      '      return re;' +
+      '    }' +
+      '    if (val instanceof Map) {' +
+      '      const m = new Map();' +
+      '      seen.set(val, m);' +
+      '      val.forEach(function(v, k) { m.set(cloneValue(k, seen), cloneValue(v, seen)); });' +
+      '      return m;' +
+      '    }' +
+      '    if (val instanceof Set) {' +
+      '      const s = new Set();' +
+      '      seen.set(val, s);' +
+      '      val.forEach(function(v) { s.add(cloneValue(v, seen)); });' +
+      '      return s;' +
+      '    }' +
+      '    if (typeof ArrayBuffer !== "undefined" && val instanceof ArrayBuffer) {' +
+      '      const copy = val.slice(0);' +
+      '      seen.set(val, copy);' +
+      '      return copy;' +
+      '    }' +
+      '    if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(val)) {' +
+      '      const copy = new val.constructor(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));' +
+      '      seen.set(val, copy);' +
+      '      return copy;' +
+      '    }' +
       '    const out = {};' +
       '    seen.set(val, out);' +
       '    const keys = Object.keys(val);' +
@@ -577,313 +974,18 @@ parentPort.on('message', (req) => {
       { timeout: timeoutMs },
     );
 
-    // 在不受 guest 觸及的可信閉包內建置 SSI Proxy 與見證收集器：
-    // 1. 預先捕獲所有核心 intrinsics，防止 guest 透過原型污染偽造見證
-    // 2. 絕不在 globalThis 暴露 __stopTracking / __collectWitnessJson / __rawState
-    // 3. 補齊 getOwnPropertyDescriptor 與 preventExtensions trap，防堵繞過 get 讀取或取出未包裝巢狀參照
-    const harness = vm.runInContext(
+    // 在不受 guest 觸及的可信閉包內建置 SSI Proxy 與見證收集器（單一事實來源 SSI_HARNESS_SCRIPT）
+    const harness = vm.runInContext(${JSON.stringify(SSI_HARNESS_SCRIPT)}, ctx, { timeout: timeoutMs });
+
+    // 凍結核心原型，徹底杜絕 guest 透過 Object.prototype getter / 偽鍵洩漏裸物件或繞過 absenceReads 幻讀檢測
+    vm.runInContext(
       '(function() {' +
-      '  const _JSONParse = JSON.parse;' +
-      '  const _JSONStringify = JSON.stringify;' +
-      '  const _ObjectCreate = Object.create;' +
-      '  const _ObjectFreeze = Object.freeze;' +
-      '  const _ObjectKeys = Object.keys;' +
-      '  const _HasOwn = Object.prototype.hasOwnProperty;' +
-      '  const _ArrayIsArray = Array.isArray;' +
-      '  const _ArrayFrom = Array.from;' +
-      '  const _ArraySort = Array.prototype.sort;' +
-      '  const _ArrayPush = Array.prototype.push;' +
-      '  const _ArrayJoin = Array.prototype.join;' +
-      '  const _Map = Map;' +
-      '  const _MapSet = Map.prototype.set;' +
-      '  const _MapGet = Map.prototype.get;' +
-      '  const _MapHas = Map.prototype.has;' +
-      '  const _MapForEach = Map.prototype.forEach;' +
-      '  const _Set = Set;' +
-      '  const _SetAdd = Set.prototype.add;' +
-      '  const _SetHas = Set.prototype.has;' +
-      '  const _WeakMap = WeakMap;' +
-      '  const _WeakMapGet = WeakMap.prototype.get;' +
-      '  const _WeakMapSet = WeakMap.prototype.set;' +
-      '  const _Proxy = Proxy;' +
-      '  const _ReflectGet = Reflect.get;' +
-      '  const _ReflectHas = Reflect.has;' +
-      '  const _ReflectOwnKeys = Reflect.ownKeys;' +
-      '  const _ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;' +
-      '  const _ReflectSet = Reflect.set;' +
-      '  const _ReflectDeleteProperty = Reflect.deleteProperty;' +
-      '  const _ReflectDefineProperty = Reflect.defineProperty;' +
-      '  const _ReflectSetPrototypeOf = Reflect.setPrototypeOf;' +
-      '  const _ReflectPreventExtensions = Reflect.preventExtensions;' +
-      '  const _String = String;' +
-      '  const _Error = Error;' +
-      '  const _TypeError = TypeError;' +
-      '  const _RegExpTest = RegExp.prototype.test;' +
-      '  const _INDEX_RE = /^(0|[1-9]\\d*)$/;'+
-      '  const MUTATING_ARRAY_METHODS = new _Set(["push","pop","shift","unshift","splice","sort","reverse","fill","copyWithin"]);' +
-      '  const IGNORED_PROPS = new _Set(["toJSON","then","valueOf","toString"]);' +
-      '  let armedJob = null;' +
-      '  function canonicalJson(val) {' +
-      '    if (val === undefined) return "undefined";' +
-      '    if (val === null || typeof val !== "object") return _JSONStringify(val);' +
-      '    if (_ArrayIsArray(val)) {' +
-      '      const parts = [];' +
-      '      for (let i = 0; i < val.length; i++) _ArrayPush.call(parts, val[i] === undefined ? "null" : canonicalJson(val[i]));' +
-      '      return "[" + _ArrayJoin.call(parts, ",") + "]";' +
-      '    }' +
-      '    const keys = _ArraySort.call(_ObjectKeys(val));' +
-      '    const pairs = [];' +
-      '    for (let i = 0; i < keys.length; i++) {' +
-      '      const k = keys[i];' +
-      '      if (val[k] === undefined) continue;' +
-      '      _ArrayPush.call(pairs, _JSONStringify(k) + ":" + canonicalJson(val[k]));' +
-      '    }' +
-      '    return "{" + _ArrayJoin.call(pairs, ",") + "}";' +
-      '  }' +
-      '  function joinPath(base, prop, isArray) {' +
-      '    if (isArray && _RegExpTest.call(_INDEX_RE, prop)) {' +
-      '      return base ? base + "[" + prop + "]" : "[" + prop + "]";' +
-      '    }' +
-      '    return base ? base + "." + prop : prop;' +
-      '  }' +
-      '  function throwReadOnlyError(op, path) {' +
-      '    const e = new _Error("唯讀工具禁止對狀態執行 " + op + " 操作：" + (path || "<root>"));' +
-      '    e.name = "ReadOnlyMutationError";' +
-      '    e.code = "RUNTIME_READONLY_MUTATION_VIOLATION";' +
-      '    throw e;' +
-      '  }' +
-      '  function serializeErr(err) {' +
-      '    let errorName = "Error";' +
-      '    let errorCode = "RUNTIME_EXECUTION_ERROR";' +
-      '    let errorMessage = "Execution error";' +
-      '    try {' +
-      '      if (err && typeof err.name === "string" && err.name) errorName = err.name;' +
-      '      else if (err && err.name !== undefined) errorName = _String(err.name);' +
-      '    } catch (_) {}' +
-      '    try {' +
-      '      if (err && typeof err.code === "string" && err.code) errorCode = err.code;' +
-      '      else if (err && err.code !== undefined) errorCode = _String(err.code);' +
-      '    } catch (_) {}' +
-      '    try {' +
-      '      if (err && typeof err.message === "string") errorMessage = err.message;' +
-      '      else if (err && err.message !== undefined) errorMessage = _String(err.message);' +
-      '      else errorMessage = _String(err);' +
-      '    } catch (_) { errorMessage = "Unserializable guest exception"; }' +
-      '    const env = _ObjectCreate(null);' +
-      '    env.ok = false;' +
-      '    env.errorName = errorName;' +
-      '    env.errorCode = errorCode;' +
-      '    env.errorMessage = errorMessage;' +
-      '    return _JSONStringify(env);' +
-      '  }' +
-      '  const trampolineKey = "__sl_ssi_exec";' +
-      '  Object.defineProperty(globalThis, trampolineKey, {' +
-      '    value: function() {' +
-      '      const job = armedJob;' +
-      '      armedJob = null;' +
-      '      if (!job) throw new _TypeError("NOT_ARMED");' +
-      '      try {' +
-      '        return job();' +
-      '      } catch (err) {' +
-      '        return serializeErr(err);' +
-      '      }' +
-      '    },' +
-      '    writable: false,' +
-      '    configurable: false,' +
-      '    enumerable: false,' +
-      '  });' +
-      '  return {' +
-      '    trampolineKey: trampolineKey,' +
-      '    arm: function(fn, sJson, pJson, eJson, readOnly, actionsObj) {' +
-      '      const __rawState = _JSONParse(sJson);' +
-      '      const __params = _JSONParse(pJson);' +
-      '      const __env = _ObjectFreeze(_JSONParse(eJson));' +
-      '      const __actions = actionsObj ? _ObjectFreeze(actionsObj) : null;' +
-      '      const __pointReads = new _Map();' +
-      '      const __absenceReads = new _Set();' +
-      '      const __containerKeysets = new _Map();' +
-      '      const __vmWritePaths = new _Set();' +
-      '      const __proxyCache = new _WeakMap();' +
-      '      let __trackingEnabled = true;' +
-      '      function recordContainerKeyset(target, path) {' +
-      '        if (!__trackingEnabled) return;' +
-      '        const keys = _ArraySort.call(_ObjectKeys(target));' +
-      '        const entry = _ObjectCreate(null);' +
-      '        entry.keysJson = canonicalJson(keys);' +
-      '        if (_ArrayIsArray(target)) entry.length = target.length;' +
-      '        _MapSet.call(__containerKeysets, path, entry);' +
-      '      }' +
-      '      function wrapProxy(target, path, isReadOnly) {' +
-      '        if (target === null || typeof target !== "object") return target;' +
-      '        let byPath = _WeakMapGet.call(__proxyCache, target);' +
-      '        if (byPath && _MapHas.call(byPath, path)) return _MapGet.call(byPath, path);' +
-      '        const isArr = _ArrayIsArray(target);' +
-      '        const proxy = new _Proxy(target, {' +
-      '          get(t, prop) {' +
-      '            if (typeof prop === "symbol" || _SetHas.call(IGNORED_PROPS, prop)) {' +
-      '              return _ReflectGet(t, prop, t);' +
-      '            }' +
-      '            if (isArr) {' +
-      '              if (isReadOnly && _SetHas.call(MUTATING_ARRAY_METHODS, prop)) {' +
-      '                return function() { throwReadOnlyError("Array." + prop, path); };' +
-      '              }' +
-      '              if (prop === "length") {' +
-      '                recordContainerKeyset(t, path);' +
-      '                return t.length;' +
-      '              }' +
-      '              if (!_HasOwn.call(t, prop) && typeof t[prop] === "function") {' +
-      '                return t[prop];' +
-      '              }' +
-      '            }' +
-      '            const childPath = joinPath(path, prop, isArr);' +
-      '            if (!_HasOwn.call(t, prop)) {' +
-      '              if (prop in t) {' +
-      '                return _ReflectGet(t, prop, t);' +
-      '              }' +
-      '              if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);' +
-      '              return undefined;' +
-      '            }' +
-      '            const val = t[prop];' +
-      '            if (val === undefined) {' +
-      '              if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);' +
-      '              return undefined;' +
-      '            }' +
-      '            if (val === null || typeof val !== "object") {' +
-      '              if (__trackingEnabled) _MapSet.call(__pointReads, childPath, canonicalJson(val));' +
-      '              return val;' +
-      '            }' +
-      '            return wrapProxy(val, childPath, isReadOnly);' +
-      '          },' +
-      '          getOwnPropertyDescriptor(t, prop) {' +
-      '            const desc = _ReflectGetOwnPropertyDescriptor(t, prop);' +
-      '            if (typeof prop === "symbol" || _SetHas.call(IGNORED_PROPS, prop)) {' +
-      '              return desc;' +
-      '            }' +
-      '            if (isArr && prop === "length") {' +
-      '              recordContainerKeyset(t, path);' +
-      '              return desc;' +
-      '            }' +
-      '            const childPath = joinPath(path, prop, isArr);' +
-      '            if (!desc) {' +
-      '              if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);' +
-      '              return undefined;' +
-      '            }' +
-      '            if ("value" in desc) {' +
-      '              const val = desc.value;' +
-      '              if (val === undefined) {' +
-      '                if (__trackingEnabled) _SetAdd.call(__absenceReads, childPath);' +
-      '                return desc;' +
-      '              }' +
-      '              if (val === null || typeof val !== "object") {' +
-      '                if (__trackingEnabled) _MapSet.call(__pointReads, childPath, canonicalJson(val));' +
-      '                return desc;' +
-      '              }' +
-      '              return {' +
-      '                configurable: desc.configurable,' +
-      '                enumerable: desc.enumerable,' +
-      '                writable: desc.writable,' +
-      '                value: wrapProxy(val, childPath, isReadOnly),' +
-      '              };' +
-      '            }' +
-      '            return desc;' +
-      '          },' +
-      '          has(t, prop) {' +
-      '            if (typeof prop === "string" && __trackingEnabled) {' +
-      '              const childPath = joinPath(path, prop, isArr);' +
-      '              if (_HasOwn.call(t, prop) && t[prop] !== undefined) {' +
-      '                const v = t[prop];' +
-      '                if (v === null || typeof v !== "object") _MapSet.call(__pointReads, childPath, canonicalJson(v));' +
-      '              } else if (!(prop in t)) {' +
-      '                _SetAdd.call(__absenceReads, childPath);' +
-      '              }' +
-      '            }' +
-      '            return _ReflectHas(t, prop);' +
-      '          },' +
-      '          ownKeys(t) {' +
-      '            recordContainerKeyset(t, path);' +
-      '            return _ReflectOwnKeys(t);' +
-      '          },' +
-      '          set(t, prop, val) {' +
-      '            const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
-      '            if (isReadOnly) throwReadOnlyError("set", childPath);' +
-      '            if (__trackingEnabled && typeof prop === "string") _SetAdd.call(__vmWritePaths, childPath);' +
-      '            return _ReflectSet(t, prop, val);' +
-      '          },' +
-      '          deleteProperty(t, prop) {' +
-      '            const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
-      '            if (isReadOnly) throwReadOnlyError("delete", childPath);' +
-      '            if (__trackingEnabled && typeof prop === "string") _SetAdd.call(__vmWritePaths, childPath);' +
-      '            return _ReflectDeleteProperty(t, prop);' +
-      '          },' +
-      '          defineProperty(t, prop, desc) {' +
-      '            const childPath = typeof prop === "string" ? joinPath(path, prop, isArr) : path;' +
-      '            if (isReadOnly) throwReadOnlyError("defineProperty", childPath);' +
-      '            if (__trackingEnabled && typeof prop === "string") _SetAdd.call(__vmWritePaths, childPath);' +
-      '            return _ReflectDefineProperty(t, prop, desc);' +
-      '          },' +
-      '          setPrototypeOf(t, proto) {' +
-      '            if (isReadOnly) throwReadOnlyError("setPrototypeOf", path);' +
-      '            return _ReflectSetPrototypeOf(t, proto);' +
-      '          },' +
-      '          preventExtensions(t) {' +
-      '            if (isReadOnly) throwReadOnlyError("preventExtensions", path);' +
-      '            return _ReflectPreventExtensions(t);' +
-      '          },' +
-      '        });' +
-      '        if (!byPath) {' +
-      '          byPath = new _Map();' +
-      '          _WeakMapSet.call(__proxyCache, target, byPath);' +
-      '        }' +
-      '        _MapSet.call(byPath, path, proxy);' +
-      '        return proxy;' +
-      '      }' +
-      '      const stateProxy = wrapProxy(__rawState, "", readOnly);' +
-      '      armedJob = function() {' +
-      '        if (typeof fn !== "function") {' +
-      '          throw new _TypeError(readOnly ? "唯讀工具必須是一個函式 (state, params, env) => result" : "轉換程式必須是一個函式 (state, params, actions, env) => nextState");' +
-      '        }' +
-      '        const out = readOnly ? fn(stateProxy, __params, __env) : fn(stateProxy, __params, __actions, __env);' +
-      '        __trackingEnabled = false;' +
-      '        let resultJson;' +
-      '        if (readOnly) {' +
-      '          resultJson = out === undefined ? "null" : _JSONStringify(out);' +
-      '          if (typeof resultJson !== "string") { throw new _TypeError("唯讀工具回傳值無法序列化為 JSON"); }' +
-      '        } else {' +
-      '          if (out === undefined || out === null || typeof out !== "object") { throw new _TypeError("轉換函式必須回傳新狀態物件"); }' +
-      '          resultJson = _JSONStringify(out);' +
-      '          if (typeof resultJson !== "string") { throw new _TypeError("轉換函式回傳值無法序列化為 JSON"); }' +
-      '        }' +
-      '        const pointReads = [];' +
-      '        _MapForEach.call(__pointReads, function(canonicalVal, p) {' +
-      '          const item = _ObjectCreate(null);' +
-      '          item.path = p;' +
-      '          item.canonicalVal = canonicalVal;' +
-      '          _ArrayPush.call(pointReads, item);' +
-      '        });' +
-      '        const containerKeysetReads = [];' +
-      '        _MapForEach.call(__containerKeysets, function(entry, p) {' +
-      '          const item = _ObjectCreate(null);' +
-      '          item.path = p;' +
-      '          item.keysJson = entry.keysJson;' +
-      '          if (entry.length !== undefined) item.length = entry.length;' +
-      '          _ArrayPush.call(containerKeysetReads, item);' +
-      '        });' +
-      '        const witnessObj = _ObjectCreate(null);' +
-      '        witnessObj.pointReads = pointReads;' +
-      '        witnessObj.absenceReads = _ArrayFrom(__absenceReads);' +
-      '        witnessObj.containerKeysetReads = containerKeysetReads;' +
-      '        witnessObj.vmWritePaths = _ArrayFrom(__vmWritePaths);' +
-      '        const env = _ObjectCreate(null);' +
-      '        env.ok = true;' +
-      '        env.resultJson = resultJson;' +
-      '        env.rawWitnessJson = _JSONStringify(witnessObj);' +
-      '        return _JSONStringify(env);' +
-      '      };' +
-      '    },' +
-      '    armError: function(errVal) {' +
-      '      armedJob = function() { throw errVal; };' +
-      '    },' +
-      '  };' +
+      '  Object.freeze(Object.prototype);' +
+      '  Object.freeze(Array.prototype);' +
+      '  Object.freeze(Function.prototype);' +
+      '  Object.freeze(String.prototype);' +
+      '  Object.freeze(Number.prototype);' +
+      '  Object.freeze(Boolean.prototype);' +
       '})();',
       ctx,
       { timeout: timeoutMs },
@@ -1026,31 +1128,39 @@ interface PooledSSIWorkerEntry {
  */
 export class SSIZeroCapabilityWorkerPool {
   private readonly maxIdlePerBucket: number;
+  private readonly maxTotalIdle: number;
   private readonly idleBuckets = new Map<number, PooledSSIWorkerEntry[]>();
+  private readonly idleLru: PooledSSIWorkerEntry[] = [];
   private reqSeq = 0;
 
-  constructor(maxIdlePerBucket = 4) {
+  constructor(maxIdlePerBucket = 4, maxTotalIdle = 8) {
     this.maxIdlePerBucket = Math.max(1, maxIdlePerBucket);
+    this.maxTotalIdle = Math.max(this.maxIdlePerBucket, maxTotalIdle);
   }
 
   private evictEntry(entry: PooledSSIWorkerEntry): void {
     entry.dead = true;
     const bucket = this.idleBuckets.get(entry.maxMemoryMb);
-    if (!bucket) return;
-    const idx = bucket.indexOf(entry);
-    if (idx !== -1) bucket.splice(idx, 1);
+    if (bucket) {
+      const idx = bucket.indexOf(entry);
+      if (idx !== -1) bucket.splice(idx, 1);
+      if (bucket.length === 0) this.idleBuckets.delete(entry.maxMemoryMb);
+    }
+    const lruIdx = this.idleLru.indexOf(entry);
+    if (lruIdx !== -1) this.idleLru.splice(lruIdx, 1);
   }
 
   private spawnWorker(maxMemoryMb: number): PooledSSIWorkerEntry {
+    const bucketMb = quantizeMemoryBucket(maxMemoryMb);
     const worker = new Worker(SSI_WORKER_SCRIPT, {
       eval: true,
       execArgv: getNodePermissionExecArgv(),
       resourceLimits: {
-        maxOldGenerationSizeMb: maxMemoryMb,
-        maxYoungGenerationSizeMb: Math.max(8, Math.floor(maxMemoryMb / 4)),
+        maxOldGenerationSizeMb: bucketMb,
+        maxYoungGenerationSizeMb: Math.max(8, Math.floor(bucketMb / 4)),
       },
     });
-    const entry: PooledSSIWorkerEntry = { worker, maxMemoryMb, busy: true, dead: false };
+    const entry: PooledSSIWorkerEntry = { worker, maxMemoryMb: bucketMb, busy: true, dead: false };
     worker.on('error', () => {
       this.evictEntry(entry);
       if (!entry.busy) {
@@ -1064,15 +1174,18 @@ export class SSIZeroCapabilityWorkerPool {
   }
 
   private acquire(maxMemoryMb: number): PooledSSIWorkerEntry {
-    const bucket = this.idleBuckets.get(maxMemoryMb);
+    const bucketMb = quantizeMemoryBucket(maxMemoryMb);
+    const bucket = this.idleBuckets.get(bucketMb);
     while (bucket && bucket.length > 0) {
       const entry = bucket.pop()!;
+      const lruIdx = this.idleLru.indexOf(entry);
+      if (lruIdx !== -1) this.idleLru.splice(lruIdx, 1);
       if (entry.dead) continue;
       entry.busy = true;
       entry.worker.ref();
       return entry;
     }
-    return this.spawnWorker(maxMemoryMb);
+    return this.spawnWorker(bucketMb);
   }
 
   private release(entry: PooledSSIWorkerEntry): void {
@@ -1089,6 +1202,14 @@ export class SSIZeroCapabilityWorkerPool {
     if (bucket.length < this.maxIdlePerBucket) {
       entry.worker.unref();
       bucket.push(entry);
+      this.idleLru.push(entry);
+      while (this.idleLru.length > this.maxTotalIdle) {
+        const oldest = this.idleLru.shift();
+        if (oldest) {
+          this.evictEntry(oldest);
+          void oldest.worker.terminate();
+        }
+      }
     } else {
       void entry.worker.terminate();
     }
@@ -1106,6 +1227,8 @@ export class SSIZeroCapabilityWorkerPool {
     timeoutMs: number;
     maxMemoryMb: number;
     maxOutputBytes: number;
+    fallbackMode?: SandboxFallbackMode;
+    simulateOuterBlocksWorker?: boolean;
   }): Promise<VerifiedExecutionEnvelope<TResult>> {
     const { timeoutMs, maxMemoryMb, maxOutputBytes } = input;
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -1118,6 +1241,9 @@ export class SSIZeroCapabilityWorkerPool {
       throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes 必須為正數');
     }
 
+    assertMaxJsonDepth(input.state, DEFAULT_MAX_JSON_DEPTH, 'state');
+    assertMaxJsonDepth(input.params ?? {}, DEFAULT_MAX_JSON_DEPTH, 'params');
+
     const env: DeterministicExecutionEnv = input.env ?? {
       logicalTimestamp: '1970-01-01T00:00:00.000Z',
       deterministicSeed: 0,
@@ -1127,8 +1253,37 @@ export class SSIZeroCapabilityWorkerPool {
     const paramsJson = JSON.stringify(input.params ?? {});
     const envJson = JSON.stringify(env);
     const reqId = ++this.reqSeq;
+    const fallbackMode = resolveSandboxFallbackMode(input.fallbackMode);
 
-    const entry = this.acquire(maxMemoryMb);
+    let entry: PooledSSIWorkerEntry;
+    try {
+      if (input.simulateOuterBlocksWorker) {
+        const simErr = new Error(
+          'Access to this API has been restricted (permission: worker)',
+        ) as Error & { code: string };
+        simErr.code = 'ERR_ACCESS_DENIED';
+        throw simErr;
+      }
+      entry = this.acquire(maxMemoryMb);
+    } catch (spawnErr) {
+      if (isOuterSandboxWorkerBlockError(spawnErr)) {
+        if (fallbackMode === 'vm_isolated_fallback') {
+          return executeSsiInLockedVmFallback<TState, TResult>({
+            ...input,
+            env,
+            stateJson,
+            paramsJson,
+            envJson,
+          });
+        }
+        const detail = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+        throw new RuntimeSecurityError(
+          'RUNTIME_OUTER_SANDBOX_CONFLICT',
+          `外層沙盒封鎖了 State-Loop SSI 隔離 Worker 建立（${detail}）。請設定 fallbackMode="vm_isolated_fallback" 或環境變數 SL_SANDBOX_FALLBACK=vm_isolated_fallback。`,
+        );
+      }
+      throw spawnErr;
+    }
     const { worker } = entry;
     let timer: NodeJS.Timeout | undefined;
     let poison = false;
@@ -1318,32 +1473,172 @@ export class SSIZeroCapabilityWorkerPool {
   }
 }
 
+function executeSsiInLockedVmFallback<TState, TResult>(input: {
+  mode: 'readonly' | 'transform';
+  sourceCode: string;
+  state: TState;
+  stateJson: string;
+  paramsJson: string;
+  envJson: string;
+  env: DeterministicExecutionEnv;
+  availableActions?: Record<string, string>;
+  fieldLabels?: FieldLabelMap;
+  defaultLabel?: DualSecurityLabel;
+  timeoutMs: number;
+  maxOutputBytes: number;
+}): VerifiedExecutionEnvelope<TResult> {
+  const started = performance.now();
+  const rejectDynamicImport = () => {
+    throw new RuntimeSecurityError(
+      'RUNTIME_NONDETERMINISTIC_API',
+      '禁止在 SSI 零能力降級沙盒中使用動態 import()',
+    );
+  };
+  try {
+    const sandbox = Object.create(null);
+    const ctx = vm.createContext(sandbox, {
+      codeGeneration: { strings: false, wasm: false },
+      microtaskMode: 'afterEvaluate',
+    });
+    vm.runInContext(LOCKED_VM_DETERMINISM_BLOCK_SCRIPT, ctx, { timeout: input.timeoutMs });
+    vm.runInContext(LOCKED_VM_SAFE_CLONE_SCRIPT, ctx, { timeout: input.timeoutMs });
+
+    const harness = vm.runInContext(SSI_HARNESS_SCRIPT, ctx, { timeout: input.timeoutMs }) as {
+      trampolineKey: string;
+      arm: (fn: unknown, s: string, p: string, e: string, ro: boolean, a: unknown) => void;
+      armError: (err: unknown) => void;
+    };
+    vm.runInContext(
+      'Object.freeze(Object.prototype);Object.freeze(Array.prototype);Object.freeze(Function.prototype);Object.freeze(String.prototype);Object.freeze(Number.prototype);Object.freeze(Boolean.prototype);',
+      ctx,
+      { timeout: input.timeoutMs },
+    );
+
+    let actionsObj: Record<string, unknown> | null = null;
+    if (input.mode !== 'readonly') {
+      actionsObj = vm.runInContext('Object.create(null)', ctx, {
+        timeout: input.timeoutMs,
+      }) as Record<string, unknown>;
+      for (const [name, code] of Object.entries(input.availableActions ?? {})) {
+        const actScript = new vm.Script(`"use strict"; (\n${code}\n)`, {
+          importModuleDynamically: rejectDynamicImport as never,
+        });
+        actionsObj[name] = actScript.runInContext(ctx, { timeout: input.timeoutMs });
+      }
+    }
+
+    const userScript = new vm.Script(`"use strict"; (\n${input.sourceCode}\n)`, {
+      importModuleDynamically: rejectDynamicImport as never,
+    });
+    const userFn = userScript.runInContext(ctx, { timeout: input.timeoutMs });
+    harness.arm(
+      userFn,
+      input.stateJson,
+      input.paramsJson,
+      input.envJson,
+      input.mode === 'readonly',
+      actionsObj,
+    );
+    const envelopeJson = vm.runInContext(
+      `globalThis[${JSON.stringify(harness.trampolineKey)}]()`,
+      ctx,
+      { timeout: input.timeoutMs },
+    ) as string;
+    const envelope = JSON.parse(envelopeJson) as {
+      ok: boolean;
+      resultJson?: string;
+      rawWitnessJson?: string;
+      errorName?: string;
+      errorCode?: string;
+      errorMessage?: string;
+    };
+    if (!envelope.ok) {
+      throw new RuntimeSecurityError(
+        envelope.errorCode ?? 'RUNTIME_EXECUTION_ERROR',
+        `${envelope.errorName ?? 'Error'}: ${envelope.errorMessage ?? 'SSI 降級執行失敗'}`,
+      );
+    }
+    const rawResult = envelope.resultJson ?? 'null';
+    const outputBytes = Buffer.byteLength(rawResult, 'utf8');
+    if (outputBytes > input.maxOutputBytes) {
+      throw new RuntimeSecurityError(
+        'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
+        `沙盒輸出大小 (${outputBytes} bytes) 超過上限 (${input.maxOutputBytes} bytes)`,
+      );
+    }
+    const output = JSON.parse(rawResult) as TResult;
+    const rawWitness = JSON.parse(
+      envelope.rawWitnessJson ??
+        '{"pointReads":[],"absenceReads":[],"containerKeysetReads":[],"vmWritePaths":[]}',
+    ) as SSIWorkerRawWitness;
+    const pointReads: SSIPointRead[] = rawWitness.pointReads
+      .map((r) => ({
+        path: r.path,
+        valueDigest: createHash('sha256').update(r.canonicalVal, 'utf8').digest('hex'),
+      }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const absenceReads = Array.from(new Set(rawWitness.absenceReads)).sort();
+    const containerKeysetReads: SSIContainerKeysetRead[] = rawWitness.containerKeysetReads
+      .map((c) => ({
+        path: c.path,
+        keysetDigest: createHash('sha256').update(c.keysJson, 'utf8').digest('hex'),
+        length: c.length,
+      }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const writePaths =
+      input.mode === 'readonly'
+        ? []
+        : Array.from(
+            new Set([
+              ...computeExactDiffPaths(input.state, output),
+              ...rawWitness.vmWritePaths,
+            ]),
+          ).sort();
+    const witness: SSIAccessWitness = {
+      pointReads,
+      absenceReads,
+      containerKeysetReads,
+      writePaths,
+    };
+    const accessedPaths = [
+      ...pointReads.map((r) => r.path),
+      ...absenceReads,
+      ...containerKeysetReads.map((c) => c.path).filter(Boolean),
+    ];
+    const derivedOutputLabel = computeDerivedDualLabel(
+      accessedPaths,
+      input.fieldLabels,
+      input.defaultLabel,
+    );
+    return {
+      output,
+      witness,
+      derivedOutputLabel,
+      durationMs: performance.now() - started,
+      outputBytes,
+      env: input.env,
+    };
+  } catch (err) {
+    if (err instanceof RuntimeSecurityError) throw err;
+    if (utilTypes.isNativeError(err)) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if ((err as { code?: string }).code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || msg.includes('timed out')) {
+        throw new RuntimeSecurityError(
+          'RUNTIME_TIMEOUT',
+          `程式超過執行上限 ${input.timeoutMs}ms，已由 SSI 降級沙盒強制中斷`,
+        );
+      }
+      throw new RuntimeSecurityError('RUNTIME_EXECUTION_ERROR', msg);
+    }
+    throw new RuntimeSecurityError('RUNTIME_EXECUTION_ERROR', 'Guest threw a non-Error value');
+  }
+}
+
 const DEFAULT_SSI_WORKER_POOL = new SSIZeroCapabilityWorkerPool(4);
 
 /** 主動關閉全域 SSI 零能力 Worker 池 */
 export async function shutdownSSIRuntimePool(): Promise<void> {
   await DEFAULT_SSI_WORKER_POOL.shutdown();
-}
-
-function assertSyncSsiSourceCode(sourceCode: string): void {
-  const skeleton = sourceCode
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/\/\/[^\n]*/g, ' ')
-    .replace(/'(?:\\.|[^'\\])*'/g, '""')
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(/`(?:\\.|[^`\\])*`/g, '""');
-  if (/(?:^|[^\w$.])async\s*(?:\*|\bfunction\b|\(|[A-Za-z_$][\w$]*\s*(?:=>|\())/.test(skeleton)) {
-    throw new RuntimeSecurityError(
-      'RUNTIME_NONDETERMINISTIC_API',
-      '禁止在確定性 SSI 沙盒中使用 async 非同步函式或微任務排程',
-    );
-  }
-  if (/(?:^|[^\w$.])import\s*(?:\(|\.)/.test(skeleton)) {
-    throw new RuntimeSecurityError(
-      'RUNTIME_NONDETERMINISTIC_API',
-      '禁止在確定性 SSI 沙盒中使用動態 import() 或 import.meta',
-    );
-  }
 }
 
 /**
@@ -1354,7 +1649,7 @@ function assertSyncSsiSourceCode(sourceCode: string): void {
 export async function executeReadOnlyToolWithWitness<TState = unknown, TResult = unknown>(
   request: SSIReadOnlyToolRequest<TState>,
 ): Promise<VerifiedExecutionEnvelope<TResult>> {
-  assertSyncSsiSourceCode(request.sourceCode);
+  assertSyncPureSourceCode(request.sourceCode);
   return DEFAULT_SSI_WORKER_POOL.run<TState, TResult>({
     mode: 'readonly',
     sourceCode: request.sourceCode,
@@ -1366,6 +1661,8 @@ export async function executeReadOnlyToolWithWitness<TState = unknown, TResult =
     timeoutMs: request.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     maxMemoryMb: request.limits?.maxMemoryMb ?? DEFAULT_MAX_MEMORY_MB,
     maxOutputBytes: request.limits?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+    fallbackMode: request.limits?.fallbackMode,
+    simulateOuterBlocksWorker: (request as { simulateOuterBlocksWorker?: boolean }).simulateOuterBlocksWorker,
   });
 }
 
@@ -1376,9 +1673,9 @@ export async function executeReadOnlyToolWithWitness<TState = unknown, TResult =
 export async function executeTransformWithSSIWitness<TState = unknown>(
   request: SSITransformRequest<TState>,
 ): Promise<VerifiedExecutionEnvelope<TState>> {
-  assertSyncSsiSourceCode(request.sourceCode);
+  assertSyncPureSourceCode(request.sourceCode);
   for (const actCode of Object.values(request.availableActions ?? {})) {
-    assertSyncSsiSourceCode(actCode);
+    assertSyncPureSourceCode(actCode);
   }
   return DEFAULT_SSI_WORKER_POOL.run<TState, TState>({
     mode: 'transform',
@@ -1392,5 +1689,7 @@ export async function executeTransformWithSSIWitness<TState = unknown>(
     timeoutMs: request.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     maxMemoryMb: request.limits?.maxMemoryMb ?? DEFAULT_MAX_MEMORY_MB,
     maxOutputBytes: request.limits?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+    fallbackMode: request.limits?.fallbackMode,
+    simulateOuterBlocksWorker: (request as { simulateOuterBlocksWorker?: boolean }).simulateOuterBlocksWorker,
   });
 }

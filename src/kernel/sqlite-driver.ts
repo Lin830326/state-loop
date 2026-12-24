@@ -33,7 +33,7 @@ export interface SqliteStateDriverOptions<TState> {
 export class SqliteStateDriver<TState = unknown> implements StateDriver<TState> {
   readonly domain: string;
   readonly storeBackedVersions = true;
-  private readonly store: SqliteKernelStore;
+  readonly store: SqliteKernelStore;
   private readonly scopeFilter?: (fullState: TState, actor: ActorContext) => TState;
   private readonly mergeScoped?: (
     fullState: TState,
@@ -93,6 +93,14 @@ export class SqliteStateDriver<TState = unknown> implements StateDriver<TState> 
   }
 
   async commitState(nextState: TState, meta: StateCommitMeta): Promise<void> {
+    this.commitStateSync(nextState, meta);
+  }
+
+  /**
+   * 同步 CAS 提交：供 StateKernel 與 kernel_transactions / kernel_outbox / watermarks
+   * 合併於同一個 SQLite BEGIN IMMEDIATE 單一交易內執行，徹底杜絕 SIGKILL 撕裂提交。
+   */
+  commitStateSync(nextState: TState, meta: StateCommitMeta): void {
     const expectedVersion = meta.version - 1;
     if (expectedVersion < 0) {
       throw new RemoteVersionConflictError(
@@ -131,9 +139,18 @@ export class SqliteStateDriver<TState = unknown> implements StateDriver<TState> 
     targetVersion: number,
     actor: ActorContext,
     _reason: string,
+    expectedCurrentVersion?: number,
   ): Promise<TState> {
     const res = this.store.runAtomic(() => {
       const currentVersion = this.store.getLatestVersionNumber(this.domain);
+      if (expectedCurrentVersion !== undefined && currentVersion !== expectedCurrentVersion) {
+        return {
+          cas: { ok: false as const, actualVersion: currentVersion },
+          target: undefined as unknown as TState,
+          currentVersion: expectedCurrentVersion,
+          nextVersion: expectedCurrentVersion + 1,
+        };
+      }
       if (targetVersion < 0 || targetVersion >= currentVersion) {
         throw new Error(
           `無效回滾目標 v${targetVersion}（目前最新版本為 v${currentVersion}）`,

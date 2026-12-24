@@ -1,7 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { DatabaseSync } from 'node:sqlite';
 import type { ActorContext } from '../core/types.ts';
 import { StateKernel } from '../kernel/kernel.ts';
 import { SqliteStateDriver } from '../kernel/sqlite-driver.ts';
@@ -37,20 +36,44 @@ export interface StateKernelInspectorServer {
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
+function isValidPortString(portStr: string): boolean {
+  if (!/^\d{1,5}$/.test(portStr)) return false;
+  const p = Number(portStr);
+  return p >= 1 && p <= 65535;
+}
+
 function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   if (!hostHeader) return false;
   const trimmed = hostHeader.trim().toLowerCase();
-  // 拆出主機名（相容 [::1]:4320 或 127.0.0.1:4320）
-  let hostPart = trimmed;
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) return false;
+  // 嚴格解析主機與可選埠號（杜絕 localhost:80@attacker.test、[ ::1 ].evil、或畸形埠觸發 new URL 500）
   if (trimmed.startsWith('[')) {
     const end = trimmed.indexOf(']');
-    if (end === -1) return false;
-    hostPart = trimmed.slice(0, end + 1);
-  } else {
-    const colon = trimmed.indexOf(':');
-    hostPart = colon === -1 ? trimmed : trimmed.slice(0, colon);
+    if (end <= 1) return false;
+    const hostPart = trimmed.slice(0, end + 1);
+    const rest = trimmed.slice(end + 1);
+    if (rest.length > 0 && (!rest.startsWith(':') || !isValidPortString(rest.slice(1)))) {
+      return false;
+    }
+    return LOOPBACK_HOSTS.has(hostPart);
   }
-  return LOOPBACK_HOSTS.has(hostPart);
+  const colon = trimmed.indexOf(':');
+  if (colon !== -1) {
+    if (trimmed.indexOf(':', colon + 1) !== -1) return false;
+    if (!isValidPortString(trimmed.slice(colon + 1))) return false;
+    return LOOPBACK_HOSTS.has(trimmed.slice(0, colon));
+  }
+  return LOOPBACK_HOSTS.has(trimmed);
+}
+
+/** 安全內嵌至 HTML <script> 的 JSON 序列化器，跳脫 </script> 與行分隔字元以徹底防堵 Stored XSS */
+function safeInlineScriptJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -89,30 +112,6 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   return parsed as Record<string, unknown>;
 }
 
-function discoverDomains(dbPath: string): string[] {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const seen = new Set<string>();
-    for (const sql of [
-      'SELECT DISTINCT domain FROM kernel_versions',
-      'SELECT DISTINCT domain FROM kernel_transactions',
-      'SELECT DISTINCT domain FROM kernel_lessons',
-    ]) {
-      try {
-        const rows = db.prepare(sql).all() as Array<{ domain: string }>;
-        for (const r of rows) {
-          if (r.domain) seen.add(r.domain);
-        }
-      } catch {
-        // table may not exist yet
-      }
-    }
-    return Array.from(seen).sort();
-  } finally {
-    db.close();
-  }
-}
-
 function computeTopLevelDiff(
   beforeObj: unknown,
   afterObj: unknown,
@@ -132,8 +131,8 @@ function computeTopLevelDiff(
 }
 
 function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
-  const safeToken = JSON.stringify(csrfToken);
-  const safeDomain = JSON.stringify(initialDomain);
+  const safeToken = safeInlineScriptJson(csrfToken);
+  const safeDomain = safeInlineScriptJson(initialDomain);
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -297,11 +296,11 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
       <label for="domainSelect" class="muted">Domain</label>
       <select id="domainSelect"></select>
       <button id="refreshBtn" class="primary">Refresh</button>
-      <button id="undoBtn" class="danger">1-Second Undo</button>
+      <button id="undoBtn" class="danger" disabled title="Checking state history...">1-Second Undo</button>
     </div>
   </header>
 
-  <div id="toast" class="toast" role="status"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <section class="kpi-strip">
     <div class="kpi"><div class="label">Current Version</div><div id="kpiVersion" class="val">v0</div></div>
@@ -338,12 +337,18 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
     const CSRF = ${safeToken};
     let activeDomain = ${safeDomain};
 
+    let toastTimer = null;
     function showToast(msg, isErr) {
       const el = document.getElementById('toast');
+      if (toastTimer) clearTimeout(toastTimer);
+      el.setAttribute('role', isErr ? 'alert' : 'status');
+      el.setAttribute('aria-live', isErr ? 'assertive' : 'polite');
       el.textContent = msg;
       el.className = isErr ? 'toast err' : 'toast';
       el.style.display = 'block';
-      setTimeout(() => { el.style.display = 'none'; }, 4000);
+      if (!isErr) {
+        toastTimer = setTimeout(() => { el.style.display = 'none'; }, 5000);
+      }
     }
 
     function escapeHtml(s) {
@@ -371,11 +376,18 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
 
       const blockedCount = (data.transactions || []).filter((t) => t.status === 'failed' || t.status === 'rejected').length;
       document.getElementById('kpiVersion').textContent = 'v' + (data.currentVersion ?? 0);
+      const undoBtnEl = document.getElementById('undoBtn');
+      if (undoBtnEl) {
+        const canUndo = data.canUndo !== false && (data.currentVersion ?? 0) > 0;
+        undoBtnEl.disabled = !canUndo;
+        undoBtnEl.title = canUndo
+          ? 'Rollback to previous logical version'
+          : 'Already at initial version (v0); nothing to undo';
+      }
       document.getElementById('kpiTxs').textContent = (data.transactions?.length || 0) + ' (' + blockedCount + ')';
       document.getElementById('kpiActions').textContent = String(data.actions?.length || 0);
       document.getElementById('kpiLessons').textContent = String(data.lessons?.length || 0);
       document.getElementById('kpiOutbox').textContent = String(data.outbox?.length || 0);
-      document.getElementById('undoBtn').disabled = (data.currentVersion ?? 0) <= 0;
 
       document.getElementById('txCount').textContent = (data.transactions?.length || 0) + ' records';
       const txList = document.getElementById('txList');
@@ -441,17 +453,25 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
     });
     document.getElementById('refreshBtn').addEventListener('click', () => loadOverview());
     document.getElementById('undoBtn').addEventListener('click', async () => {
-      const res = await fetch('/api/undo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-SL-CSRF-Token': CSRF },
-        body: JSON.stringify({ domain: activeDomain, reason: 'inspector_ui_1s_undo' }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast(data.error || 'Undo failed', true);
-      } else {
-        showToast('Rolled back to v' + data.currentVersion, false);
-        loadOverview();
+      const btn = document.getElementById('undoBtn');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch('/api/undo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-SL-CSRF-Token': CSRF },
+          body: JSON.stringify({ domain: activeDomain, reason: 'inspector_ui_1s_undo' }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('Error: ' + (data.message || data.error || 'Undo failed'), true);
+          await loadOverview();
+        } else {
+          showToast('Rolled back to v' + data.currentVersion, false);
+          await loadOverview();
+        }
+      } catch (err) {
+        showToast('Error: Undo request failed: ' + (err && err.message ? err.message : String(err)), true);
+        await loadOverview();
       }
     });
 
@@ -483,7 +503,7 @@ export async function startStateKernelInspector(
       const method = req.method ?? 'GET';
 
       if (method === 'GET' && url.pathname === '/') {
-        const domains = discoverDomains(options.dbPath);
+        const domains = store.listDomains();
         const initialDomain = options.domain ?? domains[0] ?? '';
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
@@ -496,7 +516,7 @@ export async function startStateKernelInspector(
       }
 
       if (method === 'GET' && url.pathname === '/api/overview') {
-        const domains = discoverDomains(options.dbPath);
+        const domains = store.listDomains();
         const domain = url.searchParams.get('domain') || options.domain || domains[0] || '';
         const latest = domain ? store.loadLatestVersion(domain) : undefined;
         const currentVersion = latest?.version ?? 0;
@@ -504,17 +524,90 @@ export async function startStateKernelInspector(
           domain && currentVersion > 0 ? store.loadVersion(domain, currentVersion - 1) : undefined;
         const latestDiff =
           latest && prevState !== undefined ? computeTopLevelDiff(prevState, latest.state) : [];
+        const txs = domain ? store.loadTransactions(domain) : [];
+        // 沿 append-only rollback 鏈計算目前邏輯版本，讓 UI 精準呈現是否仍可 Undo
+        let logicalVersion = currentVersion;
+        if (currentVersion > 0) {
+          const rollbackByNextVer = new Map<number, number>();
+          for (const t of txs) {
+            if (t.mode === 'rollback' && t.status === 'committed') {
+              const target =
+                typeof t.params?.targetVersion === 'number' ? t.params.targetVersion : undefined;
+              if (target !== undefined) {
+                rollbackByNextVer.set(t.nextVersion, target);
+              }
+            }
+          }
+          const visited = new Set<number>();
+          while (rollbackByNextVer.has(logicalVersion) && !visited.has(logicalVersion)) {
+            visited.add(logicalVersion);
+            logicalVersion = rollbackByNextVer.get(logicalVersion)!;
+          }
+        }
         sendJson(res, 200, {
           ok: true,
           domains,
           domain,
           currentVersion,
+          logicalVersion,
+          canUndo: logicalVersion > 0,
           latestState: latest?.state ?? null,
           latestDiff,
-          transactions: domain ? store.loadTransactions(domain) : [],
+          transactions: txs,
           actions: domain ? store.loadActions(domain) : [],
           lessons: domain ? (store.loadLessons?.(domain) ?? []) : [],
           outbox: domain ? store.loadOutboxEffects(domain) : [],
+        });
+        return;
+      }
+
+      if (method === 'POST' && url.pathname === '/api/approve') {
+        const headerToken = String(req.headers['x-sl-csrf-token'] ?? '');
+        if (!headerToken || !constantTimeEquals(headerToken, csrfToken)) {
+          sendJson(res, 403, { ok: false, error: 'INVALID_CSRF_TOKEN' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const txId = String(body.txId ?? '').trim();
+        const decision = String(body.decision ?? 'approve').trim().toLowerCase();
+        const approvedBy = String(body.approvedBy ?? 'inspector-human').trim() || 'inspector-human';
+        if (!txId) {
+          sendJson(res, 400, { ok: false, error: 'TX_ID_REQUIRED' });
+          return;
+        }
+        const targetTx = store.loadTransactionById?.(txId);
+        if (!targetTx) {
+          sendJson(res, 404, { ok: false, error: 'TX_NOT_FOUND' });
+          return;
+        }
+        if (targetTx.status !== 'staged') {
+          sendJson(res, 409, { ok: false, error: `TX_NOT_STAGED (${targetTx.status})` });
+          return;
+        }
+        const now = new Date().toISOString();
+        const nextTx =
+          decision === 'reject'
+            ? {
+                ...targetTx,
+                status: 'rejected' as const,
+                error: String(body.reason ?? 'Rejected via Inspector UI'),
+                updatedAt: now,
+              }
+            : {
+                ...targetTx,
+                approval: {
+                  approvedBy,
+                  approvedAt: now,
+                  note: typeof body.note === 'string' ? body.note : 'Approved via Inspector UI',
+                },
+                updatedAt: now,
+              };
+        store.saveTransaction(nextTx);
+        sendJson(res, 200, {
+          ok: true,
+          txId,
+          status: nextTx.status,
+          approvedBy: nextTx.approval?.approvedBy,
         });
         return;
       }
@@ -526,7 +619,7 @@ export async function startStateKernelInspector(
           return;
         }
         const body = await readJsonBody(req);
-        const domains = discoverDomains(options.dbPath);
+        const domains = store.listDomains();
         const domain = String(body.domain || options.domain || domains[0] || '').trim();
         if (!domain) {
           sendJson(res, 400, { ok: false, error: 'DOMAIN_REQUIRED' });
@@ -537,6 +630,17 @@ export async function startStateKernelInspector(
           sendJson(res, 400, { ok: false, error: 'ALREADY_AT_VERSION_ZERO' });
           return;
         }
+        // 自動推導該 domain 之實際租戶 ID（而非硬寫 'local'，避免遺漏取消非 local 租戶之待發 Outbox）
+        const txs = store.loadTransactions(domain);
+        const outboxes = store.loadOutboxEffects(domain);
+        const latestCommittedTx = [...txs]
+          .reverse()
+          .find((t) => t.status === 'committed' && t.mode !== 'rollback');
+        const resolvedTenantId =
+          (typeof body.tenantId === 'string' && body.tenantId.trim()) ||
+          latestCommittedTx?.tenantId ||
+          outboxes[outboxes.length - 1]?.tenantId ||
+          'local';
         const driver = new SqliteStateDriver({
           domain,
           store,
@@ -550,15 +654,26 @@ export async function startStateKernelInspector(
         });
         const actor: ActorContext = {
           userId: 'inspector-human',
-          tenantId: 'local',
+          tenantId: resolvedTenantId,
           roles: ['admin'],
           permissions: ['snapshot:read', 'state:commit', 'state:rollback', 'state:approve'],
           rlsScope: {},
         };
-        const restored = await kernel.undo(actor, String(body.reason ?? 'inspector_ui_undo'));
+        let restored: unknown;
+        try {
+          restored = await kernel.undo(actor, String(body.reason ?? 'inspector_ui_undo'));
+        } catch (undoErr) {
+          const msg = undoErr instanceof Error ? undoErr.message : String(undoErr);
+          if (/最初版本|無法再|沒有可|already.*0|no previous/i.test(msg)) {
+            sendJson(res, 400, { ok: false, error: 'ALREADY_AT_VERSION_ZERO', message: msg });
+            return;
+          }
+          throw undoErr;
+        }
         sendJson(res, 200, {
           ok: true,
           domain,
+          tenantId: resolvedTenantId,
           currentVersion: driver.getCurrentVersion(),
           restoredState: restored,
         });

@@ -6,10 +6,12 @@ import type { AddressInfo } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import { computeStateDiffPaths, normalizeTransformCode } from '../kernel/observer.ts';
 import {
+  DEFAULT_MAX_JSON_DEPTH,
   DEFAULT_MAX_MEMORY_MB,
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_TIMEOUT_MS,
   RuntimeSecurityError,
+  assertMaxJsonDepth,
   executeIsolatedTransform,
   probeRuntimePermissionModel,
 } from '../kernel/runtime.ts';
@@ -143,6 +145,16 @@ async function readJsonBody(
 
   if (!isPlainRecord(parsed)) {
     throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', '請求主體必須為 JSON 物件');
+  }
+
+  try {
+    assertMaxJsonDepth(parsed, DEFAULT_MAX_JSON_DEPTH, 'requestBody');
+  } catch (err) {
+    throw new RunnerHttpError(
+      400,
+      'RUNNER_INVALID_REQUEST',
+      err instanceof Error ? err.message : '請求主體巢狀深度超過安全上限',
+    );
   }
 
   return parsed;
@@ -313,27 +325,54 @@ function parseRegressPayload(
   };
 }
 
+function isValidIpv4Loopback(host: string): boolean {
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
+}
+
 function isLoopbackRunnerHost(host: string): boolean {
   const normalized = host.trim().replace(/^\[|\]$/g, '').toLowerCase();
   return (
     normalized === 'localhost' ||
     normalized === '127.0.0.1' ||
     normalized === '::1' ||
-    /^127\.\d+\.\d+\.\d+$/.test(normalized)
+    isValidIpv4Loopback(normalized)
   );
+}
+
+function isValidPortString(portStr: string): boolean {
+  if (!/^\d{1,5}$/.test(portStr)) return false;
+  const p = Number(portStr);
+  return p >= 1 && p <= 65535;
 }
 
 function extractHostHeaderName(hostHeader: string | undefined): string | null {
   if (!hostHeader || typeof hostHeader !== 'string') return null;
   const trimmed = hostHeader.trim().toLowerCase();
-  if (!trimmed) return null;
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) return null;
   if (trimmed.startsWith('[')) {
     const endIdx = trimmed.indexOf(']');
-    if (endIdx < 0) return null;
-    return trimmed.slice(1, endIdx);
+    if (endIdx <= 1) return null;
+    const remainder = trimmed.slice(endIdx + 1);
+    if (remainder.length > 0) {
+      if (!remainder.startsWith(':') || !isValidPortString(remainder.slice(1))) {
+        return null;
+      }
+    }
+    const ipv6 = trimmed.slice(1, endIdx);
+    if (!/^[0-9a-f:]+$/i.test(ipv6)) return null;
+    return ipv6;
   }
-  const colonIdx = trimmed.indexOf(':');
-  return colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+  const firstColon = trimmed.indexOf(':');
+  if (firstColon >= 0) {
+    if (trimmed.indexOf(':', firstColon + 1) >= 0) return null;
+    const portPart = trimmed.slice(firstColon + 1);
+    if (!isValidPortString(portPart)) return null;
+    const hostPart = trimmed.slice(0, firstColon);
+    return hostPart && /^[a-z0-9.-]+$/.test(hostPart) ? hostPart : null;
+  }
+  return /^[a-z0-9.-]+$/.test(trimmed) ? trimmed : null;
 }
 
 function constantTimeTokenMatch(actual: string, expected: string): boolean {
@@ -370,8 +409,9 @@ export function createTransformRunnerServer(
     10,
     options.maxRegressDurationMs ?? Math.min(ceilings.timeoutMs * 6, 25_000),
   );
+  const hasExplicitAllowedHosts = Array.isArray(options.allowedHosts) && options.allowedHosts.length > 0;
   const allowedHostSet = new Set<string>(
-    (options.allowedHosts ?? ['localhost', '127.0.0.1', '::1', host])
+    (hasExplicitAllowedHosts ? options.allowedHosts! : ['localhost', '127.0.0.1', '::1', host])
       .map((h) => h.trim().replace(/^\[|\]$/g, '').toLowerCase())
       .filter(Boolean),
   );
@@ -395,26 +435,32 @@ export function createTransformRunnerServer(
         throw new RunnerHttpError(401, 'RUNNER_UNAUTHORIZED', '缺少或無效的 Runner Bearer Token');
       }
     }
-    if (!socketPath && isMutation) {
+    if (!socketPath) {
       const hostName = extractHostHeaderName(
         typeof req.headers.host === 'string' ? req.headers.host : undefined,
       );
-      if (!hostName || (!allowedHostSet.has(hostName) && !isLoopbackRunnerHost(hostName))) {
+      const allowedByList = Boolean(hostName && allowedHostSet.has(hostName));
+      const allowedByDefaultLoopback = Boolean(
+        !hasExplicitAllowedHosts && hostName && isLoopbackRunnerHost(hostName),
+      );
+      if (!hostName || (!allowedByList && !allowedByDefaultLoopback)) {
         throw new RunnerHttpError(
           403,
           'RUNNER_FORBIDDEN_HOST',
           `拒絕未授權的 Host 標頭 "${String(req.headers.host ?? '')}"`,
         );
       }
-      const rawCt =
-        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
-      const mimeType = rawCt.split(';', 1)[0]?.trim().toLowerCase() ?? '';
-      if (mimeType !== 'application/json') {
-        throw new RunnerHttpError(
-          415,
-          'RUNNER_UNSUPPORTED_MEDIA_TYPE',
-          'Content-Type 必須為 application/json（禁止簡單表單／純文字跨站請求）',
-        );
+      if (isMutation) {
+        const rawCt =
+          typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+        const mimeType = rawCt.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+        if (mimeType !== 'application/json') {
+          throw new RunnerHttpError(
+            415,
+            'RUNNER_UNSUPPORTED_MEDIA_TYPE',
+            'Content-Type 必須為 application/json（禁止簡單表單／純文字跨站請求）',
+          );
+        }
       }
     }
   };
@@ -447,6 +493,7 @@ export function createTransformRunnerServer(
 
     try {
       if (method === 'GET' && url === '/health') {
+        assertRequestSecurity(req, false);
         const perm = await getPermissionProbe();
         const healthy =
           perm.enforced && !perm.fsRead && !perm.fsWrite && !perm.child && !perm.worker;
@@ -530,7 +577,9 @@ export function createTransformRunnerServer(
           let failureReason: string | undefined;
 
           for (const item of payload.cases) {
-            if (Date.now() - regressStartedAt > maxRegressDurationMs) {
+            const elapsedMs = Date.now() - regressStartedAt;
+            const remainingBudgetMs = maxRegressDurationMs - elapsedMs;
+            if (remainingBudgetMs <= 0) {
               results.push({
                 caseId: item.caseId,
                 matched: false,
@@ -542,13 +591,20 @@ export function createTransformRunnerServer(
               failureReason = `樣本 ${item.caseId} 因總回歸預算 (${maxRegressDurationMs}ms) 耗盡而中止`;
               break;
             }
+            const effectiveCaseTimeoutMs = Math.max(
+              1,
+              Math.min(payload.limits.timeoutMs, remainingBudgetMs),
+            );
             try {
               const execRes = await executeIsolatedTransform({
                 sourceCode: payload.sourceCode,
                 state: item.beforeState,
                 params: item.params,
                 availableActions: payload.availableActions,
-                limits: payload.limits,
+                limits: {
+                  ...payload.limits,
+                  timeoutMs: effectiveCaseTimeoutMs,
+                },
               });
               const matched = item.hasExpected
                 ? isDeepStrictEqual(execRes.nextState, item.expectedAfterState)

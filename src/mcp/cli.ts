@@ -76,7 +76,7 @@ function enqueueMessage(rawJson: string): void {
     });
 }
 
-function drainBuffer(): void {
+function drainBuffer(flushEof = false): void {
   while (buffer.length > 0) {
     // 跳過前導空白與空行
     let start = 0;
@@ -91,18 +91,24 @@ function drainBuffer(): void {
     }
     if (buffer.length === 0) return;
 
-    // 支援 LSP/MCP Content-Length header 幀
-    if (buffer.subarray(0, 15).toString('ascii').toLowerCase() === 'content-length:') {
-      const headerEnd = buffer.indexOf('\r\n\r\n');
+    // 支援標準 LSP/MCP 多標頭框架（允許 Content-Type 在 Content-Length 之前，並支援 \r\n\r\n 或 \n\n）
+    const peek = buffer.subarray(0, Math.min(64, buffer.length)).toString('ascii');
+    if (/^[A-Za-z0-9-]+:\s/.test(peek)) {
+      let headerEnd = buffer.indexOf('\r\n\r\n');
+      let sepLen = 4;
+      if (headerEnd === -1) {
+        headerEnd = buffer.indexOf('\n\n');
+        sepLen = 2;
+      }
       if (headerEnd === -1) return;
       const headerStr = buffer.subarray(0, headerEnd).toString('ascii');
       const match = /content-length:\s*(\d+)/i.exec(headerStr);
       if (!match) {
-        buffer = buffer.subarray(headerEnd + 4);
+        buffer = buffer.subarray(headerEnd + sepLen);
         continue;
       }
-      const len = Number.parseInt(match[1], 10);
-      const bodyStart = headerEnd + 4;
+      const len = Number.parseInt(match[1]!, 10);
+      const bodyStart = headerEnd + sepLen;
       if (buffer.length < bodyStart + len) return;
       const body = buffer.subarray(bodyStart, bodyStart + len).toString('utf8');
       buffer = buffer.subarray(bodyStart + len);
@@ -110,9 +116,17 @@ function drainBuffer(): void {
       continue;
     }
 
-    // 標準 MCP stdio 換行分隔 JSON-RPC
+    // 標準 MCP stdio 換行分隔 JSON-RPC（EOF 時也 flush 無尾隨換行之完整訊息）
     const nl = buffer.indexOf(0x0a);
-    if (nl === -1) return;
+    if (nl === -1) {
+      if (!flushEof) return;
+      const tail = buffer.toString('utf8').trim();
+      buffer = Buffer.alloc(0);
+      if (tail.length > 0) {
+        enqueueMessage(tail);
+      }
+      return;
+    }
     const line = buffer.subarray(0, nl).toString('utf8').trim();
     buffer = buffer.subarray(nl + 1);
     if (line.length > 0) {
@@ -136,6 +150,7 @@ async function shutdown(): Promise<void> {
 }
 
 process.stdin.on('end', () => {
+  drainBuffer(true);
   void shutdown();
 });
 process.once('SIGINT', () => {

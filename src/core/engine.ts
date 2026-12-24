@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,8 +33,28 @@ import type {
   ValidationReport,
 } from './types.ts';
 
-const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_SKILL_PATH = resolve(CURRENT_DIR, '../../skills/SKILL.md');
+function resolveDefaultSkillPath(): string {
+  const candidates: string[] = [];
+  let baseDir: string | undefined;
+  try {
+    if (typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')) {
+      baseDir = dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // bundled CJS environments may not provide a file: import.meta.url
+  }
+  if (baseDir) {
+    // 1. 原始碼路徑 src/core/engine.ts -> ../../skills/SKILL.md
+    candidates.push(resolve(baseDir, '../../skills/SKILL.md'));
+    // 2. 編譯發布路徑 dist/src/core/engine.mjs -> ../../../skills/SKILL.md
+    candidates.push(resolve(baseDir, '../../../skills/SKILL.md'));
+  }
+  candidates.push(resolve(process.cwd(), 'skills/SKILL.md'));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return candidates[0] ?? resolve(process.cwd(), 'skills/SKILL.md');
+}
 
 /** 狀態機閘門或治理規則拒絕轉換時拋出的錯誤 */
 export class LifecycleGateError extends Error {
@@ -166,7 +187,7 @@ export class StateLoopEngine {
 
   constructor(options: StateLoopEngineOptions) {
     this.workspaceDir = resolve(options.workspaceDir);
-    this.skillPath = options.skillPath ? resolve(options.skillPath) : DEFAULT_SKILL_PATH;
+    this.skillPath = options.skillPath ? resolve(options.skillPath) : resolveDefaultSkillPath();
     this.sampleStore = options.sampleStore ?? new LiveSampleStore();
     this.recipeRegistry = options.recipeRegistry ?? new RecipeRegistry();
     this.runStore =

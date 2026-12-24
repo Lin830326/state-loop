@@ -1,10 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, isAbsolute, relative, resolve } from 'node:path';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { check_tool_call_firewall_gate } from '../../generated/tool_firewall.ts';
+import { DEFAULT_MAX_JSON_DEPTH, assertMaxJsonDepth } from '../kernel/runtime.ts';
 import { InMemoryKernelStore, SqliteKernelStore } from '../kernel/store.ts';
 import type { KernelStore } from '../kernel/store.ts';
-import type { KernelTransaction, OutboxEffectRecord } from '../kernel/types.ts';
+import type { KernelTransaction, OutboxEffectRecord, OutboxStatus } from '../kernel/types.ts';
 
 // ============================================================================
 // State-Loop Tool Firewall（5 行程式碼即可掛載的應用端 AI 工具防火牆）
@@ -115,7 +116,10 @@ export interface GuardToolOptions<
   /** 選配：前一次呼叫落入未知態時，呼叫此對帳函式決定是重播成功結果或確認未執行 */
   reconcile?: (
     receipt: ToolFirewallReceipt<TInput, TResult>,
-  ) => Promise<{ resolved: true; result: TResult } | { resolved: false; reason: string }>;
+  ) => Promise<
+    | { resolved: true; result: TResult }
+    | { resolved: false; reason: string; confirmedNotExecuted?: boolean }
+  >;
   /**
    * 選配（預設永遠回傳 false — Fail-Closed）：
    * 僅當呼叫端能百分百確定某錯誤發生在外部副作用送出前（絕無重複扣款/重複寫入風險）時，
@@ -193,23 +197,40 @@ export interface ToolFirewall {
   close(): void;
 }
 
-function canonicalJson(value: unknown): string {
+function canonicalJson(value: unknown, _depth = 0): string {
+  if (_depth === 0) {
+    assertMaxJsonDepth(value, DEFAULT_MAX_JSON_DEPTH, 'toolInput');
+  }
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
+    return `[${value.map((v) => canonicalJson(v, _depth + 1)).join(',')}]`;
   }
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k], _depth + 1)}`).join(',')}}`;
 }
 
 function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-function resolveCanonicalPath(targetPath: string): string {
+/** 檢查是否包含 Windows NTFS Alternate Data Stream 語法（如 `.env::$DATA`、`secret.key:stream`） */
+export function hasNtfsAdsSyntax(filePath: string): boolean {
+  const trimmed = filePath.trim();
+  // 允許開頭 Windows 磁碟機代號（C:\...）或 \\?\C:\...，其後路徑區段絕不可含冒號
+  const withoutExtendedPrefix = trimmed.replace(/^\\\\[?.]\\/, '');
+  const withoutDrive = withoutExtendedPrefix.replace(/^[A-Za-z]:/, '');
+  return withoutDrive.includes(':');
+}
+
+function stripNtfsAdsSuffix(segment: string): string {
+  const idx = segment.indexOf(':');
+  return idx >= 0 ? segment.slice(0, idx) : segment;
+}
+
+export function resolveCanonicalPath(targetPath: string): string {
   const abs = resolve(targetPath);
   if (existsSync(abs)) {
     try {
@@ -238,20 +259,41 @@ function resolveCanonicalPath(targetPath: string): string {
   return resolve(realBase, ...parts);
 }
 
+const PROTECTED_GOVERNANCE_FILES = new Set(['project.json', 'policy.json']);
+
 export function isSensitiveSecretFile(filePath: string): boolean {
+  if (hasNtfsAdsSyntax(filePath)) return true;
   const normalized = filePath.replace(/\\/g, '/');
-  const segments = normalized.split('/').filter(Boolean);
+  const rawSegments = normalized.split('/').filter(Boolean);
+  const segments = rawSegments.map((s) => stripNtfsAdsSuffix(s));
   const leaf = segments[segments.length - 1] ?? '';
   if (SECRET_FILE_PATTERNS.some((rx) => rx.test(leaf))) return true;
   if (segments.some((s) => s.toLowerCase() === '.ssh' || s.toLowerCase() === '.aws')) return true;
+  // 保護工作區內部 State-Loop 治理設定與帳本，防受攻陷 Agent 竄改 .state-loop/project.json 洗白規則
+  const slIdx = segments.findIndex((s) => s.toLowerCase() === '.state-loop');
+  if (slIdx !== -1 && slIdx < segments.length - 1) {
+    const leafLower = leaf.toLowerCase();
+    if (
+      PROTECTED_GOVERNANCE_FILES.has(leafLower) ||
+      /\.sqlite(?:-(?:wal|shm|journal))?$/i.test(leafLower)
+    ) {
+      return true;
+    }
+  }
   return false;
 }
 
 export function isPathWithinRoot(rootDir: string, targetPath: string): boolean {
+  if (hasNtfsAdsSyntax(targetPath)) return false;
   const realRoot = resolveCanonicalPath(rootDir);
   const realTarget = resolveCanonicalPath(targetPath);
   const rel = relative(realRoot, realTarget);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  if (rel === '') return true;
+  if (isAbsolute(rel)) return false;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || rel.startsWith('..\\')) {
+    return false;
+  }
+  return true;
 }
 
 function hasForbiddenKeys(obj: object): boolean {
@@ -261,6 +303,27 @@ function hasForbiddenKeys(obj: object): boolean {
   const proto = Object.getPrototypeOf(obj);
   return proto !== Object.prototype && proto !== null;
 }
+
+function extractToolTaintTokens(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const out: string[] = [];
+  if (trimmed.length >= 4) out.push(trimmed);
+  const entityRx =
+    /(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|https?:\/\/[^\s"'<>]+|\b(?:ACCT|IBAN|WIRE|INV|PO|KEY|TOK|SECRET)[-_][A-Za-z0-9_-]{3,}\b)/gi;
+  for (const m of trimmed.matchAll(entityRx)) {
+    if (m[0] && m[0].length >= 6) out.push(m[0]);
+  }
+  return out;
+}
+
+const DECLASSIFY_FORBIDDEN_CHARS_RE =
+  /[\r\n\u0000-\u001f\u007f\u0085\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/u;
+const DECLASSIFY_TAG_BLOCK_RE = /[\u{E0000}-\u{E007F}]/u;
+
+const MAX_PENDING_DRAFTS_CACHE = 1000;
+const MAX_READ_CACHE_ENTRIES = 500;
+const MAX_CROSS_CALL_TAINT_ENTITIES = 128;
 
 /**
  * 建立應用端 AI 工具防火牆（支援共享 SQLite 帳本、跨工具冪等防重、CaMeL 汙點隔離與 1 秒 Undo）。
@@ -286,8 +349,74 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     }
   >();
   const readCache = new Map<string, { result: unknown; txId: string; undoToken: string; idempotencyKey: string }>();
+  const inFlightReads = new Map<string, Promise<GuardToolResult<unknown>>>();
+  const localInFlightEffects = new Set<string>();
+  const lastCommittedKeyByTool = new Map<string, string>();
+  const crossCallUntrustedEntities = new Set<string>();
 
   const runAtomic = <T>(fn: () => T): T => (store.runAtomic ? store.runAtomic(fn) : fn());
+
+  const loadOutboxByKey = (scopedKey: string): OutboxEffectRecord | undefined => {
+    if (store.loadOutboxEffectByKey) {
+      const hit = store.loadOutboxEffectByKey(domain, tenantId, scopedKey);
+      return hit && !hit.isCompensation ? hit : undefined;
+    }
+    return store
+      .loadOutboxEffects(domain, { tenantId })
+      .find((e) => e.idempotencyKey === scopedKey && !e.isCompensation);
+  };
+
+  const loadOutboxById = (effectId: string): OutboxEffectRecord | undefined => {
+    if (store.loadOutboxEffectById) {
+      const hit = store.loadOutboxEffectById(effectId);
+      return hit && hit.domain === domain && hit.tenantId === tenantId && !hit.isCompensation
+        ? hit
+        : undefined;
+    }
+    return store
+      .loadOutboxEffects(domain, { tenantId })
+      .find((e) => e.effectId === effectId && !e.isCompensation);
+  };
+
+  const transitionOutbox = (
+    effectId: string,
+    expectedStatuses: readonly OutboxStatus[],
+    nextRecord: OutboxEffectRecord,
+  ): boolean => {
+    if (store.transitionOutboxStatus) {
+      return store.transitionOutboxStatus(effectId, expectedStatuses, nextRecord);
+    }
+    return runAtomic(() => {
+      const cur = loadOutboxById(effectId);
+      if (!cur || !expectedStatuses.includes(cur.status)) return false;
+      store.saveOutboxEffect(nextRecord);
+      return true;
+    });
+  };
+
+  const rememberPendingDraft = (
+    txId: string,
+    entry: { toolName: string; rawInput: unknown; meta: GuardToolCallMeta },
+  ): void => {
+    pendingDrafts.set(txId, entry);
+    while (pendingDrafts.size > MAX_PENDING_DRAFTS_CACHE) {
+      const oldest = pendingDrafts.keys().next().value;
+      if (!oldest) break;
+      pendingDrafts.delete(oldest);
+    }
+  };
+
+  const rememberReadCache = (
+    cacheKey: string,
+    entry: { result: unknown; txId: string; undoToken: string; idempotencyKey: string },
+  ): void => {
+    readCache.set(cacheKey, entry);
+    while (readCache.size > MAX_READ_CACHE_ENTRIES) {
+      const oldest = readCache.keys().next().value;
+      if (!oldest) break;
+      readCache.delete(oldest);
+    }
+  };
 
   const persistTx = (tx: KernelTransaction<unknown>): void => {
     store.saveTransaction(tx);
@@ -373,6 +502,12 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
               issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 必須為 number（拒絕 ${typeof val}）`);
               continue;
             }
+            // 無論 finite 旗標為何，永遠嚴格拒絕 NaN，防範 NaN 同時繞過 min/max/valueCap/approvalThreshold
+            if (Number.isNaN(val)) {
+              schemaValid = false;
+              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 不可為 NaN`);
+              continue;
+            }
             const requireFinite = spec.finite !== false;
             if (requireFinite && !Number.isFinite(val)) {
               schemaValid = false;
@@ -430,7 +565,11 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
               continue;
             }
             if (spec.pattern) {
-              const rx = typeof spec.pattern === 'string' ? new RegExp(spec.pattern) : spec.pattern;
+              // 剝離 g/y 狀態性旗標，避免 RegExp.lastIndex 在連續呼叫間污染造成合法輸入交替被拒
+              const rx =
+                typeof spec.pattern === 'string'
+                  ? new RegExp(spec.pattern)
+                  : new RegExp(spec.pattern.source, spec.pattern.flags.replace(/[gy]/g, ''));
               if (!rx.test(val)) {
                 schemaValid = false;
                 issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 格式不符`);
@@ -443,7 +582,21 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
               const contentHash = sha256Hex(val);
               const refId = `vault-${sha256Hex(`${field}:${contentHash}`).slice(0, 12)}`;
               untrustedVault.set(refId, val);
-              if (val.trim().length >= 8) rawUntrustedValues.push(val.trim());
+              for (const tok of extractToolTaintTokens(val)) {
+                rawUntrustedValues.push(tok);
+              }
+              const entityRx =
+                /(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|https?:\/\/[^\s"'<>]+|\b(?:ACCT|IBAN|WIRE|SECRET)[-_][A-Za-z0-9_-]{4,}\b)/gi;
+              for (const m of val.matchAll(entityRx)) {
+                if (m[0] && m[0].length >= 8) {
+                  crossCallUntrustedEntities.add(m[0]);
+                  while (crossCallUntrustedEntities.size > MAX_CROSS_CALL_TAINT_ENTITIES) {
+                    const oldest = crossCallUntrustedEntities.values().next().value;
+                    if (!oldest) break;
+                    crossCallUntrustedEntities.delete(oldest);
+                  }
+                }
+              }
               const opaque: OpaqueUntrustedValue = {
                 __opaqueUntrustedRef: true,
                 refId,
@@ -464,30 +617,58 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             }
             const root = spec.workspaceRoot ?? options.workspaceRoot;
             const resolvedPath = root ? resolve(root, val) : resolve(val);
+            const canonicalPath = resolveCanonicalPath(resolvedPath);
+            if (hasNtfsAdsSyntax(val) || hasNtfsAdsSyntax(resolvedPath)) {
+              blockedPath = true;
+              issues.push(`E_BLOCKED_PATH: 欄位 "${field}" (${val}) 包含禁止的 NTFS 替代資料流語法`);
+            }
             if (root && !isPathWithinRoot(root, resolvedPath)) {
               blockedPath = true;
               issues.push(`E_BLOCKED_PATH: 欄位 "${field}" (${val}) 超出允許工作區邊界`);
             }
-            if (spec.allowSecretFiles !== true && isSensitiveSecretFile(resolvedPath)) {
+            // 同時核驗原始路徑與 realpath 展開後之真實路徑，徹底封堵工作區內 Symlink / Junction 繞過
+            if (
+              spec.allowSecretFiles !== true &&
+              (isSensitiveSecretFile(resolvedPath) || isSensitiveSecretFile(canonicalPath))
+            ) {
               blockedPath = true;
               issues.push(`E_BLOCKED_PATH: 欄位 "${field}" (${val}) 嘗試存取敏感憑證檔案`);
             }
-            safeInput[field] = resolveCanonicalPath(resolvedPath);
+            safeInput[field] = canonicalPath;
+            trustedStrings.push({ field, value: val });
+            if (canonicalPath !== val) {
+              trustedStrings.push({ field, value: canonicalPath });
+            }
           }
         }
       }
 
-      // 2. CaMeL 汙點邊界檢核：防止不可信外部原文被搬運／注入到高權信任字串參數
-      if (rawUntrustedValues.length > 0 && trustedStrings.length > 0) {
+      // 2. CaMeL 汙點邊界檢核：防止不可信外部原文或高識別實體被搬運／注入到高權信任字串或路徑參數
+      if (trustedStrings.length > 0 && (rawUntrustedValues.length > 0 || crossCallUntrustedEntities.size > 0)) {
         for (const trusted of trustedStrings) {
+          let violated = false;
           for (const raw of rawUntrustedValues) {
-            if (trusted.value.includes(raw)) {
-              taintClean = false;
-              issues.push(
-                `E_TAINT_BOUNDARY_VIOLATION: 信任參數 "${trusted.field}" 夾帶未去汙點之外部原文`,
-              );
+            if (
+              (raw.length >= 4 && trusted.value.trim() === raw) ||
+              (raw.length >= 6 && trusted.value.includes(raw))
+            ) {
+              violated = true;
               break;
             }
+          }
+          if (!violated && crossCallUntrustedEntities.size > 0) {
+            for (const entity of crossCallUntrustedEntities) {
+              if (trusted.value.includes(entity)) {
+                violated = true;
+                break;
+              }
+            }
+          }
+          if (violated) {
+            taintClean = false;
+            issues.push(
+              `E_TAINT_BOUNDARY_VIOLATION: 信任參數 "${trusted.field}" 夾帶未去汙點之外部原文`,
+            );
           }
         }
       }
@@ -509,14 +690,18 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         }
       }
 
-      // 4. 計算冪等鍵
-      let idempotencyKey = meta.idempotencyKey?.trim() || '';
+      // 4. 計算冪等鍵（依 toolName 作用域隔離，防止不同工具傳入相同外部 key 互相誤重播）
+      const explicitMetaKey = meta.idempotencyKey?.trim() || '';
+      const hasCustomKeyFn = typeof toolOpts.idempotencyKey === 'function';
+      const isAutoContentHashKey = !explicitMetaKey && !hasCustomKeyFn;
+      let idempotencyKey = explicitMetaKey;
       if (!idempotencyKey && schemaValid) {
-        idempotencyKey = toolOpts.idempotencyKey
-          ? toolOpts.idempotencyKey(safeInput as TInput).trim()
+        idempotencyKey = hasCustomKeyFn
+          ? toolOpts.idempotencyKey!(safeInput as TInput).trim()
           : `${toolName}:${sha256Hex(canonicalJson(safeInput)).slice(0, 24)}`;
       }
       const idempotencyKeyPresent = idempotencyKey.length > 0;
+      const scopedStorageBaseKey = `${toolName}::${idempotencyKey}`;
 
       // 5. 呼叫 A-Lang Ω Z3 證明生成之確定性防火牆閘門
       const gateRes = check_tool_call_firewall_gate({
@@ -534,6 +719,13 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         const isOnlyApprovalPending =
           gateRes.errors.length === 1 && gateRes.errors[0] === 'E_HUMAN_APPROVAL_REQUIRED';
 
+        // 深度凍結原始輸入快照，杜絕簽核前竄改記憶體物件參照 TOCTOU，同時寫入 SQLite 支援跨行程核准
+        const frozenRawInput = isOnlyApprovalPending ? structuredClone(rawInput) : undefined;
+        const frozenMeta: GuardToolCallMeta = {
+          actorId: meta.actorId,
+          idempotencyKey,
+        };
+
         const txRecord: KernelTransaction<unknown> = {
           txId,
           domain,
@@ -548,7 +740,9 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           nextVersion: 0,
           requiresApproval: isOnlyApprovalPending,
           beforeState: { toolName, safeInput },
-          afterState: isOnlyApprovalPending ? { toolName, safeInput, idempotencyKey } : undefined,
+          afterState: isOnlyApprovalPending
+            ? { toolName, safeInput, rawInput: frozenRawInput, meta: frozenMeta, idempotencyKey }
+            : undefined,
           diffPaths: [],
           tokensUsed: 0,
           validation: {
@@ -567,7 +761,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         persistTx(txRecord);
 
         if (isOnlyApprovalPending) {
-          pendingDrafts.set(txId, { toolName, rawInput, meta: { ...meta, idempotencyKey } });
+          rememberPendingDraft(txId, { toolName, rawInput: frozenRawInput, meta: frozenMeta });
           return {
             ok: false,
             status: 'pending_approval',
@@ -588,7 +782,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         };
       }
 
-      // 6. 純唯讀工具 0-Token 確定性快取命中檢查
+      // 6. 純唯讀工具 0-Token 確定性快取＋Single-Flight 去重（不搶佔寫入型 Outbox 鎖，支援高併發查詢）
       if (toolOpts.cacheable) {
         const cacheKey = `${toolName}:${sha256Hex(canonicalJson(safeInput))}`;
         const hit = readCache.get(cacheKey);
@@ -603,17 +797,126 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             cached: true,
           };
         }
+        const pendingRead = inFlightReads.get(cacheKey);
+        if (pendingRead) {
+          const shared = (await pendingRead) as GuardToolResult<TResult>;
+          if (shared.ok) {
+            return {
+              ...shared,
+              status: 'cached_zero_token',
+              result: structuredClone(shared.result),
+              cached: true,
+            };
+          }
+          return shared;
+        }
+
+        const readUndoToken = `read-${sha256Hex(`${txId}:${cacheKey}`).slice(0, 16)}`;
+        const readExecCtx: ToolFirewallExecutionContext = {
+          txId,
+          idempotencyKey,
+          approvedBy: meta.approvedBy,
+          untrustedVault,
+          declassifyUntrusted(refId, constraint) {
+            const raw = untrustedVault.get(refId);
+            if (raw === undefined) {
+              throw new Error(`E_VAULT_REF_NOT_FOUND: 找不到不可信引用 "${refId}"`);
+            }
+            if (DECLASSIFY_FORBIDDEN_CHARS_RE.test(raw) || DECLASSIFY_TAG_BLOCK_RE.test(raw)) {
+              throw new Error('E_DECLASSIFY_DENIED: 偵測到控制字元、換行或隱形 Unicode 字元');
+            }
+            if (constraint.kind === 'enum') {
+              if (!constraint.allowedValues.includes(raw)) {
+                throw new Error('E_DECLASSIFY_DENIED: 值不在允許白名單內');
+              }
+              return raw;
+            }
+            const anchored = new RegExp(
+              `^(?:${constraint.pattern.source})$`,
+              constraint.pattern.flags.replace(/[gy]/g, ''),
+            );
+            if (raw.length > constraint.maxLength || !anchored.test(raw)) {
+              throw new Error('E_DECLASSIFY_DENIED: 值不符去汙點正則或長度限制');
+            }
+            return raw;
+          },
+        };
+
+        const promise = (async (): Promise<GuardToolResult<TResult>> => {
+          try {
+            const result = await toolOpts.execute(structuredClone(safeInput) as TInput, readExecCtx);
+            rememberReadCache(cacheKey, {
+              result: structuredClone(result),
+              txId,
+              undoToken: readUndoToken,
+              idempotencyKey,
+            });
+            return {
+              ok: true,
+              status: 'executed',
+              txId,
+              undoToken: readUndoToken,
+              idempotencyKey,
+              result,
+              cached: false,
+            };
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            return {
+              ok: false,
+              status: 'execution_error',
+              txId,
+              idempotencyKey,
+              issues: ['E_TOOL_EXECUTION_FAILED'],
+              error: errMsg,
+            };
+          } finally {
+            inFlightReads.delete(cacheKey);
+          }
+        })();
+        inFlightReads.set(cacheKey, promise as Promise<GuardToolResult<unknown>>);
+        return promise;
       }
 
-      // 7. 物理冪等鎖檢查（Fail-Closed：防重複付款／重複寫入與併發穿透）
-      const undoToken = `undo-${sha256Hex(`${txId}:${idempotencyKey}`).slice(0, 16)}`;
+      // 7. 物理冪等鎖檢查（Fail-Closed：防重複付款／重複寫入與併發穿透，並依 toolName + tenantId 隔離）
       type OutboxClaimResult =
-        | { kind: 'acquired'; effectId: string; attempts: number }
-        | { kind: 'existing'; record: OutboxEffectRecord };
+        | { kind: 'acquired'; effectId: string; storageKey: string; attempts: number }
+        | { kind: 'existing'; record: OutboxEffectRecord; storageKey: string };
 
       const claimResult: OutboxClaimResult = runAtomic(() => {
-        const all = store.loadOutboxEffects(domain, { tenantId });
-        const match = all.find((e) => e.idempotencyKey === idempotencyKey && !e.isCompensation);
+        let storageKey = scopedStorageBaseKey;
+        let match = loadOutboxByKey(storageKey);
+
+        // 若使用自動內容雜湊鍵，當舊紀錄已補償（undo）或中間已發生其他狀態變更（A -> B -> A），
+        // 自動推進新世代鍵，避免把寫入冪等與純快取混淆導致合法回歸更新永久變磚
+        if (match && isAutoContentHashKey) {
+          const lastKeyForTool = lastCommittedKeyByTool.get(toolName);
+          const hadInterveningMutation =
+            Boolean(lastKeyForTool && lastKeyForTool !== storageKey);
+          if (match.status === 'compensated' || (match.status === 'delivered' && hadInterveningMutation)) {
+            let gen = 2;
+            while (gen < 10_000) {
+              const candidateKey = `${scopedStorageBaseKey}#g${gen}`;
+              const cand = loadOutboxByKey(candidateKey);
+              if (!cand) {
+                storageKey = candidateKey;
+                match = undefined;
+                break;
+              }
+              if (
+                cand.status === 'compensated' ||
+                (cand.status === 'delivered' && lastKeyForTool && lastKeyForTool !== candidateKey)
+              ) {
+                gen += 1;
+                continue;
+              }
+              storageKey = candidateKey;
+              match = cand;
+              break;
+            }
+          }
+        }
+
         if (match) {
           // 僅當先前的失敗被明確標記為可安全重試（failed_retryable）時，才原子搶鎖推進至 pending
           if (match.status === 'failed_retryable') {
@@ -628,7 +931,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
               createdAt: match.createdAt,
               updatedAt: now,
             };
-            store.saveOutboxEffect({
+            const claimed = transitionOutbox(match.effectId, ['failed_retryable'], {
               ...match,
               txId,
               status: 'pending',
@@ -636,11 +939,16 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
               payload: retryReceipt,
               updatedAt: now,
             });
-            return { kind: 'acquired', effectId: match.effectId, attempts: retryAttempts };
+            if (claimed) {
+              return { kind: 'acquired', effectId: match.effectId, storageKey, attempts: retryAttempts };
+            }
+            const refreshed = loadOutboxById(match.effectId) ?? match;
+            return { kind: 'existing', record: refreshed, storageKey };
           }
-          return { kind: 'existing', record: match };
+          return { kind: 'existing', record: match, storageKey };
         }
 
+        const undoToken = `undo-${sha256Hex(`${txId}:${storageKey}`).slice(0, 16)}`;
         const initialReceipt: ToolFirewallReceipt<TInput, TResult> = {
           txId,
           undoToken,
@@ -653,7 +961,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         };
         const record: OutboxEffectRecord = {
           effectId: undoToken,
-          idempotencyKey,
+          idempotencyKey: storageKey,
           txId,
           domain,
           tenantId,
@@ -668,7 +976,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           updatedAt: now,
         };
         store.saveOutboxEffect(record);
-        return { kind: 'acquired', effectId: undoToken, attempts: 1 };
+        return { kind: 'acquired', effectId: undoToken, storageKey, attempts: 1 };
       });
 
       if (claimResult.kind === 'existing') {
@@ -686,30 +994,70 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           };
         }
         if (existingOutbox.status === 'pending') {
-          if (toolOpts.reconcile) {
-            const reconciled = await toolOpts.reconcile(prevReceipt);
-            if (reconciled.resolved) {
-              const updatedReceipt: ToolFirewallReceipt<TInput, TResult> = {
-                ...prevReceipt,
-                result: reconciled.result,
-                status: 'executed',
-                updatedAt: new Date().toISOString(),
-              };
-              store.saveOutboxEffect({
-                ...existingOutbox,
-                status: 'delivered',
-                payload: updatedReceipt,
-                updatedAt: updatedReceipt.updatedAt,
-              });
-              return {
-                ok: true,
-                status: 'replayed_idempotent',
-                txId: existingOutbox.txId,
-                undoToken: existingOutbox.effectId,
-                idempotencyKey,
-                result: structuredClone(reconciled.result) as TResult,
-                cached: true,
-              };
+          // 若同進程仍在執行中，或無法搶下單飛對帳鎖，拒絕提前誤觸或併發踩踏 reconcile()
+          if (toolOpts.reconcile && !localInFlightEffects.has(existingOutbox.effectId)) {
+            const acquiredReconcile = transitionOutbox(existingOutbox.effectId, ['pending'], {
+              ...existingOutbox,
+              status: 'reconciling',
+              updatedAt: new Date().toISOString(),
+            });
+            if (acquiredReconcile) {
+              try {
+                const reconciled = await toolOpts.reconcile(prevReceipt);
+                if (reconciled.resolved) {
+                  const updatedAt = new Date().toISOString();
+                  const updatedReceipt: ToolFirewallReceipt<TInput, TResult> = {
+                    ...prevReceipt,
+                    result: reconciled.result,
+                    status: 'executed',
+                    updatedAt,
+                  };
+                  const committed = transitionOutbox(existingOutbox.effectId, ['reconciling'], {
+                    ...existingOutbox,
+                    status: 'delivered',
+                    payload: updatedReceipt,
+                    updatedAt,
+                  });
+                  if (committed) {
+                    lastCommittedKeyByTool.set(toolName, claimResult.storageKey);
+                    return {
+                      ok: true,
+                      status: 'replayed_idempotent',
+                      txId: existingOutbox.txId,
+                      undoToken: existingOutbox.effectId,
+                      idempotencyKey,
+                      result: structuredClone(reconciled.result) as TResult,
+                      cached: true,
+                    };
+                  }
+                } else {
+                  const updatedAt = new Date().toISOString();
+                  const nextStatus: OutboxStatus =
+                    reconciled.confirmedNotExecuted === true ? 'failed_retryable' : 'pending';
+                  transitionOutbox(existingOutbox.effectId, ['reconciling'], {
+                    ...existingOutbox,
+                    status: nextStatus,
+                    lastError: reconciled.reason,
+                    updatedAt,
+                  });
+                }
+              } catch (recErr) {
+                const recMsg = recErr instanceof Error ? recErr.message : String(recErr);
+                transitionOutbox(existingOutbox.effectId, ['reconciling'], {
+                  ...existingOutbox,
+                  status: 'pending',
+                  lastError: recMsg,
+                  updatedAt: new Date().toISOString(),
+                });
+                return {
+                  ok: false,
+                  status: 'unknown_state_in_flight',
+                  txId: existingOutbox.txId,
+                  idempotencyKey,
+                  issues: ['E_RECONCILE_FAILED_UNKNOWN_STATE'],
+                  error: `對帳函式 reconcile() 執行失敗（${recMsg}），維持 Fail-Closed 未知態`,
+                };
+              }
             }
           }
           return {
@@ -721,7 +1069,17 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             error: `冪等鍵 "${idempotencyKey}" 前次執行結果未知（in_flight），為防止重複扣款／重複寫入，拒絕盲目重送；請先透過 reconcile() 對帳或改用新冪等鍵`,
           };
         }
-        // Fail-Closed：任何已終止之非成功狀態（dead_letter 等）皆禁止盲目重跑
+        if (existingOutbox.status === 'reconciling' || existingOutbox.status === 'compensating') {
+          return {
+            ok: false,
+            status: 'unknown_state_in_flight',
+            txId: existingOutbox.txId,
+            idempotencyKey,
+            issues: ['E_IDEMPOTENCY_IN_FLIGHT_UNKNOWN_STATE'],
+            error: `冪等鍵 "${idempotencyKey}" 目前正處於 ${existingOutbox.status} 鎖定狀態，禁止併發重送`,
+          };
+        }
+        // Fail-Closed：任何已終止之非成功狀態（dead_letter / compensated 等）皆禁止盲目重跑
         return {
           ok: false,
           status: 'blocked',
@@ -733,9 +1091,11 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       }
 
       const activeUndoToken = claimResult.effectId;
+      const activeStorageKey = claimResult.storageKey;
       const activeAttempts = claimResult.attempts;
+      localInFlightEffects.add(activeUndoToken);
 
-      // 8. 執行真實外部工具（搭配顯式白名單去汙點函式）
+      // 8. 執行真實外部工具（搭配顯式白名單＋控制字元封堵＋整串錨定去汙點函式）
       const execCtx: ToolFirewallExecutionContext = {
         txId,
         idempotencyKey,
@@ -746,14 +1106,21 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           if (raw === undefined) {
             throw new Error(`E_VAULT_REF_NOT_FOUND: 找不到不可信引用 "${refId}"`);
           }
+          if (DECLASSIFY_FORBIDDEN_CHARS_RE.test(raw) || DECLASSIFY_TAG_BLOCK_RE.test(raw)) {
+            throw new Error('E_DECLASSIFY_DENIED: 偵測到控制字元、換行或隱形 Unicode 字元');
+          }
           if (constraint.kind === 'enum') {
             if (!constraint.allowedValues.includes(raw)) {
-              throw new Error(`E_DECLASSIFY_DENIED: 值不在允許白名單內`);
+              throw new Error('E_DECLASSIFY_DENIED: 值不在允許白名單內');
             }
             return raw;
           }
-          if (raw.length > constraint.maxLength || !constraint.pattern.test(raw)) {
-            throw new Error(`E_DECLASSIFY_DENIED: 值不符去汙點正則或長度限制`);
+          const anchored = new RegExp(
+            `^(?:${constraint.pattern.source})$`,
+            constraint.pattern.flags.replace(/[gy]/g, ''),
+          );
+          if (raw.length > constraint.maxLength || !anchored.test(raw)) {
+            throw new Error('E_DECLASSIFY_DENIED: 值不符去汙點正則或長度限制');
           }
           return raw;
         },
@@ -774,9 +1141,9 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           updatedAt: doneAt,
         };
         runAtomic(() => {
-          store.saveOutboxEffect({
+          transitionOutbox(activeUndoToken, ['pending', 'reconciling'], {
             effectId: activeUndoToken,
-            idempotencyKey,
+            idempotencyKey: activeStorageKey,
             txId,
             domain,
             tenantId,
@@ -815,16 +1182,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             updatedAt: doneAt,
           });
         });
-
-        if (toolOpts.cacheable) {
-          const cacheKey = `${toolName}:${sha256Hex(canonicalJson(safeInput))}`;
-          readCache.set(cacheKey, {
-            result: structuredClone(result),
-            txId,
-            undoToken: activeUndoToken,
-            idempotencyKey,
-          });
-        }
+        lastCommittedKeyByTool.set(toolName, activeStorageKey);
 
         return {
           ok: true,
@@ -851,9 +1209,10 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           createdAt: now,
           updatedAt: failedAt,
         };
-        store.saveOutboxEffect({
+        // 條件 CAS 更新：絕不允許遲到 catch 蓋掉已被 reconcile() 確認 delivered 或 compensated 的紀錄
+        transitionOutbox(activeUndoToken, ['pending'], {
           effectId: activeUndoToken,
-          idempotencyKey,
+          idempotencyKey: activeStorageKey,
           txId,
           domain,
           tenantId,
@@ -907,25 +1266,66 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           issues: [confirmedSafeToRetry ? 'E_TOOL_EXECUTION_FAILED' : 'E_EXTERNAL_EXECUTION_UNKNOWN_STATE'],
           error: errMsg,
         };
+      } finally {
+        localInFlightEffects.delete(activeUndoToken);
       }
     };
 
     const handle = invoke as GuardedToolHandle<TInput, TResult>;
     Object.defineProperty(handle, 'name', { value: toolName, configurable: true });
     handle.approveAndExecute = async (txId: string, approvedBy: string) => {
-      const pending = pendingDrafts.get(txId);
-      if (!pending || pending.toolName !== toolName) {
+      // 跨重啟／多 Worker 支援：優先取凍結草稿，未命中時直接從 SQLite 原子搶占並水合 staged 交易
+      const claimedDraft = runAtomic(() => {
+        const storedTx = store.loadTransactionById
+          ? store.loadTransactionById<unknown>(txId)
+          : store.loadTransactions<unknown>(domain).find((t) => t.txId === txId);
+        const ramPending = pendingDrafts.get(txId);
+        if (storedTx) {
+          if (storedTx.status !== 'staged' || storedTx.goal !== `tool:${toolName}`) {
+            pendingDrafts.delete(txId);
+            return null;
+          }
+          const persistedAfter = storedTx.afterState as
+            | { rawInput?: unknown; meta?: GuardToolCallMeta; idempotencyKey?: string }
+            | undefined;
+          const rawInput =
+            ramPending?.rawInput !== undefined ? ramPending.rawInput : persistedAfter?.rawInput;
+          const meta: GuardToolCallMeta =
+            ramPending?.meta ??
+            persistedAfter?.meta ?? {
+              actorId: storedTx.actorUserId,
+              idempotencyKey: persistedAfter?.idempotencyKey,
+            };
+          if (rawInput === undefined) return null;
+          pendingDrafts.delete(txId);
+          // 原子消費原 staged 草稿狀態，避免跨行程併發重複核准或永久遺留 staged 孤兒記錄
+          const approvedAt = new Date().toISOString();
+          store.saveTransaction({
+            ...storedTx,
+            status: 'committed',
+            approval: { approvedBy, approvedAt },
+            updatedAt: approvedAt,
+          });
+          return { rawInput: structuredClone(rawInput), meta: { ...meta } };
+        }
+        if (ramPending && ramPending.toolName === toolName) {
+          pendingDrafts.delete(txId);
+          return { rawInput: structuredClone(ramPending.rawInput), meta: { ...ramPending.meta } };
+        }
+        return null;
+      });
+
+      if (!claimedDraft) {
         return {
           ok: false,
           status: 'blocked',
           txId,
           issues: ['E_PENDING_DRAFT_NOT_FOUND'],
-          error: `找不到待核准草稿 "${txId}"`,
+          error: `找不到待核准草稿 "${txId}"（或已被核准／駁回）`,
         };
       }
-      pendingDrafts.delete(txId);
-      return invoke(pending.rawInput, {
-        ...pending.meta,
+      return invoke(claimedDraft.rawInput, {
+        ...claimedDraft.meta,
         humanApproved: true,
         approvedBy,
       });
@@ -939,26 +1339,77 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     store,
     guardTool: guardToolImpl,
     async undo(undoToken: string, reason = 'manual_undo') {
-      const all = store.loadOutboxEffects(domain, { tenantId });
-      const target = all.find((e) => e.effectId === undoToken && !e.isCompensation);
-      if (!target) {
-        return { ok: false, error: `找不到 undoToken "${undoToken}" 對應之執行紀錄` };
+      // 1. 事前原子搶鎖（delivered -> compensating），杜絕併發雙重退款與 SIGKILL 後重複補償
+      const claim = runAtomic(() => {
+        const target = loadOutboxById(undoToken);
+        if (!target) {
+          return { ok: false as const, error: `找不到 undoToken "${undoToken}" 對應之執行紀錄` };
+        }
+        if (target.status === 'compensated') {
+          return { ok: false as const, error: `undoToken "${undoToken}" 已完成補償回滾，不可重複補償` };
+        }
+        if (target.status === 'compensating') {
+          return {
+            ok: false as const,
+            error: `undoToken "${undoToken}" 正處於補償進行中／未知態（compensating），為防重複退款拒絕重試`,
+          };
+        }
+        if (
+          target.status !== 'delivered' &&
+          target.status !== ('dispatched' as OutboxEffectRecord['status'])
+        ) {
+          return { ok: false as const, error: `執行紀錄狀態為 "${target.status}"，無法補償` };
+        }
+        const compensator = compensators.get(target.effectName);
+        if (!compensator) {
+          return { ok: false as const, error: `工具 "${target.effectName}" 未註冊 compensate 補償函式` };
+        }
+        const lockedAt = new Date().toISOString();
+        const locked = transitionOutbox(
+          target.effectId,
+          ['delivered', 'dispatched' as OutboxEffectRecord['status']],
+          {
+            ...target,
+            status: 'compensating',
+            updatedAt: lockedAt,
+          },
+        );
+        if (!locked) {
+          return {
+            ok: false as const,
+            error: `undoToken "${undoToken}" 已被其他併發請求搶先補償`,
+          };
+        }
+        return { ok: true as const, target, compensator };
+      });
+
+      if (!claim.ok) {
+        return { ok: false, error: claim.error };
       }
-      if (target.status === 'compensated') {
-        return { ok: false, error: `undoToken "${undoToken}" 已完成補償回滾，不可重複補償` };
-      }
-      if (target.status !== 'delivered' && target.status !== ('dispatched' as OutboxEffectRecord['status'])) {
-        return { ok: false, error: `執行紀錄狀態為 "${target.status}"，無法補償` };
-      }
-      const compensator = compensators.get(target.effectName);
-      if (!compensator) {
-        return { ok: false, error: `工具 "${target.effectName}" 未註冊 compensate 補償函式` };
-      }
+
+      const { target, compensator } = claim;
       const receipt = target.payload as unknown as ToolFirewallReceipt;
-      await compensator(receipt);
+
+      // 2. 執行外部補償：若失敗或中途 SIGKILL，資料庫維持 Fail-Closed compensating 絕不退回 delivered 允許二次退款
+      try {
+        await compensator(receipt);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        transitionOutbox(target.effectId, ['compensating'], {
+          ...target,
+          status: 'compensating',
+          lastError: `COMPENSATION_UNKNOWN_STATE: ${errMsg}`,
+          updatedAt: new Date().toISOString(),
+        });
+        return {
+          ok: false,
+          error: `補償執行異常（${errMsg}），紀錄已鎖定於 compensating 未知態以防重複退款`,
+        };
+      }
+
       const now = new Date().toISOString();
       runAtomic(() => {
-        store.saveOutboxEffect({
+        transitionOutbox(target.effectId, ['compensating'], {
           ...target,
           status: 'compensated',
           payload: { ...receipt, status: 'compensated', updatedAt: now } as unknown as Record<string, unknown>,

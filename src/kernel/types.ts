@@ -98,7 +98,12 @@ export interface StateDriver<TState = unknown> {
   resolveCurrentVersion?(actor: ActorContext): Promise<{ version: number; revisionTag?: string }>;
   cloneState(state: TState): TState;
   commitState(nextState: TState, meta: StateCommitMeta): Promise<void>;
-  rollbackState(targetVersion: number, actor: ActorContext, reason: string): Promise<TState>;
+  rollbackState(
+    targetVersion: number,
+    actor: ActorContext,
+    reason: string,
+    expectedCurrentVersion?: number,
+  ): Promise<TState>;
   getVersionState(version: number): TState | undefined;
   /** 由持久化儲存還原歷史版本鏈（重啟恢復記憶用） */
   restoreVersions?(versions: Array<{ version: number; state: TState }>): void;
@@ -171,7 +176,14 @@ export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState
     targetVersion: number,
     _actor: ActorContext,
     _reason: string,
+    expectedCurrentVersion?: number,
   ): Promise<TState> {
+    if (expectedCurrentVersion !== undefined && this.currentVersion !== expectedCurrentVersion) {
+      throw new RemoteVersionConflictError(
+        `回滾樂觀鎖衝突：預期目前版本 v${expectedCurrentVersion}，實際最新為 v${this.currentVersion}`,
+        { expectedVersion: expectedCurrentVersion, actualVersion: this.currentVersion },
+      );
+    }
     if (targetVersion < 0 || targetVersion >= this.currentVersion) {
       throw new Error(`無效的回滾目標版本：v${targetVersion}`);
     }
@@ -362,7 +374,7 @@ export interface KernelTransaction<TState = unknown> {
   domain: string;
   tenantId: string;
   actorUserId: string;
-  mode: 'agent_code' | 'crystallized_action' | 'direct_tx' | 'approval_gate';
+  mode: 'agent_code' | 'crystallized_action' | 'direct_tx' | 'approval_gate' | 'rollback';
   actionName?: string;
   goal: string;
   sourceCode: string;
@@ -622,7 +634,15 @@ export interface AlangFlowPolicy<TState = unknown> {
   trustedPublicKeys?: Record<string, PrincipalKind>;
 }
 
-export type OutboxStatus = 'pending' | 'delivered' | 'failed_retryable' | 'dead_letter' | 'compensated';
+export type OutboxStatus =
+  | 'pending'
+  | 'dispatching'
+  | 'reconciling'
+  | 'delivered'
+  | 'failed_retryable'
+  | 'dead_letter'
+  | 'compensating'
+  | 'compensated';
 
 /** Transactional Outbox 領域無關出站事件紀錄 */
 export interface OutboxEffectRecord {

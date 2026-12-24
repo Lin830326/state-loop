@@ -13,6 +13,7 @@ export interface InitWorkspaceOptions {
 
 export interface InitWorkspaceResult {
   workspaceDir: string;
+  agent: SupportedAgentClient;
   projectJsonPath: string;
   dbPath: string;
   created: boolean;
@@ -69,36 +70,81 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
     store.close();
   }
 
-  const mcpConfigSnippet = {
-    mcpServers: {
-      'state-loop': {
-        command: 'npx',
-        args: ['-y', 'state-loop', 'mcp'],
-        env: {
-          SL_MCP_WORKSPACE: workspaceDir,
-        },
-      },
-    },
-  };
+  const agent: SupportedAgentClient = options.agent ?? 'claude-code';
+  const hookCommand = `npx -y state-loop hook pre-tool --workspace "${workspaceDir}" --audit-db "${dbPath}"`;
 
-  const hookConfigSnippet = {
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: '*',
-          hooks: [
-            {
-              type: 'command',
-              command: `npx -y state-loop hook pre-tool --workspace "${workspaceDir}"`,
+  const mcpConfigSnippet: Record<string, unknown> =
+    agent === 'codex'
+      ? {
+          mcp_servers: {
+            'state-loop': {
+              command: 'npx',
+              args: ['-y', 'state-loop', 'mcp'],
+              env: { SL_MCP_WORKSPACE: workspaceDir },
             },
-          ],
-        },
-      ],
-    },
-  };
+          },
+        }
+      : {
+          mcpServers: {
+            'state-loop': {
+              command: 'npx',
+              args: ['-y', 'state-loop', 'mcp'],
+              env: {
+                SL_MCP_WORKSPACE: workspaceDir,
+              },
+            },
+          },
+        };
+
+  const hookConfigSnippet: Record<string, unknown> =
+    agent === 'antigravity'
+      ? {
+          hooks: {
+            BeforeTool: [
+              {
+                matcher: '*',
+                hooks: [
+                  {
+                    type: 'command',
+                    command: `${hookCommand} --format gemini`,
+                  },
+                ],
+              },
+            ],
+          },
+        }
+      : agent === 'cursor'
+        ? {
+            version: 1,
+            hooks: {
+              beforeShellExecution: [{ command: hookCommand }],
+              beforeMCPExecution: [{ command: hookCommand }],
+            },
+          }
+        : agent === 'codex'
+          ? {
+              approval_policy: 'on-request',
+              pre_tool_hook: hookCommand,
+            }
+          : {
+              hooks: {
+                PreToolUse: [
+                  {
+                    matcher: '*',
+                    hooks: [
+                      {
+                        type: 'command',
+                        command: hookCommand,
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
 
   return {
     workspaceDir,
+    agent,
     projectJsonPath,
     dbPath,
     created,

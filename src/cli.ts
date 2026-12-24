@@ -21,9 +21,13 @@ import { STATE_LOOP_MCP_SERVER_VERSION } from './mcp/server.ts';
 // ============================================================================
 
 function parseFlag(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  if (idx === -1) return undefined;
-  return args[idx + 1];
+  const prefix = `${flag}=`;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (a === flag) return args[i + 1];
+    if (a.startsWith(prefix)) return a.slice(prefix.length);
+  }
+  return undefined;
 }
 
 function readAllStdin(): Promise<string> {
@@ -152,10 +156,49 @@ async function main(): Promise<void> {
     const strictReadRoot = args.includes('--strict-read-root');
     const useExitCode2 = args.includes('--exit-code-2');
     const raw = (await readAllStdin()).trim();
-    let event: AgentHookEvent = {};
-    if (raw) {
-      event = JSON.parse(raw) as AgentHookEvent;
+    const emitFailClosedDeny = (code: string, reason: string): void => {
+      const effectiveFmt: HookOutputFormat = format === 'gemini' ? 'gemini' : 'claude';
+      const denyDecision = {
+        allow: false,
+        decision: 'deny' as const,
+        errors: [code],
+        reason,
+        toolName: 'invalid_hook_payload',
+        inspectedPaths: [] as string[],
+      };
+      if (useExitCode2) {
+        process.stderr.write(`[State-Loop] ${reason} (${code})\n`);
+        process.exitCode = 2;
+        return;
+      }
+      process.stdout.write(`${JSON.stringify(formatHookResponse(denyDecision, effectiveFmt))}\n`);
+    };
+
+    if (!raw) {
+      emitFailClosedDeny('E_HOOK_EMPTY_STDIN', 'Hook 未收到任何事件 JSON（Fail-Closed 拒絕放行）');
+      return;
     }
+
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(raw);
+    } catch (parseErr) {
+      emitFailClosedDeny(
+        'E_HOOK_MALFORMED_JSON',
+        `Hook 收到截斷或無效 JSON（Fail-Closed 拒絕放行）：${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+      );
+      return;
+    }
+
+    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+      emitFailClosedDeny(
+        'E_HOOK_INVALID_EVENT_OBJECT',
+        'Hook 事件負載必須為非空 JSON 物件（Fail-Closed 拒絕 null／陣列／純量）',
+      );
+      return;
+    }
+
+    const event = parsedRaw as AgentHookEvent;
     const decision = evaluatePreToolHook(event, {
       workspaceRoot,
       auditDbPath,

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { assertPermission, hasPermission } from '../core/adapter.ts';
 import type { ActorContext, ValidationIssue, ValidationReport } from '../core/types.ts';
@@ -98,6 +98,7 @@ import {
 import { persistCommittedTransactionAtomically } from './tx-engine.ts';
 import { InMemoryKernelStore, SqliteKernelStore, computeCodeDigest } from './store.ts';
 import type { KernelStore } from './store.ts';
+import { SqliteStateDriver } from './sqlite-driver.ts';
 import { RemoteVersionConflictError } from './types.ts';
 import type {
   AgentKernelContext,
@@ -302,6 +303,10 @@ export interface FulfillOptions<TState = unknown> {
   autoSupersedeOnFallback?: boolean;
   /** 選配：覆寫本次呼叫的不可重試輸入紅線錯誤碼清單（傳空陣列 [] 可暫停 Fast-Fail） */
   nonRetryableErrorCodes?: string[];
+  /** 選配：跳過自動 0-Token Action 比對（當呼叫端明確提供專屬 transformCode 時避免遭 param_keys_unique 誤劫持） */
+  skipActionFastPath?: boolean;
+  /** 選配：原子樂觀鎖預期基底版本（併發寫入若基底已變動立即拋出 StaleTransactionError） */
+  expectedBaseVersion?: number;
 }
 
 /**
@@ -718,6 +723,11 @@ export class StateKernel<TState = unknown> {
   }
 
   getTransaction(txId: string): KernelTransaction<TState> | undefined {
+    const persisted = this.store.loadTransactionById?.<TState>(txId);
+    if (persisted && persisted.domain === this.driver.domain) {
+      this.transactions.set(txId, persisted);
+      return persisted;
+    }
     return this.transactions.get(txId);
   }
 
@@ -1051,7 +1061,9 @@ export class StateKernel<TState = unknown> {
         : this.nonRetryableErrorCodes;
 
     let matchedAction: CrystallizedAction | undefined;
-    if (options.preferredAction) {
+    if (options.skipActionFastPath === true) {
+      matchedAction = undefined;
+    } else if (options.preferredAction) {
       matchedAction = activeActions.find((a) => a.name === options.preferredAction);
     } else if (options.actionMatcher) {
       matchedAction = options.actionMatcher({
@@ -1233,65 +1245,73 @@ export class StateKernel<TState = unknown> {
           tokensUsed: tokensThisAttempt,
           epistemicInput: effectiveEpistemic,
           fencingToken: options.fencingToken,
-        });
+          ...(options.expectedBaseVersion !== undefined
+            ? { expectedBaseVersion: options.expectedBaseVersion }
+            : {}),
+        } as EvolveStateOptions);
         lastTx = tx;
 
         if (tx.status === 'committed' || tx.status === 'staged') {
           let distilledLesson: VeteranLesson | undefined;
-          if (this.autoDistillLessons) {
-            const paramKeys = Object.keys(params).sort();
-            const rulePackDigest = computeRulePacksDigest(this.rulePacksData);
-            if (previousErrors.length > 0) {
-              const draft = distillSelfHealLesson({
-                domain: this.driver.domain,
-                tenantId: options.actor.tenantId,
-                goal: options.goal,
-                paramKeys,
-                previousErrors,
-                resolvedDiffPaths: tx.diffPaths,
-                rulePackDigest,
-              });
-              distilledLesson = this.lessonRegistry.upsert(draft);
-              this.store.saveLesson?.(distilledLesson);
-            } else if (fallbackReason && matchedAction) {
-              const draft = distillActionFallbackLesson({
-                domain: this.driver.domain,
-                tenantId: options.actor.tenantId,
-                actionName: matchedAction.name,
-                goal: options.goal,
-                paramKeys,
-                fallbackReason,
-                failedActionIssues: lastFailedActionTx?.validation.issues,
-                resolvedDiffPaths: tx.diffPaths,
-                rulePackDigest,
-              });
-              distilledLesson = this.lessonRegistry.upsert(draft);
-              this.store.saveLesson?.(distilledLesson);
-            }
-          }
-
           let supersededAction: FulfillResult<TState>['supersededAction'];
-          const allowSupersede =
-            options.autoSupersedeOnFallback ?? this.autoSupersedeOnFallback;
-          if (
-            allowSupersede &&
-            fallbackReason &&
-            matchedAction &&
-            matchedAction.tier !== 'tier0_wasm' &&
-            tx.status === 'committed' &&
-            tx.afterState !== undefined &&
-            normalizeTransformCode(plan.transformCode).normalizedHash !==
-              matchedAction.normalizedHash
-          ) {
-            supersededAction = await this.trySupersedeFallbackAction({
-              previousAction: matchedAction,
-              newSourceCode: plan.transformCode,
-              newBeforeState: tx.beforeState,
-              newParams: params,
-              newAfterState: tx.afterState,
-              goal: options.goal,
-              actor: options.actor,
-            });
+          // 提交後之經驗沉澱與結晶升級採最佳努力隔離，絕不可拋入外層重試迴圈導致已入帳狀態被重複提交
+          try {
+            if (this.autoDistillLessons) {
+              const paramKeys = Object.keys(params).sort();
+              const rulePackDigest = computeRulePacksDigest(this.rulePacksData);
+              if (previousErrors.length > 0) {
+                const draft = distillSelfHealLesson({
+                  domain: this.driver.domain,
+                  tenantId: options.actor.tenantId,
+                  goal: options.goal,
+                  paramKeys,
+                  previousErrors,
+                  resolvedDiffPaths: tx.diffPaths,
+                  rulePackDigest,
+                });
+                distilledLesson = this.lessonRegistry.upsert(draft);
+                this.store.saveLesson?.(distilledLesson);
+              } else if (fallbackReason && matchedAction) {
+                const draft = distillActionFallbackLesson({
+                  domain: this.driver.domain,
+                  tenantId: options.actor.tenantId,
+                  actionName: matchedAction.name,
+                  goal: options.goal,
+                  paramKeys,
+                  fallbackReason,
+                  failedActionIssues: lastFailedActionTx?.validation.issues,
+                  resolvedDiffPaths: tx.diffPaths,
+                  rulePackDigest,
+                });
+                distilledLesson = this.lessonRegistry.upsert(draft);
+                this.store.saveLesson?.(distilledLesson);
+              }
+            }
+
+            const allowSupersede =
+              options.autoSupersedeOnFallback ?? this.autoSupersedeOnFallback;
+            if (
+              allowSupersede &&
+              fallbackReason &&
+              matchedAction &&
+              matchedAction.tier !== 'tier0_wasm' &&
+              tx.status === 'committed' &&
+              tx.afterState !== undefined &&
+              normalizeTransformCode(plan.transformCode).normalizedHash !==
+                matchedAction.normalizedHash
+            ) {
+              supersededAction = await this.trySupersedeFallbackAction({
+                previousAction: matchedAction,
+                newSourceCode: plan.transformCode,
+                newBeforeState: tx.beforeState,
+                newParams: params,
+                newAfterState: tx.afterState,
+                goal: options.goal,
+                actor: options.actor,
+              });
+            }
+          } catch {
+            // 狀態已完成合法提交，旁路學習／結晶失敗不得觸發業務轉換重跑
           }
 
           const resolvedSkillIds =
@@ -1491,7 +1511,9 @@ export class StateKernel<TState = unknown> {
    * 讓 Agent 在軟體安全邊界內直接寫程式演化狀態（湧現能力主路徑）。
    * 支援五階認知安全格把關（epistemicInput）與單調圍欄權杖防重放（fencingToken）。
    */
-  async evolveState(options: EvolveStateOptions): Promise<KernelTransaction<TState>> {
+  async evolveState(
+    options: EvolveStateOptions & { expectedBaseVersion?: number },
+  ): Promise<KernelTransaction<TState>> {
     const epistemicLevel = this.enforceEpistemicInput(options.epistemicInput);
     return this.executeStateMutation({
       actor: options.actor,
@@ -1502,6 +1524,7 @@ export class StateKernel<TState = unknown> {
       tokensUsed: options.tokensUsed ?? 0,
       epistemicLevel,
       incomingFencingToken: options.fencingToken,
+      expectedBaseVersion: options.expectedBaseVersion,
     });
   }
 
@@ -1633,12 +1656,12 @@ export class StateKernel<TState = unknown> {
       assertPermission(actor, 'state:commit');
     }
 
-    const tx = this.requireTx(txId, actor.tenantId);
-    if (tx.status !== 'staged') {
-      throw new Error(`只有處於 staged 的事務可以 Rebase（目前為 ${tx.status}）`);
+    const txSnapshot = this.requireTx(txId, actor.tenantId);
+    if (txSnapshot.status !== 'staged') {
+      throw new Error(`只有處於 staged 的事務可以 Rebase（目前為 ${txSnapshot.status}）`);
     }
 
-    const prevBase = tx.baseVersion;
+    const prevBase = txSnapshot.baseVersion;
     const snapshot = await this.readDriverSnapshot(actor);
     const currentVersion = snapshot.version;
     const beforeState = snapshot.state;
@@ -1648,53 +1671,62 @@ export class StateKernel<TState = unknown> {
       actor.tenantId,
     );
 
-    tx.rebasedFromVersion = prevBase;
-    tx.rebaseCount = (tx.rebaseCount ?? 0) + 1;
-    tx.baseVersion = currentVersion;
-    tx.baseRevisionTag = snapshot.revisionTag;
-    tx.nextVersion = currentVersion + 1;
-    tx.beforeState = beforeState;
-    tx.approval = undefined;
-
-    if (this.governanceMode === 'alang_flow' && this.flowPolicy) {
-      tx.flowContext = this.flowPolicy.pack.createFlow<AlangFlowContextShape>(
-        this.flowPolicy.flowName,
-      );
-    }
-
+    // 先於區域變數完成隔離執行與確定性驗證，絕不在 await 之前原地預改 tx.baseVersion（防併發審批 TOCTOU）
     const isolated = await executeIsolatedTransform<TState>({
-      sourceCode: tx.sourceCode,
+      sourceCode: txSnapshot.sourceCode,
       state: draftInputState,
-      params: tx.params,
+      params: txSnapshot.params,
       availableActions,
       limits: this.runtimeLimits,
     });
 
     const afterState = isolated.nextState;
-    tx.afterState = afterState;
-    tx.diffPaths = computeStateDiffPaths(beforeState, afterState);
+    const diffPaths = computeStateDiffPaths(beforeState, afterState);
 
     const validation = await this.validateStateWithValidators(
       beforeState,
       afterState,
-      tx.params,
+      txSnapshot.params,
       actor,
       this.governanceMode !== 'direct_tx',
     );
-    tx.validation = validation;
-    tx.requiresApproval = Boolean(validation.requiresHumanApproval);
 
-    if (!validation.ok) {
-      tx.status = 'failed';
-      tx.error = validation.issues.map((i) => `${i.code}: ${i.message}`).join('; ');
-    } else {
-      tx.status = 'staged';
-      tx.error = undefined;
+    // 驗證完畢後重新核對最新交易狀態，避免期間已被併發 commit/reject 時把已結案交易倒回 staged
+    const latestTx = this.requireTx(txId, actor.tenantId);
+    if (latestTx.status !== 'staged') {
+      throw new Error(`Rebase 衝突：事務 ${txId} 在重算期間已變更為 ${latestTx.status}`);
     }
 
-    tx.updatedAt = new Date().toISOString();
-    this.persistTx(tx);
-    return tx;
+    latestTx.rebasedFromVersion = prevBase;
+    latestTx.rebaseCount = (latestTx.rebaseCount ?? 0) + 1;
+    latestTx.baseVersion = currentVersion;
+    latestTx.baseRevisionTag = snapshot.revisionTag;
+    latestTx.nextVersion = currentVersion + 1;
+    latestTx.beforeState = beforeState;
+    latestTx.afterState = afterState;
+    latestTx.diffPaths = diffPaths;
+    latestTx.approval = undefined;
+
+    if (this.governanceMode === 'alang_flow' && this.flowPolicy) {
+      latestTx.flowContext = this.flowPolicy.pack.createFlow<AlangFlowContextShape>(
+        this.flowPolicy.flowName,
+      );
+    }
+
+    latestTx.validation = validation;
+    latestTx.requiresApproval = Boolean(validation.requiresHumanApproval);
+
+    if (!validation.ok) {
+      latestTx.status = 'failed';
+      latestTx.error = validation.issues.map((i) => `${i.code}: ${i.message}`).join('; ');
+    } else {
+      latestTx.status = 'staged';
+      latestTx.error = undefined;
+    }
+
+    latestTx.updatedAt = new Date().toISOString();
+    this.persistTx(latestTx);
+    return latestTx;
   }
 
   /**
@@ -2387,6 +2419,94 @@ export class StateKernel<TState = unknown> {
     const handlerRouting: NonNullable<EffectDispatchReport['handlerRouting']> = [];
     const handlerTransitions: NonNullable<EffectDispatchReport['handlerTransitions']> = [];
 
+    const claimOutboxForDispatch = (effect: OutboxEffectRecord): boolean => {
+      const nowClaim = new Date().toISOString();
+      const nextRec: OutboxEffectRecord = {
+        ...effect,
+        status: 'dispatching',
+        attempts: effect.attempts + 1,
+        updatedAt: nowClaim,
+      };
+      if (this.store.transitionOutboxStatus) {
+        const ok = this.store.transitionOutboxStatus(
+          effect.effectId,
+          ['pending', 'failed_retryable'],
+          nextRec,
+        );
+        if (ok) {
+          effect.status = 'dispatching';
+          effect.attempts = nextRec.attempts;
+          effect.updatedAt = nowClaim;
+        }
+        return ok;
+      }
+      effect.status = 'dispatching';
+      effect.attempts = nextRec.attempts;
+      effect.updatedAt = nowClaim;
+      this.store.saveOutboxEffect(effect);
+      return true;
+    };
+
+    const isUnknownStateNonRetryableError = (err: unknown, msg: string): boolean => {
+      if (err && typeof err === 'object' && (err as { retryable?: unknown }).retryable === true) {
+        return false;
+      }
+      return /\b(?:502|503|504)\b|bad gateway|gateway timeout|ETIMEDOUT|ECONNRESET|socket hang up|UNKNOWN_STATE/i.test(
+        msg,
+      );
+    };
+
+    const finalizeDeliveredWithBarrier = (effect: OutboxEffectRecord): boolean => {
+      const doneRec: OutboxEffectRecord = {
+        ...effect,
+        status: 'delivered',
+        lastError: undefined,
+        updatedAt: new Date().toISOString(),
+      };
+      if (this.store.transitionOutboxStatus) {
+        const committed = this.store.transitionOutboxStatus(
+          effect.effectId,
+          ['dispatching'],
+          doneRec,
+        );
+        if (!committed) {
+          if (!effect.isCompensation && this.hasCompensatorForEffect(effect.effectName)) {
+            this.effectSeq += 1;
+            const compNow = new Date().toISOString();
+            this.store.saveOutboxEffect({
+              effectId: `eff-${Date.now()}-${this.effectSeq}-${randomBytes(3).toString('hex')}`,
+              idempotencyKey: `compensate:${effect.idempotencyKey}:inflight-barrier`,
+              txId: effect.txId,
+              domain: effect.domain,
+              tenantId: effect.tenantId,
+              version: effect.version,
+              fencingToken: effect.fencingToken,
+              effectName: effect.effectName,
+              isCompensation: true,
+              payload: {
+                ...structuredClone(effect.payload),
+                rollbackReason: 'IN_FLIGHT_DISPATCH_POST_ROLLBACK_COMPENSATION',
+              },
+              status: 'pending',
+              attempts: 0,
+              maxAttempts: effect.maxAttempts,
+              createdAt: compNow,
+              updatedAt: compNow,
+            });
+          }
+          return false;
+        }
+        effect.status = 'delivered';
+        effect.lastError = undefined;
+        effect.updatedAt = doneRec.updatedAt;
+        return true;
+      }
+      effect.status = 'delivered';
+      effect.lastError = undefined;
+      this.store.saveOutboxEffect(effect);
+      return true;
+    };
+
     for (const effect of actionable) {
       const versionedList = this.versionedEffectHandlers.get(effect.effectName);
       const activeEntry = versionedList?.find(
@@ -2411,12 +2531,13 @@ export class StateKernel<TState = unknown> {
       }
 
       if (selectedVersioned) {
+        if (!claimOutboxForDispatch(effect)) {
+          continue;
+        }
         const chosenRoute =
           selectedVersioned.lifecycleState === 'canary_active' ? 'canary_active' : 'active';
         report.processed += 1;
-        effect.attempts += 1;
-        const now = new Date().toISOString();
-        effect.updatedAt = now;
+        const now = effect.updatedAt;
 
         try {
           if (
@@ -2475,10 +2596,9 @@ export class StateKernel<TState = unknown> {
           }
 
           this.persistEffectHandlerState(selectedVersioned);
-          effect.status = 'delivered';
-          effect.lastError = undefined;
-          this.store.saveOutboxEffect(effect);
-          report.delivered.push(effect.effectId);
+          if (finalizeDeliveredWithBarrier(effect)) {
+            report.delivered.push(effect.effectId);
+          }
           handlerRouting.push({
             effectId: effect.effectId,
             effectName: effect.effectName,
@@ -2523,14 +2643,23 @@ export class StateKernel<TState = unknown> {
           }
 
           this.persistEffectHandlerState(selectedVersioned);
-          effect.lastError = msg;
+          const unknownNoBlindRetry =
+            !effect.isCompensation &&
+            !canaryQuarantinedWithFallback &&
+            isUnknownStateNonRetryableError(err, msg);
+          effect.lastError = unknownNoBlindRetry ? `UNKNOWN_STATE_NO_BLIND_RETRY: ${msg}` : msg;
           if (canaryQuarantinedWithFallback && effect.attempts >= effect.maxAttempts) {
-            // 金絲雀剛被熔斷隔離且存在健康 active 舊版：保留 1 次由舊版完成投遞之機會
             effect.maxAttempts = effect.attempts + 1;
           }
           effect.status =
-            effect.attempts >= effect.maxAttempts ? 'dead_letter' : 'failed_retryable';
-          this.store.saveOutboxEffect(effect);
+            unknownNoBlindRetry || effect.attempts >= effect.maxAttempts
+              ? 'dead_letter'
+              : 'failed_retryable';
+          if (this.store.transitionOutboxStatus) {
+            this.store.transitionOutboxStatus(effect.effectId, ['dispatching'], effect);
+          } else {
+            this.store.saveOutboxEffect(effect);
+          }
           if (effect.status === 'dead_letter') {
             report.deadLettered.push(effect.effectId);
           } else {
@@ -2554,9 +2683,11 @@ export class StateKernel<TState = unknown> {
         continue;
       }
 
+      if (!claimOutboxForDispatch(effect)) {
+        continue;
+      }
+
       report.processed += 1;
-      effect.attempts += 1;
-      effect.updatedAt = new Date().toISOString();
 
       try {
         if (effect.isCompensation) {
@@ -2564,10 +2695,9 @@ export class StateKernel<TState = unknown> {
         } else {
           await handler.execute(structuredClone(effect));
         }
-        effect.status = 'delivered';
-        effect.lastError = undefined;
-        this.store.saveOutboxEffect(effect);
-        report.delivered.push(effect.effectId);
+        if (finalizeDeliveredWithBarrier(effect)) {
+          report.delivered.push(effect.effectId);
+        }
         if (handlerRouting.length > 0) {
           handlerRouting.push({
             effectId: effect.effectId,
@@ -2583,10 +2713,18 @@ export class StateKernel<TState = unknown> {
           throw err;
         }
         const msg = err instanceof Error ? err.message : String(err);
-        effect.lastError = msg;
+        const unknownNoBlindRetry =
+          !effect.isCompensation && isUnknownStateNonRetryableError(err, msg);
+        effect.lastError = unknownNoBlindRetry ? `UNKNOWN_STATE_NO_BLIND_RETRY: ${msg}` : msg;
         effect.status =
-          effect.attempts >= effect.maxAttempts ? 'dead_letter' : 'failed_retryable';
-        this.store.saveOutboxEffect(effect);
+          unknownNoBlindRetry || effect.attempts >= effect.maxAttempts
+            ? 'dead_letter'
+            : 'failed_retryable';
+        if (this.store.transitionOutboxStatus) {
+          this.store.transitionOutboxStatus(effect.effectId, ['dispatching'], effect);
+        } else {
+          this.store.saveOutboxEffect(effect);
+        }
         if (effect.status === 'dead_letter') {
           report.deadLettered.push(effect.effectId);
         } else {
@@ -2604,21 +2742,47 @@ export class StateKernel<TState = unknown> {
     return report;
   }
 
-  /** 一鍵 Undo 至前一版本 */
+  /** 依據 SQLite/記憶體之 rollback 交易鏈推算實體版本的邏輯源版本，徹底消除 Append-Only Undo 無限乒乓 */
+  private resolveLogicalSourceVersion(physicalVersion: number): number {
+    const rollbackTargetByVersion = new Map<number, number>();
+    const allTxs = this.store.loadTransactions<TState>(this.driver.domain);
+    for (const tx of allTxs) {
+      if (tx.mode === 'rollback' && tx.status === 'committed') {
+        const target =
+          typeof tx.params?.targetVersion === 'number' ? tx.params.targetVersion : undefined;
+        if (target !== undefined) {
+          rollbackTargetByVersion.set(tx.nextVersion, target);
+        }
+      }
+    }
+    let cursor = physicalVersion;
+    const seen = new Set<number>();
+    while (rollbackTargetByVersion.has(cursor) && !seen.has(cursor)) {
+      seen.add(cursor);
+      cursor = rollbackTargetByVersion.get(cursor)!;
+    }
+    return cursor;
+  }
+
+  /** 一鍵 Undo 至前一邏輯版本（單調遞增 Append-Only，連按兩次穩定向前回溯至 v0 絕不乒乓） */
   async undo(actor: ActorContext, reason = '一鍵 Undo'): Promise<TState> {
     const { version: current } = await this.resolveDriverVersion(actor);
     if (current <= 0) {
       throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
     }
-    return this.rollbackTo(current - 1, actor, reason);
+    const logicalCurrent = this.resolveLogicalSourceVersion(current);
+    if (logicalCurrent <= 0) {
+      throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
+    }
+    return this.rollbackTo(logicalCurrent - 1, actor, reason);
   }
 
   /**
-   * 回滾至指定歷史版本（含 Fenced Saga Outbox Barrier）：
-   *   - 若傳入 incomingFencingToken，強制驗證嚴格遞增（防殭屍回滾）
-   *   - 裁剪版本鏈、推進單調圍欄水位並標記 rolled_back 事務
-   *   - 自動作廢所有尚未派發（pending / failed_retryable）之遲到正向 Outbox，避免回滾後誤觸發
-   *   - 對已成功派發且有註冊 compensate 的副作用，自動排入攜帶新 fencingToken 的補償事件
+   * 回滾至指定歷史版本（含 Fenced Saga Outbox Barrier 與回滾 CAS 防併發覆蓋）：
+   *   - 若傳入 incomingFencingToken，強制對齊 SQLite 最新水位驗證嚴格遞增（防殭屍回滾）
+   *   - 以 expectedCurrentVersion=prevVersion 執行原子 Append-Only 回滾，防抹除併發新版提交
+   *   - 寫入 mode='rollback' 交易鏈紀錄供連續 undo() 追溯邏輯前版（杜絕乒乓）
+   *   - 自動作廢所有尚未派發／派發中之過期正向 Outbox，並對已派發者排入補償事件
    */
   async rollbackTo(
     targetVersion: number,
@@ -2628,99 +2792,134 @@ export class StateKernel<TState = unknown> {
   ): Promise<TState> {
     assertPermission(actor, 'state:rollback');
     const scope = `${this.driver.domain}::${actor.tenantId}`;
+    this.syncFencingWatermarkFromStore(scope, actor.tenantId);
     if (incomingFencingToken !== undefined) {
       this.fencingSequencer.assertFresh(scope, incomingFencingToken);
     }
 
     const { version: prevVersion } = await this.resolveDriverVersion(actor);
-    const restored = await this.driver.rollbackState(targetVersion, actor, reason);
+    const restored = await this.driver.rollbackState(targetVersion, actor, reason, prevVersion);
     const afterRollbackVersion = this.driver.getCurrentVersion();
-    const rollbackFencing =
-      incomingFencingToken !== undefined
-        ? this.fencingSequencer.validateAndAdvance(scope, incomingFencingToken)
-        : this.fencingSequencer.issueNext(scope);
+    const specHash = computeRulePacksDigest(this.rulePacksData);
+    const rollbackFencing = this.allocateFencingTokenForCommit(
+      scope,
+      actor.tenantId,
+      afterRollbackVersion,
+      specHash,
+      incomingFencingToken,
+    );
 
-    // 單調遞增回滾：保留所有歷史版本並持久化新還原快照，絕不刪除歷史或重用舊版本號
-    if (!(this.driver as { storeBackedVersions?: boolean }).storeBackedVersions) {
-      this.store.saveVersion(this.driver.domain, afterRollbackVersion, restored);
-    }
-    this.store.saveWatermark?.({
-      domain: this.driver.domain,
-      tenantId: actor.tenantId,
-      currentVersion: afterRollbackVersion,
-      lastFencingToken: rollbackFencing,
-      activeSpecHash: computeRulePacksDigest(this.rulePacksData),
-      casMerkleRoot: this.lastCasMerkleRoot,
-      updatedAt: new Date().toISOString(),
-    });
+    const nowRollback = new Date().toISOString();
+    const runAtomic = this.store.runAtomic
+      ? <T>(fn: () => T): T => this.store.runAtomic!(fn)
+      : <T>(fn: () => T): T => fn();
 
-    for (const tx of this.transactions.values()) {
-      if (
-        tx.tenantId === actor.tenantId &&
-        tx.status === 'committed' &&
-        tx.nextVersion > targetVersion &&
-        tx.nextVersion <= prevVersion
-      ) {
-        tx.status = 'rolled_back';
-        tx.updatedAt = new Date().toISOString();
-        this.store.saveTransaction(tx);
+    runAtomic(() => {
+      if (!(this.driver as { storeBackedVersions?: boolean }).storeBackedVersions) {
+        this.store.saveVersion(this.driver.domain, afterRollbackVersion, restored);
       }
-    }
+      this.store.saveWatermark?.({
+        domain: this.driver.domain,
+        tenantId: actor.tenantId,
+        currentVersion: afterRollbackVersion,
+        lastFencingToken: rollbackFencing,
+        activeSpecHash: specHash,
+        casMerkleRoot: this.lastCasMerkleRoot,
+        updatedAt: nowRollback,
+      });
 
-    // Fenced Saga Barrier：立即取消所有尚未送出之過期正向 Outbox 事件
-    const allTenantEffects = this.store.loadOutboxEffects(this.driver.domain, {
-      tenantId: actor.tenantId,
-    });
-    const nowCancel = new Date().toISOString();
-    for (const eff of allTenantEffects) {
-      if (
-        !eff.isCompensation &&
-        eff.version > targetVersion &&
-        eff.version <= prevVersion &&
-        (eff.status === 'pending' || eff.status === 'failed_retryable')
-      ) {
-        eff.status = 'dead_letter';
-        eff.lastError = 'CANCELLED_BY_FENCED_ROLLBACK';
-        eff.updatedAt = nowCancel;
-        this.store.saveOutboxEffect(eff);
-      }
-    }
-
-    const delivered = this.store.loadOutboxEffects(this.driver.domain, {
-      tenantId: actor.tenantId,
-      status: 'delivered',
-    });
-    for (const eff of delivered) {
-      if (eff.isCompensation || eff.version <= targetVersion || eff.version > prevVersion) continue;
-      if (!this.hasCompensatorForEffect(eff.effectName)) continue;
-
-      this.effectSeq += 1;
-      const now = new Date().toISOString();
-      const compensation: OutboxEffectRecord = {
-        effectId: `eff-${Date.now()}-${this.effectSeq}`,
-        idempotencyKey: `compensate:${eff.idempotencyKey}:v${targetVersion}:f${rollbackFencing}`,
-        txId: eff.txId,
-        domain: eff.domain,
-        tenantId: eff.tenantId,
-        version: eff.version,
+      this.txSeq += 1;
+      const rollbackTxId = `tx-rb-${Date.now()}-${this.txSeq}-${randomBytes(4).toString('hex')}`;
+      this.persistTx({
+        txId: rollbackTxId,
+        domain: this.driver.domain,
+        tenantId: actor.tenantId,
+        actorUserId: actor.userId,
+        mode: 'rollback',
+        goal: reason,
+        sourceCode: `rollback:v${prevVersion}->v${targetVersion}`,
+        params: { targetVersion, revertedFromVersion: prevVersion },
+        baseVersion: prevVersion,
+        nextVersion: afterRollbackVersion,
+        status: 'committed',
+        requiresApproval: false,
+        validation: { ok: true, issues: [] },
+        beforeState: (this.driver.getVersionState(prevVersion) ?? restored) as TState,
+        afterState: restored,
+        diffPaths: [],
+        tokensUsed: 0,
         fencingToken: rollbackFencing,
-        effectName: eff.effectName,
-        isCompensation: true,
-        payload: {
-          ...structuredClone(eff.payload),
-          rollbackToVersion: targetVersion,
-          rollbackFencingToken: rollbackFencing,
-          rollbackReason: reason,
-          rolledBackBy: actor.userId,
-        },
-        status: 'pending',
-        attempts: 0,
-        maxAttempts: eff.maxAttempts,
-        createdAt: now,
-        updatedAt: now,
-      };
-      this.store.saveOutboxEffect(compensation);
-    }
+        createdAt: nowRollback,
+        updatedAt: nowRollback,
+      });
+
+      const persistedTxs = this.store.loadTransactions<TState>(this.driver.domain);
+      for (const tx of persistedTxs) {
+        if (
+          tx.tenantId === actor.tenantId &&
+          tx.status === 'committed' &&
+          tx.mode !== 'rollback' &&
+          tx.nextVersion > targetVersion &&
+          tx.nextVersion <= prevVersion
+        ) {
+          tx.status = 'rolled_back';
+          tx.updatedAt = nowRollback;
+          this.persistTx(tx);
+        }
+      }
+
+      const allTenantEffects = this.store.loadOutboxEffects(this.driver.domain, {
+        tenantId: actor.tenantId,
+      });
+      for (const eff of allTenantEffects) {
+        if (
+          !eff.isCompensation &&
+          eff.version > targetVersion &&
+          eff.version <= prevVersion &&
+          (eff.status === 'pending' || eff.status === 'failed_retryable' || eff.status === 'dispatching')
+        ) {
+          eff.status = 'dead_letter';
+          eff.lastError = 'CANCELLED_BY_FENCED_ROLLBACK';
+          eff.updatedAt = nowRollback;
+          this.store.saveOutboxEffect(eff);
+        }
+      }
+
+      const delivered = this.store.loadOutboxEffects(this.driver.domain, {
+        tenantId: actor.tenantId,
+        status: 'delivered',
+      });
+      for (const eff of delivered) {
+        if (eff.isCompensation || eff.version <= targetVersion || eff.version > prevVersion) continue;
+        if (!this.hasCompensatorForEffect(eff.effectName)) continue;
+
+        this.effectSeq += 1;
+        const compensation: OutboxEffectRecord = {
+          effectId: `eff-${Date.now()}-${this.effectSeq}-${randomBytes(3).toString('hex')}`,
+          idempotencyKey: `compensate:${eff.idempotencyKey}:v${targetVersion}:f${rollbackFencing}`,
+          txId: eff.txId,
+          domain: eff.domain,
+          tenantId: eff.tenantId,
+          version: eff.version,
+          fencingToken: rollbackFencing,
+          effectName: eff.effectName,
+          isCompensation: true,
+          payload: {
+            ...structuredClone(eff.payload),
+            rollbackToVersion: targetVersion,
+            rollbackFencingToken: rollbackFencing,
+            rollbackReason: reason,
+            rolledBackBy: actor.userId,
+          },
+          status: 'pending',
+          attempts: 0,
+          maxAttempts: eff.maxAttempts,
+          createdAt: nowRollback,
+          updatedAt: nowRollback,
+        };
+        this.store.saveOutboxEffect(compensation);
+      }
+    });
 
     return restored;
   }
@@ -2822,7 +3021,7 @@ export class StateKernel<TState = unknown> {
     }
 
     this.txSeq += 1;
-    const txId = `tx-${Date.now()}-${this.txSeq}`;
+    const txId = `tx-${Date.now()}-${this.txSeq}-${randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
     const snapshot = await this.readDriverSnapshot(options.actor);
     const baseVersion = snapshot.version;
@@ -2942,6 +3141,7 @@ export class StateKernel<TState = unknown> {
     tokensUsed: number;
     epistemicLevel?: EpistemicLevel;
     incomingFencingToken?: number;
+    expectedBaseVersion?: number;
   }): Promise<KernelTransaction<TState>> {
     assertPermission(input.actor, 'snapshot:read');
     if (
@@ -2957,10 +3157,16 @@ export class StateKernel<TState = unknown> {
     }
 
     this.txSeq += 1;
-    const txId = `tx-${Date.now()}-${this.txSeq}`;
+    const txId = `tx-${Date.now()}-${this.txSeq}-${randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
     const snapshot = await this.readDriverSnapshot(input.actor);
     const baseVersion = snapshot.version;
+    if (
+      input.expectedBaseVersion !== undefined &&
+      baseVersion !== input.expectedBaseVersion
+    ) {
+      throw new StaleTransactionError(txId, input.expectedBaseVersion, baseVersion);
+    }
     const beforeState = snapshot.state;
     const draftInputState = this.driver.cloneState(beforeState);
     const availableActions = this.actionRegistry.getSourceMap(
@@ -3104,6 +3310,40 @@ export class StateKernel<TState = unknown> {
     };
   }
 
+  private syncFencingWatermarkFromStore(scope: string, tenantId: string): void {
+    const watermarks = this.store.loadWatermarks?.(this.driver.domain);
+    if (!watermarks) return;
+    const found = watermarks.find((w) => w.tenantId === tenantId);
+    if (found && found.lastFencingToken > this.fencingSequencer.current(scope)) {
+      this.fencingSequencer.hydrateWatermark(scope, found.lastFencingToken);
+    }
+  }
+
+  private allocateFencingTokenForCommit(
+    scope: string,
+    tenantId: string,
+    currentVersion: number,
+    specHash: string,
+    incomingFencingToken?: number,
+  ): number {
+    this.syncFencingWatermarkFromStore(scope, tenantId);
+    if (incomingFencingToken !== undefined) {
+      return this.fencingSequencer.validateAndAdvance(scope, incomingFencingToken);
+    }
+    if (this.store.allocateNextFencingToken) {
+      const allocated = this.store.allocateNextFencingToken(
+        this.driver.domain,
+        tenantId,
+        currentVersion,
+        specHash,
+        this.lastCasMerkleRoot,
+      );
+      this.fencingSequencer.hydrateWatermark(scope, allocated);
+      return allocated;
+    }
+    return this.fencingSequencer.issueNext(scope);
+  }
+
   private async commitVerifiedTransaction(
     tx: KernelTransaction<TState>,
     actor: ActorContext,
@@ -3115,6 +3355,7 @@ export class StateKernel<TState = unknown> {
     }
 
     const scope = `${this.driver.domain}::${actor.tenantId}`;
+    this.syncFencingWatermarkFromStore(scope, actor.tenantId);
     if (incomingFencingToken !== undefined) {
       this.fencingSequencer.assertFresh(scope, incomingFencingToken);
     }
@@ -3131,60 +3372,135 @@ export class StateKernel<TState = unknown> {
     }
 
     const targetVersion = currentVersion + 1;
-    try {
-      await this.driver.commitState(tx.afterState, {
-        version: targetVersion,
-        actor,
-        summary: tx.goal,
-        approvedBy: tx.approval?.approvedBy,
-        expectedRevisionTag: tx.baseRevisionTag,
-      });
-    } catch (err) {
-      if (err instanceof RemoteVersionConflictError) {
-        throw new StaleTransactionError(
-          tx.txId,
-          tx.baseVersion,
-          err.actualVersion ?? currentVersion,
+    const specHash = computeRulePacksDigest(this.rulePacksData);
+    const now = new Date().toISOString();
+
+    if (this.driver instanceof SqliteStateDriver && this.driver.store === this.store) {
+      try {
+        this.store.runAtomic(() => {
+          const latestStored = this.store.loadTransactionById?.<TState>(tx.txId);
+          if (latestStored && (latestStored.status === 'rejected' || latestStored.status === 'committed')) {
+            throw new Error(
+              `事務 ${tx.txId} 在資料庫中已處於終態 "${latestStored.status}"，拒絕重複提交或復活`,
+            );
+          }
+
+          (this.driver as SqliteStateDriver<TState>).commitStateSync(tx.afterState!, {
+            version: targetVersion,
+            actor,
+            summary: tx.goal,
+            approvedBy: tx.approval?.approvedBy,
+            expectedRevisionTag: tx.baseRevisionTag,
+          });
+
+          const effectiveFencing = this.allocateFencingTokenForCommit(
+            scope,
+            actor.tenantId,
+            targetVersion,
+            specHash,
+            incomingFencingToken,
+          );
+
+          tx.baseVersion = currentVersion;
+          tx.nextVersion = targetVersion;
+          tx.fencingToken = effectiveFencing;
+          if (this.lastCasMerkleRoot) {
+            tx.casMerkleRoot = this.lastCasMerkleRoot;
+          }
+          tx.status = 'committed';
+          tx.updatedAt = now;
+
+          this.persistTx(tx);
+          this.store.saveWatermark?.({
+            domain: this.driver.domain,
+            tenantId: actor.tenantId,
+            currentVersion: targetVersion,
+            lastFencingToken: effectiveFencing,
+            activeSpecHash: specHash,
+            casMerkleRoot: this.lastCasMerkleRoot,
+            updatedAt: now,
+          });
+          this.enqueueCommitEffects(tx, actor, flowEffects);
+        });
+      } catch (err) {
+        if (err instanceof RemoteVersionConflictError) {
+          throw new StaleTransactionError(
+            tx.txId,
+            tx.baseVersion,
+            err.actualVersion ?? currentVersion,
+          );
+        }
+        throw err;
+      }
+    } else {
+      const latestStored = this.store.loadTransactionById?.<TState>(tx.txId);
+      if (latestStored && (latestStored.status === 'rejected' || latestStored.status === 'committed')) {
+        throw new Error(
+          `事務 ${tx.txId} 在資料庫中已處於終態 "${latestStored.status}"，拒絕重複提交或復活`,
         );
       }
-      throw err;
+
+      try {
+        await this.driver.commitState(tx.afterState, {
+          version: targetVersion,
+          actor,
+          summary: tx.goal,
+          approvedBy: tx.approval?.approvedBy,
+          expectedRevisionTag: tx.baseRevisionTag,
+        });
+      } catch (err) {
+        if (err instanceof RemoteVersionConflictError) {
+          throw new StaleTransactionError(
+            tx.txId,
+            tx.baseVersion,
+            err.actualVersion ?? currentVersion,
+          );
+        }
+        throw err;
+      }
+
+      const effectiveFencing = this.allocateFencingTokenForCommit(
+        scope,
+        actor.tenantId,
+        targetVersion,
+        specHash,
+        incomingFencingToken,
+      );
+
+      tx.baseVersion = currentVersion;
+      tx.nextVersion = targetVersion;
+      tx.fencingToken = effectiveFencing;
+      if (this.lastCasMerkleRoot) {
+        tx.casMerkleRoot = this.lastCasMerkleRoot;
+      }
+      tx.status = 'committed';
+      tx.updatedAt = now;
+
+      persistCommittedTransactionAtomically({
+        store: this.store,
+        driver: this.driver,
+        targetVersion,
+        tx,
+        watermark: {
+          domain: this.driver.domain,
+          tenantId: actor.tenantId,
+          currentVersion: targetVersion,
+          lastFencingToken: effectiveFencing,
+          activeSpecHash: specHash,
+          casMerkleRoot: this.lastCasMerkleRoot,
+          updatedAt: now,
+        },
+        persistTx: (record) => this.persistTx(record),
+        enqueueEffects: () => this.enqueueCommitEffects(tx, actor, flowEffects),
+      });
     }
-
-    const effectiveFencing =
-      incomingFencingToken !== undefined
-        ? this.fencingSequencer.validateAndAdvance(scope, incomingFencingToken)
-        : this.fencingSequencer.issueNext(scope);
-
-    const now = new Date().toISOString();
-    tx.baseVersion = currentVersion;
-    tx.nextVersion = targetVersion;
-    tx.fencingToken = effectiveFencing;
-    if (this.lastCasMerkleRoot) {
-      tx.casMerkleRoot = this.lastCasMerkleRoot;
-    }
-    tx.status = 'committed';
-    tx.updatedAt = now;
-
-    persistCommittedTransactionAtomically({
-      store: this.store,
-      driver: this.driver,
-      targetVersion,
-      tx,
-      watermark: {
-        domain: this.driver.domain,
-        tenantId: actor.tenantId,
-        currentVersion: targetVersion,
-        lastFencingToken: effectiveFencing,
-        activeSpecHash: computeRulePacksDigest(this.rulePacksData),
-        casMerkleRoot: this.lastCasMerkleRoot,
-        updatedAt: now,
-      },
-      persistTx: (record) => this.persistTx(record),
-      enqueueEffects: () => this.enqueueCommitEffects(tx, actor, flowEffects),
-    });
 
     if (tx.mode === 'agent_code') {
-      await this.observeAndMaybeCrystallize(tx, actor, tx.params);
+      try {
+        await this.observeAndMaybeCrystallize(tx, actor, tx.params);
+      } catch {
+        // 狀態已成功提交，背景觀察／自動結晶衝突絕不可把已提交交易標為 failed
+      }
     }
     return tx;
   }
@@ -4004,14 +4320,24 @@ export class StateKernel<TState = unknown> {
 
   private persistTx(tx: KernelTransaction<TState>): void {
     this.transactions.set(tx.txId, tx);
+    while (this.transactions.size > 2000) {
+      const oldestKey = this.transactions.keys().next().value;
+      if (!oldestKey) break;
+      this.transactions.delete(oldestKey);
+    }
     this.store.saveTransaction(tx);
   }
 
   private requireTx(txId: string, tenantId: string): KernelTransaction<TState> {
-    const tx = this.transactions.get(txId);
+    const persisted = this.store.loadTransactionById?.<TState>(txId);
+    const tx =
+      persisted && persisted.domain === this.driver.domain
+        ? persisted
+        : this.transactions.get(txId);
     if (!tx || tx.tenantId !== tenantId) {
       throw new Error(`找不到事務紀錄：${txId}`);
     }
+    this.transactions.set(txId, tx);
     return tx;
   }
 }

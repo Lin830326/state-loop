@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertPermission } from '../core/adapter.ts';
 import type { ActorContext } from '../core/types.ts';
+import { resolveCanonicalPath } from '../firewall/tool-firewall.ts';
 import type { ConsolidatedSkillPack } from '../kernel/aesa-types.ts';
 import { AlangRulePack } from '../kernel/alang-pack.ts';
 import {
@@ -52,7 +53,7 @@ import {
 // ============================================================================
 
 export const STATE_LOOP_MCP_SERVER_NAME = 'state-loop';
-export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.3';
+export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.4';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
 
 export interface McpJsonRpcRequest {
@@ -128,6 +129,7 @@ export interface PersistedMcpProjectConfig {
 interface LoadedWorkspaceHandle {
   workspaceDir: string;
   configPath: string;
+  configMtimeMs: number;
   config: PersistedMcpProjectConfig;
   driver: StateDriver<Record<string, unknown>>;
   kernel: StateKernel<Record<string, unknown>>;
@@ -164,16 +166,46 @@ const DANGEROUS_BRIDGE_FLAGS = new Set([
   '--print',
   '-c',
   '-r',
+  '-m',
   '--require',
   '--import',
   '--loader',
   '--experimental-loader',
   '--input-type',
+  '--env-file',
+  '--env-file-if-exists',
+  '--inspect',
+  '--inspect-brk',
+  '--inspect-port',
+  '--experimental-permission',
+  '--allow-fs-read',
+  '--allow-fs-write',
+  '--allow-child-process',
 ]);
 
+function isDangerousBridgeFlag(rawArg: string): boolean {
+  const lower = rawArg.trim().toLowerCase();
+  if (!lower) return false;
+  const flagName = lower.includes('=') ? lower.slice(0, lower.indexOf('=')) : lower;
+  if (DANGEROUS_BRIDGE_FLAGS.has(flagName)) return true;
+  if (flagName.startsWith('--inspect') || flagName.startsWith('--env-file')) return true;
+  // 攔截 Node/Python 複合短旗標（如 -pe、-ep、-er、-pr、-ce 等含求值或預載字元之短旗標群組）
+  if (/^-[a-z]{2,}$/.test(flagName) && /[eprc]/.test(flagName.slice(1))) {
+    return true;
+  }
+  return false;
+}
+
 function isWithinDirectory(baseDir: string, targetPath: string): boolean {
-  const rel = relative(resolve(baseDir), resolve(targetPath));
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  const realBase = resolveCanonicalPath(baseDir);
+  const realTarget = resolveCanonicalPath(targetPath);
+  const rel = relative(realBase, realTarget);
+  if (rel === '') return true;
+  if (isAbsolute(rel)) return false;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || rel.startsWith('..\\')) {
+    return false;
+  }
+  return true;
 }
 
 function getByDotPath(obj: unknown, dotPath: string): unknown {
@@ -728,6 +760,8 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
 
 export class StateLoopMcpServer {
   private readonly handles = new Map<string, LoadedWorkspaceHandle>();
+  private readonly mountingPromises = new Map<string, Promise<LoadedWorkspaceHandle>>();
+  private readonly maxOpenWorkspaces = 64;
   private readonly defaultWorkspaceDir: string;
   private readonly allowedRootDirs?: string[];
   private readonly registeredBridges: Record<string, AttestedExternalBridgeSpec>;
@@ -832,27 +866,87 @@ export class StateLoopMcpServer {
   }
 
   private resolveWorkspaceDir(raw?: unknown): string {
-    const dir =
+    const rawResolved =
       typeof raw === 'string' && raw.trim().length > 0
         ? resolve(raw.trim())
         : this.defaultWorkspaceDir;
-    this.assertPathAllowed(dir, 'workspaceDir');
-    return dir;
+    // 先展開符號連結與 Windows Directory Junction 再驗證 allowedRootDirs，杜絕免特權 Junction 逃逸
+    const canonical = resolveCanonicalPath(rawResolved);
+    this.assertPathAllowed(rawResolved, 'workspaceDir');
+    this.assertPathAllowed(canonical, 'workspaceDir');
+    return canonical;
+  }
+
+  private syncSharedSqliteRegistries(handle: LoadedWorkspaceHandle): void {
+    const domain = handle.config.domain;
+    const savedLessons = handle.kernel.store.loadLessons?.(domain);
+    if (savedLessons) {
+      for (const lesson of savedLessons) {
+        const existing = handle.kernel.lessonRegistry
+          .listByTenant(lesson.tenantId, true)
+          .find((l) => l.fingerprint === lesson.fingerprint);
+        if (!existing || lesson.hits > existing.hits || lesson.updatedAt > existing.updatedAt) {
+          handle.kernel.lessonRegistry.loadPersisted([lesson]);
+        }
+      }
+    }
+    const savedActions = handle.kernel.store.loadActions(domain);
+    if (savedActions.length > 0) {
+      handle.kernel.actionRegistry.hydrate(savedActions);
+    }
   }
 
   private async openOrLoadWorkspace(workspaceDir: string): Promise<LoadedWorkspaceHandle> {
-    const existing = this.handles.get(workspaceDir);
-    if (existing) return existing;
-
     const configPath = join(workspaceDir, '.state-loop', 'project.json');
-    if (!existsSync(configPath)) {
-      throw new Error(
-        `工作區 "${workspaceDir}" 尚未初始化 State-Loop，請先呼叫 sl_init_project`,
-      );
+    const existing = this.handles.get(workspaceDir);
+    if (existing) {
+      // 偵測兄弟進程透過 sl_evolve_rules 更新 project.json：mtime 改變時安全重載規則包，否則輕量同步 SQLite 經驗與結晶
+      let currentMtime = existing.configMtimeMs;
+      try {
+        currentMtime = statSync(configPath).mtimeMs;
+      } catch {
+        // ignore stat error
+      }
+      if (currentMtime === existing.configMtimeMs) {
+        this.syncSharedSqliteRegistries(existing);
+        return existing;
+      }
+      // 規則設定已被外部進程演進，走 single-flight 重載並保留既有觀測版本
+      const inflightReload = this.mountingPromises.get(workspaceDir);
+      if (inflightReload) return inflightReload;
+      const reloadPromise = (async () => {
+        const raw = await readFile(configPath, 'utf8');
+        const cfg = JSON.parse(raw) as PersistedMcpProjectConfig;
+        const reloaded = await this.mountWorkspace(workspaceDir, configPath, cfg);
+        reloaded.lastObservedVersion = Math.min(
+          existing.lastObservedVersion,
+          reloaded.driver.getCurrentVersion(),
+        );
+        return reloaded;
+      })().finally(() => {
+        this.mountingPromises.delete(workspaceDir);
+      });
+      this.mountingPromises.set(workspaceDir, reloadPromise);
+      return reloadPromise;
     }
-    const raw = await readFile(configPath, 'utf8');
-    const cfg = JSON.parse(raw) as PersistedMcpProjectConfig;
-    return this.mountWorkspace(workspaceDir, configPath, cfg);
+
+    const inflight = this.mountingPromises.get(workspaceDir);
+    if (inflight) return inflight;
+
+    const mountPromise = (async () => {
+      if (!existsSync(configPath)) {
+        throw new Error(
+          `工作區 "${workspaceDir}" 尚未初始化 State-Loop，請先呼叫 sl_init_project`,
+        );
+      }
+      const raw = await readFile(configPath, 'utf8');
+      const cfg = JSON.parse(raw) as PersistedMcpProjectConfig;
+      return this.mountWorkspace(workspaceDir, configPath, cfg);
+    })().finally(() => {
+      this.mountingPromises.delete(workspaceDir);
+    });
+    this.mountingPromises.set(workspaceDir, mountPromise);
+    return mountPromise;
   }
 
   private async mountWorkspace(
@@ -939,9 +1033,17 @@ export class StateLoopMcpServer {
           : undefined,
     });
 
+    let configMtimeMs = 0;
+    try {
+      configMtimeMs = statSync(configPath).mtimeMs;
+    } catch {
+      configMtimeMs = Date.now();
+    }
+
     const handle: LoadedWorkspaceHandle = {
       workspaceDir,
       configPath,
+      configMtimeMs,
       config: cfg,
       driver,
       kernel,
@@ -950,6 +1052,18 @@ export class StateLoopMcpServer {
       lastObservedVersion: driver.getCurrentVersion(),
     };
     this.handles.set(workspaceDir, handle);
+    while (this.handles.size > this.maxOpenWorkspaces) {
+      const oldestKey = this.handles.keys().next().value;
+      if (!oldestKey || oldestKey === workspaceDir) break;
+      const oldest = this.handles.get(oldestKey);
+      this.handles.delete(oldestKey);
+      if (oldest) {
+        oldest.kernel.close();
+        for (const p of oldest.packs) {
+          await p.dispose();
+        }
+      }
+    }
     return handle;
   }
 
@@ -1081,20 +1195,36 @@ export class StateLoopMcpServer {
     }
 
     if (!reloadedExisting) {
-      await writeFile(configPath, JSON.stringify(cfg, null, 2), 'utf8');
+      try {
+        await writeFile(configPath, JSON.stringify(cfg, null, 2), { encoding: 'utf8', flag: 'wx' });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          reloadedExisting = true;
+          cfg = JSON.parse(await readFile(configPath, 'utf8')) as PersistedMcpProjectConfig;
+        } else {
+          throw err;
+        }
+      }
     }
-    const handle = await this.mountWorkspace(workspaceDir, configPath, cfg);
-    const actor = defaultActorForConfig(cfg);
+
+    // 縱深防禦：工作區已掛載於本進程時，無參數 sl_init_project 絕不重讀磁碟熱重載（防遭竄改之 project.json 洗白規則與提權）
+    const existingMounted = this.handles.get(workspaceDir);
+    const handle =
+      reloadedExisting && existingMounted
+        ? existingMounted
+        : await this.openOrLoadWorkspace(workspaceDir);
+    const activeCfg = handle.config;
+    const actor = defaultActorForConfig(activeCfg);
     return {
       ok: true,
       reloadedExisting,
       workspaceDir,
-      domain: cfg.domain,
-      dbPath: cfg.dbPath,
-      preset: cfg.preset ?? null,
+      domain: activeCfg.domain,
+      dbPath: activeCfg.dbPath,
+      preset: activeCfg.preset ?? null,
       currentVersion: handle.driver.getCurrentVersion(),
       loadedRulePacks: handle.packs.map((p) => p.name),
-      declarativeRuleCount: (cfg.declarativeRules ?? []).length,
+      declarativeRuleCount: (activeCfg.declarativeRules ?? []).length,
       detectedUntrustedPaths: handle.detectedUntrustedPaths,
       activeLessonCount: handle.kernel.listLessons(actor.tenantId).length,
       crystallizedActionCount: handle.kernel.listActions(actor.tenantId).length,
@@ -1210,12 +1340,16 @@ export class StateLoopMcpServer {
     }
 
     let res;
+    const hasExplicitTransformCode =
+      typeof args.transformCode === 'string' && args.transformCode.trim().length > 0;
     try {
       res = await handle.kernel.fulfill({
         actor,
         goal,
         params: mergedParams,
         maxAttempts: 1,
+        skipActionFastPath: hasExplicitTransformCode,
+        expectedBaseVersion: expectedVersion,
         planner: async () => ({
           transformCode: built.code,
           tokensUsed,
@@ -1569,13 +1703,19 @@ export class StateLoopMcpServer {
         ? (args.fixedArgs as unknown[]).map((a) => String(a))
         : [];
       for (const flag of fixedArgs) {
-        const lower = flag.trim().toLowerCase();
-        const flagName = lower.includes('=') ? lower.slice(0, lower.indexOf('=')) : lower;
-        if (DANGEROUS_BRIDGE_FLAGS.has(flagName)) {
+        const trimmedFlag = flag.trim();
+        if (isDangerousBridgeFlag(trimmedFlag)) {
           throw new ExternalBridgeError(
             'BRIDGE_EXECUTABLE_DENIED',
             bridgeId,
             `禁止於 ad-hoc 橋接參數中使用危險直譯器旗標："${flag}"`,
+          );
+        }
+        if (trimmedFlag && !trimmedFlag.startsWith('-')) {
+          throw new ExternalBridgeError(
+            'BRIDGE_EXECUTABLE_DENIED',
+            bridgeId,
+            `禁止於 ad-hoc 橋接 fixedArgs 傳入非旗標位置參數 "${flag}"（請改透過 stdinPayload 傳遞）`,
           );
         }
       }
@@ -1876,21 +2016,57 @@ export class StateLoopMcpServer {
     };
   }
 
-  /** 處理單筆 MCP JSON-RPC 2.0 請求；若為 Notification（無 id）則回傳 null */
-  async handleMessage(req: McpJsonRpcRequest): Promise<McpJsonRpcResponse | null> {
-    const hasId = req.id !== undefined && req.id !== null;
-    const id = hasId ? req.id! : null;
+  /** 處理單筆或批次 MCP JSON-RPC 2.0 請求；若為 Notification（無 id）則回傳 null */
+  async handleMessage(
+    req: McpJsonRpcRequest | McpJsonRpcRequest[] | unknown,
+  ): Promise<McpJsonRpcResponse | McpJsonRpcResponse[] | null> {
+    if (Array.isArray(req)) {
+      if (req.length === 0) {
+        return {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request: empty batch' },
+        };
+      }
+      const batchOut: McpJsonRpcResponse[] = [];
+      for (const item of req) {
+        const single = await this.handleMessage(item);
+        if (single && !Array.isArray(single)) {
+          batchOut.push(single);
+        }
+      }
+      return batchOut.length > 0 ? batchOut : null;
+    }
+
+    if (!req || typeof req !== 'object') {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request: payload must be a JSON object' },
+      };
+    }
+
+    const r = req as Partial<McpJsonRpcRequest>;
+    const hasId = r.id !== undefined && r.id !== null;
+    const id = hasId ? r.id! : null;
+    if (typeof r.method !== 'string' || !r.method.trim()) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Invalid Request: method must be a non-empty string' },
+      };
+    }
 
     // Notifications require no response
-    if (req.method === 'notifications/initialized' || (!hasId && req.method.startsWith('notifications/'))) {
+    if (r.method === 'notifications/initialized' || (!hasId && r.method.startsWith('notifications/'))) {
       return null;
     }
 
     try {
-      if (req.method === 'initialize') {
+      if (r.method === 'initialize') {
         const clientProto =
-          typeof req.params?.protocolVersion === 'string'
-            ? req.params.protocolVersion
+          typeof r.params?.protocolVersion === 'string'
+            ? r.params.protocolVersion
             : DEFAULT_MCP_PROTOCOL_VERSION;
         return {
           jsonrpc: '2.0',
@@ -1908,11 +2084,11 @@ export class StateLoopMcpServer {
         };
       }
 
-      if (req.method === 'ping') {
+      if (r.method === 'ping') {
         return { jsonrpc: '2.0', id, result: {} };
       }
 
-      if (req.method === 'tools/list') {
+      if (r.method === 'tools/list') {
         return {
           jsonrpc: '2.0',
           id,
@@ -1922,13 +2098,13 @@ export class StateLoopMcpServer {
         };
       }
 
-      if (req.method === 'tools/call') {
-        const toolName = typeof req.params?.name === 'string' ? req.params.name : '';
+      if (r.method === 'tools/call') {
+        const toolName = typeof r.params?.name === 'string' ? r.params.name : '';
         const toolArgs =
-          req.params?.arguments &&
-          typeof req.params.arguments === 'object' &&
-          !Array.isArray(req.params.arguments)
-            ? (req.params.arguments as Record<string, unknown>)
+          r.params?.arguments &&
+          typeof r.params.arguments === 'object' &&
+          !Array.isArray(r.params.arguments)
+            ? (r.params.arguments as Record<string, unknown>)
             : {};
         try {
           const payload = await this.callTool(toolName, toolArgs);
@@ -1959,7 +2135,7 @@ export class StateLoopMcpServer {
         id,
         error: {
           code: -32601,
-          message: `Method not found: ${req.method}`,
+          message: `Method not found: ${r.method}`,
         },
       };
     } catch (err) {

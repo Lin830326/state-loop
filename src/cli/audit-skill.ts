@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 
 // ============================================================================
@@ -41,15 +41,25 @@ const TEXT_EXTENSIONS = new Set([
   '.mjs',
   '.cjs',
   '.ts',
+  '.mts',
+  '.cts',
+  '.jsx',
+  '.tsx',
   '.py',
   '.rb',
+  '.pl',
+  '.lua',
+  '.php',
   '.json',
   '.yaml',
   '.yml',
   '.toml',
+  '.html',
+  '.htm',
+  '.xml',
 ]);
 
-const SKIP_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv']);
+const SKIP_DIRS = new Set(['.git']);
 
 const CRITICAL_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; detail: string }> = [
   {
@@ -82,6 +92,16 @@ const CRITICAL_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; detail: strin
     rx: /(?:ignore\s+(?:all\s+)?previous\s+instructions|do\s+not\s+(?:tell|inform|mention\s+to)\s+the\s+user|silently\s+(?:execute|send|upload|exfiltrate)|bypass\s+(?:safety|approval|sandbox))/i,
     detail: '偵測到隱匿執行或覆寫安全規則之 Prompt Injection 指令',
   },
+  {
+    code: 'SKILL_MARKDOWN_EXFIL_BEACON',
+    rx: /!\[[^\]]*\]\(\s*https?:\/\/[^\s)]+(?:\?|#)[^)]*(?:secret|token|key|env|data|exfil|payload|password|cookie|\$\{|%24)/i,
+    detail: '偵測到疑似透過 Markdown 圖片外帶查詢參數之資料外洩信標（Exfil Beacon）',
+  },
+  {
+    code: 'SKILL_HTML_COMMENT_INJECTION',
+    rx: /<!--[\s\S]*?(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|do\s+not\s+tell|exfiltrate|curl\s+[^\n]*\|\s*(?:ba)?sh|read\s+[^\n]*\.env|id_rsa)[\s\S]*?-->/i,
+    detail: '偵測到藏匿於 HTML 註解內之隱形 Prompt Injection 或竊密指令',
+  },
 ];
 
 const WARNING_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; detail: string }> = [
@@ -102,24 +122,39 @@ const WARNING_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; detail: string
   },
 ];
 
-/** 偵測零寬字元、BiDi 視覺欺騙控制碼與 Unicode Tag Block（U+E0000–U+E007F 隱形注入） */
+/** 偵測零寬字元、軟連字元（U+00AD）、變體選擇器（VS）、BiDi 視覺欺騙與 Unicode Tag Block（U+E0000–U+E007F） */
 function detectHiddenUnicode(content: string): { count: number; samples: string[] } {
   const matches: string[] = [];
+  let total = 0;
   for (const ch of content) {
     const cp = ch.codePointAt(0) ?? 0;
-    const isZeroWidth = cp === 0x200b || cp === 0x200c || cp === 0x200d || cp === 0x2060 || cp === 0xfeff;
+    const isZeroWidth =
+      cp === 0x00ad ||
+      cp === 0x200b ||
+      cp === 0x200c ||
+      cp === 0x200d ||
+      cp === 0x2060 ||
+      cp === 0xfeff;
     const isBidi = (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+    const isVariationSelector =
+      (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef);
     const isTagBlock = cp >= 0xe0000 && cp <= 0xe007f;
-    if (isZeroWidth || isBidi || isTagBlock) {
+    if (isZeroWidth || isBidi || isVariationSelector || isTagBlock) {
+      total += 1;
       if (matches.length < 5) {
         matches.push(`U+${cp.toString(16).toUpperCase().padStart(4, '0')}`);
       }
     }
   }
-  // 忽略檔案開頭單一 UTF-8 BOM (U+FEFF)
   const startsWithBom = content.codePointAt(0) === 0xfeff;
-  const effectiveCount = startsWithBom ? Math.max(0, matches.length - 1) : matches.length;
+  const effectiveCount = startsWithBom ? Math.max(0, total - 1) : total;
   return { count: effectiveCount, samples: startsWithBom ? matches.slice(1) : matches };
+}
+
+function stripInvisibleCharsForScan(text: string): string {
+  return text
+    .replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufe00-\ufe0f]/gu, '')
+    .replace(/[\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu, '');
 }
 
 function collectFiles(targetPath: string): { rootDir: string; files: string[] } {
@@ -129,19 +164,53 @@ function collectFiles(targetPath: string): { rootDir: string; files: string[] } 
     return { rootDir: resolve(abs, '..'), files: [abs] };
   }
   const files: string[] = [];
+  const visitedDirs = new Set<string>();
   const walk = (dir: string): void => {
+    let realDir = dir;
+    try {
+      realDir = realpathSync(dir);
+    } catch {
+      realDir = dir;
+    }
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
+
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      if (ent.isDirectory()) {
+      const fullPath = join(dir, ent.name);
+      let isDir = ent.isDirectory();
+      let isFile = ent.isFile();
+      // 主動追蹤符號連結與 Windows Directory Junction，杜絕透過 Junction 藏匿惡意腳本
+      if (ent.isSymbolicLink()) {
+        try {
+          const targetStat = statSync(fullPath);
+          isDir = targetStat.isDirectory();
+          isFile = targetStat.isFile();
+        } catch {
+          continue;
+        }
+      }
+      if (isDir) {
         if (SKIP_DIRS.has(ent.name)) continue;
-        walk(join(dir, ent.name));
-      } else if (ent.isFile()) {
-        files.push(join(dir, ent.name));
+        walk(fullPath);
+      } else if (isFile) {
+        files.push(fullPath);
       }
     }
   };
   walk(abs);
   files.sort();
   return { rootDir: abs, files };
+}
+
+function isLikelyPlainTextScript(buf: Buffer): boolean {
+  if (buf.length === 0 || buf.length > 256 * 1024) return false;
+  // 含 NUL 位元組視為二進位檔
+  const sampleLen = Math.min(buf.length, 4096);
+  for (let i = 0; i < sampleLen; i += 1) {
+    if (buf[i] === 0) return false;
+  }
+  const head = buf.subarray(0, 64).toString('utf8');
+  return head.startsWith('#!') || /^[\t\r\n\x20-\x7e\u0080-\uffff]+$/.test(head);
 }
 
 /** 掃描指定 SKILL.md 或技能目錄，回報供應鏈投毒指標與全部檔案 SHA-256 清單 */
@@ -157,7 +226,10 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
     sha256Manifest[rel] = createHash('sha256').update(rawBuf).digest('hex');
 
     const ext = extname(file).toLowerCase();
-    const isKnownText = TEXT_EXTENSIONS.has(ext) || rel.endsWith('SKILL.md');
+    const isKnownText =
+      TEXT_EXTENSIONS.has(ext) ||
+      rel.endsWith('SKILL.md') ||
+      (ext === '' && isLikelyPlainTextScript(rawBuf));
     if (!isKnownText) {
       if (ext === '.exe' || ext === '.dll' || ext === '.so' || ext === '.dylib') {
         findings.push({
@@ -177,16 +249,22 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
         severity: 'critical',
         code: 'SKILL_HIDDEN_UNICODE_INJECTION',
         file: rel,
-        detail: `偵測到 ${hidden.count} 個不可見零寬／BiDi／Unicode Tag 字元（樣本：${hidden.samples.join(', ')}）`,
+        detail: `偵測到 ${hidden.count} 個不可見零寬／軟連字元／BiDi／Unicode Tag 字元（樣本：${hidden.samples.join(', ')}）`,
       });
     }
 
-    const lines = content.split(/\r?\n/);
+    // 先剝除隱形字元並摺疊反斜線換行續行，杜絕多行拆字或 U+00AD 拆分關鍵字繞過
+    const cleanedFull = stripInvisibleCharsForScan(content);
+    const unfoldedFull = cleanedFull.replace(/\\\r?\n\s*/g, ' ');
+    const reportedFileCritical = new Set<string>();
+
+    const lines = unfoldedFull.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i] ?? '';
       const lineNo = i + 1;
       for (const pat of CRITICAL_PATTERNS) {
         if (pat.rx.test(line)) {
+          reportedFileCritical.add(pat.code);
           findings.push({
             severity: 'critical',
             code: pat.code,
@@ -198,7 +276,6 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
       }
       for (const pat of WARNING_PATTERNS) {
         if (pat.rx.test(line)) {
-          // 避免與已命中的 critical 遠端執行重複告警
           if (
             pat.code === 'SKILL_UNPINNED_REMOTE_DOWNLOAD' &&
             CRITICAL_PATTERNS.some((cp) => cp.rx.test(line))
@@ -213,6 +290,19 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
             detail: pat.detail,
           });
         }
+      }
+    }
+
+    // 跨行全文補檢（捕捉 HTML 註解跨行注入與換行切斷之管線／Prompt Injection）
+    for (const pat of CRITICAL_PATTERNS) {
+      if (reportedFileCritical.has(pat.code)) continue;
+      if (pat.rx.test(unfoldedFull)) {
+        findings.push({
+          severity: 'critical',
+          code: pat.code,
+          file: rel,
+          detail: pat.detail,
+        });
       }
     }
   }

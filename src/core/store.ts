@@ -77,10 +77,12 @@ export class SqliteRunStore implements RunStore {
       mkdirSync(dirname(this.dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(this.dbPath);
-    if (this.dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
-    }
-    this.db.exec(`
+    try {
+      if (this.dbPath !== ':memory:') {
+        this.db.exec('PRAGMA busy_timeout = 5000;');
+        this.db.exec('PRAGMA journal_mode = WAL;');
+      }
+      this.db.exec(`
       CREATE TABLE IF NOT EXISTS runs (
         run_id TEXT PRIMARY KEY,
         domain TEXT NOT NULL,
@@ -115,6 +117,14 @@ export class SqliteRunStore implements RunStore {
       CREATE INDEX IF NOT EXISTS idx_audit_run_tenant
         ON audit_events (tenant_id, run_id, seq);
     `);
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore close error on init failure
+      }
+      throw err;
+    }
   }
 
   saveRun(run: RunRecord): void {

@@ -67,6 +67,53 @@ export interface IsolatedTransformRequest<TState = unknown> {
 export const DEFAULT_TIMEOUT_MS = 1000;
 export const DEFAULT_MAX_MEMORY_MB = 64;
 export const DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const DEFAULT_MAX_JSON_DEPTH = 128;
+
+/**
+ * 迭代式 JSON 嵌套深度守衛（無遞迴、O(N)）：
+ * 防止 30–72 KB 深層嵌套 JSON 觸發宿主端遞迴函式 RangeError 堆疊溢位。
+ */
+export function assertMaxJsonDepth(
+  root: unknown,
+  maxDepth = DEFAULT_MAX_JSON_DEPTH,
+  label = 'input',
+): void {
+  if (root === null || typeof root !== 'object') return;
+  const stack: Array<{ val: unknown; depth: number }> = [{ val: root, depth: 0 }];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.depth > maxDepth) {
+      throw new RuntimeSecurityError(
+        'RUNTIME_INPUT_TOO_DEEP',
+        `${label} 巢狀深度超過安全上限 (${maxDepth})`,
+      );
+    }
+    const v = cur.val;
+    if (v === null || typeof v !== 'object') continue;
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i += 1) {
+        const item = v[i];
+        if (item !== null && typeof item === 'object') {
+          stack.push({ val: item, depth: cur.depth + 1 });
+        }
+      }
+    } else {
+      const obj = v as Record<string, unknown>;
+      for (const k of Object.keys(obj)) {
+        const child = obj[k];
+        if (child !== null && typeof child === 'object') {
+          stack.push({ val: child, depth: cur.depth + 1 });
+        }
+      }
+    }
+  }
+}
+
+/** 將 maxMemoryMb 量化至固定 16 MiB 級距桶位，杜絕傳入任意浮點數造成無界 Worker Isolate 洩漏 */
+export function quantizeMemoryBucket(maxMemoryMb: number): number {
+  const clamped = Math.min(1024, Math.max(16, maxMemoryMb));
+  return Math.ceil(clamped / 16) * 16;
+}
 
 /** 依 Node 版本回傳對應權限模型旗標（Node >= 23.5 / 24 用 --permission；Node 22.12 LTS 用 --experimental-permission） */
 export function getNodePermissionExecArgv(): string[] {
@@ -756,7 +803,7 @@ export function resolveSandboxFallbackMode(explicit?: SandboxFallbackMode): Sand
   return 'fail_closed';
 }
 
-function isOuterSandboxWorkerBlockError(err: unknown): boolean {
+export function isOuterSandboxWorkerBlockError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { code?: unknown; message?: unknown };
   const code = typeof e.code === 'string' ? e.code : '';
@@ -773,7 +820,7 @@ function isOuterSandboxWorkerBlockError(err: unknown): boolean {
   );
 }
 
-const LOCKED_VM_DETERMINISM_BLOCK_SCRIPT =
+export const LOCKED_VM_DETERMINISM_BLOCK_SCRIPT =
   '(function() {' +
   '  function deny(api) {' +
   '    const e = new Error("禁止在確定性純轉換中使用 " + api + "，請改以確定性規則或透過 params 傳入");' +
@@ -816,7 +863,7 @@ const LOCKED_VM_DETERMINISM_BLOCK_SCRIPT =
   '  Object.freeze(Math);' +
   '})();';
 
-const LOCKED_VM_SAFE_CLONE_SCRIPT =
+export const LOCKED_VM_SAFE_CLONE_SCRIPT =
   '(function() {' +
   '  function cloneValue(val, seen) {' +
   '    if (val === null || typeof val !== "object") {' +
@@ -1292,31 +1339,39 @@ interface PooledWorkerEntry {
  */
 export class ZeroCapabilityWorkerPool {
   private readonly maxIdlePerBucket: number;
+  private readonly maxTotalIdle: number;
   private readonly idleBuckets = new Map<number, PooledWorkerEntry[]>();
+  private readonly idleLru: PooledWorkerEntry[] = [];
   private reqSeq = 0;
 
-  constructor(maxIdlePerBucket = 4) {
+  constructor(maxIdlePerBucket = 4, maxTotalIdle = 8) {
     this.maxIdlePerBucket = Math.max(1, maxIdlePerBucket);
+    this.maxTotalIdle = Math.max(this.maxIdlePerBucket, maxTotalIdle);
   }
 
   private evictEntry(entry: PooledWorkerEntry): void {
     entry.dead = true;
     const bucket = this.idleBuckets.get(entry.maxMemoryMb);
-    if (!bucket) return;
-    const idx = bucket.indexOf(entry);
-    if (idx !== -1) bucket.splice(idx, 1);
+    if (bucket) {
+      const idx = bucket.indexOf(entry);
+      if (idx !== -1) bucket.splice(idx, 1);
+      if (bucket.length === 0) this.idleBuckets.delete(entry.maxMemoryMb);
+    }
+    const lruIdx = this.idleLru.indexOf(entry);
+    if (lruIdx !== -1) this.idleLru.splice(lruIdx, 1);
   }
 
   private spawnWorker(maxMemoryMb: number): PooledWorkerEntry {
+    const bucketMb = quantizeMemoryBucket(maxMemoryMb);
     const worker = new Worker(POOLED_ISOLATED_WORKER_SCRIPT, {
       eval: true,
       execArgv: getNodePermissionExecArgv(),
       resourceLimits: {
-        maxOldGenerationSizeMb: maxMemoryMb,
-        maxYoungGenerationSizeMb: Math.max(8, Math.floor(maxMemoryMb / 4)),
+        maxOldGenerationSizeMb: bucketMb,
+        maxYoungGenerationSizeMb: Math.max(8, Math.floor(bucketMb / 4)),
       },
     });
-    const entry: PooledWorkerEntry = { worker, maxMemoryMb, busy: true, dead: false };
+    const entry: PooledWorkerEntry = { worker, maxMemoryMb: bucketMb, busy: true, dead: false };
     // 常駐底層防線：任何閒置 Worker 出現遲到錯誤或異常退出皆由池端靜默回收銷毀，絕不拖垮主行程
     worker.on('error', () => {
       this.evictEntry(entry);
@@ -1331,15 +1386,18 @@ export class ZeroCapabilityWorkerPool {
   }
 
   private acquire(maxMemoryMb: number): PooledWorkerEntry {
-    const bucket = this.idleBuckets.get(maxMemoryMb);
+    const bucketMb = quantizeMemoryBucket(maxMemoryMb);
+    const bucket = this.idleBuckets.get(bucketMb);
     while (bucket && bucket.length > 0) {
       const entry = bucket.pop()!;
+      const lruIdx = this.idleLru.indexOf(entry);
+      if (lruIdx !== -1) this.idleLru.splice(lruIdx, 1);
       if (entry.dead) continue;
       entry.busy = true;
       entry.worker.ref();
       return entry;
     }
-    return this.spawnWorker(maxMemoryMb);
+    return this.spawnWorker(bucketMb);
   }
 
   private release(entry: PooledWorkerEntry): void {
@@ -1356,6 +1414,14 @@ export class ZeroCapabilityWorkerPool {
     if (bucket.length < this.maxIdlePerBucket) {
       entry.worker.unref();
       bucket.push(entry);
+      this.idleLru.push(entry);
+      while (this.idleLru.length > this.maxTotalIdle) {
+        const oldest = this.idleLru.shift();
+        if (oldest) {
+          this.evictEntry(oldest);
+          void oldest.worker.terminate();
+        }
+      }
     } else {
       void entry.worker.terminate();
     }
@@ -1377,6 +1443,9 @@ export class ZeroCapabilityWorkerPool {
     if (!Number.isFinite(maxOutputBytes) || maxOutputBytes <= 0) {
       throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes 必須為正數');
     }
+
+    assertMaxJsonDepth(request.state, DEFAULT_MAX_JSON_DEPTH, 'state');
+    assertMaxJsonDepth(request.params ?? {}, DEFAULT_MAX_JSON_DEPTH, 'params');
 
     const stateJson = JSON.stringify(request.state);
     const paramsJson = JSON.stringify(request.params ?? {});
@@ -1568,18 +1637,199 @@ export async function shutdownZeroCapabilityPool(): Promise<void> {
 }
 
 /**
- * 移除 JS 字串／模板／註解內容，僅保留程式碼骨架供靜態阻斷 `async` 非同步語法（避免在字串值如 `"async"` 誤報）。
+ * 確定性 JS 詞法狀態機掃描器（取代脆弱的正則替換）：
+ * 正確追蹤單引號、雙引號、註解、正規表示式與巢狀模板插值 `${ ... }`，
+ * 徹底杜絕 `"/*"` 註解錯位、正則內含引號與模板插值 `${async () => import(...)}` 繞過靜態防線。
  */
-function stripJsLiteralsAndComments(code: string): string {
-  return code
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/\/\/[^\n]*/g, ' ')
-    .replace(/'(?:\\.|[^'\\])*'/g, '""')
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(/`(?:\\.|[^`\\])*`/g, '""');
+export function stripJsLiteralsAndComments(code: string): string {
+  const out: string[] = [];
+  const n = code.length;
+  let i = 0;
+  // 記錄每層 `${ ... }` 內部的花括號巢狀深度，遇到配對 `}` 時回到模板字面量模式
+  const templateBraceDepths: number[] = [];
+  // 追蹤前一個有效非空白 token，輔助判斷 `/` 是正則字面量開頭還是除法運算子
+  let prevSignificant = '';
+  let prevWord = '';
+  const REGEX_PRECEDING_KEYWORDS = new Set([
+    'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'yield', 'await', 'else', 'do',
+  ]);
+
+  const canStartRegex = (): boolean => {
+    if (!prevSignificant) return true;
+    if (REGEX_PRECEDING_KEYWORDS.has(prevWord)) return true;
+    return '([{:;,=!?&|+-*%^~<>'.includes(prevSignificant);
+  };
+
+  while (i < n) {
+    const ch = code[i]!;
+    const next = i + 1 < n ? code[i + 1] : '';
+
+    // 1. 單行註解 // ...
+    if (ch === '/' && next === '/') {
+      out.push(' ');
+      i += 2;
+      while (i < n && code[i] !== '\n' && code[i] !== '\r') i += 1;
+      continue;
+    }
+
+    // 2. 區塊註解 /* ... */
+    if (ch === '/' && next === '*') {
+      out.push(' ');
+      i += 2;
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+      if (i < n) i += 2;
+      continue;
+    }
+
+    // 3. 單／雙引號字串常值
+    if (ch === '\'' || ch === '"') {
+      const quote = ch;
+      out.push('""');
+      prevSignificant = '"';
+      prevWord = '';
+      i += 1;
+      while (i < n) {
+        const c = code[i]!;
+        if (c === '\\') {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      continue;
+    }
+
+    // 4. 模板字面量 `...`（保留 `${ ... }` 內部真實表達式程式碼！）
+    if (ch === '`') {
+      out.push('""');
+      prevSignificant = '`';
+      prevWord = '';
+      i += 1;
+      while (i < n) {
+        const c = code[i]!;
+        if (c === '\\') {
+          i += 2;
+          continue;
+        }
+        if (c === '$' && code[i + 1] === '{') {
+          out.push(' ; ( ');
+          templateBraceDepths.push(0);
+          prevSignificant = '(';
+          prevWord = '';
+          i += 2;
+          break;
+        }
+        i += 1;
+        if (c === '`') break;
+      }
+      continue;
+    }
+
+    // 5. 在 `${ ... }` 內追蹤 `{` / `}` 配對，關閉時續讀模板字串尾部
+    if (templateBraceDepths.length > 0) {
+      if (ch === '{') {
+        templateBraceDepths[templateBraceDepths.length - 1] += 1;
+        out.push(ch);
+        prevSignificant = '{';
+        prevWord = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        const depth = templateBraceDepths[templateBraceDepths.length - 1]!;
+        if (depth === 0) {
+          templateBraceDepths.pop();
+          out.push(' ) ; ""');
+          prevSignificant = '`';
+          prevWord = '';
+          i += 1;
+          // 繼續消耗後續模板文字直到下一個 `${` 或結尾反引號
+          while (i < n) {
+            const c = code[i]!;
+            if (c === '\\') {
+              i += 2;
+              continue;
+            }
+            if (c === '$' && code[i + 1] === '{') {
+              out.push(' ; ( ');
+              templateBraceDepths.push(0);
+              prevSignificant = '(';
+              prevWord = '';
+              i += 2;
+              break;
+            }
+            i += 1;
+            if (c === '`') break;
+          }
+          continue;
+        }
+        templateBraceDepths[templateBraceDepths.length - 1] = depth - 1;
+        out.push(ch);
+        prevSignificant = '}';
+        prevWord = '';
+        i += 1;
+        continue;
+      }
+    }
+
+    // 6. 正規表示式字面量 /pattern/flags（正確處理字元集 [...] 內之斜線與引號）
+    if (ch === '/' && canStartRegex()) {
+      out.push(' /_/ ');
+      prevSignificant = '/';
+      prevWord = '';
+      i += 1;
+      let inCharClass = false;
+      while (i < n) {
+        const c = code[i]!;
+        if (c === '\\') {
+          i += 2;
+          continue;
+        }
+        if (c === '[') {
+          inCharClass = true;
+          i += 1;
+          continue;
+        }
+        if (c === ']') {
+          inCharClass = false;
+          i += 1;
+          continue;
+        }
+        if (c === '\n' || c === '\r') break;
+        i += 1;
+        if (c === '/' && !inCharClass) {
+          while (i < n && /[a-z]/i.test(code[i]!)) i += 1;
+          break;
+        }
+      }
+      continue;
+    }
+
+    // 7. 一般程式碼字元與識別字追蹤
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < n && /[\w$]/.test(code[i]!)) i += 1;
+      const word = code.slice(start, i);
+      out.push(word);
+      prevWord = word;
+      prevSignificant = word[word.length - 1]!;
+      continue;
+    }
+
+    out.push(ch);
+    if (!/\s/.test(ch)) {
+      prevSignificant = ch;
+      prevWord = '';
+    }
+    i += 1;
+  }
+
+  return out.join('');
 }
 
-function assertSyncPureSourceCode(sourceCode: string): void {
+export function assertSyncPureSourceCode(sourceCode: string): void {
   const skeleton = stripJsLiteralsAndComments(sourceCode);
   if (/(?:^|[^\w$.])async\s*(?:\*|\bfunction\b|\(|[A-Za-z_$][\w$]*\s*(?:=>|\())/.test(skeleton)) {
     throw new RuntimeSecurityError(

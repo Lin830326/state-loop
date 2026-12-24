@@ -73,9 +73,29 @@ export function isUntrustedPathPattern(path: string, fieldLabels: FieldLabelMap)
   for (const [pattern, label] of Object.entries(fieldLabels)) {
     if (label.integrityLevel !== 'untrusted') continue;
     if (pattern === path || pattern === normalized) return true;
-    if (path.startsWith(`${pattern}.`) || normalized.startsWith(`${pattern}.`)) return true;
+    if (
+      path.startsWith(`${pattern}.`) ||
+      normalized.startsWith(`${pattern}.`) ||
+      path.startsWith(`${pattern}[`) ||
+      normalized.startsWith(`${pattern}[`)
+    ) {
+      return true;
+    }
   }
   return false;
+}
+
+function extractTaintedFragments(raw: string): string[] {
+  const out: string[] = [];
+  const trimmed = raw.trim();
+  if (trimmed.length >= 6) out.push(trimmed);
+  // 擷取不可信文字中的高識別度實體片段（Email / URL / 帳戶或憑證前綴），防範子字串抽取洗白
+  const entityRx =
+    /(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|https?:\/\/[^\s"'<>]+|\b(?:ACCT|IBAN|WIRE|INV|PO|KEY|TOK|SECRET)[-_][A-Za-z0-9_-]{3,}\b)/gi;
+  for (const m of trimmed.matchAll(entityRx)) {
+    if (m[0] && m[0].length >= 6) out.push(m[0]);
+  }
+  return out;
 }
 
 /**
@@ -93,10 +113,9 @@ export function detectUntrustedTaintLaundering(
   const collectBefore = (node: unknown, path: string): void => {
     if (node === null || node === undefined) return;
     if (typeof node === 'string') {
-      const trimmed = node.trim();
       if (isUntrustedPathPattern(path, fieldLabels)) {
-        if (trimmed.length >= 8) {
-          untrustedValues.add(trimmed);
+        for (const frag of extractTaintedFragments(node)) {
+          untrustedValues.add(frag);
         }
       } else {
         beforeTrustedStrings.set(path, node);

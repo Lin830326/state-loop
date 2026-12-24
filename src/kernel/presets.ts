@@ -3,6 +3,8 @@ import type { DualSecurityLabel, FieldLabelMap } from './aesa-types.ts';
 import { AlangRulePack, AlangVerificationError } from './alang-pack.ts';
 import { StateKernel } from './kernel.ts';
 import type { SandboxFallbackMode } from './runtime.ts';
+import { SqliteStateDriver } from './sqlite-driver.ts';
+import { SqliteKernelStore } from './store.ts';
 import { InMemoryStateDriver } from './types.ts';
 import type {
   CrystallizationMode,
@@ -126,6 +128,10 @@ export function inferFieldLabelsFromSampleState(
         return;
       }
       if (Array.isArray(node)) {
+        if (path && lastKey && !excludeSet.has(path) && keyMatchesUntrusted(lastKey, patterns)) {
+          detectedSet.add(path);
+          return;
+        }
         const arrayPath = path ? `${path}[*]` : '[*]';
         for (const item of node) {
           walk(item, arrayPath, lastKey);
@@ -133,6 +139,10 @@ export function inferFieldLabelsFromSampleState(
         return;
       }
       if (typeof node === 'object') {
+        if (path && lastKey && !excludeSet.has(path) && keyMatchesUntrusted(lastKey, patterns)) {
+          detectedSet.add(path);
+          return;
+        }
         const obj = node as Record<string, unknown>;
         for (const key of Object.keys(obj)) {
           const nextPath = path ? `${path}.${key}` : key;
@@ -653,6 +663,8 @@ export interface CreateGuardedKernelOptions<TState> {
   excludeUntrustedPaths?: string[];
   /** 選配：宣告式 JSON 規則清單（免手寫 Validator 與 .alang） */
   declarativeRules?: DeclarativeRuleSpec[];
+  /** 選配別名：等同於 `declarativeRules`（相容舊型別宣告） */
+  rules?: DeclarativeRuleSpec[];
   /** 選配：自訂額外 StateValidator 驗證器 */
   validators?: StateValidator<TState>[];
   /** 選配：額外掛載的手寫 A-Lang RulePack */
@@ -680,6 +692,7 @@ export interface CreateGuardedKernelOptions<TState> {
 export interface GuardedKernelBundle<TState> {
   kernel: StateKernel<TState>;
   driver: StateDriver<TState>;
+  store: import('./store.ts').KernelStore;
   preset: GuardPresetName;
   fieldLabels: FieldLabelMap;
   detectedUntrustedPaths: string[];
@@ -733,18 +746,33 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
   const preset: GuardPresetName = options.preset ?? 'strict_write_guard';
   const defaults = PRESET_DEFAULTS[preset];
   const domain = options.domain?.trim() || 'app-state';
-  const tenantId = options.tenantId?.trim() || 'default-tenant';
+  const tenantId = options.tenantId?.trim() || 'local';
 
   if (!options.driver && options.initialState === undefined) {
     throw new Error('createGuardedKernel 需要提供 initialState 或自訂 driver');
   }
 
+  const resolvedDbPath = options.dbPath ?? options.kernelOverrides?.dbPath;
+  const sharedSqliteStore =
+    !options.driver &&
+    !options.kernelOverrides?.store &&
+    resolvedDbPath &&
+    resolvedDbPath !== ':memory:'
+      ? new SqliteKernelStore(resolvedDbPath)
+      : undefined;
+
   const driver: StateDriver<TState> =
     options.driver ??
-    new InMemoryStateDriver<TState>({
-      domain,
-      initialState: structuredClone(options.initialState as TState),
-    });
+    (sharedSqliteStore
+      ? new SqliteStateDriver<TState>({
+          domain,
+          store: sharedSqliteStore,
+          initialState: structuredClone(options.initialState as TState),
+        })
+      : new InMemoryStateDriver<TState>({
+          domain,
+          initialState: structuredClone(options.initialState as TState),
+        }));
 
   const sampleState = options.initialState;
   const shouldAutoDetect = options.autoDetectUntrusted ?? defaults.autoDetectUntrusted;
@@ -755,7 +783,10 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
     excludePaths: options.excludeUntrustedPaths,
   });
 
-  const declarativeRules = options.declarativeRules ?? [];
+  const declarativeRules = [
+    ...(options.declarativeRules ?? []),
+    ...(options.rules ?? []),
+  ];
   const validators: StateValidator<TState>[] = [...(options.validators ?? [])];
   if (declarativeRules.length > 0) {
     validators.push(createDeclarativeRuleValidator<TState>(declarativeRules));
@@ -824,10 +855,11 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
   const kernel = new StateKernel<TState>({
     ...options.kernelOverrides,
     driver,
+    ...(sharedSqliteStore ? { store: sharedSqliteStore } : {}),
     governanceMode: options.governanceMode ?? defaults.governanceMode,
     rulePacks: [...(options.rulePacks ?? []), ...compiledAutoPacks],
     validators,
-    dbPath: options.dbPath ?? options.kernelOverrides?.dbPath,
+    dbPath: sharedSqliteStore ? undefined : resolvedDbPath,
     crystallizationMode: options.crystallizationMode ?? defaults.crystallizationMode,
     crystallizationThreshold:
       options.crystallizationThreshold ?? defaults.crystallizationThreshold,
@@ -883,6 +915,7 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
   return {
     kernel,
     driver,
+    store: kernel.store,
     preset,
     fieldLabels: mergedFieldLabels,
     detectedUntrustedPaths: inferred.allProtectedPaths,

@@ -19,6 +19,7 @@ import type {
   KernelTransaction,
   OutboxEffectRecord,
   OutboxFilter,
+  OutboxStatus,
   VeteranLesson,
 } from './types.ts';
 
@@ -83,6 +84,7 @@ export interface KernelStore {
   pruneVersionsAfter(domain: string, maxVersion: number): void;
   saveTransaction<TState>(tx: KernelTransaction<TState>): void;
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
+  loadTransactionById?<TState>(txId: string): KernelTransaction<TState> | undefined;
   saveObservation<TState>(obs: ExecutionObservation<TState>): void;
   loadObservations<TState>(domain: string): ExecutionObservation<TState>[];
   saveCandidate(candidate: CrystallizationCandidate): void;
@@ -91,8 +93,26 @@ export interface KernelStore {
   loadActions(domain: string): CrystallizedAction[];
   saveOutboxEffect(effect: OutboxEffectRecord): void;
   loadOutboxEffects(domain: string, filter?: OutboxFilter): OutboxEffectRecord[];
+  loadOutboxEffectByKey?(
+    domain: string,
+    tenantId: string,
+    idempotencyKey: string,
+  ): OutboxEffectRecord | undefined;
+  loadOutboxEffectById?(effectId: string): OutboxEffectRecord | undefined;
+  transitionOutboxStatus?(
+    effectId: string,
+    expectedStatuses: readonly OutboxStatus[],
+    nextRecord: OutboxEffectRecord,
+  ): boolean;
   saveWatermark?(record: FencingWatermarkRecord): void;
   loadWatermarks?(domain: string): FencingWatermarkRecord[];
+  allocateNextFencingToken?(
+    domain: string,
+    tenantId: string,
+    currentVersion: number,
+    activeSpecHash: string,
+    casMerkleRoot: string,
+  ): number;
   saveLesson?(lesson: VeteranLesson): void;
   loadLessons?(domain: string): VeteranLesson[];
   saveTool?(tool: CanonicalReadOnlyTool): void;
@@ -107,6 +127,8 @@ export interface KernelStore {
   loadEffectHandlerStates?(domain: string): EffectHandlerEvolutionState[];
   saveRevocation?(domain: string, record: PersistedRevocationRecord): void;
   loadRevocations?(domain: string): PersistedRevocationRecord[];
+  /** 選配：列出目前帳本中所有已知 domain */
+  listDomains?(): string[];
   close(): void;
 }
 
@@ -206,6 +228,11 @@ export class InMemoryKernelStore implements KernelStore {
       .map((tx) => structuredClone(tx) as KernelTransaction<TState>);
   }
 
+  loadTransactionById<TState>(txId: string): KernelTransaction<TState> | undefined {
+    const found = this.txs.get(txId);
+    return found ? (structuredClone(found) as KernelTransaction<TState>) : undefined;
+  }
+
   saveObservation<TState>(obs: ExecutionObservation<TState>): void {
     this.observations.set(obs.observationId, structuredClone(obs));
   }
@@ -227,6 +254,17 @@ export class InMemoryKernelStore implements KernelStore {
   }
 
   saveAction(action: CrystallizedAction): void {
+    // 依 (domain, tenantId, name) 唯一鍵去重，與 SQLite UNIQUE(domain, tenant_id, name) 一致
+    for (const [id, existing] of this.actions.entries()) {
+      if (
+        existing.domain === action.domain &&
+        existing.tenantId === action.tenantId &&
+        existing.name === action.name &&
+        id !== action.actionId
+      ) {
+        this.actions.delete(id);
+      }
+    }
     this.actions.set(action.actionId, structuredClone(action));
   }
 
@@ -236,8 +274,15 @@ export class InMemoryKernelStore implements KernelStore {
       .map((a) => structuredClone(a));
   }
 
+  private outboxScopeKey(domain: string, tenantId: string, idempotencyKey: string): string {
+    return `${domain}\0${tenantId}\0${idempotencyKey}`;
+  }
+
   saveOutboxEffect(effect: OutboxEffectRecord): void {
-    this.outbox.set(effect.idempotencyKey, structuredClone(effect));
+    this.outbox.set(
+      this.outboxScopeKey(effect.domain, effect.tenantId, effect.idempotencyKey),
+      structuredClone(effect),
+    );
   }
 
   loadOutboxEffects(domain: string, filter?: OutboxFilter): OutboxEffectRecord[] {
@@ -253,8 +298,69 @@ export class InMemoryKernelStore implements KernelStore {
       .map((e) => structuredClone(e));
   }
 
+  loadOutboxEffectByKey(
+    domain: string,
+    tenantId: string,
+    idempotencyKey: string,
+  ): OutboxEffectRecord | undefined {
+    const found = this.outbox.get(this.outboxScopeKey(domain, tenantId, idempotencyKey));
+    return found ? structuredClone(found) : undefined;
+  }
+
+  loadOutboxEffectById(effectId: string): OutboxEffectRecord | undefined {
+    for (const e of this.outbox.values()) {
+      if (e.effectId === effectId) return structuredClone(e);
+    }
+    return undefined;
+  }
+
+  transitionOutboxStatus(
+    effectId: string,
+    expectedStatuses: readonly OutboxStatus[],
+    nextRecord: OutboxEffectRecord,
+  ): boolean {
+    for (const [k, e] of this.outbox.entries()) {
+      if (e.effectId === effectId) {
+        if (!expectedStatuses.includes(e.status)) return false;
+        this.outbox.set(k, structuredClone(nextRecord));
+        return true;
+      }
+    }
+    return false;
+  }
+
   saveWatermark(record: FencingWatermarkRecord): void {
-    this.watermarks.set(`${record.domain}::${record.tenantId}`, structuredClone(record));
+    const key = `${record.domain}::${record.tenantId}`;
+    const prev = this.watermarks.get(key);
+    const merged: FencingWatermarkRecord = prev
+      ? {
+          ...record,
+          lastFencingToken: Math.max(prev.lastFencingToken, record.lastFencingToken),
+        }
+      : record;
+    this.watermarks.set(key, structuredClone(merged));
+  }
+
+  allocateNextFencingToken(
+    domain: string,
+    tenantId: string,
+    currentVersion: number,
+    activeSpecHash: string,
+    casMerkleRoot: string,
+  ): number {
+    const key = `${domain}::${tenantId}`;
+    const prev = this.watermarks.get(key);
+    const nextToken = (prev?.lastFencingToken ?? 0) + 1;
+    this.watermarks.set(key, {
+      domain,
+      tenantId,
+      currentVersion,
+      lastFencingToken: nextToken,
+      activeSpecHash,
+      casMerkleRoot,
+      updatedAt: new Date().toISOString(),
+    });
+    return nextToken;
   }
 
   loadWatermarks(domain: string): FencingWatermarkRecord[] {
@@ -353,6 +459,14 @@ export class InMemoryKernelStore implements KernelStore {
     return out;
   }
 
+  listDomains(): string[] {
+    const seen = new Set<string>();
+    for (const d of this.versions.keys()) seen.add(d);
+    for (const d of this.transactions.keys()) seen.add(d);
+    for (const d of this.lessons.keys()) seen.add(d);
+    return Array.from(seen).sort();
+  }
+
   close(): void {
     // 記憶體實作無需釋放外部資源
   }
@@ -391,16 +505,22 @@ export class SqliteKernelStore implements KernelStore {
       mkdirSync(dirname(this.dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(this.dbPath);
-    if (this.dbPath !== ':memory:') {
-      this.db.exec(`
-        PRAGMA journal_mode = WAL;
-        PRAGMA busy_timeout = 5000;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA temp_store = MEMORY;
-        PRAGMA wal_autocheckpoint = 1000;
-      `);
-    }
-    this.db.exec(`
+    try {
+      // 必須先設 busy_timeout 再切換 WAL 與建表 DDL，避免多進程冷啟動瞬間觸發 SQLITE_BUSY
+      if (this.dbPath !== ':memory:') {
+        this.db.exec('PRAGMA busy_timeout = 5000;');
+      }
+      for (let attempt = 0; attempt <= 12; attempt += 1) {
+        try {
+          if (this.dbPath !== ':memory:') {
+            this.db.exec(`
+              PRAGMA journal_mode = WAL;
+              PRAGMA synchronous = NORMAL;
+              PRAGMA temp_store = MEMORY;
+              PRAGMA wal_autocheckpoint = 1000;
+            `);
+          }
+          this.db.exec(`
       CREATE TABLE IF NOT EXISTS kernel_versions (
         domain TEXT NOT NULL,
         version INTEGER NOT NULL,
@@ -452,7 +572,7 @@ export class SqliteKernelStore implements KernelStore {
 
       CREATE TABLE IF NOT EXISTS kernel_outbox (
         effect_id TEXT PRIMARY KEY,
-        idempotency_key TEXT NOT NULL UNIQUE,
+        idempotency_key TEXT NOT NULL,
         tx_id TEXT NOT NULL,
         domain TEXT NOT NULL,
         tenant_id TEXT NOT NULL,
@@ -465,7 +585,8 @@ export class SqliteKernelStore implements KernelStore {
         last_error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        payload_json TEXT NOT NULL
+        payload_json TEXT NOT NULL,
+        UNIQUE (domain, tenant_id, idempotency_key)
       );
 
       CREATE TABLE IF NOT EXISTS kernel_fencing_watermarks (
@@ -559,9 +680,31 @@ export class SqliteKernelStore implements KernelStore {
         ON kernel_transactions (domain, tenant_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_kernel_outbox_domain_status
         ON kernel_outbox (domain, tenant_id, status);
+      CREATE INDEX IF NOT EXISTS idx_kernel_outbox_scope_key
+        ON kernel_outbox (domain, tenant_id, idempotency_key);
       CREATE INDEX IF NOT EXISTS idx_kernel_lessons_domain_status
         ON kernel_lessons (domain, tenant_id, status);
     `);
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isBusy = /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(msg);
+          if (isBusy && attempt < 12) {
+            const delayMs = Math.min(35, 5 + attempt * 3);
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+            continue;
+          }
+          throw err;
+        }
+      }
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore secondary close error
+      }
+      throw err;
+    }
   }
 
   /**
@@ -758,6 +901,13 @@ export class SqliteKernelStore implements KernelStore {
     return rows.map((r) => JSON.parse(r.payload_json) as KernelTransaction<TState>);
   }
 
+  loadTransactionById<TState>(txId: string): KernelTransaction<TState> | undefined {
+    const row = this.db
+      .prepare('SELECT payload_json FROM kernel_transactions WHERE tx_id = ? LIMIT 1')
+      .get(txId) as { payload_json: string } | undefined;
+    return row ? (JSON.parse(row.payload_json) as KernelTransaction<TState>) : undefined;
+  }
+
   saveObservation<TState>(obs: ExecutionObservation<TState>): void {
     this.db
       .prepare(
@@ -818,26 +968,41 @@ export class SqliteKernelStore implements KernelStore {
   saveAction(action: CrystallizedAction): void {
     const digest = computeCodeDigest(action.sourceCode);
     const signed: CrystallizedAction = { ...action, codeDigest: digest };
-    this.db
-      .prepare(
-        `INSERT INTO kernel_actions (
-           action_id, domain, tenant_id, name, status, code_digest, promoted_at, payload_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(action_id) DO UPDATE SET
-           status = excluded.status,
-           code_digest = excluded.code_digest,
-           payload_json = excluded.payload_json`,
-      )
-      .run(
-        signed.actionId,
-        signed.domain,
-        signed.tenantId,
-        signed.name,
-        signed.status,
-        digest,
-        signed.promotedAt,
-        JSON.stringify(signed),
-      );
+    // 同時相容 action_id 主鍵與 UNIQUE(domain, tenant_id, name)，徹底杜絕跨進程或自癒升級時撞鍵崩潰
+    this.runAtomic(() => {
+      const existingByName = this.db
+        .prepare(
+          'SELECT action_id FROM kernel_actions WHERE domain = ? AND tenant_id = ? AND name = ? LIMIT 1',
+        )
+        .get(signed.domain, signed.tenantId, signed.name) as { action_id: string } | undefined;
+      if (existingByName && existingByName.action_id !== signed.actionId) {
+        this.db
+          .prepare('DELETE FROM kernel_actions WHERE action_id = ?')
+          .run(existingByName.action_id);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO kernel_actions (
+             action_id, domain, tenant_id, name, status, code_digest, promoted_at, payload_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(action_id) DO UPDATE SET
+             name = excluded.name,
+             status = excluded.status,
+             code_digest = excluded.code_digest,
+             promoted_at = excluded.promoted_at,
+             payload_json = excluded.payload_json`,
+        )
+        .run(
+          signed.actionId,
+          signed.domain,
+          signed.tenantId,
+          signed.name,
+          signed.status,
+          digest,
+          signed.promotedAt,
+          JSON.stringify(signed),
+        );
+    });
   }
 
   loadActions(domain: string): CrystallizedAction[] {
@@ -900,37 +1065,65 @@ export class SqliteKernelStore implements KernelStore {
   }
 
   saveOutboxEffect(effect: OutboxEffectRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO kernel_outbox (
-           effect_id, idempotency_key, tx_id, domain, tenant_id, version,
-           effect_name, is_compensation, status, attempts, max_attempts,
-           last_error, created_at, updated_at, payload_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(idempotency_key) DO UPDATE SET
-           status = excluded.status,
-           attempts = excluded.attempts,
-           last_error = excluded.last_error,
-           updated_at = excluded.updated_at,
-           payload_json = excluded.payload_json`,
-      )
-      .run(
-        effect.effectId,
-        effect.idempotencyKey,
-        effect.txId,
-        effect.domain,
-        effect.tenantId,
-        effect.version,
-        effect.effectName,
-        effect.isCompensation ? 1 : 0,
-        effect.status,
-        effect.attempts,
-        effect.maxAttempts,
-        effect.lastError ?? null,
-        effect.createdAt,
-        effect.updatedAt,
-        JSON.stringify(effect),
-      );
+    this.runAtomic(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT effect_id FROM kernel_outbox
+           WHERE (domain = ? AND tenant_id = ? AND idempotency_key = ?) OR effect_id = ?
+           LIMIT 1`,
+        )
+        .get(effect.domain, effect.tenantId, effect.idempotencyKey, effect.effectId) as
+        | { effect_id: string }
+        | undefined;
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE kernel_outbox SET
+               status = ?,
+               attempts = ?,
+               max_attempts = ?,
+               last_error = ?,
+               updated_at = ?,
+               payload_json = ?
+             WHERE effect_id = ?`,
+          )
+          .run(
+            effect.status,
+            effect.attempts,
+            effect.maxAttempts,
+            effect.lastError ?? null,
+            effect.updatedAt,
+            JSON.stringify(effect),
+            existing.effect_id,
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO kernel_outbox (
+               effect_id, idempotency_key, tx_id, domain, tenant_id, version,
+               effect_name, is_compensation, status, attempts, max_attempts,
+               last_error, created_at, updated_at, payload_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            effect.effectId,
+            effect.idempotencyKey,
+            effect.txId,
+            effect.domain,
+            effect.tenantId,
+            effect.version,
+            effect.effectName,
+            effect.isCompensation ? 1 : 0,
+            effect.status,
+            effect.attempts,
+            effect.maxAttempts,
+            effect.lastError ?? null,
+            effect.createdAt,
+            effect.updatedAt,
+            JSON.stringify(effect),
+          );
+      }
+    });
   }
 
   loadOutboxEffects(domain: string, filter?: OutboxFilter): OutboxEffectRecord[] {
@@ -956,6 +1149,61 @@ export class SqliteKernelStore implements KernelStore {
     return rows.map((r) => JSON.parse(r.payload_json) as OutboxEffectRecord);
   }
 
+  loadOutboxEffectByKey(
+    domain: string,
+    tenantId: string,
+    idempotencyKey: string,
+  ): OutboxEffectRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT payload_json FROM kernel_outbox
+         WHERE domain = ? AND tenant_id = ? AND idempotency_key = ?
+         LIMIT 1`,
+      )
+      .get(domain, tenantId, idempotencyKey) as { payload_json: string } | undefined;
+    return row ? (JSON.parse(row.payload_json) as OutboxEffectRecord) : undefined;
+  }
+
+  loadOutboxEffectById(effectId: string): OutboxEffectRecord | undefined {
+    const row = this.db
+      .prepare('SELECT payload_json FROM kernel_outbox WHERE effect_id = ? LIMIT 1')
+      .get(effectId) as { payload_json: string } | undefined;
+    return row ? (JSON.parse(row.payload_json) as OutboxEffectRecord) : undefined;
+  }
+
+  transitionOutboxStatus(
+    effectId: string,
+    expectedStatuses: readonly OutboxStatus[],
+    nextRecord: OutboxEffectRecord,
+  ): boolean {
+    if (expectedStatuses.length === 0) return false;
+    return this.runAtomic(() => {
+      const placeholders = expectedStatuses.map(() => '?').join(', ');
+      const res = this.db
+        .prepare(
+          `UPDATE kernel_outbox SET
+             status = ?,
+             attempts = ?,
+             max_attempts = ?,
+             last_error = ?,
+             updated_at = ?,
+             payload_json = ?
+           WHERE effect_id = ? AND status IN (${placeholders})`,
+        )
+        .run(
+          nextRecord.status,
+          nextRecord.attempts,
+          nextRecord.maxAttempts,
+          nextRecord.lastError ?? null,
+          nextRecord.updatedAt,
+          JSON.stringify(nextRecord),
+          effectId,
+          ...expectedStatuses,
+        );
+      return Number(res.changes) === 1;
+    });
+  }
+
   saveWatermark(record: FencingWatermarkRecord): void {
     this.db
       .prepare(
@@ -964,8 +1212,8 @@ export class SqliteKernelStore implements KernelStore {
            active_spec_hash, cas_merkle_root, updated_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(domain, tenant_id) DO UPDATE SET
-           current_version = excluded.current_version,
-           last_fencing_token = excluded.last_fencing_token,
+           current_version = MAX(kernel_fencing_watermarks.current_version, excluded.current_version),
+           last_fencing_token = MAX(kernel_fencing_watermarks.last_fencing_token, excluded.last_fencing_token),
            active_spec_hash = excluded.active_spec_hash,
            cas_merkle_root = excluded.cas_merkle_root,
            updated_at = excluded.updated_at`,
@@ -979,6 +1227,40 @@ export class SqliteKernelStore implements KernelStore {
         record.casMerkleRoot,
         record.updatedAt,
       );
+  }
+
+  allocateNextFencingToken(
+    domain: string,
+    tenantId: string,
+    currentVersion: number,
+    activeSpecHash: string,
+    casMerkleRoot: string,
+  ): number {
+    return this.runAtomic(() => {
+      const row = this.db
+        .prepare(
+          'SELECT last_fencing_token, current_version FROM kernel_fencing_watermarks WHERE domain = ? AND tenant_id = ? LIMIT 1',
+        )
+        .get(domain, tenantId) as { last_fencing_token: number; current_version: number } | undefined;
+      const nextToken = (row ? Number(row.last_fencing_token) : 0) + 1;
+      const nextVer = row ? Math.max(Number(row.current_version), currentVersion) : currentVersion;
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO kernel_fencing_watermarks (
+             domain, tenant_id, current_version, last_fencing_token,
+             active_spec_hash, cas_merkle_root, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(domain, tenant_id) DO UPDATE SET
+             current_version = excluded.current_version,
+             last_fencing_token = excluded.last_fencing_token,
+             active_spec_hash = excluded.active_spec_hash,
+             cas_merkle_root = excluded.cas_merkle_root,
+             updated_at = excluded.updated_at`,
+        )
+        .run(domain, tenantId, nextVer, nextToken, activeSpecHash, casMerkleRoot, now);
+      return nextToken;
+    });
   }
 
   loadWatermarks(domain: string): FencingWatermarkRecord[] {
@@ -1281,6 +1563,26 @@ export class SqliteKernelStore implements KernelStore {
       revokedAt: r.revoked_at,
       reason: r.reason,
     }));
+  }
+
+  /** 列出帳本中所有出現過的 domain（重用既有連線，避免請求期反覆開啟 SQLite Handle） */
+  listDomains(): string[] {
+    const seen = new Set<string>();
+    for (const sql of [
+      'SELECT DISTINCT domain FROM kernel_versions',
+      'SELECT DISTINCT domain FROM kernel_transactions',
+      'SELECT DISTINCT domain FROM kernel_lessons',
+    ]) {
+      try {
+        const rows = this.db.prepare(sql).all() as Array<{ domain: string }>;
+        for (const r of rows) {
+          if (r.domain) seen.add(r.domain);
+        }
+      } catch {
+        // table may not exist yet
+      }
+    }
+    return Array.from(seen).sort();
   }
 
   /** 檢視資料表欄位清單（供架構純淨度測試檢查） */

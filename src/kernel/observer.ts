@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { ActorContext } from '../core/types.ts';
-import { executeIsolatedTransform } from './runtime.ts';
+import {
+  DEFAULT_MAX_JSON_DEPTH,
+  assertMaxJsonDepth,
+  executeIsolatedTransform,
+} from './runtime.ts';
 import { computeCodeDigest } from './store.ts';
 import type {
   CrystallizationCandidate,
@@ -30,6 +34,8 @@ export function normalizeTransformCode(sourceCode: string): {
  * 這讓「在不同資料項目上做同一種修改」也能被穩定辨識成相同行為模式。
  */
 export function computeStateDiffPaths(before: unknown, after: unknown): string[] {
+  assertMaxJsonDepth(before, DEFAULT_MAX_JSON_DEPTH, 'beforeState');
+  assertMaxJsonDepth(after, DEFAULT_MAX_JSON_DEPTH, 'afterState');
   const paths = new Set<string>();
 
   const walk = (a: unknown, b: unknown, prefix: string): void => {
@@ -76,6 +82,8 @@ export interface PatternObserverOptions {
   /** suggest：產生待人工確認候選；auto：回歸全過後自動固化為 Action */
   mode?: CrystallizationMode;
   maxHistoryPerPattern?: number;
+  /** 全域最多保留於記憶體中的觀測總筆數（預設 2000，避免長期執行無界記憶體增長） */
+  maxTotalObservations?: number;
 }
 
 /**
@@ -87,6 +95,7 @@ export class PatternObserver {
   readonly threshold: number;
   readonly mode: CrystallizationMode;
   private readonly maxHistoryPerPattern: number;
+  private readonly maxTotalObservations: number;
   private readonly observations = new Map<string, ExecutionObservation>();
   private readonly patternGroups = new Map<string, string[]>();
   private readonly candidates = new Map<string, CrystallizationCandidate>();
@@ -98,6 +107,7 @@ export class PatternObserver {
     this.threshold = Math.max(1, options?.threshold ?? 3);
     this.mode = options?.mode ?? 'suggest';
     this.maxHistoryPerPattern = options?.maxHistoryPerPattern ?? 20;
+    this.maxTotalObservations = Math.max(this.maxHistoryPerPattern, options?.maxTotalObservations ?? 2000);
   }
 
   private buildPatternKey(
@@ -154,10 +164,18 @@ export class PatternObserver {
     );
     const list = this.patternGroups.get(patternKey) ?? [];
     list.push(observationId);
-    if (list.length > this.maxHistoryPerPattern) {
-      list.shift();
+    while (list.length > this.maxHistoryPerPattern) {
+      const evictedId = list.shift();
+      if (evictedId) {
+        this.observations.delete(evictedId);
+      }
     }
     this.patternGroups.set(patternKey, list);
+    while (this.observations.size > this.maxTotalObservations) {
+      const oldestKey = this.observations.keys().next().value;
+      if (!oldestKey) break;
+      this.observations.delete(oldestKey);
+    }
 
     // 若此模式尚未結晶且達到重複門檻，產生或更新結晶候選
     if (!this.crystallizedKeys.has(patternKey) && list.length >= this.threshold) {
