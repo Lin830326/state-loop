@@ -285,6 +285,31 @@ function randomLiteral(rand: () => number, depth: number): string {
   return `({${items.map((v, i) => `${pick(['', 'k', 'long_key_name_', '鍵'])}${i}: ${v}`).join(',')}})`;
 }
 
+test('特殊物件的輸出和 JSON.stringify 相同，原始 JSON 計入上限', async () => {
+  for (const literal of [
+    "({ a: Object.assign(() => 1, { toJSON: () => 5 }), b: 1 })",
+    "({ a: JSON.rawJSON('12345678901234567890') })",
+    '({ a: Object.create(String.prototype), b: 1 })',
+    '({ a: String.prototype })',
+    "({ a: new Proxy(new String('x'), {}) })",
+    '({ a: Object.setPrototypeOf(new Number(3), Object.prototype) })',
+  ]) {
+    if (literal.includes('rawJSON') && !('rawJSON' in JSON)) continue;
+    const expected = JSON.stringify(JSON.parse(JSON.stringify(vm.runInNewContext(literal))));
+    for (const mode of MODES) assert.equal(JSON.stringify((await transform(`() => ${literal}`, {}, { mode })).nextState), expected, literal);
+  }
+  const tampered = `() => {
+    Object.defineProperty(Array.prototype, '0', { configurable: true, set() {}, get: () => 'inherited' });
+    const x = [,]; Object.defineProperty(x, '0', { value: 1, enumerable: true }); return { a: x };
+  }`;
+  assert.deepEqual((await transform(tampered, {})).nextState, { a: [1] });
+  if (!('rawJSON' in JSON)) return;
+  await assert.rejects(
+    transform(`() => { const r = JSON.rawJSON('"' + 'a'.repeat(1000000) + '"'); return { a: new Array(1000).fill(r) }; }`, {}),
+    hasCode('RUNTIME_OUTPUT_LIMIT_EXCEEDED'),
+  );
+});
+
 test('輸出預算性質測試：上限等於實際 JSON 位元組數時一定通過', async () => {
   let seed = 20260101;
   const rand = () => (seed = (seed * 48271) % 2147483647) / 2147483647;

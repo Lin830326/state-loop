@@ -105,6 +105,13 @@ export const HOOK_PATTERNS = {
   closeParen: /\s{0,200}\)/y,
   emptyParen: /[ \t]{0,8}\)/y,
   plainDelimiter: /^(?:\\?[\w.-]+|'[^'\\\n]+'|"[^"\\$`\n]+")$/,
+  /** 這些寫法會讓「哪裡是引號」和 bash 看法不同 */
+  oddQuotes: /\$(?:['"[]|\{(?![^{}'"`$()<\\]{0,60}\}))|\(\(|[)}`]#|\\(?:[`\r]| #)|[$<]\\\n|:\\"|\r(?!\n)|[\0-\x08\v\f\x0e-\x1f]/,
+  /** heredoc 以外還出現這些寫法時，也不敢確定 heredoc 從哪裡到哪裡 */
+  oddHeredoc: /`|(?<![ \t])\\|\\(?!\n)/,
+  escapedDelimiter: /<<-?[ \t]{0,8}\\(?=[\w.-])/g,
+  /** 雙引號內的 $(…) 只含一般字元，不會有另一層引號 */
+  plainQuotedSubs: /^(?:[^$]|\$(?!\()|\$\([\w ./:=@%+,~|-]{0,400}\))*$/,
   plainSub: /^\s{0,8}(?:cat|git|date|pwd|basename|dirname|whoami|hostname)\b[^;|&<>`$()\n]{0,400}$/,
   runVariable: /^(?:PATH|ENV|IFS|BASH\w{0,40}|LD_\w{0,40}|GIT_\w{0,40}|PROMPT_COMMAND|PS\d|\w{0,40}(?:EDITOR|PAGER))\+?=/,
   systemConfig: /^(?:\/etc\/|~\/\.[^/]{0,100}$)/,
@@ -112,9 +119,12 @@ export const HOOK_PATTERNS = {
     /[^/]\.(?:md|markdown|mdx|txt|rst|adoc|jsonc?|json5|ya?ml|toml|ini|csv|tsv|html?|s?css|svg|xml|log|sql|py|[cm]?[jt]s|[jt]sx|java|kt|go|rs|c|h|cpp|hpp|cs|rb|php|swift|lua|vue|svelte|alang)$/i,
   codeRunsInput:
     /\b(?:exec\w{0,10}|eval|Function|iex|Invoke-Expression|popen[23]?|system|subprocess|spawn\w{0,6}|fork|child_process|vm|runIn\w{1,12}|run_\w{1,8}|runpy|(?<!\bre\.)_?compile|startfile|import(?=\s{0,4}\()|__import__|importlib|pickle|marshal|ctypes|pty|shell(?=\s{0,4}=)|Interactive\w{1,14}|runsource|runcode|require\s{0,4}\(\s{0,4}[^'"\s])\b/i,
-  downloadedCode: /(?:^|[;&|\n])\s{0,8}(?:\$\(|`)\s{0,8}(?:sudo\s{1,8})?(?:curl|wget|fetch)\b/i,
+  downloadedCode: /^\s{0,8}(?:\$\(|`)\s{0,8}(?:sudo\s{1,8})?(?:curl|wget|fetch)\b/i,
+  downloadedInShell: /(?:^|[;&|\n])\s{0,8}(?:\$\(|`)\s{0,8}(?:sudo\s{1,8})?(?:curl|wget|fetch)\b/i,
   shellCodeFlag: /^-[a-zA-Z]{0,6}c$/,
-  scriptCodeFlag: /^-(?:c|e|p|pe|ne|-eval|-print)$/,
+  nodeCodeFlag: /^-(?:e|p|pe|-eval|-print)$/,
+  perlCodeFlag: /^-[a-zA-Z0-9]{0,8}[eE]$/,
+  psCodeFlag: /^-c(?:ommand)?$/i,
   downloader: /\b(?:curl|wget|fetch)\b/i,
   pipedShell: /^\s{0,64}(?:ba?sh|zsh|sh|pwsh|powershell|node|python3?)\b/i,
   psDownloader: /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b/i,
@@ -172,6 +182,9 @@ interface Doc {
   /** 加入 out 的位置 */
   at: number;
   interpreter?: Segment;
+  /** 在原文的範圍（含 $(cat <<'X' … ) 整段） */
+  from: number;
+  to: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +283,7 @@ function lexShell(
   let pipeOpen = false;
   let lineStart = 0;
   const docs: Doc[] = [];
+  let unquoted: Segment[] = [];
   /** 這串指令定義了函式：之後的同名指令不一定是原本那個 */
   let redefined = false;
   /** 子指令的輸出就在指令的位置，會被拿來執行：$(cat …) */
@@ -291,6 +305,10 @@ function lexShell(
   const pending: Array<{ delim: string; quoted: boolean; tabs: boolean }> = [];
   /** 結尾在哪一行看法不只一種（多了空白、右括號、換行格式混用、沒有結尾）：本文一律掃描 */
   let unclearEnd = /\r\n/.test(cmd) && /(?:^|[^\r])\n/.test(cmd);
+  /** 雙引號裡的子指令又有引號："$(echo "a"; rm x "b")"，兩邊認定的字串範圍不同 */
+  let nestedQuotes = false;
+  /** 正在反引號裡：反引號先於引號結束 */
+  let ticks = false;
   /** 這一行是不是 heredoc 的結尾 */
   const endsDoc = (line: string, delim: string, tabs: boolean): boolean => {
     const trimmed = line.trim();
@@ -330,6 +348,8 @@ function lexShell(
   const endSegment = (piped = false, hard = false): void => {
     endWord();
     redirectNext = false;
+    unclearEnd ||= heredocNext;
+    heredocNext = false;
     if (seg.words.length > 0 || seg.redirects.length > 0 || seg.subs.length > 0) out.push(seg);
     if (piped) {
       stage += 1;
@@ -365,7 +385,7 @@ function lexShell(
         i = end + 1;
       }
       unclearEnd ||= !closed;
-      docs.push({ quoted, body: cmd.slice(start, stop), at: out.length, interpreter });
+      docs.push({ quoted, body: cmd.slice(start, stop), at: out.length, interpreter, from: start, to: stop });
     }
     pending.splice(0, at);
     return i;
@@ -387,7 +407,7 @@ function lexShell(
       if (!done) continue;
       RX.closeParen.lastIndex = Math.min(i, n);
       if (!RX.closeParen.test(cmd)) break;
-      docs.push({ body: cmd.slice(start, stop), quoted: true, at: out.length });
+      docs.push({ body: cmd.slice(start, stop), quoted: true, at: out.length, from: at, to: RX.closeParen.lastIndex });
       return RX.closeParen.lastIndex;
     }
     noCatIdiom = true;
@@ -442,8 +462,10 @@ function lexShell(
         }
       }
       lineStart = out.length;
-    } else if (c === '#' && !has) {
+    } else if (c === '#' && !has && (i === 0 || /[\s;&|()<>]/.test(cmd[i - 1]!))) {
       const end = cmd.indexOf('\n', i);
+      // 反引號裡的註解到反引號就結束，不是到行尾
+      nestedQuotes ||= !ps && cmd.slice(i, end === -1 ? n : end).includes('`');
       i = end === -1 ? n : end;
     } else if (ps && c === '<' && next === '#') {
       // <# … #> 區塊註解；沒有結尾或接在字詞中間時當一般字元，不可讓 # 吃掉整行
@@ -471,6 +493,7 @@ function lexShell(
         continue;
       }
       const body = cmd.slice(i + 1, end);
+      nestedQuotes ||= ticks && body.includes('`');
       add(ps ? body.replace(/''/g, "'") : body);
       i = end + 1;
     } else if (c === '"' && !noDouble) {
@@ -480,13 +503,18 @@ function lexShell(
         continue;
       }
       const [j, body] = found;
+      nestedQuotes ||= ticks || (!ps && unclearSubs(body));
       if (!literalBackticks) collectSubstitutions(body, seg.subs, ps);
       add(ps ? body.replace(/`(["'`$])|"(")/g, '$1$2') : body.replace(/\\"/g, '"'));
       i = j + 1;
     } else if (c === '\\' && !ps) {
       if (next === '\n') i += 2;
       else if (next === '\r' && cmd[i + 2] === '\n') i += 3;
-      else if (next !== '' && ' \t;|&()<>\'"$`'.includes(next) && !(next === ' ' && (!has || word.endsWith(':')))) {
+      else if (next === '' && has && !word.endsWith(':')) i += 1; // 結尾的換行已被去掉
+      else if (next === '\\') {
+        add(c);
+        i += 2;
+      } else if (next !== '' && ' \t;|&()<>\'"$`'.includes(next) && !(next === ' ' && (!has || word.endsWith(':')))) {
         add(next);
         i += 2;
       } else {
@@ -501,15 +529,12 @@ function lexShell(
         i += 2;
       }
     } else if (c === '`' && !literalBackticks) {
-      if (/[A-Za-z]/.test(cmd[i - 1] ?? '') && /[A-Za-z]/.test(next)) i += 1; // PowerShell 跳脫 r`m
-      else if (next === '\n') i += 2;
-      else {
-        noteCommandSub();
-        const feeds = { outer: seg, at: seg.words.length, file: false, prefix: word };
-        endSegment();
-        seg.feeds = feeds;
-        i += 1;
-      }
+      ticks = !ticks;
+      noteCommandSub();
+      const feeds = { outer: seg, at: seg.words.length, file: false, prefix: word };
+      endSegment();
+      seg.feeds = feeds;
+      i += 1;
     } else if (c === '$' && next === '{') {
       // 只往後找 64 字元：整串找會讓重複的 ${ 變成二次方
       const end = cmd.slice(i + 2, i + 63).indexOf('}');
@@ -564,6 +589,8 @@ function lexShell(
       i += 1;
     } else if (c === ')' || c === '}') {
       endSegment();
+      // $(cat <<'X') 的本文不在下一行
+      unclearEnd ||= pending.length > 0;
       group = Math.max(0, group - 1);
       i += 1;
     } else if (c === ';' || c === '&' || c === '|') {
@@ -576,12 +603,25 @@ function lexShell(
   }
   endSegment();
 
-  if (docs.length === 0 && !out.some((s) => s.subs.length > 0)) return out;
+  if (!ps && heredocs) {
+    // 只有寫法夠單純時才相信自己找到的 heredoc 範圍，否則本文當指令掃描
+    let outside = '';
+    let kept = 0;
+    for (const { from, to } of docs) {
+      outside += cmd.slice(kept, from);
+      kept = to;
+    }
+    outside = (outside + cmd.slice(kept)).replace(RX.escapedDelimiter, '<<');
+    const odd = (docs.length > 0 && unclearEnd) || nestedQuotes || noSingle || noDouble || noEscapedClose || RX.oddQuotes.test(outside);
+    unclearEnd ||= odd || (docs.length > 0 && RX.oddHeredoc.test(outside));
+    if (odd) unquoted = scanUnquoted(cmd, count);
+  }
+  if (docs.length === 0 && !out.some((s) => s.subs.length > 0)) return [...out, ...unquoted];
   const textOnly = !ps && !executed && !redefined && !runsOutput && !unclearEnd && onlyMovesText(out);
   for (const s of out) s.textOnly = textOnly;
-  if (docs.length === 0) return out;
+  if (docs.length === 0) return [...out, ...unquoted];
   // 沒有 shell 會執行文字時，本文裡的反引號是 Markdown，不是子指令
-  const literalTicks = !executed && !redefined && !runsOutput && !out.some((s) => mayRunText(s, false));
+  const literalTicks = !executed && !redefined && !runsOutput && !unclearEnd && !out.some((s) => mayRunText(s, false));
   const merged: Segment[] = [];
   let taken = 0;
   for (const doc of docs) {
@@ -597,7 +637,29 @@ function lexShell(
     }
   }
   while (taken < out.length) merged.push(out[taken++]!);
-  return merged;
+  return [...merged, ...unquoted];
+}
+
+/** 雙引號內容裡的 $(…) 或反引號是否還有另一層引號、括號或跳脫：看不出它在哪裡結束 */
+function unclearSubs(body: string): boolean {
+  const live = body.replace(/\\[\\$`"]/g, '');
+  if (live.includes('`') && (body.includes('\\`') || live.split('`').length % 2 === 0)) return true;
+  return live.includes('$(') && (!RX.plainQuotedSubs.test(live) || /\bcase\b/.test(live) || /\$\([^)]{0,400}\\/.test(body));
+}
+
+/** 引號範圍不確定時的保險：不理會引號與註解，凡是可能在指令位置的文字都當指令看 */
+function scanUnquoted(cmd: string, count: WordCount): Segment[] {
+  const bare = (text: string): string =>
+    text.replace(/\$?['"]|#/g, '').replace(/`/g, '\n').replace(/\\(?=[\s;|&()<>$])/g, ' ');
+  const texts = [bare(cmd)];
+  // 註解或引號裡的行尾反斜線不會接續下一行：兩種讀法都看
+  if (/\\\r?\n/.test(cmd)) texts.push(bare(cmd.replace(/\\\r?\n/g, '')));
+  return texts.flatMap((text, k) => {
+    // 會執行的文字一定在某一段的開頭，echo、grep 後面的只是參數
+    const segs = lexShell(text, count, false, true, false).filter((s) => !isCommand(headOf(s.words).head, set('echo printf grep egrep fgrep rg')));
+    for (const s of segs) s.stmt -= (k + 1) * 100_000_000;
+    return segs;
+  });
 }
 
 /** 取出雙引號字串內的 $( ) 與反引號內容（它們仍會執行） */
@@ -667,6 +729,7 @@ const PATTERN_FIRST = set('grep sed awk');
 const FOLDER_SAFE = set('mkdir md du tree zip gh glab code open explorer start claude for export declare local readonly join-path split-path compress-archive');
 const INTERPRETERS = set('node nodejs python python3 py perl ruby php pwsh powershell');
 const PYTHONS = set('python python3 py');
+const NODES = set('node nodejs deno bun');
 const UPLOADERS = set('curl wget http');
 const MODIFIERS = set('rm mv del erase remove-item ri set-content add-content out-file');
 const RM = set('rm');
@@ -886,9 +949,12 @@ const DATA_MODULES = set('json.tool gzip base64 csv tabnanny tokenize');
  */
 function stdinIsData(words: string[]): boolean {
   if (!isCommand(words[0]!, CODE_INTERPRETERS)) return false;
+  const harmless = isCommand(words[0]!, PYTHONS) ? /^-[uBsEIObdqS]{1,6}$/
+    : isCommand(words[0]!, NODES) ? /^--(?!interactive|eval|print)[a-z][\w-]{0,40}(?:=\S{0,200})?$/
+    : /^-(?:M[A-Z][\w:]{1,40}|r(?!debug|irb|pry)[\w/-]{2,30}|0\d{0,3}|[wnpla]{1,5})$/;
   for (let i = 1; i < words.length; i += 1) {
     const w = words[i]!;
-    if (/^-[uBsE]{1,4}$/.test(w) && isCommand(words[0]!, PYTHONS)) continue;
+    if (!VALUE_FLAGS.test(w) && harmless.test(w)) continue;
     if (RX.inlineFlag.test(w)) return !RX.codeRunsInput.test(words[i + 1] ?? 'exec');
     if (w.startsWith('-m')) return DATA_MODULES.has(w.slice(2) || (words[i + 1] ?? ''));
     if (VALUE_FLAGS.test(w)) i += 1;
@@ -902,23 +968,41 @@ function stdinIsData(words: string[]): boolean {
 const runsStdin = (words: string[]): boolean =>
   (isCommand(words[0]!, PIPE_TARGETS) && !stdinIsData(words)) || (isCommand(words[0]!, set('source .')) && words[1] === '/dev/stdin');
 
+/** 第一個既不是旗標也不是旗標值的參數（通常是腳本）；沒有則回傳 -1 */
+function firstOperand(head: string, args: string[]): number {
+  const takesValue = isCommand(head, CODE_INTERPRETERS) ? VALUE_FLAGS : /^[-+][a-zA-Z]{0,6}[oO]$/;
+  for (let i = 0; i < args.length; i += 1) {
+    if (!/^[-+]./.test(args[i]!)) return i;
+    if (takesValue.test(args[i]!)) i += 1;
+  }
+  return -1;
+}
+
+/** 後面接程式碼的旗標：bash -c、python3 -uc、node -e、perl -lne、php -r */
+function codeFlagOf(head: string): RegExp {
+  if (isCommand(head, NODES)) return RX.nodeCodeFlag;
+  if (isCommand(head, set('perl ruby'))) return RX.perlCodeFlag;
+  if (isCommand(head, set('php'))) return /^-r$/;
+  return isCommand(head, set('powershell pwsh')) ? RX.psCodeFlag : RX.shellCodeFlag;
+}
+
 /** 接在這些字詞後面的那個字詞會被執行；file：它是檔案，否則是程式碼本身 */
 function runsWordAt(before: string[], file: boolean): boolean {
   const { head, args } = headOf(before);
-  if (file) {
-    // bash -o pipefail <(…)：旗標的值不是腳本
-    const isFlag = (w: string, i: number): boolean => /^[-+]/.test(w) || /^[-+][a-zA-Z]{0,6}[oO]$/.test(args[i - 1] ?? '');
-    return (isCommand(head, PIPE_TARGETS) || isCommand(head, set('source .'))) && args.every(isFlag);
-  }
+  if (file) return (isCommand(head, PIPE_TARGETS) || isCommand(head, set('source .'))) && firstOperand(head, args) === -1;
   if (head === '' || isCommand(head, set('eval iex invoke-expression'))) return true;
-  const flag = isCommand(head, CODE_INTERPRETERS) ? RX.scriptCodeFlag : RX.shellCodeFlag;
-  return isCommand(head, PIPE_TARGETS) && flag.test(args.at(-1) ?? '');
+  // node app.js -p "$(curl …)"：旗標屬於腳本，不是直譯器
+  return isCommand(head, PIPE_TARGETS) && codeFlagOf(head).test(args.at(-1) ?? '') && firstOperand(head, args.slice(0, -1)) === -1;
 }
 
 /** 到目前為止的字詞是會把標準輸入當程式的指令：接下來的 here-string 會被執行 */
 function runsHereString(before: string[]): boolean {
   const { head, args } = headOf(before);
-  return head !== '' && runsStdin([head, ...args]);
+  if (head === '') return false;
+  // bash check.sh <<< "…"：輸入是腳本的資料
+  const script = isCommand(head, BARE_SHELLS) ? firstOperand(head, args) : -1;
+  if (script !== -1 && !/^(?:-|\/dev\/(?:stdin|fd\/0))$/.test(args[script]!) && !args.slice(0, script).some((w) => /^-[a-zA-Z]{0,6}[cs]/.test(w))) return false;
+  return runsStdin([head, ...args]);
 }
 
 /** 遠端下載／編碼執行類：依斷詞後的管線段判斷，引號內的文字是資料 */
@@ -929,10 +1013,14 @@ function detectPipelines(segs: Segment[], hit: (code: string, label: string) => 
     const fedTo = feeds ? [...feeds.outer.words.slice(0, feeds.at), feeds.prefix].filter(Boolean) : [];
     // x=$(curl …) 只是存起來
     const stored = feeds?.prefix && headOf(fedTo).head === '';
-    if (feeds && !stored && has(DOWNLOADERS) && (runsWordAt(fedTo, feeds.file) || (feeds.outer.herestring && runsHereString(fedTo)))) {
+    // $(which curl) 印出的是路徑
+    const fetched = has(DOWNLOADERS) && !isCommand(words[0] ?? '', set('which type whereis hash'));
+    if (feeds && !stored && fetched && (runsWordAt(fedTo, feeds.file) || (feeds.outer.herestring && runsHereString(fedTo)))) {
       hit('REMOTE_PIPE_EXEC', '遠端下載直接執行（bash <(curl …)、eval $(curl …)）');
     }
-    const code = words.findIndex((w) => RX.downloadedCode.test(w));
+    // 引號內的文字：Python、Node 等程式碼裡的反引號不是子指令，shell 程式碼才看中間的 ; $(curl …)
+    const inShell = !words.some((w) => isCommand(w, CODE_INTERPRETERS));
+    const code = words.findIndex((w) => (inShell ? RX.downloadedInShell : RX.downloadedCode).test(w));
     const given = words.slice(0, Math.max(code, 0));
     if (code !== -1 && !/^\w{1,60}\+?=/.test(words[code]!) && (runsWordAt(given, false) || (herestring && runsHereString(given)))) {
       hit('REMOTE_PIPE_EXEC', '遠端下載直接執行（bash -c "$(curl …)"）');

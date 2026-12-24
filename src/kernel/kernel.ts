@@ -2010,7 +2010,7 @@ export class StateKernel<TState = unknown> {
     tx.flowContext = step.ctx;
     const rejectedStates = this.flowPolicy.rejectedStates ?? ['rejected'];
     if (rejectedStates.includes(step.ctx.state)) {
-      const unknown = tx.commitClaim !== undefined && currentVersion !== tx.baseVersion;
+      const unknown = tx.commitClaim !== undefined;
       const reason = `流程進入駁回終態：${step.ctx.state}`;
       tx.status = unknown ? 'failed' : 'rejected';
       tx.error = unknown ? `${commitOutcomeUnknown(tx, currentVersion)}；${reason}` : reason;
@@ -2501,13 +2501,13 @@ export class StateKernel<TState = unknown> {
   ): Promise<KernelTransaction<TState>> {
     assertPermission(actor, 'state:approve');
     const seen = this.requireTx(txId, actor.tenantId);
-    // 曾開始提交卻沒有留下結果：狀態若已前進，就不能宣稱這筆變更沒有生效
+    // 曾開始提交卻沒有留下結果：可能已生效，也可能還在路上，不能宣稱這筆變更沒有生效
     const head = seen.commitClaim ? (await this.resolveDriverVersion(actor)).version : seen.baseVersion;
     return this.atomic(() => {
       const tx = { ...this.requireTx(txId, actor.tenantId) };
       this.assertDecidable(tx, 'reject');
       this.assertClaimUnchanged(tx, seen);
-      const unknown = tx.commitClaim !== undefined && head !== tx.baseVersion;
+      const unknown = tx.commitClaim !== undefined;
       tx.error = unknown ? `${commitOutcomeUnknown(tx, head)}；駁回原因：${reason}` : `事務已被駁回：${reason}`;
       tx.commitClaim = undefined;
       tx.status = unknown ? 'failed' : 'rejected';

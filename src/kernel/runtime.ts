@@ -273,8 +273,19 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '  const _Error = Error;' +
   '  const _create = Object.create;' +
   '  const _protoOf = Object.getPrototypeOf;' +
+  '  const _setProto = Object.setPrototypeOf;' +
   '  const _keys = Object.keys;' +
   '  const _objectProto = Object.prototype;' +
+  '  const _bind = Function.prototype.call.bind(Function.prototype.bind, Function.prototype.call);' +
+  '  const _hasOwn = _bind(Object.prototype.hasOwnProperty);' +
+  '  const _tag = _bind(Object.prototype.toString);' +
+  '  const _stringData = _bind(String.prototype.valueOf);' +
+  '  const _isRaw = JSON.isRawJSON || function() { return false; };' +
+  // 只有真正的字串物件才有內部字串；instanceof 會被原型騙過
+  '  const isBoxedString = function(v) {' +
+  '    if (v === null || !_hasOwn(v, "length") || _isArray(v)) return false;' +
+  '    try { _stringData(v); return true; } catch { return false; }' +
+  '  };' +
   '  const NOT_PLAIN = _create(null);' +
   // 大陣列逐項呼叫 replacer 很慢（會擠掉轉換的時限）：先抄成純資料並扣預算，再走原生快速路徑。
   // 抄寫時每個值只讀一次，getter 或 Proxy 第二次才回傳的巨大內容進不了序列化。
@@ -286,12 +297,13 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '      const t = typeof v;' +
   '      if (t === "string") return (left -= v.length + 2) < 0 ? NOT_PLAIN : v;' +
   '      if (v === null || t === "number" || t === "boolean") return (left -= 1) < 0 ? NOT_PLAIN : v;' +
-  '      if (t !== "object" || depth > 200 || ++objects > 100000 || v.toJSON !== undefined) return NOT_PLAIN;' +
+  '      if (t !== "object" || depth > 200 || ++objects > 100000 || v.toJSON !== undefined || _isRaw(v)) return NOT_PLAIN;' +
   '      left -= 1;' +
   '      if (_isArray(v)) {' +
   '        const n = v.length;' +
   '        if ((left -= n) < 0) return NOT_PLAIN;' +
-  '        const out = new _Array(n);' +
+  // 沒有原型：被動過手腳的 Array.prototype（索引存取子、toJSON）影響不到這份抄本
+  '        const out = _setProto(new _Array(n), null);' +
   '        for (let i = 0; i < n; i++) {' +
   '          const item = v[i];' +
   '          if (typeof item === "number") { left -= 1; out[i] = item; continue; }' +
@@ -302,13 +314,14 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '        return left < 0 ? NOT_PLAIN : out;' +
   '      }' +
   '      const proto = _protoOf(v);' +
-  '      if (proto !== _objectProto && proto !== null) return NOT_PLAIN;' +
+  // 原型被換掉的 Number、String 物件仍有內部值
+  '      if ((proto !== _objectProto && proto !== null) || _tag(v) !== "[object Object]") return NOT_PLAIN;' +
   '      const keys = _keys(v);' +
   '      if ((props += keys.length) > 500000) return NOT_PLAIN;' +
   '      const out = _create(null);' +
   '      for (let i = 0; i < keys.length; i++) {' +
   '        const item = v[keys[i]];' +
-  '        if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;' +
+  '        if (item === undefined || typeof item === "symbol" || (typeof item === "function" && item.toJSON === undefined)) continue;' +
   '        if ((left -= keys[i].length + 4) < 0) return NOT_PLAIN;' +
   '        const c = copyPlain(item, depth + 1);' +
   '        if (c === NOT_PLAIN) return NOT_PLAIN;' +
@@ -321,14 +334,14 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '    let budget = limit;' +
   '    let root = true;' +
   '    return _stringify(value, function(key, v) {' +
-  '      if (typeof v === "object" && v instanceof _String) v = _String(v);' +
+  '      if (typeof v === "object" && isBoxedString(v)) v = _String(v);' +
   '      const t = typeof v;' +
   '      const omitted = t === "undefined" || t === "function" || t === "symbol";' +
   '      if (root) root = false;' +
   '      else if (_isArray(this)) budget -= 1;' +
   '      else if (omitted) return v;' +
   '      else budget -= key.length + 4;' +
-  '      budget -= t === "string" ? v.length + 2 : 1;' +
+  '      budget -= t === "string" ? v.length + 2 : t === "object" && _isRaw(v) ? v.rawJSON.length : 1;' +
   '      if (budget < 0) {' +
   '        const e = new _Error("轉換結果超過上限 (" + limit + " bytes)");' +
   '        e.code = "RUNTIME_OUTPUT_LIMIT_EXCEEDED";' +

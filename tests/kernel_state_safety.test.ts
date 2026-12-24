@@ -608,7 +608,10 @@ test('外部儲存已套用、紀錄卻沒寫成：之後不可重算再套用�
         assert.match(closed.error ?? '', /TX_COMMIT_OUTCOME_UNKNOWN/);
         assert.deepEqual(driver.getFullState().items, ['x']);
       } else {
-        assert.equal((await kernel.rejectTransaction(txId, ACTOR, 'no')).status, 'rejected');
+        // 沒收到回應：看起來沒生效，但那次提交可能還在路上
+        const closed = await kernel.rejectTransaction(txId, ACTOR, 'no');
+        assert.equal(closed.status, 'failed');
+        assert.match(closed.error ?? '', /TX_COMMIT_OUTCOME_UNKNOWN.*仍是 v0/);
         assert.deepEqual(driver.getFullState().items, []);
       }
       kernel.close();
@@ -685,6 +688,17 @@ test('提交逾時後在版本未動時重算：遲到的提交生效後，不�
   await assert.rejects(kernel.commitTransaction(txId, ACTOR), StaleTransactionError);
   await assert.rejects(kernel.rebaseTransaction(txId, ACTOR), UNKNOWN);
   assert.deepEqual(items(), ['x']);
+});
+
+test('提交逾時後駁回，遲到的提交才生效：紀錄不會寫成「已駁回」', async () => {
+  const { items, remote, kernel, txId } = await approvedOnRemote();
+  remote.mode = 'late';
+  await assert.rejects(kernel.commitTransaction(txId, ACTOR), /timeout/);
+  const closed = await kernel.rejectTransaction(txId, ACTOR, 'no');
+  await remote.late!();
+  assert.deepEqual(items(), ['x']);
+  assert.equal(closed.status, 'failed');
+  assert.match(closed.error ?? '', /TX_COMMIT_OUTCOME_UNKNOWN/);
 });
 
 test('重算期間有人提交且沒收到回應：重算要重來，不可蓋掉那次提交的標記', async () => {

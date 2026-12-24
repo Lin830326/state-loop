@@ -83,8 +83,10 @@ export function decisionRefusal(
 }
 
 export const commitOutcomeUnknown = (tx: KernelTransaction<unknown>, headVersion: number): string =>
-  `TX_COMMIT_OUTCOME_UNKNOWN: 事務 ${tx.txId} 曾開始提交但沒有留下結果，狀態已由 v${tx.baseVersion} 前進到 v${headVersion}，` +
-  '可能已包含這筆變更。請核對目前狀態；若沒有包含，請重新提出一筆';
+  `TX_COMMIT_OUTCOME_UNKNOWN: 事務 ${tx.txId} 曾開始提交但沒有留下結果，` +
+  (headVersion === tx.baseVersion
+    ? `狀態目前仍是 v${headVersion}，但那次提交可能稍後才生效。請先向外部系統確認，再決定要不要重新提出`
+    : `狀態已由 v${tx.baseVersion} 前進到 v${headVersion}，可能已包含這筆變更。請核對目前狀態；若沒有包含，請重新提出一筆`);
 
 /** 讀取當下的決策相關欄位指紋；寫回前比對，避免蓋掉併發的決策 */
 export function txRevision(tx: KernelTransaction<unknown>): string {
