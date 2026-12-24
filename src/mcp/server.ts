@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertPermission } from '../core/adapter.ts';
 import type { ActorContext } from '../core/types.ts';
 import { resolveCanonicalPath } from '../firewall/tool-firewall.ts';
+import { HIDDEN_DETAIL, redactedIssueSummary, redactReport } from '../kernel/agent-redaction.ts';
 import type { ConsolidatedSkillPack } from '../kernel/aesa-types.ts';
 import { AlangRulePack } from '../kernel/alang-pack.ts';
 import {
@@ -1362,8 +1363,12 @@ export class StateLoopMcpServer {
       route: res.route,
       currentVersion: afterVersion,
       diffPaths: res.tx.diffPaths,
-      error: res.tx.error,
-      validation: res.tx.validation,
+      ...(res.tx.status !== 'committed' && handle.kernel.hidesUntrustedDetail(res.tx.beforeState)
+        ? {
+            error: redactedIssueSummary(res.tx.validation.issues),
+            validation: redactReport(res.tx.validation),
+          }
+        : { error: res.tx.error, validation: res.tx.validation }),
       crystallizedActions: handle.kernel.listActions(actor.tenantId).map((a) => a.name),
       distilledLesson: res.distilledLesson
         ? {
@@ -1382,6 +1387,14 @@ export class StateLoopMcpServer {
     const actor = defaultActorForConfig(handle.config);
     const reason =
       typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'MCP 一鍵回滾';
+    const targetVersion = args.targetVersion ?? undefined;
+    if (targetVersion !== undefined && !(Number.isSafeInteger(targetVersion) && (targetVersion as number) >= 0)) {
+      return {
+        ok: false,
+        code: 'E_INVALID_TARGET_VERSION',
+        error: 'targetVersion 必須是 0 以上的整數（數字型別）；省略則回滾一步。',
+      };
+    }
 
     const liveVersion = handle.driver.getCurrentVersion();
     if (liveVersion !== expectedVersion) {
@@ -1399,8 +1412,8 @@ export class StateLoopMcpServer {
     let restored: Record<string, unknown>;
     try {
       restored =
-        typeof args.targetVersion === 'number'
-          ? await handle.kernel.rollbackTo(args.targetVersion, actor, reason, undefined, expectedVersion)
+        targetVersion !== undefined
+          ? await handle.kernel.rollbackTo(targetVersion as number, actor, reason, undefined, expectedVersion)
           : await handle.kernel.undo(actor, reason, expectedVersion);
     } catch (err) {
       if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError) {
@@ -1598,7 +1611,15 @@ export class StateLoopMcpServer {
         ...(report.worldEvolutionReports
           ? { worldEvolutionReports: report.worldEvolutionReports }
           : {}),
-        revalidation: report.revalidation,
+        // 回歸失敗原因可能含轉換例外原文
+        revalidation:
+          report.revalidation &&
+          handle.kernel.hidesUntrustedDetail(handle.driver.cloneState((await handle.driver.readState(actor)) as Record<string, unknown>))
+            ? {
+                ...report.revalidation,
+                invalidatedActions: report.revalidation.invalidatedActions.map((a) => ({ ...a, reason: HIDDEN_DETAIL })),
+              }
+            : report.revalidation,
         archivedLessonIds: report.archivedLessonIds ?? [],
         probationToolIds: report.probationToolIds ?? [],
         probationSkillIds: report.probationSkillIds ?? [],

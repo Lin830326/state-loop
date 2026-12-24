@@ -25,6 +25,7 @@ import type {
   AlangRulePack,
   AlangWorldEvolutionReport,
 } from './alang-pack.ts';
+import { redactedErrorText, redactedIssueSummary, redactIssues } from './agent-redaction.ts';
 import { assertCleanTextField, distillExemplarsPipeline } from './apprenticeship.ts';
 import type { LearnFromExemplarsOptions, LearnFromExemplarsReport } from './apprenticeship.ts';
 import {
@@ -570,6 +571,13 @@ export class StateKernel<TState = unknown> {
       ...(this.fieldLabels ?? {}),
     };
     return Object.keys(merged).length > 0 ? merged : undefined;
+  }
+
+  /** 給模型的錯誤訊息是否必須隱去細節（此狀態有 untrusted 欄位且未關閉淨化） */
+  hidesUntrustedDetail(state: TState, enabled = this.sanitizeUntrustedInContext): boolean {
+    if (!enabled) return false;
+    const labels = this.resolveEffectiveFieldLabels(state);
+    return Boolean(labels) && Object.keys(labels!).length > 0;
   }
 
   /** 交給模型的狀態一律先經過這裡：untrusted 欄位的原文移進 untrustedVault，只留下參照 */
@@ -1175,7 +1183,9 @@ export class StateKernel<TState = unknown> {
           };
         }
         lastFailedActionTx = tx;
-        fallbackReason = tx.error ?? `Action "${matchedAction.name}" 未通過確定性驗證`;
+        fallbackReason = this.hidesUntrustedDetail(tx.beforeState, options.sanitizeUntrusted)
+          ? redactedIssueSummary(tx.validation.issues)
+          : tx.error ?? `Action "${matchedAction.name}" 未通過確定性驗證`;
 
         const fastFailCodes = matchAllNonRetryableErrorCodes(tx.validation.issues, nonRetryableSet);
         if (fastFailCodes) {
@@ -1203,7 +1213,10 @@ export class StateKernel<TState = unknown> {
         }
       } catch (err) {
         if (err instanceof StaleTransactionError) throw err;
-        fallbackReason = err instanceof Error ? err.message : String(err);
+        const { state } = await this.readDriverSnapshot(options.actor);
+        fallbackReason = this.hidesUntrustedDetail(state, options.sanitizeUntrusted)
+          ? redactedErrorText(err)
+          : err instanceof Error ? err.message : String(err);
       }
     }
 
@@ -1326,7 +1339,7 @@ export class StateKernel<TState = unknown> {
                   goal: options.goal,
                   paramKeys,
                   fallbackReason,
-                  failedActionIssues: lastFailedActionTx?.validation.issues,
+                  failedActionIssues: lastFailedActionTx?.validation.issues, // 只取用代碼
                   resolvedDiffPaths: tx.diffPaths,
                   rulePackDigest,
                 });
@@ -1393,11 +1406,12 @@ export class StateKernel<TState = unknown> {
           };
         }
 
+        const hidden = this.hidesUntrustedDetail(tx.beforeState, options.sanitizeUntrusted);
         previousErrors.push({
           attempt,
           transformCode: plan.transformCode,
-          error: tx.error ?? '確定性驗證未通過',
-          issues: tx.validation.issues,
+          error: hidden ? redactedIssueSummary(tx.validation.issues) : tx.error ?? '確定性驗證未通過',
+          issues: hidden ? redactIssues(tx.validation.issues) : tx.validation.issues,
         });
 
         const slowFastFail = matchAllNonRetryableErrorCodes(tx.validation.issues, nonRetryableSet);
@@ -1409,7 +1423,10 @@ export class StateKernel<TState = unknown> {
         if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError) {
           throw err;
         }
-        const msg = err instanceof Error ? err.message : String(err);
+        const { state } = await this.readDriverSnapshot(options.actor);
+        const msg = this.hidesUntrustedDetail(state, options.sanitizeUntrusted)
+          ? redactedErrorText(err)
+          : err instanceof Error ? err.message : String(err);
         previousErrors.push({
           attempt,
           transformCode: plan.transformCode,
