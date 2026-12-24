@@ -370,3 +370,146 @@ test('state-loop ui：印出含啟動密鑰的網址並支援 --approver', async
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+// ---------------------------------------------------------------------------
+// 頁面上的 Approve / Reject
+// ---------------------------------------------------------------------------
+
+interface FakeElement {
+  [key: string]: unknown;
+  tag: string;
+  children: FakeElement[];
+  listeners: Map<string, () => unknown>;
+  textContent: string;
+  innerHTML: string;
+  disabled?: boolean;
+}
+
+function fakeElement(tag: string): FakeElement {
+  let html = '';
+  const el: FakeElement = {
+    tag,
+    style: {},
+    children: [],
+    listeners: new Map(),
+    textContent: '',
+    get innerHTML() {
+      return html;
+    },
+    set innerHTML(value: string) {
+      html = value;
+      el.children.length = 0;
+    },
+    appendChild(child: FakeElement) {
+      el.children.push(child);
+    },
+    setAttribute() {},
+    addEventListener(type: string, fn: () => unknown) {
+      el.listeners.set(type, fn);
+    },
+  };
+  return el;
+}
+
+const walk = (el: FakeElement): FakeElement[] => [el, ...el.children.flatMap(walk)];
+
+async function until(check: () => boolean): Promise<void> {
+  const end = Date.now() + 5000;
+  while (!check()) {
+    assert.ok(Date.now() < end, '頁面沒有到達預期狀態');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/** 以假 DOM 執行 Inspector 頁面腳本；approveGate 用來讓請求停在途中 */
+async function openPage(inspector: Handle, cookie: string) {
+  const html = await (await fetch(`${inspector.url}/`, { headers: { cookie } })).text();
+  const script = /<script>([\s\S]*)<\/script>/.exec(html)![1]!;
+  const elements = new Map<string, FakeElement>();
+  const byId = (id: string): FakeElement => {
+    let el = elements.get(id);
+    if (!el) elements.set(id, (el = fakeElement(id)));
+    return el;
+  };
+  const page = {
+    byId,
+    sent: [] as Array<{ path: string; headers: Record<string, string>; body: string }>,
+    confirms: [] as string[],
+    answer: true,
+    approveGate: undefined as Promise<void> | undefined,
+    buttons: (label?: string) =>
+      walk(byId('txList')).filter((el) => el.tag === 'button' && (label === undefined || el.textContent === label)),
+    rows: () => walk(byId('txList')).map((el) => el.innerHTML + el.textContent).join('\n'),
+  };
+  runInNewContext(script, {
+    document: { getElementById: byId, createElement: fakeElement },
+    confirm: (message: string) => {
+      page.confirms.push(message);
+      return page.answer;
+    },
+    setTimeout,
+    clearTimeout,
+    fetch: async (path: string, init?: { body?: string; headers?: Record<string, string> }) => {
+      if (init?.body) page.sent.push({ path, headers: { ...init.headers }, body: init.body });
+      if (path === '/api/approve') await page.approveGate;
+      return fetch(`${inspector.url}${path}`, { ...(init ?? {}), headers: { ...(init?.headers ?? {}), cookie } });
+    },
+  });
+  await until(() => byId('kpiVersion').textContent === 'v1');
+  return page;
+}
+
+test('Inspector 頁面：核准前看得到目標與變更，確認後只送 txId 與 decision', async () => {
+  await withInspector({ approverId: 'boss' }, async ({ inspector, cookie, txId, staged }) => {
+    const page = await openPage(inspector, cookie);
+    assert.match(page.rows(), /two/);
+    assert.match(page.rows(), /n: 1 → 2/);
+    assert.equal(page.buttons('Approve').length, 1);
+    assert.equal(page.buttons('Reject').length, 1);
+
+    page.answer = false;
+    await page.buttons('Approve')[0]!.listeners.get('click')!();
+    assert.equal(page.sent.length, 0);
+    assert.match(page.confirms[0]!, /two/);
+
+    page.answer = true;
+    let release!: () => void;
+    page.approveGate = new Promise<void>((done) => (release = done));
+    const [approve, reject] = [page.buttons('Approve')[0]!, page.buttons('Reject')[0]!];
+    const running = approve.listeners.get('click')!() as Promise<void>;
+    assert.equal(approve.disabled, true);
+    assert.equal(reject.disabled, true);
+    await reject.listeners.get('click')!();
+    release();
+    await running;
+
+    assert.equal(page.sent.length, 1);
+    assert.equal(page.sent[0]!.path, '/api/approve');
+    assert.deepEqual(JSON.parse(page.sent[0]!.body), { txId, decision: 'approve' });
+    assert.equal(page.sent[0]!.headers['X-SL-CSRF-Token'], inspector.csrfToken);
+    assert.equal(staged().approval?.approvedBy, 'boss');
+    await until(() => /Approved by boss/.test(page.rows()));
+    assert.equal(page.buttons('Approve').length, 0);
+
+    await page.buttons('Reject')[0]!.listeners.get('click')!();
+    assert.deepEqual(JSON.parse(page.sent[1]!.body), { txId, decision: 'reject' });
+    assert.equal(staged().status, 'rejected');
+    assert.equal(page.buttons().length, 0);
+  });
+});
+
+test('Inspector 頁面：未設定簽核人不顯示按鈕；伺服器拒絕時顯示錯誤訊息', async () => {
+  await withInspector({}, async ({ inspector, cookie }) => {
+    const page = await openPage(inspector, cookie);
+    assert.equal(page.buttons().length, 0);
+    assert.match(page.rows(), /--approver/);
+  });
+  await withInspector({ approverId: 'tester' }, async ({ inspector, cookie, staged }) => {
+    const page = await openPage(inspector, cookie);
+    await page.buttons('Approve')[0]!.listeners.get('click')!();
+    assert.match(page.byId('toast').textContent, /cannot decide on it/);
+    assert.match(page.rows(), /cannot decide on it/);
+    assert.equal(page.buttons('Approve')[0]!.disabled, false);
+    assert.equal(staged().status, 'staged');
+  });
+});
