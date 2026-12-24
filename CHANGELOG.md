@@ -32,7 +32,7 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - `InMemoryStateDriver` with a file-backed store throws `E_VOLATILE_STATE_WITH_PERSISTENT_STORE`. Use `SqliteStateDriver` or `createGuardedKernel({ dbPath })`; `allowVolatileState: true` opts out.
 - Committing a staged transaction whose base content has changed throws `StaleTransactionError`, even when the version number is the same.
 - `approveTransaction()` refuses an actor with `principalKind: 'agent'` (`E_AGENT_APPROVAL_FORBIDDEN`). A second approval throws `TX_ALREADY_DECIDED`; an approved transaction can still be rejected until it is committed.
-- Decisions and commits that collide throw `TransactionDecisionError` (`TX_NOT_STAGED`, `TX_CONCURRENT_UPDATE`, `TX_COMMIT_IN_PROGRESS`) instead of a plain `Error`. `undo()` throws `StaleTransactionError` when the version changes while it runs. When a commit through a state driver outside the kernel's store ends without a known result (a timeout, a lost response, a failed record), the transaction keeps that mark: `rebaseTransaction()` throws `TX_COMMIT_OUTCOME_UNKNOWN` once the version has moved, and a rejection always closes it as `failed`, because the change may be applied or may still arrive.
+- Decisions and commits that collide throw `TransactionDecisionError` (`TX_NOT_STAGED`, `TX_CONCURRENT_UPDATE`, `TX_COMMIT_IN_PROGRESS`) instead of a plain `Error`. `undo()` throws `StaleTransactionError` when the version changes while it runs. When a commit through a state driver outside the kernel's store ends without a known result (a timeout, a lost response, a failed record), the transaction keeps that mark: `rebaseTransaction()` throws `TX_COMMIT_OUTCOME_UNKNOWN` once the version has moved, and a rejection always closes it as `failed`, because the change may be applied or may still arrive. In `direct_tx` mode `fulfill()` now stops with the same code instead of planning and committing again, which could apply a change twice.
 - A `SqliteStateDriver` that shares the kernel's store must override `rollbackStateSync` instead of `rollbackState` (`E_ROLLBACK_OVERRIDE_UNSUPPORTED`). Compensation keys are now `compensate:<forward key>`.
 - `sl_undo` refuses a `targetVersion` that is not an integer of 0 or more (`E_INVALID_TARGET_VERSION`) instead of undoing one step.
 - In workspaces with untrusted fields, errors returned to the agent carry only codes; the full text stays in the stored transaction.
@@ -79,7 +79,7 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - Lessons stored by releases before 0.9.4 were not found because the default tenant had changed.
 - On Windows, scripts of the file sandbox could not read their own folder when the temp path contained a short name such as `RUNNER~1`.
 - The hook now also denies downloads that reach an interpreter as a here-string, through `source /dev/stdin`, or as the code of `node -e`, `perl -e`, `ruby -e` and `php -r`.
-- Commands inside nested quotes, `$'...'` strings, escaped backticks or `case` branches were hidden from the hook. When it cannot be sure where a quote or heredoc ends, it now also scans the text without regard to quotes.
+- Commands inside nested quotes, `$'...'` strings, escaped backticks, `case` branches or the `${ command; }` form of bash 5.3 were hidden from the hook. When it cannot be sure where a quote or heredoc ends, it now also scans the text without regard to quotes.
 
 ---
 

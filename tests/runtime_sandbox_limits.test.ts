@@ -293,6 +293,9 @@ test('特殊物件的輸出和 JSON.stringify 相同，原始 JSON 計入上限'
     '({ a: String.prototype })',
     "({ a: new Proxy(new String('x'), {}) })",
     '({ a: Object.setPrototypeOf(new Number(3), Object.prototype) })',
+    "({ a: Object.assign(Object.setPrototypeOf(new Number(3), Object.prototype), { [Symbol.toStringTag]: 'Object' }) })",
+    "({ a: { x: 1, get [Symbol.toStringTag]() { throw new Error('tag'); } } })",
+    '({ d: new Set(), a: [{ length: 2, w: 1 }, new String("ab")] })',
   ]) {
     if (literal.includes('rawJSON') && !('rawJSON' in JSON)) continue;
     const expected = JSON.stringify(JSON.parse(JSON.stringify(vm.runInNewContext(literal))));
@@ -308,6 +311,17 @@ test('特殊物件的輸出和 JSON.stringify 相同，原始 JSON 計入上限'
     transform(`() => { const r = JSON.rawJSON('"' + 'a'.repeat(1000000) + '"'); return { a: new Array(1000).fill(r) }; }`, {}),
     hasCode('RUNTIME_OUTPUT_LIMIT_EXCEEDED'),
   );
+});
+
+test('物件有 length 欄位時，序列化不會比其他欄位名稱慢很多', async () => {
+  const objects = (key: string) => `() => ({ a: Array.from({ length: 150000 }, (_, i) => ({ ${key}: i, w: 1 })) })`;
+  const best = async (key: string) => {
+    let ms = Infinity;
+    for (let i = 0; i < 3; i += 1) ms = Math.min(ms, (await transform(objects(key), {}, { limits: { timeoutMs: 10_000 } })).durationMs);
+    return ms;
+  };
+  const [other, length] = [await best('size'), await best('length')];
+  assert.ok(length < other * 3 + 50, `length ${length}ms，其他欄位 ${other}ms`);
 });
 
 test('輸出預算性質測試：上限等於實際 JSON 位元組數時一定通過', async () => {

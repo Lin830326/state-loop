@@ -690,6 +690,51 @@ test('提交逾時後在版本未動時重算：遲到的提交生效後，不�
   assert.deepEqual(items(), ['x']);
 });
 
+test('直接提交沒收到回應：fulfill 停下回報，不會再套用一次', async () => {
+  for (const mode of ['response lost', 'late']) {
+    const { driver, remote, items } = remoteDriver();
+    const store = new InMemoryKernelStore();
+    const kernel = new StateKernel<Items>({ driver, store, governanceMode: 'direct_tx' });
+    let planned = 0;
+    remote.mode = mode;
+    const error = await kernel
+      .fulfill({
+        actor: ACTOR,
+        goal: 'g',
+        planner: async () => {
+          planned += 1;
+          return { transformCode: "(s) => ({ ...s, items: [...s.items, 'x'] })" };
+        },
+      })
+      .then(() => undefined, (e) => e);
+    await remote.late?.();
+    assert.equal(error?.code, 'TX_COMMIT_OUTCOME_UNKNOWN', mode);
+    assert.equal(planned, 1);
+    assert.deepEqual(items(), ['x']);
+  }
+});
+
+test('內建驅動器在寫入前拋錯：確定沒生效，駁回後是「已駁回」', async () => {
+  const mergeScoped = () => {
+    throw new Error('merge refused');
+  };
+  await withDir(async (dir) => {
+    const sqlite = new SqliteKernelStore(join(dir, 'other.sqlite'));
+    const initialState = { items: [] };
+    for (const driver of [
+      new InMemoryStateDriver<Items>({ domain: 'd', initialState, mergeScoped }),
+      new SqliteStateDriver<Items>({ domain: 'd', store: sqlite, initialState, mergeScoped }),
+    ]) {
+      const kernel = new StateKernel<Items>({ driver, store: new InMemoryKernelStore(), governanceMode: 'approval_gate' });
+      const txId = await stagedIn(kernel);
+      await kernel.approveTransaction(txId, ACTOR);
+      await assert.rejects(kernel.commitTransaction(txId, ACTOR), /merge refused/);
+      assert.equal((await kernel.rejectTransaction(txId, ACTOR, 'no')).status, 'rejected');
+    }
+    sqlite.close();
+  });
+});
+
 test('提交逾時後駁回，遲到的提交才生效：紀錄不會寫成「已駁回」', async () => {
   const { items, remote, kernel, txId } = await approvedOnRemote();
   remote.mode = 'late';

@@ -876,6 +876,14 @@ test('Hook：引號範圍不確定時，引號裡外的指令都要看', async (
       'echo a`rm -rf /`',
       `${push}\\\n`,
       "$'rm' -rf /",
+      `bash -c "echo \\\`${push}\\\`"`,
+      `echo "\\\\\`${push}\`"`,
+      `echo "$(${push} "$0")"`,
+      doc('cat <<EOF | sh').replace(push, `\\\`${push}\\\``),
+      // bash 5.3 的 ${ 指令; }
+      `x=\${ ${push}; }`,
+      `echo "\${ ${push}; }"`,
+      `echo \${| ${push}; }`,
       // << 不是 heredoc，或本文不在下一行
       doc("echo `cat <<'EOF'`"),
       doc("x=$(cat <<'EOF')"),
@@ -895,6 +903,11 @@ test('Hook：引號範圍不確定時，引號裡外的指令都要看', async (
       `# note\ncat > docs/a.md <<'EOF' # note\nrun \`${push}\` never\nEOF`,
       `git commit -m "$(printf "a: %s" "never ${push}")"`,
       `git commit -m "never ${push} $(date +%F)"`,
+      `git commit -m "Docs: warn that \\\`${push}\\\` rewrites history"`,
+      `cd "$(dirname "$0")" && git commit -m "$(cat <<'EOF'\nUpdate .claude/settings.json docs\nEOF\n)"`,
+      `echo "$(date "+%F")"; i=$((i+1)); gh pr create -t x -b "$(cat <<'EOF'\nnever \`${push}\`\nEOF\n)"`,
+      `cat > docs/a.md <<EOF\nnever \\\`${push}\\\`\nEOF`,
+      `cd "$(dirname "$0")" && cat > docs/a.md <<'EOF'\n${'- one more short line of ordinary documentation text\n'.repeat(3000)}EOF`,
       'cd "$(git rev-parse --show-toplevel)" && echo "$(dirname "$0")/x"',
       'grep -rn "; \\$(curl" src',
     ]);

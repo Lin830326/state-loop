@@ -204,6 +204,21 @@ export class TransactionDecisionError extends Error {
   }
 }
 
+const isOutcomeUnknown = (err: unknown): boolean =>
+  err instanceof TransactionDecisionError && err.code === 'TX_COMMIT_OUTCOME_UNKNOWN';
+
+/** 直接提交沒有收到結果時不可當成一般失敗：重試會把同一筆變更套用兩次 */
+function directCommitError(tx: KernelTransaction<unknown>, err: unknown): unknown {
+  if (!tx.commitClaim) return err;
+  tx.commitClaim = undefined;
+  const reason = err instanceof Error ? err.message : String(err);
+  return new TransactionDecisionError(
+    'TX_COMMIT_OUTCOME_UNKNOWN',
+    `TX_COMMIT_OUTCOME_UNKNOWN: 事務 ${tx.txId} 開始提交後沒有收到結果，變更可能已經生效；請先核對目前狀態再重試：${reason}`,
+    { cause: err },
+  );
+}
+
 /** 提交佔用標記的租期（期間會自動續租） */
 const COMMIT_CLAIM_MS = 60_000;
 
@@ -1256,7 +1271,7 @@ export class StateKernel<TState = unknown> {
           };
         }
       } catch (err) {
-        if (err instanceof StaleTransactionError) throw err;
+        if (err instanceof StaleTransactionError || isOutcomeUnknown(err)) throw err;
         const { state } = await this.readDriverSnapshot(options.actor);
         fallbackReason = this.hidesUntrustedDetail(state, options.sanitizeUntrusted)
           ? redactedErrorText(err)
@@ -1464,7 +1479,7 @@ export class StateKernel<TState = unknown> {
           break;
         }
       } catch (err) {
-        if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError) {
+        if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError || isOutcomeUnknown(err)) {
           throw err;
         }
         const { state } = await this.readDriverSnapshot(options.actor);
@@ -3432,7 +3447,8 @@ export class StateKernel<TState = unknown> {
       tx.updatedAt = new Date().toISOString();
       this.persistTx(tx);
       return tx;
-    } catch (err) {
+    } catch (thrown) {
+      const err = directCommitError(tx, thrown);
       tx.status = 'failed';
       tx.error = err instanceof Error ? err.message : String(err);
       tx.updatedAt = new Date().toISOString();
@@ -3572,7 +3588,8 @@ export class StateKernel<TState = unknown> {
       tx.updatedAt = new Date().toISOString();
       this.persistTx(tx);
       return tx;
-    } catch (err) {
+    } catch (thrown) {
+      const err = directCommitError(tx, thrown);
       tx.status = 'failed';
       tx.error = err instanceof Error ? err.message : String(err);
       tx.updatedAt = new Date().toISOString();
@@ -3787,8 +3804,9 @@ export class StateKernel<TState = unknown> {
       }
     } else {
       // 驅動器提交需要 await：先佔用事務，期間其他決策與提交一律拒絕
-      const releaseClaim = this.claimForCommit(tx.txId, loadedRevision);
+      const releaseClaim = this.claimForCommit(tx, loadedRevision);
       let mayBeApplied = true;
+      let recorded = false;
       try {
         try {
           await this.driver.commitState(tx.afterState, {
@@ -3807,6 +3825,7 @@ export class StateKernel<TState = unknown> {
               err.actualVersion ?? currentVersion,
             );
           }
+          mayBeApplied = !this.knownNotCommitted(targetVersion);
           throw err;
         }
 
@@ -3846,6 +3865,7 @@ export class StateKernel<TState = unknown> {
             persistTx: (record) => this.persistTx(record),
             enqueueEffects: () => this.saveOutboxRecords(effects),
           });
+          recorded = true;
         } catch (err) {
           // 記憶體狀態沒有交易可回滾：撤回剛寫入的版本，避免呼叫端重試時套用兩次
           if (this.driver instanceof InMemoryStateDriver) {
@@ -3856,7 +3876,7 @@ export class StateKernel<TState = unknown> {
           throw err;
         }
       } finally {
-        releaseClaim(mayBeApplied);
+        releaseClaim(mayBeApplied, recorded);
       }
     }
 
@@ -4731,11 +4751,28 @@ export class StateKernel<TState = unknown> {
     return stored;
   }
 
+  /** 提交拋錯後能否確定沒生效：只有內建的本機驅動器不會有遲到的寫入 */
+  private knownNotCommitted(targetVersion: number): boolean {
+    const { commitState } = this.driver;
+    if (commitState !== InMemoryStateDriver.prototype.commitState && commitState !== SqliteStateDriver.prototype.commitState) {
+      return false;
+    }
+    try {
+      return this.driver.getCurrentVersion() < targetVersion;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * 佔用事務供非原子的驅動器提交；回傳解除函式（提交成功時紀錄已覆寫，解除為無作用）。
    * 變更可能已生效卻沒有記錄到時，留下已過期的標記，之後的駁回與重算才不會當作沒發生。
    */
-  private claimForCommit(txId: string, loadedRevision: string): (mayBeApplied: boolean) => void {
+  private claimForCommit(
+    tx: KernelTransaction<TState>,
+    loadedRevision: string,
+  ): (mayBeApplied: boolean, recorded: boolean) => void {
+    const { txId } = tx;
     const holder = `${this.leaseHolderId}-${randomBytes(4).toString('hex')}`;
     const write = (): boolean =>
       this.atomic(() => {
@@ -4753,7 +4790,12 @@ export class StateKernel<TState = unknown> {
       }
       return Boolean(stored);
     });
-    if (!claimed) return () => {};
+    if (!claimed) {
+      // 直接提交的事務還沒存檔：結果不明的標記先留在物件上
+      return (mayBeApplied, recorded) => {
+        if (mayBeApplied && !recorded) tx.commitClaim = { holder, expiresAt: 0 };
+      };
+    }
     const stop = keepRenewing(write, COMMIT_CLAIM_MS);
     return (mayBeApplied) => {
       stop();

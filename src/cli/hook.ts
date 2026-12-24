@@ -106,13 +106,17 @@ export const HOOK_PATTERNS = {
   emptyParen: /[ \t]{0,8}\)/y,
   plainDelimiter: /^(?:\\?[\w.-]+|'[^'\\\n]+'|"[^"\\$`\n]+")$/,
   /** 這些寫法會讓「哪裡是引號」和 bash 看法不同 */
-  oddQuotes: /\$(?:['"[]|\{(?![^{}'"`$()<\\]{0,60}\}))|\(\(|[)}`]#|\\(?:[`\r]| #)|[$<]\\\n|:\\"|\r(?!\n)|[\0-\x08\v\f\x0e-\x1f]/,
+  oddQuotes: /\$(?:['"[]|\{(?:[\s|]|(?![^{}'"`$()<\\]{0,60}\})))|\(\(|[)}`]#|\\(?:\r| #)|[$<]\\\n|:\\"|\r(?!\n)|[\0-\x08\v\f\x0e-\x1f]/,
   /** heredoc 以外還出現這些寫法時，也不敢確定 heredoc 從哪裡到哪裡 */
   oddHeredoc: /`|(?<![ \t])\\|\\(?!\n)/,
   escapedDelimiter: /<<-?[ \t]{0,8}\\(?=[\w.-])/g,
   /** 雙引號內的 $(…) 只含一般字元，不會有另一層引號 */
   plainQuotedSubs: /^(?:[^$]|\$(?!\()|\$\([\w ./:=@%+,~|-]{0,400}\))*$/,
-  plainSub: /^\s{0,8}(?:cat|git|date|pwd|basename|dirname|whoami|hostname)\b[^;|&<>`$()\n]{0,400}$/,
+  /** 內層引號裡只有一般字元："$(dirname "$0")"，和 bash 看法一定相同 */
+  plainInnerQuotes: /\$\((?:[\w ./:=@%+,~|-]|\$\w|"(?:[\w ./:=@%+,~-]|\$\w){0,200}"){1,400}\)/y,
+  allPlainInnerQuotes: /\$\((?:[\w ./:=@%+,~|-]|\$\w|"(?:[\w ./:=@%+,~-]|\$\w){0,200}"){1,400}\)/g,
+  plainArithmetic: /\$\(\([\w +*/%-]{1,60}\)\)/g,
+  plainSub: /^\s{0,8}(?:cat|git|date|pwd|basename|dirname|whoami|hostname)\b[^;|&<>`$()\n]{0,400}$|^(?:dirname|basename)(?:[ "\w./-]|\$\w){1,200}$/,
   runVariable: /^(?:PATH|ENV|IFS|BASH\w{0,40}|LD_\w{0,40}|GIT_\w{0,40}|PROMPT_COMMAND|PS\d|\w{0,40}(?:EDITOR|PAGER))\+?=/,
   systemConfig: /^(?:\/etc\/|~\/\.[^/]{0,100}$)/,
   documentFile:
@@ -427,6 +431,11 @@ function lexShell(
           j = kept = after;
           continue;
         }
+        RX.plainInnerQuotes.lastIndex = j;
+        if (!ps && RX.plainInnerQuotes.test(cmd)) {
+          j = RX.plainInnerQuotes.lastIndex;
+          continue;
+        }
       }
       if (ps) j += cmd[j] === '`' || cmd[j] === '"' ? 2 : 1;
       // `\"` 是跳脫；但 `C:\"` 是磁碟根目錄後接結束引號
@@ -508,6 +517,7 @@ function lexShell(
       add(ps ? body.replace(/`(["'`$])|"(")/g, '$1$2') : body.replace(/\\"/g, '"'));
       i = j + 1;
     } else if (c === '\\' && !ps) {
+      nestedQuotes ||= next === '`';
       if (next === '\n') i += 2;
       else if (next === '\r' && cmd[i + 2] === '\n') i += 3;
       else if (next === '' && has && !word.endsWith(':')) i += 1; // 結尾的換行已被去掉
@@ -535,6 +545,12 @@ function lexShell(
       endSegment();
       seg.feeds = feeds;
       i += 1;
+    } else if (c === '$' && next === '{' && !ps && /[\s|]/.test(cmd[i + 2] ?? '')) {
+      // bash 5.3：${ 指令; } 與 ${| 指令; } 會執行裡面的指令
+      noteCommandSub();
+      endSegment();
+      group += 1;
+      i += cmd[i + 2] === '|' ? 3 : 2;
     } else if (c === '$' && next === '{') {
       // 只往後找 64 字元：整串找會讓重複的 ${ 變成二次方
       const end = cmd.slice(i + 2, i + 63).indexOf('}');
@@ -611,10 +627,10 @@ function lexShell(
       outside += cmd.slice(kept, from);
       kept = to;
     }
-    outside = (outside + cmd.slice(kept)).replace(RX.escapedDelimiter, '<<');
+    outside = (outside + cmd.slice(kept)).replace(RX.escapedDelimiter, '<<').replace(RX.plainArithmetic, '0');
     const odd = (docs.length > 0 && unclearEnd) || nestedQuotes || noSingle || noDouble || noEscapedClose || RX.oddQuotes.test(outside);
     unclearEnd ||= odd || (docs.length > 0 && RX.oddHeredoc.test(outside));
-    if (odd) unquoted = scanUnquoted(cmd, count);
+    if (odd) unquoted = scanUnquoted(cmd);
   }
   if (docs.length === 0 && !out.some((s) => s.subs.length > 0)) return [...out, ...unquoted];
   const textOnly = !ps && !executed && !redefined && !runsOutput && !unclearEnd && onlyMovesText(out);
@@ -630,7 +646,9 @@ function lexShell(
     doc.interpreter?.code.push(doc.body);
     for (const line of doc.body.split('\n')) {
       bodyStmt -= 1000;
-      for (const s of lexShell(line, count, ps, doc.quoted && literalTicks, false)) {
+      // 沒加引號的本文交給 shell 時，\` 會先還原成 ` 再執行
+      const text = ps || doc.quoted || textOnly ? line : line.replace(/\\`/g, '`');
+      for (const s of lexShell(text, count, ps, doc.quoted && literalTicks, false)) {
         s.stmt = bodyStmt + s.stmt;
         merged.push(s);
       }
@@ -642,13 +660,13 @@ function lexShell(
 
 /** 雙引號內容裡的 $(…) 或反引號是否還有另一層引號、括號或跳脫：看不出它在哪裡結束 */
 function unclearSubs(body: string): boolean {
-  const live = body.replace(/\\[\\$`"]/g, '');
+  const live = body.replace(RX.allPlainInnerQuotes, (sub) => (/\bcase\b/.test(sub) ? sub : '')).replace(/\\[\\$`"]/g, '');
   if (live.includes('`') && (body.includes('\\`') || live.split('`').length % 2 === 0)) return true;
   return live.includes('$(') && (!RX.plainQuotedSubs.test(live) || /\bcase\b/.test(live) || /\$\([^)]{0,400}\\/.test(body));
 }
 
 /** 引號範圍不確定時的保險：不理會引號與註解，凡是可能在指令位置的文字都當指令看 */
-function scanUnquoted(cmd: string, count: WordCount): Segment[] {
+function scanUnquoted(cmd: string): Segment[] {
   const bare = (text: string): string =>
     text.replace(/\$?['"]|#/g, '').replace(/`/g, '\n').replace(/\\(?=[\s;|&()<>$])/g, ' ');
   const texts = [bare(cmd)];
@@ -656,7 +674,7 @@ function scanUnquoted(cmd: string, count: WordCount): Segment[] {
   if (/\\\r?\n/.test(cmd)) texts.push(bare(cmd.replace(/\\\r?\n/g, '')));
   return texts.flatMap((text, k) => {
     // 會執行的文字一定在某一段的開頭，echo、grep 後面的只是參數
-    const segs = lexShell(text, count, false, true, false).filter((s) => !isCommand(headOf(s.words).head, set('echo printf grep egrep fgrep rg')));
+    const segs = lexShell(text, { words: 0 }, false, true, false).filter((s) => !isCommand(headOf(s.words).head, set('echo printf grep egrep fgrep rg')));
     for (const s of segs) s.stmt -= (k + 1) * 100_000_000;
     return segs;
   });
@@ -666,7 +684,7 @@ function scanUnquoted(cmd: string, count: WordCount): Segment[] {
 function collectSubstitutions(body: string, out: string[], ps: boolean): void {
   let i = 0;
   while (i < body.length) {
-    if (ps && body[i] === '`') i += 2;
+    if (ps ? body[i] === '`' : body[i] === '\\' && (body[i + 1] === '`' || body[i + 1] === '\\')) i += 2;
     else if (body[i] === '$' && body[i + 1] === '(') {
       let depth = 1;
       let j = i + 2;

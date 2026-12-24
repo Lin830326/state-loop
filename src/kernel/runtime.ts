@@ -277,14 +277,21 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '  const _keys = Object.keys;' +
   '  const _objectProto = Object.prototype;' +
   '  const _bind = Function.prototype.call.bind(Function.prototype.bind, Function.prototype.call);' +
-  '  const _hasOwn = _bind(Object.prototype.hasOwnProperty);' +
+  '  const _descriptor = Object.getOwnPropertyDescriptor;' +
+  '  const _tagKey = Symbol.toStringTag;' +
   '  const _tag = _bind(Object.prototype.toString);' +
   '  const _stringData = _bind(String.prototype.valueOf);' +
   '  const _isRaw = JSON.isRawJSON || function() { return false; };' +
-  // 只有真正的字串物件才有內部字串；instanceof 會被原型騙過
+  // 只有真正的字串物件才有內部字串；instanceof 會被原型騙過。
+  // 一般物件也可能有 length 欄位：先看屬性描述排除，逐一拋例外會慢到超時
   '  const isBoxedString = function(v) {' +
-  '    if (v === null || !_hasOwn(v, "length") || _isArray(v)) return false;' +
-  '    try { _stringData(v); return true; } catch { return false; }' +
+  '    if (v === null || _isArray(v)) return false;' +
+  '    try {' +
+  '      const d = _descriptor(v, "length");' +
+  '      if (d === undefined || d.writable !== false || d.enumerable || d.configurable) return false;' +
+  '      _stringData(v);' +
+  '      return true;' +
+  '    } catch { return false; }' +
   '  };' +
   '  const NOT_PLAIN = _create(null);' +
   // 大陣列逐項呼叫 replacer 很慢（會擠掉轉換的時限）：先抄成純資料並扣預算，再走原生快速路徑。
@@ -315,7 +322,7 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '      }' +
   '      const proto = _protoOf(v);' +
   // 原型被換掉的 Number、String 物件仍有內部值
-  '      if ((proto !== _objectProto && proto !== null) || _tag(v) !== "[object Object]") return NOT_PLAIN;' +
+  '      if ((proto !== _objectProto && proto !== null) || v[_tagKey] !== undefined || _tag(v) !== "[object Object]") return NOT_PLAIN;' +
   '      const keys = _keys(v);' +
   '      if ((props += keys.length) > 500000) return NOT_PLAIN;' +
   '      const out = _create(null);' +
@@ -329,7 +336,9 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '      }' +
   '      return out;' +
   '    };' +
-  '    const plain = copyPlain(value, 0);' +
+  // 抄寫多讀的欄位（原型、toStringTag）可能拋錯，JSON.stringify 不會讀：交給它決定
+  '    let plain = NOT_PLAIN;' +
+  '    try { plain = copyPlain(value, 0); } catch {}' +
   '    if (plain !== NOT_PLAIN) return _stringify(plain);' +
   '    let budget = limit;' +
   '    let root = true;' +
