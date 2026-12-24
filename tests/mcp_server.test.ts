@@ -991,3 +991,40 @@ test('超大提交回傳錯誤，伺服器行程不中止', async () => {
     }
   });
 });
+
+test('sl_init_project 拒絕之後讀不回來的 initialState（過大、過深）', async () => {
+  let deep: Record<string, unknown> = { leaf: 1 };
+  for (let i = 0; i < 129; i += 1) deep = { n: deep };
+  for (const initialState of [{ blob: 'x'.repeat(10 * 1024 * 1024) }, deep]) {
+    await withWorkspace(async (ws) => {
+      const server = createStateLoopMcpServer({ defaultWorkspaceDir: ws });
+      try {
+        const res = await mcpCall(server, 'sl_init_project', { domain: 'big', initialState });
+        assert.match(res.text, /RUNTIME_INPUT_LIMIT_EXCEEDED|RUNTIME_INPUT_TOO_DEEP/, res.text.slice(0, 300));
+        // 沒有留下半套設定，改用合理的內容可以重新初始化
+        const retry = await mcpCall(server, 'sl_init_project', { domain: 'big', initialState: { n: 0 } });
+        assert.equal(retry.data.ok, true, retry.text.slice(0, 300));
+      } finally {
+        await server.closeAll();
+      }
+    });
+  }
+});
+
+test('提交 9 MB ASCII 摻中文的狀態後，仍可繼續提交', async () => {
+  await withWorkspace(async (ws) => {
+    const server = createStateLoopMcpServer({ defaultWorkspaceDir: ws });
+    try {
+      await mcpCall(server, 'sl_init_project', { domain: 'mix', initialState: { rows: [], note: '中' } });
+      const commit = async (args: Record<string, unknown>, expectedVersion: number) => {
+        const res = await mcpCall(server, 'sl_commit', { goal: 'mix', expectedVersion, ...args });
+        assert.equal(res.data.ok, true, res.text.slice(0, 400));
+      };
+      await commit({ transformCode: "(s) => ({ ...s, blob: 'x'.repeat(9 * 1024 * 1024) })" }, 0);
+      await commit({ mergePatch: { n: 1 } }, 1);
+      await commit({ transformCode: "(s) => ({ note: 'ok' })" }, 2);
+    } finally {
+      await server.closeAll();
+    }
+  });
+});

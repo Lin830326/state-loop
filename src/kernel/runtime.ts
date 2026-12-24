@@ -115,21 +115,204 @@ export function quantizeMemoryBucket(maxMemoryMb: number): number {
   return Math.ceil(clamped / 16) * 16;
 }
 
+// ============================================================================
+// 狀態大小上限：輸入與輸出用同一套量法，寫得出的狀態下一次一定讀得到
+//   - 位元組：JSON 的 UTF-8 長度，與 maxOutputBytes 同單位
+//   - 記憶體：依結構估算 Worker 解析後需要的 heap，Worker 的 resourceLimits 依此放大
+// Worker 的 heap 不足時 V8 可能直接中止整個行程（resourceLimits 只是盡力攔截），
+// 所以寧可高估 heap，超過估算上限就在送進 Worker 前拒絕。
+// ============================================================================
+
+/** 舊版本留下的超限狀態仍可讀入（最多為輸出上限的倍數），讓能縮小它的轉換得以執行 */
+const STATE_SHRINK_FACTOR = 4;
+/** 單一狀態的估算 heap 上限；10 MiB JSON 的最壞情形（全是空物件）約 800 MB */
+const MAX_STATE_HEAP_MB = 1536;
+const MAX_INPUT_HEAP_MB = 2560;
+const MB_BYTES = 1024 * 1024;
+
+const SHRINK_HINT =
+  '請提交能縮小狀態的轉換或 mergePatch，或用 sl_undo（kernel.undo）回到較早的版本；函式庫呼叫端也可調高 maxOutputBytes';
+
+/** 依結構估算 JSON 值在 Worker 內（含一次複製與序列化）占用的 heap bytes */
+function estimateJsonHeapBytes(root: unknown): number {
+  let total = 0;
+  const keys = new Set<string>();
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (typeof v === 'string') total += 24 + v.length * 4;
+    if (v === null || typeof v !== 'object') continue;
+    if (Array.isArray(v)) {
+      total += 100 + v.length * 32;
+      for (const item of v) stack.push(item);
+      continue;
+    }
+    total += 200;
+    for (const k of Object.keys(v)) {
+      total += 32;
+      // 沒見過的鍵名會另外占用字串與 hidden class
+      if (!keys.has(k)) {
+        keys.add(k);
+        total += 400 + k.length * 4;
+      }
+      stack.push((v as Record<string, unknown>)[k]);
+    }
+  }
+  return total;
+}
+
 /**
- * Worker 一次配置超過剩餘 heap 時，V8 會直接中止整個行程（resourceLimits 只攔得住逐步成長）。
- * 輸入字串在送進 Worker 前就以記憶體上限的四分之一為界。
+ * 檢查一份狀態寫入後能否再被讀取；轉換輸出與初始狀態共用。
+ * @param code 超過大小上限時的錯誤碼
  */
-function assertWorkerInputSize(stateJson: string, paramsJson: string, maxMemoryMb: number): void {
-  const heapBytes = (s: string): number => (/[^\x00-\xff]/.test(s) ? s.length * 2 : s.length);
-  const total = heapBytes(stateJson) + heapBytes(paramsJson);
-  const limit = quantizeMemoryBucket(maxMemoryMb) * 262_144;
-  if (total > limit) {
+export function assertStateWithinLimits(
+  state: unknown,
+  options: { maxOutputBytes?: number; code?: string; label?: string; jsonBytes?: number; hint?: string } = {},
+): void {
+  const maxBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+  const code = options.code ?? 'RUNTIME_INPUT_LIMIT_EXCEEDED';
+  const label = options.label ?? 'state';
+  const hint = options.hint ?? SHRINK_HINT;
+  assertMaxJsonDepth(state, DEFAULT_MAX_JSON_DEPTH, label);
+  const bytes = options.jsonBytes ?? Buffer.byteLength(JSON.stringify(state) ?? '', 'utf8');
+  if (bytes > maxBytes) {
+    throw new RuntimeSecurityError(code, `${label} 大小 (${bytes} bytes) 超過上限 (${maxBytes} bytes)；${hint}`);
+  }
+  if (estimateJsonHeapBytes(state) > MAX_STATE_HEAP_MB * MB_BYTES) {
     throw new RuntimeSecurityError(
-      'RUNTIME_INPUT_LIMIT_EXCEEDED',
-      `state 加 params 約占 ${total} bytes，超過上限 (${limit} bytes，即 maxMemoryMb 的四分之一)；請分批提交或調高 maxMemoryMb`,
+      code,
+      `${label} 的物件與欄位數量過多（解析約需超過 ${MAX_STATE_HEAP_MB} MB 記憶體）；${hint}`,
     );
   }
 }
+
+/** 序列化並檢查送進 Worker 的輸入，回傳 Worker 需要的 heap 上限 */
+export function prepareWorkerInput(input: {
+  state: unknown;
+  params: unknown;
+  maxMemoryMb: number;
+  maxOutputBytes: number;
+}): { stateJson: string; paramsJson: string; heapMb: number; inputHeapMb: number } {
+  assertMaxJsonDepth(input.state, DEFAULT_MAX_JSON_DEPTH, 'state');
+  assertMaxJsonDepth(input.params ?? {}, DEFAULT_MAX_JSON_DEPTH, 'params');
+  const stateJson = JSON.stringify(input.state);
+  const paramsJson = JSON.stringify(input.params ?? {});
+
+  const cap = Math.max(input.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES);
+  for (const [label, json, limit] of [
+    ['state', stateJson, cap * STATE_SHRINK_FACTOR],
+    ['params', paramsJson, cap],
+  ] as const) {
+    const bytes = Buffer.byteLength(json ?? '', 'utf8');
+    if (bytes > limit) {
+      throw new RuntimeSecurityError(
+        'RUNTIME_INPUT_LIMIT_EXCEEDED',
+        `${label} 大小 (${bytes} bytes) 超過上限 (${limit} bytes)；` +
+          (label === 'state' ? SHRINK_HINT : '請分批提交'),
+      );
+    }
+  }
+
+  const inputHeapMb = Math.ceil(
+    (estimateJsonHeapBytes(input.state) + estimateJsonHeapBytes(input.params ?? {})) / MB_BYTES,
+  );
+  if (inputHeapMb > MAX_INPUT_HEAP_MB) {
+    throw new RuntimeSecurityError(
+      'RUNTIME_INPUT_LIMIT_EXCEEDED',
+      `state 加 params 的物件與欄位數量過多（解析約需 ${inputHeapMb} MB，上限 ${MAX_INPUT_HEAP_MB} MB）；` +
+        '請分批提交，或用 sl_undo（kernel.undo）回到較早的版本',
+    );
+  }
+  // maxMemoryMb 是轉換本身的額度；另加輸入（含餘裕）與輸出序列化所需
+  const outputHeadroomMb = Math.ceil((input.maxOutputBytes * 6) / MB_BYTES);
+  const heapMb = Math.ceil(Math.min(1024, Math.max(16, input.maxMemoryMb)) + inputHeapMb * 2 + outputHeadroomMb);
+  return { stateJson, paramsJson, heapMb, inputHeapMb };
+}
+
+/** Worker 的 heap 上限同樣量化到 16 MiB 級距，但不受 maxMemoryMb 的 1024 上限限制 */
+export function workerHeapBucket(heapMb: number): number {
+  return Math.ceil(Math.max(16, heapMb) / 16) * 16;
+}
+
+/** 解析沙盒回傳的 JSON，並確認它能再當作下一次的輸入 */
+export function parseSandboxResult(resultJson: string, maxOutputBytes: number): { value: unknown; outputBytes: number } {
+  const outputBytes = Buffer.byteLength(resultJson, 'utf8');
+  if (outputBytes > maxOutputBytes) {
+    throw new RuntimeSecurityError(
+      'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
+      `轉換結果大小 (${outputBytes} bytes) 超過上限 (${maxOutputBytes} bytes)；${SHRINK_HINT}`,
+    );
+  }
+  const value: unknown = JSON.parse(resultJson);
+  try {
+    assertStateWithinLimits(value, {
+      maxOutputBytes,
+      jsonBytes: outputBytes,
+      code: 'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
+      label: 'nextState',
+    });
+  } catch (err) {
+    if (err instanceof RuntimeSecurityError && err.code === 'RUNTIME_INPUT_TOO_DEEP') {
+      throw new RuntimeSecurityError('RUNTIME_OUTPUT_LIMIT_EXCEEDED', err.message);
+    }
+    throw err;
+  }
+  return { value, outputBytes };
+}
+
+/**
+ * 沙盒內的序列化器原始碼（在 guest 程式執行前求值）。超大字串若讓 JSON.stringify 攤平會是單次配置，
+ * 因此邊走邊扣預算。扣的量一定不高於真正輸出的長度：陣列索引與被省略的屬性不算鍵名。
+ */
+export const BOUNDED_STRINGIFY_SOURCE =
+  '(function() {' +
+  '  const _stringify = JSON.stringify;' +
+  '  const _isArray = Array.isArray;' +
+  '  const _String = String;' +
+  '  const _Error = Error;' +
+  '  const _protoOf = Object.getPrototypeOf;' +
+  '  const _keys = Object.keys;' +
+  '  const _objectProto = Object.prototype;' +
+  // 大陣列逐項呼叫 replacer 很慢（會擠掉轉換的時限）：純資料且確定不超限時走原生快速路徑
+  '  return function(value, limit) {' +
+  '    let left = limit;' +
+  '    let objects = 0;' +
+  '    const fits = function(v, depth) {' +
+  '      if (typeof v === "string") return (left -= v.length) >= 0;' +
+  '      if (v === null || typeof v !== "object") return (left -= 1) >= 0;' +
+  '      if (depth > 200 || ++objects > 100000 || v.toJSON !== undefined) return false;' +
+  '      if (_isArray(v)) {' +
+  '        for (let i = 0; i < v.length; i++) {' +
+  '          const item = v[i];' +
+  '          if (typeof item === "number" ? (left -= 1) < 0 : !fits(item, depth + 1)) return false;' +
+  '        }' +
+  '        return true;' +
+  '      }' +
+  '      const proto = _protoOf(v);' +
+  '      if (proto !== _objectProto && proto !== null) return false;' +
+  '      const keys = _keys(v);' +
+  '      for (let i = 0; i < keys.length; i++) {' +
+  '        if (!fits(v[keys[i]], depth + 1)) return false;' +
+  '      }' +
+  '      return true;' +
+  '    };' +
+  '    if (fits(value, 0)) return _stringify(value);' +
+  '    let budget = limit;' +
+  '    return _stringify(value, function(key, v) {' +
+  '      const t = typeof v;' +
+  '      const size = t === "string" || (t === "object" && v instanceof _String) ? v.length : 1;' +
+  '      if (_isArray(this)) budget -= size;' +
+  '      else if (t === "undefined" || t === "function" || t === "symbol") return v;' +
+  '      else budget -= key.length + size;' +
+  '      if (budget < 0) {' +
+  '        const e = new _Error("轉換結果超過上限 (" + limit + " bytes)");' +
+  '        e.code = "RUNTIME_OUTPUT_LIMIT_EXCEEDED";' +
+  '        throw e;' +
+  '      }' +
+  '      return v;' +
+  '    });' +
+  '  };' +
+  '})()';
 
 /** 依 Node 版本回傳對應權限模型旗標（Node >= 23.5 / 24 用 --permission；Node 22.13+ LTS 用 --experimental-permission） */
 export function getNodePermissionExecArgv(): string[] {
@@ -800,6 +983,7 @@ parentPort.on('message', (req) => {
       '  const _ObjectFreeze = Object.freeze;' +
       '  const _String = String;' +
       '  const _TypeError = TypeError;' +
+      '  const _boundedStringify = ' + ${JSON.stringify(BOUNDED_STRINGIFY_SOURCE)} + ';' +
       '  let armedJob = null;' +
       '  let outputBudget = 0;' +
       '  function serializeErr(err) {' +
@@ -837,17 +1021,7 @@ parentPort.on('message', (req) => {
       '        if (out === undefined || out === null || typeof out !== "object") {' +
       '          throw new _TypeError("轉換函式必須回傳新狀態物件");' +
       '        }' +
-      // 序列化會把超大字串攤平成單次配置；先只看長度，超過就拒絕
-      '        let budget = outputBudget;' +
-      '        const resultJson = _JSONStringify(out, function (key, value) {' +
-      '          budget -= key.length + (typeof value === "string" ? value.length : 1);' +
-      '          if (budget < 0) {' +
-      '            const e = new Error("轉換結果超過上限 (" + outputBudget + " bytes)");' +
-      '            e.code = "RUNTIME_OUTPUT_LIMIT_EXCEEDED";' +
-      '            throw e;' +
-      '          }' +
-      '          return value;' +
-      '        });' +
+            '        const resultJson = _boundedStringify(out, outputBudget);' +
       '        if (typeof resultJson !== "string") {' +
       '          const e = new Error("轉換函式未能序列化為有效 JSON 字串");' +
       '          e.code = "RUNTIME_INVALID_OUTPUT";' +
@@ -1162,7 +1336,9 @@ function executeInLockedVmFallback<TState = unknown>(input: {
         '  const _ObjectFreeze = Object.freeze;' +
         '  const _String = String;' +
         '  const _TypeError = TypeError;' +
+        '  const _boundedStringify = ' + BOUNDED_STRINGIFY_SOURCE + ';' +
         '  let armedJob = null;' +
+        '  let outputBudget = 0;' +
         '  function serializeErr(err) {' +
         '    let errorName = "Error";' +
         '    let errorCode = "RUNTIME_EXECUTION_ERROR";' +
@@ -1198,7 +1374,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
         '        if (out === undefined || out === null || typeof out !== "object") {' +
         '          throw new _TypeError("轉換函式必須回傳新狀態物件");' +
         '        }' +
-        '        const resultJson = _JSONStringify(out);' +
+        '        const resultJson = _boundedStringify(out, outputBudget);' +
         '        if (typeof resultJson !== "string") {' +
         '          const e = new Error("轉換函式未能序列化為有效 JSON 字串");' +
         '          e.code = "RUNTIME_INVALID_OUTPUT";' +
@@ -1218,7 +1394,8 @@ function executeInLockedVmFallback<TState = unknown>(input: {
         '  });' +
         '  return {' +
         '    trampolineKey: trampolineKey,' +
-        '    arm: function(fn, sJson, pJson, actionsObj) {' +
+        '    arm: function(fn, sJson, pJson, actionsObj, maxBytes) {' +
+        '      outputBudget = maxBytes;' +
         '      const st = _JSONParse(sJson);' +
         '      const prm = _JSONParse(pJson);' +
         '      const frozenActions = _ObjectFreeze(actionsObj);' +
@@ -1238,7 +1415,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
       { timeout: input.timeoutMs },
     ) as {
       trampolineKey: string;
-      arm: (fn: unknown, sJson: string, pJson: string, actionsObj: unknown) => void;
+      arm: (fn: unknown, sJson: string, pJson: string, actionsObj: unknown, maxBytes: number) => void;
       armError: (errVal: unknown) => void;
     };
 
@@ -1283,7 +1460,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
       );
     }
 
-    harness.arm(userFn, input.stateJson, input.paramsJson, actionsObj);
+    harness.arm(userFn, input.stateJson, input.paramsJson, actionsObj, input.maxOutputBytes);
     const envelopeJson = vm.runInContext(
       `globalThis[${JSON.stringify(harness.trampolineKey)}]()`,
       ctx,
@@ -1307,16 +1484,10 @@ function executeInLockedVmFallback<TState = unknown>(input: {
     if (typeof resultJson !== 'string') {
       throw new RuntimeSecurityError('RUNTIME_INVALID_OUTPUT', '轉換函式未能序列化為有效 JSON 字串');
     }
-    const outputBytes = Buffer.byteLength(resultJson, 'utf8');
-    if (outputBytes > input.maxOutputBytes) {
-      throw new RuntimeSecurityError(
-        'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
-        `轉換結果大小 (${outputBytes} bytes) 超過上限 (${input.maxOutputBytes} bytes)`,
-      );
-    }
+    const { value, outputBytes } = parseSandboxResult(resultJson, input.maxOutputBytes);
 
     return {
-      nextState: JSON.parse(resultJson) as TState,
+      nextState: value as TState,
       durationMs: performance.now() - started,
       outputBytes,
       executionMode: 'vm_isolated_fallback',
@@ -1559,14 +1730,14 @@ export class ZeroCapabilityWorkerPool {
     if (lruIdx !== -1) this.idleLru.splice(lruIdx, 1);
   }
 
-  private spawnWorker(maxMemoryMb: number): PooledWorkerEntry {
-    const bucketMb = quantizeMemoryBucket(maxMemoryMb);
+  private spawnWorker(heapMb: number): PooledWorkerEntry {
+    const bucketMb = workerHeapBucket(heapMb);
     const worker = new Worker(POOLED_ISOLATED_WORKER_SCRIPT, {
       eval: true,
       execArgv: getNodePermissionExecArgv(),
       resourceLimits: {
         maxOldGenerationSizeMb: bucketMb,
-        maxYoungGenerationSizeMb: Math.max(8, Math.floor(bucketMb / 4)),
+        maxYoungGenerationSizeMb: Math.min(128, Math.max(8, Math.floor(bucketMb / 4))),
       },
     });
     const entry: PooledWorkerEntry = { worker, maxMemoryMb: bucketMb, busy: true, dead: false };
@@ -1583,8 +1754,8 @@ export class ZeroCapabilityWorkerPool {
     return entry;
   }
 
-  private acquire(maxMemoryMb: number): PooledWorkerEntry {
-    const bucketMb = quantizeMemoryBucket(maxMemoryMb);
+  private acquire(heapMb: number): PooledWorkerEntry {
+    const bucketMb = workerHeapBucket(heapMb);
     const bucket = this.idleBuckets.get(bucketMb);
     while (bucket && bucket.length > 0) {
       const entry = bucket.pop()!;
@@ -1642,12 +1813,12 @@ export class ZeroCapabilityWorkerPool {
       throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes 必須為正數');
     }
 
-    assertMaxJsonDepth(request.state, DEFAULT_MAX_JSON_DEPTH, 'state');
-    assertMaxJsonDepth(request.params ?? {}, DEFAULT_MAX_JSON_DEPTH, 'params');
-
-    const stateJson = JSON.stringify(request.state);
-    const paramsJson = JSON.stringify(request.params ?? {});
-    assertWorkerInputSize(stateJson, paramsJson, maxMemoryMb);
+    const { stateJson, paramsJson, heapMb, inputHeapMb } = prepareWorkerInput({
+      state: request.state,
+      params: request.params,
+      maxMemoryMb,
+      maxOutputBytes,
+    });
     const reqId = ++this.reqSeq;
     const fallbackMode = resolveSandboxFallbackMode(request.limits?.fallbackMode);
 
@@ -1660,7 +1831,7 @@ export class ZeroCapabilityWorkerPool {
         simErr.code = 'ERR_ACCESS_DENIED';
         throw simErr;
       }
-      entry = this.acquire(maxMemoryMb);
+      entry = this.acquire(heapMb);
     } catch (spawnErr) {
       if (isOuterSandboxWorkerBlockError(spawnErr)) {
         if (fallbackMode === 'vm_isolated_fallback') {
@@ -1759,7 +1930,8 @@ export class ZeroCapabilityWorkerPool {
               `隔離執行超時（超過 ${timeoutMs}ms），已強制終止隔離執行緒`,
             ),
           );
-        }, timeoutMs + 150);
+          // 大輸入的解析時間不算轉換逾時；轉換本身仍由沙盒內的 timeoutMs 中斷
+        }, timeoutMs + 150 + inputHeapMb * 4);
 
         worker.on('message', onMessage);
         worker.on('error', onError);
@@ -1788,29 +1960,24 @@ export class ZeroCapabilityWorkerPool {
         }
         throw new RuntimeSecurityError(
           payload.errorCode ?? 'RUNTIME_EXECUTION_ERROR',
-          `${payload.errorName ?? 'Error'}: ${msg}`,
+          `${payload.errorName ?? 'Error'}: ${msg}` +
+            (payload.errorCode === 'RUNTIME_OUTPUT_LIMIT_EXCEEDED' ? `；${SHRINK_HINT}` : ''),
         );
       }
 
       const rawResult = payload.resultJson ?? 'null';
-      const outputBytes = payload.outputBytes ?? Buffer.byteLength(rawResult, 'utf8');
-      if (outputBytes > maxOutputBytes) {
-        throw new RuntimeSecurityError(
-          'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
-          `轉換結果大小 (${outputBytes} bytes) 超過上限 (${maxOutputBytes} bytes)`,
-        );
-      }
-
-      const nextState = JSON.parse(rawResult) as TState;
+      const { value, outputBytes } = parseSandboxResult(rawResult, maxOutputBytes);
       return {
-        nextState,
+        nextState: value as TState,
         durationMs: payload.durationMs ?? 0,
         outputBytes,
         executionMode: 'worker_permission',
       };
     } finally {
       if (timer) clearTimeout(timer);
-      if (poison) {
+      // 放大過 heap 的 Worker 用完即丟，避免閒置時扣住記憶體
+      if (poison || inputHeapMb > 64) {
+        entry.dead = true;
         await worker.terminate();
       } else {
         this.release(entry);

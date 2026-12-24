@@ -30,7 +30,10 @@ import {
   assertSyncPureSourceCode,
   getNodePermissionExecArgv,
   isOuterSandboxWorkerBlockError,
-  quantizeMemoryBucket,
+  BOUNDED_STRINGIFY_SOURCE,
+  parseSandboxResult,
+  prepareWorkerInput,
+  workerHeapBucket,
   resolveSandboxFallbackMode,
   type SandboxFallbackMode,
 } from './runtime.ts';
@@ -505,6 +508,7 @@ const SSI_HARNESS_SCRIPT = `(function() {
   const _HasOwn = Object.prototype.hasOwnProperty;
   const _ArrayIsArray = Array.isArray;
   const _ArrayFrom = Array.from;
+  const _boundedStringify = ${BOUNDED_STRINGIFY_SOURCE};
   const _ArraySort = Array.prototype.sort;
   const _ArrayPush = Array.prototype.push;
   const _ArrayJoin = Array.prototype.join;
@@ -619,7 +623,7 @@ const SSI_HARNESS_SCRIPT = `(function() {
   });
   return {
     trampolineKey: trampolineKey,
-    arm: function(fn, sJson, pJson, eJson, readOnly, actionsObj) {
+    arm: function(fn, sJson, pJson, eJson, readOnly, actionsObj, maxBytes) {
       const __rawState = _JSONParse(sJson);
       const __params = _JSONParse(pJson);
       const __env = _ObjectFreeze(_JSONParse(eJson));
@@ -772,11 +776,11 @@ const SSI_HARNESS_SCRIPT = `(function() {
         __trackingEnabled = false;
         let resultJson;
         if (readOnly) {
-          resultJson = out === undefined ? "null" : _JSONStringify(out);
+          resultJson = out === undefined ? "null" : _boundedStringify(out, maxBytes);
           if (typeof resultJson !== "string") { throw new _TypeError("唯讀工具回傳值無法序列化為 JSON"); }
         } else {
           if (out === undefined || out === null || typeof out !== "object") { throw new _TypeError("轉換函式必須回傳新狀態物件"); }
-          resultJson = _JSONStringify(out);
+          resultJson = _boundedStringify(out, maxBytes);
           if (typeof resultJson !== "string") { throw new _TypeError("轉換函式回傳值無法序列化為 JSON"); }
         }
         const pointReads = [];
@@ -1026,7 +1030,7 @@ parentPort.on('message', (req) => {
       return;
     }
 
-    harness.arm(userFn, stateJson, paramsJson, envJson, mode === 'readonly', actionsObj);
+    harness.arm(userFn, stateJson, paramsJson, envJson, mode === 'readonly', actionsObj, maxOutputBytes);
     const envelopeJson = vm.runInContext('globalThis[' + JSON.stringify(harness.trampolineKey) + ']()', ctx, {
       timeout: timeoutMs,
     });
@@ -1150,14 +1154,14 @@ export class SSIZeroCapabilityWorkerPool {
     if (lruIdx !== -1) this.idleLru.splice(lruIdx, 1);
   }
 
-  private spawnWorker(maxMemoryMb: number): PooledSSIWorkerEntry {
-    const bucketMb = quantizeMemoryBucket(maxMemoryMb);
+  private spawnWorker(heapMb: number): PooledSSIWorkerEntry {
+    const bucketMb = workerHeapBucket(heapMb);
     const worker = new Worker(SSI_WORKER_SCRIPT, {
       eval: true,
       execArgv: getNodePermissionExecArgv(),
       resourceLimits: {
         maxOldGenerationSizeMb: bucketMb,
-        maxYoungGenerationSizeMb: Math.max(8, Math.floor(bucketMb / 4)),
+        maxYoungGenerationSizeMb: Math.min(128, Math.max(8, Math.floor(bucketMb / 4))),
       },
     });
     const entry: PooledSSIWorkerEntry = { worker, maxMemoryMb: bucketMb, busy: true, dead: false };
@@ -1173,8 +1177,8 @@ export class SSIZeroCapabilityWorkerPool {
     return entry;
   }
 
-  private acquire(maxMemoryMb: number): PooledSSIWorkerEntry {
-    const bucketMb = quantizeMemoryBucket(maxMemoryMb);
+  private acquire(heapMb: number): PooledSSIWorkerEntry {
+    const bucketMb = workerHeapBucket(heapMb);
     const bucket = this.idleBuckets.get(bucketMb);
     while (bucket && bucket.length > 0) {
       const entry = bucket.pop()!;
@@ -1241,16 +1245,20 @@ export class SSIZeroCapabilityWorkerPool {
       throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes 必須為正數');
     }
 
-    assertMaxJsonDepth(input.state, DEFAULT_MAX_JSON_DEPTH, 'state');
-    assertMaxJsonDepth(input.params ?? {}, DEFAULT_MAX_JSON_DEPTH, 'params');
-
     const env: DeterministicExecutionEnv = input.env ?? {
       logicalTimestamp: '1970-01-01T00:00:00.000Z',
       deterministicSeed: 0,
     };
 
-    const stateJson = JSON.stringify(input.state);
-    const paramsJson = JSON.stringify(input.params ?? {});
+    const prepared = prepareWorkerInput({
+      state: input.state,
+      params: input.params,
+      maxMemoryMb,
+      maxOutputBytes,
+    });
+    const { stateJson, paramsJson, inputHeapMb } = prepared;
+    // 見證收集（Proxy 與逐一讀取的路徑）比一般轉換多占記憶體
+    const heapMb = prepared.heapMb + inputHeapMb * 4;
     const envJson = JSON.stringify(env);
     const reqId = ++this.reqSeq;
     const fallbackMode = resolveSandboxFallbackMode(input.fallbackMode);
@@ -1264,7 +1272,7 @@ export class SSIZeroCapabilityWorkerPool {
         simErr.code = 'ERR_ACCESS_DENIED';
         throw simErr;
       }
-      entry = this.acquire(maxMemoryMb);
+      entry = this.acquire(heapMb);
     } catch (spawnErr) {
       if (isOuterSandboxWorkerBlockError(spawnErr)) {
         if (fallbackMode === 'vm_isolated_fallback') {
@@ -1348,7 +1356,7 @@ export class SSIZeroCapabilityWorkerPool {
               `SSI 隔離執行超時（超過 ${timeoutMs}ms），已強制終止隔離執行緒`,
             ),
           );
-        }, timeoutMs + 150);
+        }, timeoutMs + 150 + inputHeapMb * 4);
 
         worker.on('message', onMessage);
         worker.on('error', onError);
@@ -1383,15 +1391,8 @@ export class SSIZeroCapabilityWorkerPool {
       }
 
       const rawResult = payload.resultJson ?? 'null';
-      const outputBytes = payload.outputBytes ?? Buffer.byteLength(rawResult, 'utf8');
-      if (outputBytes > maxOutputBytes) {
-        throw new RuntimeSecurityError(
-          'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
-          `沙盒輸出大小 (${outputBytes} bytes) 超過上限 (${maxOutputBytes} bytes)`,
-        );
-      }
+      const { value: output, outputBytes } = parseSsiResult<TResult>(rawResult, input.mode, maxOutputBytes);
 
-      const output = JSON.parse(rawResult) as TResult;
       const rawWitness = JSON.parse(
         payload.rawWitnessJson ??
           '{"pointReads":[],"absenceReads":[],"containerKeysetReads":[],"vmWritePaths":[]}',
@@ -1453,7 +1454,8 @@ export class SSIZeroCapabilityWorkerPool {
       };
     } finally {
       if (timer) clearTimeout(timer);
-      if (poison) {
+      if (poison || inputHeapMb > 64) {
+        entry.dead = true;
         await worker.terminate();
       } else {
         this.release(entry);
@@ -1471,6 +1473,26 @@ export class SSIZeroCapabilityWorkerPool {
     this.idleBuckets.clear();
     await Promise.all(terms);
   }
+}
+
+function parseSsiResult<TResult>(
+  rawResult: string,
+  mode: 'readonly' | 'transform',
+  maxOutputBytes: number,
+): { value: TResult; outputBytes: number } {
+  if (mode === 'transform') {
+    const parsed = parseSandboxResult(rawResult, maxOutputBytes);
+    return { value: parsed.value as TResult, outputBytes: parsed.outputBytes };
+  }
+  // 唯讀工具的回傳值不會寫回狀態，只限大小
+  const outputBytes = Buffer.byteLength(rawResult, 'utf8');
+  if (outputBytes > maxOutputBytes) {
+    throw new RuntimeSecurityError(
+      'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
+      `沙盒輸出大小 (${outputBytes} bytes) 超過上限 (${maxOutputBytes} bytes)`,
+    );
+  }
+  return { value: JSON.parse(rawResult) as TResult, outputBytes };
 }
 
 function executeSsiInLockedVmFallback<TState, TResult>(input: {
@@ -1505,7 +1527,7 @@ function executeSsiInLockedVmFallback<TState, TResult>(input: {
 
     const harness = vm.runInContext(SSI_HARNESS_SCRIPT, ctx, { timeout: input.timeoutMs }) as {
       trampolineKey: string;
-      arm: (fn: unknown, s: string, p: string, e: string, ro: boolean, a: unknown) => void;
+      arm: (fn: unknown, s: string, p: string, e: string, ro: boolean, a: unknown, maxBytes: number) => void;
       armError: (err: unknown) => void;
     };
     vm.runInContext(
@@ -1538,6 +1560,7 @@ function executeSsiInLockedVmFallback<TState, TResult>(input: {
       input.envJson,
       input.mode === 'readonly',
       actionsObj,
+      input.maxOutputBytes,
     );
     const envelopeJson = vm.runInContext(
       `globalThis[${JSON.stringify(harness.trampolineKey)}]()`,
@@ -1559,14 +1582,7 @@ function executeSsiInLockedVmFallback<TState, TResult>(input: {
       );
     }
     const rawResult = envelope.resultJson ?? 'null';
-    const outputBytes = Buffer.byteLength(rawResult, 'utf8');
-    if (outputBytes > input.maxOutputBytes) {
-      throw new RuntimeSecurityError(
-        'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
-        `沙盒輸出大小 (${outputBytes} bytes) 超過上限 (${input.maxOutputBytes} bytes)`,
-      );
-    }
-    const output = JSON.parse(rawResult) as TResult;
+    const { value: output, outputBytes } = parseSsiResult<TResult>(rawResult, input.mode, input.maxOutputBytes);
     const rawWitness = JSON.parse(
       envelope.rawWitnessJson ??
         '{"pointReads":[],"absenceReads":[],"containerKeysetReads":[],"vmWritePaths":[]}',

@@ -49,6 +49,9 @@ jobs:
       - name: Build zero-dependency dist/*.mjs and run OSS hygiene check
         run: npm run oss:check
 
+      - name: Type check the generated declarations against the source types
+        run: node node_modules/typescript/bin/tsc -p typecheck
+
       - name: Verify pure ESM dist/*.mjs without TypeScript stripping (Node 22 LTS compat)
         run: node --no-experimental-strip-types dist/src/cli.mjs --version && node --no-experimental-strip-types dist/src/cli.mjs demo
 

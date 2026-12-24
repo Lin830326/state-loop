@@ -27,7 +27,9 @@ import {
   type GuardPresetName,
 } from '../kernel/presets.ts';
 import {
+  assertStateWithinLimits,
   probeSandboxCoexistence,
+  RuntimeSecurityError,
   type SandboxFallbackMode,
 } from '../kernel/runtime.ts';
 import {
@@ -1187,6 +1189,16 @@ export class StateLoopMcpServer {
         createdAt: now,
         updatedAt: now,
       };
+      // 先檢查再寫 project.json：收下讀不回來的初始狀態，工作區就無法再提交
+      try {
+        assertStateWithinLimits(cfg.initialState, {
+          label: 'initialState',
+          hint: '請縮小初始狀態，初始化後再分批提交',
+        });
+      } catch (err) {
+        if (!(err instanceof RuntimeSecurityError)) throw err;
+        throw new Error(`${err.code}: ${err.message}`);
+      }
     }
 
     if (!reloadedExisting) {
