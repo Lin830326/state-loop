@@ -188,6 +188,7 @@ volumes:
 ## 4. 沙盒內建工具與公式確定性規則
 
 - **確定性禁止**：沙盒內禁用 `Math.random()` 與 `Date`（含 `Date.now()` / `new Date()` / `Date()`），呼叫會立即拋出 `RUNTIME_NONDETERMINISTIC_API`（HTTP 422）。
+- **二進位記憶體預算**：`ArrayBuffer`／TypedArray 配置依單次執行**累計**位元組計入 `maxMemoryMb`（釋放不退還、複製可能重複計算），超過即拋出 `RUNTIME_MEMORY_LIMIT_EXCEEDED`；`WebAssembly.Memory` 一律拒絕。
 - **安全深拷貝（v0.3.0+）**：沙盒 `globalThis.structuredClone` 為鎖死 realm 內實作並凍結（支援循環參照、`Array`、`Map`、`Set`、`RegExp`、`ArrayBuffer` 與純資料物件），可直接在純轉換中使用 `structuredClone(state)`，且無法透過 `.constructor.constructor` 逃逸。
 
 ---

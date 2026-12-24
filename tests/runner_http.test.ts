@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -400,5 +401,28 @@ test('sl-runner CLI：SL_RUNNER_ALLOWED_HOSTS 以逗號設定允許的 Host', as
     assert.notEqual(await healthWithHost(port, 'other.internal'), 200);
   } finally {
     child.kill();
+  }
+});
+
+test('Dockerfile.runner 的 HEALTHCHECK 在設有 Token 時仍回報健康', async () => {
+  const dockerfile = await readFile(join(import.meta.dirname, '..', 'Dockerfile.runner'), 'utf8');
+  const script = /CMD node -e "(.*)"\s*$/m.exec(dockerfile)?.[1];
+  assert.ok(script, '找不到 HEALTHCHECK 指令');
+  const runner = createTransformRunnerServer({ authToken: 'health-probe-token' });
+  await runner.start();
+  try {
+    const child = spawn(process.execPath, ['-e', script], {
+      env: {
+        ...process.env,
+        SL_RUNNER_SOCKET_PATH: '',
+        SL_RUNNER_PORT: new URL(runner.address).port,
+        SL_RUNNER_AUTH_TOKEN: 'health-probe-token',
+      },
+      stdio: 'ignore',
+    });
+    const [exitCode] = await once(child, 'exit');
+    assert.equal(exitCode, 0);
+  } finally {
+    await runner.stop();
   }
 });
