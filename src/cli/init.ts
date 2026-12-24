@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { SqliteKernelStore } from '../kernel/store.ts';
 import { STATE_LOOP_MCP_SERVER_VERSION, type PersistedMcpProjectConfig } from '../mcp/server.ts';
 
-export type SupportedAgentClient = 'claude-code' | 'cursor' | 'antigravity' | 'codex';
+export type SupportedAgentClient = 'claude-code' | 'cursor' | 'antigravity' | 'codex' | 'gemini';
 
 export interface InitWorkspaceOptions {
   workspaceDir: string;
@@ -22,13 +22,33 @@ export interface InitWorkspaceResult {
   created: boolean;
   mcpConfigSnippet: Record<string, unknown>;
   hookConfigSnippet: Record<string, unknown>;
+  /** hookConfigSnippet 要放進哪個檔案（相對於工作區） */
+  hookConfigFile: string;
+  /** 這個產品的已知限制，安裝前要知道 */
+  notes: string[];
 }
+
+/** bash、PowerShell、cmd 對這些字元各有解讀，沒有一種跳脫三者都通用 */
+function assertShellSafe(path: string): void {
+  const unsafe = /[$`"%\r\n\u201c-\u201e]/.test(path) || (process.platform !== 'win32' && path.includes('\\'));
+  if (unsafe) {
+    throw new Error(
+      `E_INIT_UNSAFE_PATH: 路徑含 $、反引號、引號、% 或換行，寫進 hook 指令後會被 shell 改寫：${path}（請改用不含這些字元的目錄）`,
+    );
+  }
+}
+
+/** 雙引號內的路徑；結尾反斜線會吃掉引號（C:\） */
+const quoted = (path: string): string => `"${path.endsWith('\\') ? `${path}.` : path}"`;
 
 /** 已安裝的 CLI 用絕對路徑；否則釘死版本，避免每次 hook 執行到不同的最新版 */
 function hookRunner(): string {
   for (const rel of ['../cli.mjs', '../../dist/src/cli.mjs']) {
     const file = fileURLToPath(new URL(rel, import.meta.url));
-    if (existsSync(file)) return `node "${file.replace(/\\/g, '/')}"`;
+    if (!existsSync(file)) continue;
+    // 安裝位置本身不安全時改用釘版本的 npx
+    if (/[$`"%]/.test(file)) break;
+    return `node "${file.replace(/\\/g, '/')}"`;
   }
   return `npx -y state-loop@${STATE_LOOP_MCP_SERVER_VERSION}`;
 }
@@ -46,6 +66,10 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
       .replace(/[^a-z0-9_-]+/g, '-')
       .replace(/^-+|-+$/g, '') ||
     'workspace-state';
+
+  const extraDirs = (options.addDirs ?? []).map((d) => resolve(d));
+  // 在建立任何檔案之前檢查
+  for (const dir of [workspaceDir, ...extraDirs]) assertShellSafe(dir);
 
   mkdirSync(stateDir, { recursive: true });
 
@@ -83,8 +107,9 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
   }
 
   const agent: SupportedAgentClient = options.agent ?? 'claude-code';
-  const addDirs = (options.addDirs ?? []).map((d) => ` --add-dir "${resolve(d)}"`).join('');
-  const hookCommand = `${hookRunner()} hook pre-tool --workspace "${workspaceDir}"${addDirs} --audit-db "${dbPath}"`;
+  const addDirs = extraDirs.map((d) => ` --add-dir ${quoted(d)}`).join('');
+  const hookCommand = `${hookRunner()} hook pre-tool --workspace ${quoted(workspaceDir)}${addDirs} --audit-db ${quoted(dbPath)}`;
+  const mcpArgs = ['-y', `state-loop@${STATE_LOOP_MCP_SERVER_VERSION}`, 'mcp'];
 
   const mcpConfigSnippet: Record<string, unknown> =
     agent === 'codex'
@@ -92,7 +117,7 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
           mcp_servers: {
             'state-loop': {
               command: 'npx',
-              args: ['-y', 'state-loop', 'mcp'],
+              args: mcpArgs,
               env: { SL_MCP_WORKSPACE: workspaceDir },
             },
           },
@@ -101,7 +126,7 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
           mcpServers: {
             'state-loop': {
               command: 'npx',
-              args: ['-y', 'state-loop', 'mcp'],
+              args: mcpArgs,
               env: {
                 SL_MCP_WORKSPACE: workspaceDir,
               },
@@ -109,55 +134,83 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
           },
         };
 
-  const hookConfigSnippet: Record<string, unknown> =
-    agent === 'antigravity'
-      ? {
-          hooks: {
-            BeforeTool: [
-              {
-                matcher: '*',
-                hooks: [
-                  {
-                    type: 'command',
-                    command: `${hookCommand} --format gemini`,
-                    timeout: 10000,
-                  },
-                ],
-              },
-            ],
-          },
-        }
-      : agent === 'cursor'
-        ? {
-            version: 1,
-            hooks: {
-              beforeShellExecution: [{ command: hookCommand, timeout: 10 }],
-              beforeMCPExecution: [{ command: hookCommand, timeout: 10 }],
+  // 各產品的格式依其公開文件撰寫；除 Claude Code 外沒有在實機上跑過
+  const unverified = '依該產品公開文件撰寫，尚未在實機驗證；安裝後請先用一個應被拒絕的指令（例如 git reset --hard，在空目錄）確認有擋下';
+  const hooks: Record<SupportedAgentClient, { file: string; snippet: Record<string, unknown>; notes: string[] }> = {
+    'claude-code': {
+      file: '.claude/settings.json',
+      snippet: {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: '*',
+              hooks: [
+                {
+                  type: 'command',
+                  command: hookCommand,
+                  timeout: 10,
+                  // Claude Code 2.1.295+：hook 當掉或逾時也擋下（預設是放行）
+                  onFailure: 'block',
+                },
+              ],
             },
-          }
-        : agent === 'codex'
-          ? {
-              approval_policy: 'on-request',
-              pre_tool_hook: hookCommand,
-            }
-          : {
-              hooks: {
-                PreToolUse: [
-                  {
-                    matcher: '*',
-                    hooks: [
-                      {
-                        type: 'command',
-                        command: hookCommand,
-                        timeout: 10,
-                        // Claude Code 2.1.295+：hook 當掉或逾時也擋下（預設是放行）
-                        onFailure: 'block',
-                      },
-                    ],
-                  },
-                ],
-              },
-            };
+          ],
+        },
+      },
+      notes: ['Claude Code 2.1.295 以前的版本忽略 onFailure，hook 當掉或逾時時會放行'],
+    },
+    cursor: {
+      file: '.cursor/hooks.json',
+      snippet: {
+        version: 1,
+        hooks: {
+          beforeShellExecution: [{ command: `${hookCommand} --format cursor`, timeout: 10 }],
+          beforeMCPExecution: [{ command: `${hookCommand} --format cursor`, timeout: 10 }],
+        },
+      },
+      notes: [
+        unverified,
+        '沒有設 failClosed：沒有問題時本 hook 不輸出任何內容，Cursor 會把它當成失敗而全部擋下；代價是 hook 當掉或逾時時會放行',
+        '只涵蓋 shell 與 MCP 呼叫，不涵蓋 Cursor 內建的讀寫檔案工具',
+      ],
+    },
+    antigravity: {
+      file: '.agents/hooks.json',
+      snippet: {
+        'state-loop': {
+          PreToolUse: [
+            { matcher: '.*', hooks: [{ type: 'command', command: `${hookCommand} --format antigravity`, timeout: 10 }] },
+          ],
+        },
+      },
+      notes: [unverified, 'Antigravity 在 hook 當掉或逾時時會放行'],
+    },
+    gemini: {
+      file: '.gemini/settings.json',
+      snippet: {
+        hooks: {
+          BeforeTool: [
+            { matcher: '*', hooks: [{ type: 'command', command: `${hookCommand} --format gemini`, timeout: 10000 }] },
+          ],
+        },
+      },
+      notes: [unverified, 'Gemini CLI 在 hook 當掉或逾時時會放行'],
+    },
+    codex: {
+      file: '.codex/hooks.json',
+      snippet: {
+        hooks: {
+          PreToolUse: [{ hooks: [{ type: 'command', command: `${hookCommand} --format codex`, timeout: 10 }] }],
+        },
+      },
+      notes: [
+        unverified,
+        '要先在 Codex 用 /hooks 審核並信任這個 hook，否則不會執行；專案層級的設定另需信任該專案',
+        'Codex 在 hook 當掉或逾時時會放行',
+      ],
+    },
+  };
+  const chosen = hooks[agent] ?? hooks['claude-code'];
 
   return {
     workspaceDir,
@@ -166,6 +219,8 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
     dbPath,
     created,
     mcpConfigSnippet,
-    hookConfigSnippet,
+    hookConfigSnippet: chosen.snippet,
+    hookConfigFile: chosen.file,
+    notes: chosen.notes,
   };
 }

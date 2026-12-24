@@ -667,6 +667,44 @@ test('Hook：Cursor、Antigravity、Codex 的事件形狀', async () => {
   }
 });
 
+test('init：各產品的設定片段、MCP 釘版本、不安全路徑拒絕', async () => {
+  const ws = tempWs();
+  try {
+    const of = (agent: 'claude-code' | 'cursor' | 'antigravity' | 'codex' | 'gemini') =>
+      initWorkspaceConfig({ workspaceDir: ws, agent }) as any;
+    const version = /^state-loop@\d+\.\d+\.\d+$/;
+    assert.match(of('claude-code').mcpConfigSnippet.mcpServers['state-loop'].args[1], version);
+    assert.match(of('codex').mcpConfigSnippet.mcp_servers['state-loop'].args[1], version);
+
+    const cursor = of('cursor');
+    assert.match(cursor.hookConfigSnippet.hooks.beforeShellExecution[0].command, / --format cursor$/);
+    assert.equal(cursor.hookConfigSnippet.hooks.beforeMCPExecution[0].timeout, 10);
+    const ag = of('antigravity').hookConfigSnippet['state-loop'].PreToolUse[0];
+    assert.match(ag.hooks[0].command, / --format antigravity$/);
+    assert.equal(ag.hooks[0].timeout, 10);
+    const codex = of('codex').hookConfigSnippet.hooks.PreToolUse[0].hooks[0];
+    assert.match(codex.command, / --format codex$/);
+    assert.equal(codex.timeout, 10);
+    const gemini = of('gemini').hookConfigSnippet.hooks.BeforeTool[0].hooks[0];
+    assert.match(gemini.command, / --format gemini$/);
+    assert.equal(gemini.timeout, 10000);
+    for (const agent of ['claude-code', 'cursor', 'antigravity', 'codex', 'gemini'] as const) {
+      const res = of(agent);
+      assert.equal(typeof res.hookConfigFile, 'string', agent);
+      assert.ok(res.notes.length > 0, agent);
+    }
+
+    for (const name of ['dollar$HOME', 'tick`id`', 'pct%TEMP%', 'curly\u201d']) {
+      const bad = join(ws, name);
+      assert.throws(() => initWorkspaceConfig({ workspaceDir: bad }), /E_INIT_UNSAFE_PATH/, name);
+      assert.equal(existsSync(bad), false, name);
+      assert.throws(() => initWorkspaceConfig({ workspaceDir: ws, addDirs: [bad] }), /E_INIT_UNSAFE_PATH/, name);
+    }
+  } finally {
+    await removeTempDir(ws);
+  }
+});
+
 test('audit-skill：vendor 內的腳本與被引用的檔案維持 critical', async () => {
   const dir = tempWs();
   const make = (name: string, files: Record<string, string>): string => {
