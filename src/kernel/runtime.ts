@@ -383,6 +383,21 @@ const { parentPort } = require('node:worker_threads');
 const { types: utilTypes } = require('node:util');
 const vm = require('node:vm');
 
+function rejectDynamicImport() {
+  const e = new Error('禁止在零能力沙盒中使用動態 import()');
+  e.name = 'DeterministicViolationError';
+  e.code = 'RUNTIME_NONDETERMINISTIC_API';
+  throw e;
+}
+
+// 捕獲任何沙盒內企圖逃逸的非同步未處理拒絕（例如動態 import()），禁止將錯誤洩漏並拖垮主行程
+process.on('unhandledRejection', () => {
+  // 標記並吞下閒置期間的孤立微任務拒絕；由同步入口與 importModuleDynamically 把關
+});
+process.on('uncaughtException', () => {
+  process.exit(1);
+});
+
 function readSafeOwnStringProp(obj, prop) {
   const desc = Object.getOwnPropertyDescriptor(obj, prop);
   return desc && 'value' in desc && typeof desc.value === 'string' ? desc.value : undefined;
@@ -636,11 +651,15 @@ parentPort.on('message', (req) => {
 
     const actionsObj = vm.runInContext('Object.create(null)', ctx, { timeout: timeoutMs });
     for (const [name, code] of Object.entries(actionSources || {})) {
-      const actScript = new vm.Script('"use strict"; (\\n' + code + '\\n)');
+      const actScript = new vm.Script('"use strict"; (\\n' + code + '\\n)', {
+        importModuleDynamically: rejectDynamicImport,
+      });
       actionsObj[name] = actScript.runInContext(ctx, { timeout: timeoutMs });
     }
 
-    const userScript = new vm.Script('"use strict"; (\\n' + sourceCode + '\\n)');
+    const userScript = new vm.Script('"use strict"; (\\n' + sourceCode + '\\n)', {
+      importModuleDynamically: rejectDynamicImport,
+    });
     let userFn;
     try {
       userFn = userScript.runInContext(ctx, { timeout: timeoutMs });
@@ -978,15 +997,25 @@ function executeInLockedVmFallback<TState = unknown>(input: {
       armError: (errVal: unknown) => void;
     };
 
+    const rejectFallbackDynamicImport = () => {
+      throw new RuntimeSecurityError(
+        'RUNTIME_NONDETERMINISTIC_API',
+        '禁止在確定性同步沙盒中使用動態 import()',
+      );
+    };
     const actionsObj = vm.runInContext('Object.create(null)', ctx, {
       timeout: input.timeoutMs,
     }) as Record<string, unknown>;
     for (const [name, code] of Object.entries(input.availableActions ?? {})) {
-      const actScript = new vm.Script(`"use strict"; (\n${code}\n)`);
+      const actScript = new vm.Script(`"use strict"; (\n${code}\n)`, {
+        importModuleDynamically: rejectFallbackDynamicImport as never,
+      });
       actionsObj[name] = actScript.runInContext(ctx, { timeout: input.timeoutMs });
     }
 
-    const userScript = new vm.Script(`"use strict"; (\n${input.sourceCode}\n)`);
+    const userScript = new vm.Script(`"use strict"; (\n${input.sourceCode}\n)`, {
+      importModuleDynamically: rejectFallbackDynamicImport as never,
+    });
     let userFn: unknown;
     try {
       userFn = userScript.runInContext(ctx, { timeout: input.timeoutMs });
@@ -1253,6 +1282,7 @@ interface PooledWorkerEntry {
   worker: Worker;
   maxMemoryMb: number;
   busy: boolean;
+  dead: boolean;
 }
 
 /**
@@ -1269,6 +1299,14 @@ export class ZeroCapabilityWorkerPool {
     this.maxIdlePerBucket = Math.max(1, maxIdlePerBucket);
   }
 
+  private evictEntry(entry: PooledWorkerEntry): void {
+    entry.dead = true;
+    const bucket = this.idleBuckets.get(entry.maxMemoryMb);
+    if (!bucket) return;
+    const idx = bucket.indexOf(entry);
+    if (idx !== -1) bucket.splice(idx, 1);
+  }
+
   private spawnWorker(maxMemoryMb: number): PooledWorkerEntry {
     const worker = new Worker(POOLED_ISOLATED_WORKER_SCRIPT, {
       eval: true,
@@ -1278,13 +1316,25 @@ export class ZeroCapabilityWorkerPool {
         maxYoungGenerationSizeMb: Math.max(8, Math.floor(maxMemoryMb / 4)),
       },
     });
-    return { worker, maxMemoryMb, busy: true };
+    const entry: PooledWorkerEntry = { worker, maxMemoryMb, busy: true, dead: false };
+    // 常駐底層防線：任何閒置 Worker 出現遲到錯誤或異常退出皆由池端靜默回收銷毀，絕不拖垮主行程
+    worker.on('error', () => {
+      this.evictEntry(entry);
+      if (!entry.busy) {
+        void worker.terminate();
+      }
+    });
+    worker.on('exit', () => {
+      this.evictEntry(entry);
+    });
+    return entry;
   }
 
   private acquire(maxMemoryMb: number): PooledWorkerEntry {
     const bucket = this.idleBuckets.get(maxMemoryMb);
     while (bucket && bucket.length > 0) {
       const entry = bucket.pop()!;
+      if (entry.dead) continue;
       entry.busy = true;
       entry.worker.ref();
       return entry;
@@ -1294,6 +1344,10 @@ export class ZeroCapabilityWorkerPool {
 
   private release(entry: PooledWorkerEntry): void {
     entry.busy = false;
+    if (entry.dead) {
+      void entry.worker.terminate();
+      return;
+    }
     let bucket = this.idleBuckets.get(entry.maxMemoryMb);
     if (!bucket) {
       bucket = [];
@@ -1531,6 +1585,12 @@ function assertSyncPureSourceCode(sourceCode: string): void {
     throw new RuntimeSecurityError(
       'RUNTIME_NONDETERMINISTIC_API',
       '禁止在確定性同步沙盒中使用 async 非同步函式或微任務排程',
+    );
+  }
+  if (/(?:^|[^\w$.])import\s*(?:\(|\.)/.test(skeleton)) {
+    throw new RuntimeSecurityError(
+      'RUNTIME_NONDETERMINISTIC_API',
+      '禁止在確定性同步沙盒中使用動態 import() 或 import.meta',
     );
   }
 }

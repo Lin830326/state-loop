@@ -179,7 +179,10 @@ export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState
     if (target === undefined) {
       throw new Error(`找不到版本 v${targetVersion} 的歷史快照`);
     }
-    this.currentVersion = targetVersion;
+    // 單調遞增 Append-Only 回滾（不刪除歷史快照、不重用版本號，防 ABA 過期覆寫）
+    const nextVersion = this.currentVersion + 1;
+    this.versions.set(nextVersion, structuredClone(target));
+    this.currentVersion = nextVersion;
     return structuredClone(target);
   }
 
@@ -359,7 +362,7 @@ export interface KernelTransaction<TState = unknown> {
   domain: string;
   tenantId: string;
   actorUserId: string;
-  mode: 'agent_code' | 'crystallized_action';
+  mode: 'agent_code' | 'crystallized_action' | 'direct_tx' | 'approval_gate';
   actionName?: string;
   goal: string;
   sourceCode: string;
@@ -619,7 +622,7 @@ export interface AlangFlowPolicy<TState = unknown> {
   trustedPublicKeys?: Record<string, PrincipalKind>;
 }
 
-export type OutboxStatus = 'pending' | 'delivered' | 'failed_retryable' | 'dead_letter';
+export type OutboxStatus = 'pending' | 'delivered' | 'failed_retryable' | 'dead_letter' | 'compensated';
 
 /** Transactional Outbox 領域無關出站事件紀錄 */
 export interface OutboxEffectRecord {

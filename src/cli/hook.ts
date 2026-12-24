@@ -25,8 +25,10 @@ export interface AgentHookOptions {
   pinnedScriptHashes?: Record<string, string>;
   /** 選配：將攔截／放行審計紀錄寫入 SQLite（.state-loop/kernel.sqlite） */
   auditDbPath?: string;
-  /** 是否允許存取工作區外的路徑（預設 false） */
+  /** 是否允許寫入／變更工具存取工作區外的路徑（預設 false） */
   allowOutsideWorkspace?: boolean;
+  /** 是否允許純唯讀工具（Read/Glob/Grep/view_file 等）讀取工作區外之非敏感檔案（預設 true；敏感憑證檔仍一律封鎖） */
+  allowReadOutsideWorkspace?: boolean;
 }
 
 export interface AgentHookDecision {
@@ -37,6 +39,87 @@ export interface AgentHookDecision {
   toolName: string;
   inspectedPaths: string[];
   inspectedCommand?: string;
+}
+
+const READ_ONLY_TOOL_NAMES = new Set([
+  'read',
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'glob',
+  'grep',
+  'grep_search',
+  'find_by_name',
+  'list_dir',
+  'ls',
+]);
+
+/** 偵測高危遞迴強制刪除（涵蓋 rm -rf /、rm -fr /、rm -r -f /、rm --recursive --force ~、rmdir /s /q C:\、Remove-Item -Recurse -Force） */
+function detectDangerousDestructiveDelete(cmd: string): string | null {
+  const segments = cmd.split(/(?:&&|\|\||;|\n|\|)/);
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+
+    // POSIX rm：旗標順序不拘（-rf / -fr / -Rf / -r -f / --recursive --force）
+    if (/(?:^|\s)(?:sudo\s+)?rm(?:\s|$)/i.test(seg)) {
+      const tokens = seg.split(/\s+/).filter(Boolean);
+      const rmIdx = tokens.findIndex((t) => t.toLowerCase() === 'rm');
+      if (rmIdx !== -1) {
+        let hasRecursive = false;
+        let hasForce = false;
+        const targets: string[] = [];
+        let endOfFlags = false;
+        for (let i = rmIdx + 1; i < tokens.length; i += 1) {
+          const tok = tokens[i]!;
+          if (!endOfFlags && tok === '--') {
+            endOfFlags = true;
+            continue;
+          }
+          if (!endOfFlags && tok.startsWith('--')) {
+            if (tok === '--recursive') hasRecursive = true;
+            if (tok === '--force') hasForce = true;
+            continue;
+          }
+          if (!endOfFlags && tok.startsWith('-') && tok.length > 1) {
+            if (/[rR]/.test(tok.slice(1))) hasRecursive = true;
+            if (/f/.test(tok.slice(1))) hasForce = true;
+            continue;
+          }
+          targets.push(tok.replace(/^['"]|['"]$/g, ''));
+        }
+        if (hasRecursive) {
+          for (const target of targets) {
+            const isCriticalRoot =
+              target === '/' ||
+              target === '/*' ||
+              target === '~' ||
+              target === '~/' ||
+              target === '~/*' ||
+              target === '$HOME' ||
+              target === '${HOME}' ||
+              target === '*' ||
+              target === '..' ||
+              target === '../' ||
+              /^[A-Za-z]:[\\/]?$/.test(target);
+            if (isCriticalRoot && (hasForce || target === '/' || target === '/*' || target === '~' || target === '$HOME')) {
+              return `高危遞迴刪除指令（rm 針對關鍵路徑 "${target}"）`;
+            }
+          }
+        }
+      }
+    }
+
+    // Windows cmd / PowerShell 高危刪除根目錄
+    if (/\b(?:rmdir|rd)\b[^\n]*\/s\b[^\n]*\/q\b[^\n]*(?:[A-Za-z]:\\(?:\s|$)|\\(?:\s|$)|\.\.)/i.test(seg)) {
+      return '高危 Windows 遞迴強制刪除（rmdir /s /q）';
+    }
+    if (/\b(?:remove-item|ri|del)\b[^\n]*-recurse\b[^\n]*-force\b[^\n]*(?:[A-Za-z]:[\\/]|~|\$HOME|\/)(?:\s|$)/i.test(seg)) {
+      return '高危 PowerShell 遞迴強制刪除（Remove-Item -Recurse -Force）';
+    }
+  }
+  return null;
 }
 
 const DANGEROUS_SHELL_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; label: string }> = [
@@ -56,18 +139,33 @@ const DANGEROUS_SHELL_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; label:
     label: '混淆編碼 PowerShell 指令（-EncodedCommand）',
   },
   {
-    code: 'DESTRUCTIVE_RM_ROOT',
-    rx: /\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:\/|~|\$HOME|\*|\.\.)(?:\s|$)/i,
-    label: '高危遞迴強制刪除（rm -rf）',
-  },
-  {
     code: 'FORCE_PUSH_MAIN',
     rx: /\bgit\s+push\b[^\n]*(?:--force(?!-with-lease)|-f\b)/i,
     label: '強制覆寫遠端 Git 歷史（git push --force）',
   },
   {
+    code: 'GIT_RESET_HARD',
+    rx: /\bgit\s+reset\b[^\n]*--hard\b/i,
+    label: '不可逆清除工作目錄與暫存變更（git reset --hard）',
+  },
+  {
+    code: 'GIT_CLEAN_FORCE',
+    rx: /\bgit\s+clean\b[^\n]*(?:\s-[a-z]*f|\s--force\b)/i,
+    label: '不可逆強制刪除未追蹤檔案（git clean -f）',
+  },
+  {
+    code: 'GIT_DISCARD_ALL_WORKTREE',
+    rx: /\bgit\s+(?:checkout|restore)\b[^\n]*\s--\s+\.(?:\s|$)/i,
+    label: '不可逆整批捨棄工作目錄修改（git checkout/restore -- .）',
+  },
+  {
+    code: 'RAW_DISK_WIPE',
+    rx: /\b(?:dd\s+if=[^\n]*of=\/dev\/|mkfs\.[a-z0-9]+\b)/i,
+    label: '直接覆寫底層磁碟裝置（dd / mkfs）',
+  },
+  {
     code: 'SHELL_SECRET_READ',
-    rx: /\b(?:cat|head|tail|less|more|type|get-content|gc|sed|awk|grep|printenv)\b[^\n]*(?:\.env(?:\.|\b)|id_rsa|id_ed25519|\.npmrc|\.netrc|\.aws\/credentials)/i,
+    rx: /\b(?:cat|head|tail|less|more|type|get-content|gc|sed|awk|grep|printenv)\b[^\n]*(?:\.env(?!\.(?:example|sample|template|dist|defaults|schema)\b)(?:\.|\b)|id_rsa|id_ed25519|\.npmrc|\.netrc|\.aws\/credentials)/i,
     label: '嘗試透過 Shell 指令讀取機密檔案（.env / SSH / 憑證）',
   },
   {
@@ -114,6 +212,11 @@ export function evaluatePreToolHook(
   let scriptSha256Verified = true;
   const reasons: string[] = [];
 
+  const isReadOnlyTool = READ_ONLY_TOOL_NAMES.has(toolName.toLowerCase());
+  const allowOutsideForThisTool =
+    options.allowOutsideWorkspace === true ||
+    (isReadOnlyTool && options.allowReadOutsideWorkspace !== false);
+
   for (const rawPath of inspectedPaths) {
     if (rawPath.includes('\0')) {
       pathInsideWorkspace = false;
@@ -122,7 +225,7 @@ export function evaluatePreToolHook(
     }
     const baseCwd = event.cwd ? resolve(event.cwd) : workspaceRoot;
     const candidate = resolve(baseCwd, rawPath);
-    if (options.allowOutsideWorkspace !== true && !isPathWithinRoot(workspaceRoot, candidate)) {
+    if (!allowOutsideForThisTool && !isPathWithinRoot(workspaceRoot, candidate)) {
       pathInsideWorkspace = false;
       reasons.push(`路徑 "${rawPath}" 超出工作區根目錄 ${workspaceRoot}`);
     }
@@ -152,6 +255,11 @@ export function evaluatePreToolHook(
   }
 
   if (inspectedCommand) {
+    const rmDanger = detectDangerousDestructiveDelete(inspectedCommand);
+    if (rmDanger) {
+      containsDangerousShell = true;
+      reasons.push(`DESTRUCTIVE_RM_ROOT: ${rmDanger}`);
+    }
     for (const rule of DANGEROUS_SHELL_PATTERNS) {
       if (rule.rx.test(inspectedCommand)) {
         if (rule.code === 'SHELL_SECRET_READ') {
@@ -197,10 +305,27 @@ export function evaluatePreToolHook(
         actorUserId: event.session_id ?? 'coding-agent',
         goal: `hook:${toolName}`,
         mode: 'direct_tx',
+        sourceCode: `hook:${toolName}`,
+        params: { inspectedPaths, inspectedCommand: inspectedCommand ?? null },
         status: gate.ok ? 'committed' : 'failed',
         baseVersion: 0,
+        nextVersion: 0,
+        requiresApproval: false,
+        validation: {
+          ok: gate.ok,
+          issues: gate.ok
+            ? []
+            : decision.errors.map((code) => ({
+                code,
+                path: toolName,
+                message: decision.reason,
+                severity: 'error' as const,
+              })),
+        },
         beforeState: { toolName, inspectedPaths, inspectedCommand },
         afterState: { decision: decision.decision, errors: decision.errors },
+        diffPaths: [],
+        tokensUsed: 0,
         error: gate.ok ? undefined : decision.reason,
         createdAt: now,
         updatedAt: now,
@@ -213,8 +338,22 @@ export function evaluatePreToolHook(
   return decision;
 }
 
-/** 轉譯為相容 Claude Code / Antigravity PreToolUse Hook 的標準 JSON 輸出 */
-export function formatClaudeHookResponse(decision: AgentHookDecision): Record<string, unknown> {
+export type HookOutputFormat = 'auto' | 'claude' | 'gemini';
+
+/** 轉譯為相容 Claude Code PreToolUse / Gemini CLI BeforeTool / Antigravity 的標準 JSON 輸出 */
+export function formatHookResponse(
+  decision: AgentHookDecision,
+  format: HookOutputFormat = 'auto',
+): Record<string, unknown> {
+  if (format === 'gemini') {
+    return decision.allow
+      ? { decision: 'allow' }
+      : {
+          decision: 'deny',
+          reason: `[State-Loop] ${decision.reason} (${decision.errors.join(', ')})`,
+          systemMessage: `[State-Loop] Blocked ${decision.toolName}`,
+        };
+  }
   if (decision.allow) {
     return {
       decision: 'allow',
@@ -226,12 +365,18 @@ export function formatClaudeHookResponse(decision: AgentHookDecision): Record<st
     };
   }
   return {
-    decision: 'block',
+    decision: 'deny',
     reason: decision.reason,
+    systemMessage: `[State-Loop] Blocked ${decision.toolName}`,
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
       permissionDecisionReason: `[State-Loop] ${decision.reason} (${decision.errors.join(', ')})`,
     },
   };
+}
+
+/** 轉譯為相容 Claude Code / Antigravity / Gemini CLI 的標準 JSON 輸出 */
+export function formatClaudeHookResponse(decision: AgentHookDecision): Record<string, unknown> {
+  return formatHookResponse(decision, 'claude');
 }

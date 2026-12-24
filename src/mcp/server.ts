@@ -17,7 +17,7 @@ import {
   invokeAttestedBridge,
   type AttestedExternalBridgeSpec,
 } from '../kernel/external-bridge.ts';
-import { StateKernel } from '../kernel/kernel.ts';
+import { StaleTransactionError, StateKernel } from '../kernel/kernel.ts';
 import {
   createDeclarativeRuleValidator,
   inferFieldLabelsFromSampleState,
@@ -38,7 +38,11 @@ import {
 } from '../kernel/skill-portability.ts';
 import { SqliteStateDriver } from '../kernel/sqlite-driver.ts';
 import { SqliteKernelStore } from '../kernel/store.ts';
-import type { StateDriver, StateValidator } from '../kernel/types.ts';
+import {
+  RemoteVersionConflictError,
+  type StateDriver,
+  type StateValidator,
+} from '../kernel/types.ts';
 
 // ============================================================================
 // State-Loop 零依賴標準 MCP Server（Model Context Protocol / JSON-RPC 2.0）
@@ -48,7 +52,7 @@ import type { StateDriver, StateValidator } from '../kernel/types.ts';
 // ============================================================================
 
 export const STATE_LOOP_MCP_SERVER_NAME = 'state-loop';
-export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.1';
+export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.2';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
 
 export interface McpJsonRpcRequest {
@@ -129,6 +133,8 @@ interface LoadedWorkspaceHandle {
   kernel: StateKernel<Record<string, unknown>>;
   packs: AlangRulePack[];
   detectedUntrustedPaths: string[];
+  /** 本 MCP Server 實例（單一視窗／會話）最後觀測或成功提交之版本號，用於防多視窗靜默互蓋 */
+  lastObservedVersion: number;
 }
 
 export interface StateLoopMcpServerOptions {
@@ -450,6 +456,15 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
           },
         },
         tokensUsed: { type: 'number', description: '選配：本次推論消耗之 Token 數' },
+        expectedVersion: {
+          type: 'number',
+          description:
+            '選配：樂觀鎖預期基底版本號；省略時預設採用本視窗最後觀測版本，若已被其他視窗推進將回傳 conflict 防止靜默覆寫',
+        },
+        forceOverwrite: {
+          type: 'boolean',
+          description: '選配：明確設為 true 時才跳過本視窗基底版本比對（預設 false）',
+        },
       },
     },
   },
@@ -923,6 +938,7 @@ export class StateLoopMcpServer {
       kernel,
       packs,
       detectedUntrustedPaths: inferred.allProtectedPaths,
+      lastObservedVersion: driver.getCurrentVersion(),
     };
     this.handles.set(workspaceDir, handle);
     return handle;
@@ -1114,10 +1130,12 @@ export class StateLoopMcpServer {
       }
     }
 
+    const currentVersion = handle.driver.getCurrentVersion();
+    handle.lastObservedVersion = currentVersion;
     return {
       workspaceDir,
       domain: ctx.domain,
-      currentVersion: handle.driver.getCurrentVersion(),
+      currentVersion,
       state: compact ? stateSummary : ctx.state,
       rulesSource: compact
         ? ctx.rulesSource.map((r) => ({ name: r.name, chars: r.source.length }))
@@ -1157,23 +1175,70 @@ export class StateLoopMcpServer {
     const mergedParams = { ...userParams, ...built.params };
     const tokensUsed = typeof args.tokensUsed === 'number' ? args.tokensUsed : 0;
 
-    const res = await handle.kernel.fulfill({
-      actor,
-      goal,
-      params: mergedParams,
-      maxAttempts: 1,
-      planner: async () => ({
-        transformCode: built.code,
-        tokensUsed,
-      }),
-    });
+    // 樂觀鎖防多視窗靜默互蓋：預設比對本視窗最後觀測版本（或呼叫端明示之 expectedVersion）
+    const explicitExpected =
+      typeof args.expectedVersion === 'number' && Number.isInteger(args.expectedVersion)
+        ? args.expectedVersion
+        : undefined;
+    const expectedVersion =
+      explicitExpected !== undefined
+        ? explicitExpected
+        : args.forceOverwrite === true
+          ? undefined
+          : handle.lastObservedVersion;
+
+    const liveVersion = handle.driver.getCurrentVersion();
+    if (expectedVersion !== undefined && liveVersion !== expectedVersion) {
+      return {
+        ok: false,
+        status: 'conflict',
+        code: 'E_STALE_WORKSPACE_VERSION',
+        expectedVersion,
+        actualVersion: liveVersion,
+        currentVersion: liveVersion,
+        error: `工作區版本衝突：本視窗最後觀測版本為 v${expectedVersion}，但其他視窗或進程已將狀態推進至 v${liveVersion}。請先呼叫 sl_get_context 讀取最新狀態後再提交。`,
+      };
+    }
+
+    let res;
+    try {
+      res = await handle.kernel.fulfill({
+        actor,
+        goal,
+        params: mergedParams,
+        maxAttempts: 1,
+        planner: async () => ({
+          transformCode: built.code,
+          tokensUsed,
+        }),
+      });
+    } catch (err) {
+      if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError) {
+        const latestVer = handle.driver.getCurrentVersion();
+        return {
+          ok: false,
+          status: 'conflict',
+          code: 'E_STALE_WORKSPACE_VERSION',
+          expectedVersion: expectedVersion ?? liveVersion,
+          actualVersion: latestVer,
+          currentVersion: latestVer,
+          error: `併發版本衝突：其他視窗或進程已搶先推進至 v${latestVer}（${err.message}）。請先呼叫 sl_get_context 後再重試。`,
+        };
+      }
+      throw err;
+    }
+
+    const afterVersion = handle.driver.getCurrentVersion();
+    if (res.tx.status === 'committed') {
+      handle.lastObservedVersion = afterVersion;
+    }
 
     return {
       ok: res.tx.status === 'committed',
       txId: res.tx.txId,
       status: res.tx.status,
       route: res.route,
-      currentVersion: handle.driver.getCurrentVersion(),
+      currentVersion: afterVersion,
       diffPaths: res.tx.diffPaths,
       error: res.tx.error,
       validation: res.tx.validation,
@@ -1200,9 +1265,12 @@ export class StateLoopMcpServer {
         ? await handle.kernel.rollbackTo(args.targetVersion, actor, reason)
         : await handle.kernel.undo(actor, reason);
 
+    const afterUndoVersion = handle.driver.getCurrentVersion();
+    handle.lastObservedVersion = afterUndoVersion;
+
     return {
       ok: true,
-      currentVersion: handle.driver.getCurrentVersion(),
+      currentVersion: afterUndoVersion,
       reason,
       restoredState: restored,
     };

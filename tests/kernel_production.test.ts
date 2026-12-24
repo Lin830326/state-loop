@@ -329,9 +329,10 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
       assert.equal(erpCalls, 2);
       assert.equal(webhookCalls, 2);
 
-      // === 第三階段：一鍵 Rollback 回 v0 自動排入補償事件，派發執行 compensate() ===
+      // === 第三階段：一鍵 Rollback 單調遞增還原 v0 狀態並自動排入補償事件 ===
+      const verBeforeRb = app2.driver.getCurrentVersion();
       await app2.kernel.rollbackTo(0, FINANCE_LEAD, '本期估驗退件衝正');
-      assert.equal(app2.driver.getCurrentVersion(), 0);
+      assert.equal(app2.driver.getCurrentVersion(), verBeforeRb + 1);
 
       const pendingComp = app2.kernel.listOutboxEffects('tenant-alpha', 'pending');
       assert.equal(pendingComp.length, 1);

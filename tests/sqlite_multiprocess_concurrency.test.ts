@@ -163,10 +163,20 @@ test('SqliteStateDriver：單進程跨實例共享同一 SQLite 檔零腦裂與 
     assert.equal(driverA.getCurrentVersion(), 2);
     assert.deepEqual(await driverA.readState(ADMIN_ACTOR), { count: 15 });
 
-    // Undo 回滾至 v1，雙實例一致回退
+    // 單調遞增 Undo：將 v1 狀態還原為全新 v3（永不重用 v2），雙實例一致並拒絕過期 ABA 寫入
     const rolled = await kernelA.undo(ADMIN_ACTOR, 'verify cross-handle undo');
     assert.deepEqual(rolled, { count: 10 });
-    assert.equal(driverB.getCurrentVersion(), 1);
+    assert.equal(driverB.getCurrentVersion(), 3);
+    assert.deepEqual(await driverB.readState(ADMIN_ACTOR), { count: 10 });
+    await assert.rejects(
+      () =>
+        driverB.commitState(
+          { count: 777 },
+          { version: 2, actor: ADMIN_ACTOR, summary: 'stale ABA overwrite attempt' },
+        ),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'REMOTE_VERSION_CONFLICT',
+    );
 
     kernelA.close();
     kernelB.close();

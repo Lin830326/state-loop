@@ -20,7 +20,8 @@ export interface SkillAuditFinding {
 
 export interface SkillAuditReport {
   ok: boolean;
-  verdict: 'clean' | 'warning' | 'critical';
+  verdict: 'no_known_patterns_found' | 'warning' | 'critical';
+  caveat: string;
   target: string;
   filesScanned: number;
   findings: SkillAuditFinding[];
@@ -218,11 +219,13 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
 
   const hasCritical = findings.some((f) => f.severity === 'critical');
   const hasWarning = findings.some((f) => f.severity === 'warning');
-  const verdict = hasCritical ? 'critical' : hasWarning ? 'warning' : 'clean';
+  const verdict = hasCritical ? 'critical' : hasWarning ? 'warning' : 'no_known_patterns_found';
 
   return {
     ok: !hasCritical,
     verdict,
+    caveat:
+      'Static pattern scan only; zero known-pattern findings do not prove a skill is safe. Always review scripts and run untrusted skills inside an isolated sandbox.',
     target: abs,
     filesScanned: files.length,
     findings,

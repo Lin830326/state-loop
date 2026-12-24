@@ -36,7 +36,7 @@ test('PreToolUse Hook：攔截工作區外路徑、.env 讀取、curl|bash 與�
     );
     assert.equal(envDec.allow, false);
     assert.ok(envDec.errors.includes('E_SECRET_FILE_ACCESS_DENIED'));
-    assert.equal(formatClaudeHookResponse(envDec).decision, 'block');
+    assert.equal(formatClaudeHookResponse(envDec).decision, 'deny');
 
     // 3. ../ 越界路徑必拒
     const escapeDec = evaluatePreToolHook(
@@ -101,7 +101,8 @@ test('audit-skill：檢出 skills.sh 風格供應鏈投毒（隱形 Unicode + ir
   try {
     const cleanReport = auditSkillTarget(join(cleanDir, 'SKILL.md'));
     assert.equal(cleanReport.ok, true);
-    assert.equal(cleanReport.verdict, 'clean');
+    assert.equal(cleanReport.verdict, 'no_known_patterns_found');
+    assert.ok(cleanReport.caveat.includes('do not prove'));
     assert.equal(Object.keys(cleanReport.sha256Manifest).length, 1);
 
     const poisonReport = auditSkillTarget(join(poisonDir, 'SKILL.md'));

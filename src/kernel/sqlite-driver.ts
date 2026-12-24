@@ -132,7 +132,7 @@ export class SqliteStateDriver<TState = unknown> implements StateDriver<TState> 
     actor: ActorContext,
     _reason: string,
   ): Promise<TState> {
-    const restoredFull = this.store.runAtomic(() => {
+    const res = this.store.runAtomic(() => {
       const currentVersion = this.store.getLatestVersionNumber(this.domain);
       if (targetVersion < 0 || targetVersion >= currentVersion) {
         throw new Error(
@@ -143,10 +143,23 @@ export class SqliteStateDriver<TState = unknown> implements StateDriver<TState> 
       if (target === undefined) {
         throw new Error(`找不到版本 v${targetVersion} 的狀態快照`);
       }
-      this.store.pruneVersionsAfter(this.domain, targetVersion);
-      return target;
+      // 單調遞增 Append-Only 回滾（永不刪歷史、永不重用舊版本號，徹底消除 ABA 覆寫漏洞）
+      const nextVersion = currentVersion + 1;
+      const cas = this.store.saveVersionCas(
+        this.domain,
+        currentVersion,
+        nextVersion,
+        structuredClone(target),
+      );
+      return { cas, target, currentVersion, nextVersion };
     });
-    return this.scopeFilter ? structuredClone(this.scopeFilter(restoredFull, actor)) : restoredFull;
+    if (!res.cas.ok) {
+      throw new RemoteVersionConflictError(
+        `SQLite 回滾樂觀鎖衝突：預期基底 v${res.currentVersion} 以寫入還原版 v${res.nextVersion}，但最新為 v${res.cas.actualVersion}`,
+        { expectedVersion: res.currentVersion, actualVersion: res.cas.actualVersion },
+      );
+    }
+    return this.scopeFilter ? structuredClone(this.scopeFilter(res.target, actor)) : res.target;
   }
 
   getVersionState(version: number): TState | undefined {

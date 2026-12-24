@@ -2626,17 +2626,22 @@ export class StateKernel<TState = unknown> {
       this.fencingSequencer.assertFresh(scope, incomingFencingToken);
     }
 
+    const { version: prevVersion } = await this.resolveDriverVersion(actor);
     const restored = await this.driver.rollbackState(targetVersion, actor, reason);
+    const afterRollbackVersion = this.driver.getCurrentVersion();
     const rollbackFencing =
       incomingFencingToken !== undefined
         ? this.fencingSequencer.validateAndAdvance(scope, incomingFencingToken)
         : this.fencingSequencer.issueNext(scope);
 
-    this.store.pruneVersionsAfter(this.driver.domain, targetVersion);
+    // 單調遞增回滾：保留所有歷史版本並持久化新還原快照，絕不刪除歷史或重用舊版本號
+    if (!(this.driver as { storeBackedVersions?: boolean }).storeBackedVersions) {
+      this.store.saveVersion(this.driver.domain, afterRollbackVersion, restored);
+    }
     this.store.saveWatermark?.({
       domain: this.driver.domain,
       tenantId: actor.tenantId,
-      currentVersion: targetVersion,
+      currentVersion: afterRollbackVersion,
       lastFencingToken: rollbackFencing,
       activeSpecHash: computeRulePacksDigest(this.rulePacksData),
       casMerkleRoot: this.lastCasMerkleRoot,
@@ -2644,7 +2649,12 @@ export class StateKernel<TState = unknown> {
     });
 
     for (const tx of this.transactions.values()) {
-      if (tx.tenantId === actor.tenantId && tx.status === 'committed' && tx.nextVersion > targetVersion) {
+      if (
+        tx.tenantId === actor.tenantId &&
+        tx.status === 'committed' &&
+        tx.nextVersion > targetVersion &&
+        tx.nextVersion <= prevVersion
+      ) {
         tx.status = 'rolled_back';
         tx.updatedAt = new Date().toISOString();
         this.store.saveTransaction(tx);
@@ -2660,6 +2670,7 @@ export class StateKernel<TState = unknown> {
       if (
         !eff.isCompensation &&
         eff.version > targetVersion &&
+        eff.version <= prevVersion &&
         (eff.status === 'pending' || eff.status === 'failed_retryable')
       ) {
         eff.status = 'dead_letter';
@@ -2674,7 +2685,7 @@ export class StateKernel<TState = unknown> {
       status: 'delivered',
     });
     for (const eff of delivered) {
-      if (eff.isCompensation || eff.version <= targetVersion) continue;
+      if (eff.isCompensation || eff.version <= targetVersion || eff.version > prevVersion) continue;
       if (!this.hasCompensatorForEffect(eff.effectName)) continue;
 
       this.effectSeq += 1;

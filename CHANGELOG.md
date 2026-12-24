@@ -4,6 +4,18 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [0.9.2] - 2026-12-24
+
+### Security & Reliability Fixes (Hardening Release)
+- **Eliminate Dynamic `import()` Host-Process Crash (`src/kernel/runtime.ts`, `src/kernel/ssi-runtime.ts`)** — Blocks dynamic `import()` and `import.meta` statically, adds fail-closed `importModuleDynamically` callbacks on all `vm.Script` instances, traps stray `unhandledRejection` inside sandbox Workers, and attaches permanent pool-level `error`/`exit` eviction handlers so no guest transform can ever crash the host Node.js process.
+- **Monotonic Append-Only Rollback (`src/kernel/sqlite-driver.ts`, `src/kernel/types.ts`, `src/kernel/kernel.ts`)** — `undo()` and `rollbackTo()` now append the restored snapshot at `currentVersion + 1` instead of pruning history and reusing old version numbers, eliminating ABA stale-write overwrites and preserving full version audit trails.
+- **Fail-Closed `ToolFirewall` Retry Lock (`src/firewall/tool-firewall.ts`)** — Any external execution failure (including HTTP 500/502/503 or mid-flight crashes) now defaults to locking the `idempotencyKey` in `unknown_state_in_flight` (`pending`) to prevent double payments on retry unless reconciled via `reconcile()` or explicitly opted in via `isSafeToRetryWithoutReconcile` (which acquires an atomic lock before retrying).
+- **MCP Server Multi-Window Optimistic Lock (`src/mcp/server.ts`)** — `sl_commit` now tracks per-handle `lastObservedVersion` and supports explicit `expectedVersion` / `forceOverwrite`, rejecting stale writes from competing windows with structured `{ ok: false, status: 'conflict', code: 'E_STALE_WORKSPACE_VERSION' }` instead of silently overwriting each other.
+- **Hardened `PreToolUse` Hook & Honest `audit-skill` Verdict (`src/cli/hook.ts`, `src/cli.ts`, `src/cli/audit-skill.ts`, `src/entries/firewall.ts`)** — Catches `rm -fr /`, `rm -r -f ~`, `rm --recursive --force /`, `git reset --hard`, `git clean -f`, and `git checkout -- .`; exempts `.env.example`/`.sample`/`.template` and non-secret read-only inspection outside workspace (`allowReadOutsideWorkspace: true` by default) to cut false rejections; aligns CLI JSON output & exit-0 protocol with Claude Code `PreToolUse` & Gemini CLI `BeforeTool`; renames static scan verdict from `clean` to `no_known_patterns_found` with explicit `caveat`; exports hook & skill-audit APIs directly from `state-loop/firewall`.
+- **Standalone Zero-Dep `.d.ts` Declarations (`scripts/build-dist.ts`, `src/entries/core.ts`)** — Generates self-contained `.d.ts` files for all 8 subpath exports with zero `.ts` import specifiers and zero `@types/node` leakage, fixing `TS5097` / `TS2591` errors in standard `tsc --noEmit` consumer projects (verified under TypeScript 7 with `skipLibCheck: false`).
+
+---
+
 ## [0.9.1] - 2026-12-24
 
 ### Fixed

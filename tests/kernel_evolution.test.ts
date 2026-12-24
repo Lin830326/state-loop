@@ -191,10 +191,10 @@ test('軟體 A（內嵌非線性時間軸剪輯器）：.alang 原文可見 + �
       true,
     );
 
-    // 6. 一鍵 Undo 退回前一版本
+    // 6. 一鍵 Undo 單調遞增還原至前一版本狀態（版本號 +1 不重用）
     const verBeforeUndo = app.driver.getCurrentVersion();
     await app.kernel.undo(EDITOR, '還原音量調整');
-    assert.equal(app.driver.getCurrentVersion(), verBeforeUndo - 1);
+    assert.equal(app.driver.getCurrentVersion(), verBeforeUndo + 1);
   } finally {
     await app.dispose();
   }
@@ -293,10 +293,11 @@ test('軟體 B（內嵌工程估驗請款核銷）：同一 StateKernel 換掛 l
     assert.equal(replayTx.tokensUsed, 0);
     assert.equal(replayTx.status, 'staged');
 
-    // 5. 一鍵 Rollback 回 v0
+    // 5. 一鍵 Rollback 單調遞增還原 v0 狀態
+    const verBeforeRollback = app.driver.getCurrentVersion();
     const restored = await app.kernel.rollbackTo(0, APPROVER, '期末重新結算');
     assert.equal(restored.claims.length, 2);
-    assert.equal(app.driver.getCurrentVersion(), 0);
+    assert.equal(app.driver.getCurrentVersion(), verBeforeRollback + 1);
   } finally {
     await app.dispose();
   }

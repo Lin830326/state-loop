@@ -139,7 +139,8 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
       restoredState: { budget: number };
     };
     assert.equal(undoData.ok, true);
-    assert.equal(undoData.currentVersion, 0);
+    // 單調遞增回滾：v1 還原 v0 狀態後推進為 v2（絕不重用舊版本號）
+    assert.equal(undoData.currentVersion, 2);
     assert.equal(undoData.restoredState.budget, 1000);
   } finally {
     await inspector.stop();

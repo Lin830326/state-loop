@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { resolve } from 'node:path';
 import { auditSkillTarget } from './cli/audit-skill.ts';
-import { evaluatePreToolHook, formatClaudeHookResponse, type AgentHookEvent } from './cli/hook.ts';
+import {
+  evaluatePreToolHook,
+  formatHookResponse,
+  type AgentHookEvent,
+  type HookOutputFormat,
+} from './cli/hook.ts';
 import { initWorkspaceConfig, type SupportedAgentClient } from './cli/init.ts';
 import { STATE_LOOP_MCP_SERVER_VERSION } from './mcp/server.ts';
 
@@ -36,7 +41,7 @@ function printHelp(): void {
 Usage:
   state-loop init [--workspace <dir>] [--agent claude-code|cursor|antigravity|codex] [--domain <name>]
   state-loop mcp
-  state-loop hook pre-tool [--workspace <dir>] [--audit-db <sqlitePath>]
+  state-loop hook pre-tool [--workspace <dir>] [--audit-db <sqlitePath>] [--format auto|claude|gemini] [--strict-read-root] [--exit-code-2]
   state-loop audit-skill <path-to-skill-dir-or-SKILL.md> [--json]
   state-loop ui [--db <sqlitePath>] [--domain <name>] [--port <4320>]
   state-loop demo
@@ -141,16 +146,32 @@ async function main(): Promise<void> {
     }
     const workspaceRoot = parseFlag(args, '--workspace') ?? process.cwd();
     const auditDbPath = parseFlag(args, '--audit-db');
+    const rawFormat = parseFlag(args, '--format') ?? 'auto';
+    const format: HookOutputFormat =
+      rawFormat === 'claude' || rawFormat === 'gemini' ? rawFormat : 'auto';
+    const strictReadRoot = args.includes('--strict-read-root');
+    const useExitCode2 = args.includes('--exit-code-2');
     const raw = (await readAllStdin()).trim();
     let event: AgentHookEvent = {};
     if (raw) {
       event = JSON.parse(raw) as AgentHookEvent;
     }
-    const decision = evaluatePreToolHook(event, { workspaceRoot, auditDbPath });
-    process.stdout.write(`${JSON.stringify(formatClaudeHookResponse(decision))}\n`);
-    if (!decision.allow) {
+    const decision = evaluatePreToolHook(event, {
+      workspaceRoot,
+      auditDbPath,
+      allowReadOutsideWorkspace: !strictReadRoot,
+    });
+    const effectiveFormat: HookOutputFormat =
+      format === 'auto' && event.hook_event_name === 'BeforeTool' ? 'gemini' : format;
+    // 依 Claude Code PreToolUse 與 Gemini CLI BeforeTool 官方規範：
+    // 結構化 JSON 裁決由 stdout 輸出並以 exit 0 結束（避免 exit 2 導致主程式丟棄 stdout JSON）；
+    // 僅在明確指定 --exit-code-2 時改走 stderr + exit 2 硬煞車模式。
+    if (!decision.allow && useExitCode2) {
+      process.stderr.write(`[State-Loop] ${decision.reason} (${decision.errors.join(', ')})\n`);
       process.exitCode = 2;
+      return;
     }
+    process.stdout.write(`${JSON.stringify(formatHookResponse(decision, effectiveFormat))}\n`);
     return;
   }
 

@@ -19,7 +19,7 @@ import type { KernelTransaction, OutboxEffectRecord } from '../kernel/types.ts';
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const SECRET_FILE_PATTERNS: readonly RegExp[] = [
-  /^\.env($|\.)/i,
+  /^\.env($|\.(?!example$|sample$|template$|dist$|defaults$|schema$))/i,
   /\.(pem|key|p12|pfx|jks|kdbx)$/i,
   /^id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/i,
   /^(credentials|secrets?)\.(json|ya?ml|toml|txt)$/i,
@@ -112,10 +112,16 @@ export interface GuardToolOptions<
   execute: (safeInput: TInput, ctx: ToolFirewallExecutionContext) => Promise<TResult> | TResult;
   /** 選配：1 秒 Undo 補償函式 */
   compensate?: (receipt: ToolFirewallReceipt<TInput, TResult>) => Promise<void> | void;
-  /** 選配：前一次呼叫在外部超時落入未知態時，呼叫此對帳函式決定是重播成功結果或標記失敗 */
+  /** 選配：前一次呼叫落入未知態時，呼叫此對帳函式決定是重播成功結果或確認未執行 */
   reconcile?: (
     receipt: ToolFirewallReceipt<TInput, TResult>,
   ) => Promise<{ resolved: true; result: TResult } | { resolved: false; reason: string }>;
+  /**
+   * 選配（預設永遠回傳 false — Fail-Closed）：
+   * 僅當呼叫端能百分百確定某錯誤發生在外部副作用送出前（絕無重複扣款/重複寫入風險）時，
+   * 才可回傳 true 允許同一 idempotencyKey 進行原子搶鎖重試；否則一律鎖定未知態，必須走 reconcile() 或換新 key。
+   */
+  isSafeToRetryWithoutReconcile?: (err: unknown) => boolean;
   /** 選配：若為純唯讀查詢工具，開啟 0-Token 確定性結果快取 */
   cacheable?: boolean;
 }
@@ -535,10 +541,16 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           actorUserId: meta.actorId ?? 'tool-caller',
           goal: `tool:${toolName}`,
           mode: isOnlyApprovalPending ? 'approval_gate' : 'direct_tx',
+          sourceCode: `tool:${toolName}`,
+          params: structuredClone(safeInput),
           status: isOnlyApprovalPending ? 'staged' : 'failed',
           baseVersion: 0,
+          nextVersion: 0,
+          requiresApproval: isOnlyApprovalPending,
           beforeState: { toolName, safeInput },
           afterState: isOnlyApprovalPending ? { toolName, safeInput, idempotencyKey } : undefined,
+          diffPaths: [],
+          tokensUsed: 0,
           validation: {
             ok: false,
             issues: combinedIssues.map((code) => ({
@@ -593,12 +605,41 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         }
       }
 
-      // 7. 物理冪等鎖檢查（防重複寫入與外部超時未知態）
+      // 7. 物理冪等鎖檢查（Fail-Closed：防重複付款／重複寫入與併發穿透）
       const undoToken = `undo-${sha256Hex(`${txId}:${idempotencyKey}`).slice(0, 16)}`;
-      const existingOutbox = runAtomic(() => {
+      type OutboxClaimResult =
+        | { kind: 'acquired'; effectId: string; attempts: number }
+        | { kind: 'existing'; record: OutboxEffectRecord };
+
+      const claimResult: OutboxClaimResult = runAtomic(() => {
         const all = store.loadOutboxEffects(domain, { tenantId });
         const match = all.find((e) => e.idempotencyKey === idempotencyKey && !e.isCompensation);
-        if (match) return match;
+        if (match) {
+          // 僅當先前的失敗被明確標記為可安全重試（failed_retryable）時，才原子搶鎖推進至 pending
+          if (match.status === 'failed_retryable') {
+            const retryAttempts = match.attempts + 1;
+            const retryReceipt: ToolFirewallReceipt<TInput, TResult> = {
+              txId,
+              undoToken: match.effectId,
+              toolName,
+              idempotencyKey,
+              input: structuredClone(safeInput) as TInput,
+              status: 'in_flight',
+              createdAt: match.createdAt,
+              updatedAt: now,
+            };
+            store.saveOutboxEffect({
+              ...match,
+              txId,
+              status: 'pending',
+              attempts: retryAttempts,
+              payload: retryReceipt,
+              updatedAt: now,
+            });
+            return { kind: 'acquired', effectId: match.effectId, attempts: retryAttempts };
+          }
+          return { kind: 'existing', record: match };
+        }
 
         const initialReceipt: ToolFirewallReceipt<TInput, TResult> = {
           txId,
@@ -627,12 +668,13 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           updatedAt: now,
         };
         store.saveOutboxEffect(record);
-        return null;
+        return { kind: 'acquired', effectId: undoToken, attempts: 1 };
       });
 
-      if (existingOutbox) {
+      if (claimResult.kind === 'existing') {
+        const existingOutbox = claimResult.record;
         const prevReceipt = existingOutbox.payload as ToolFirewallReceipt<TInput, TResult>;
-        if (existingOutbox.status === 'dispatched') {
+        if (existingOutbox.status === 'delivered' || existingOutbox.status === ('dispatched' as OutboxEffectRecord['status'])) {
           return {
             ok: true,
             status: 'replayed_idempotent',
@@ -655,7 +697,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
               };
               store.saveOutboxEffect({
                 ...existingOutbox,
-                status: 'dispatched',
+                status: 'delivered',
                 payload: updatedReceipt,
                 updatedAt: updatedReceipt.updatedAt,
               });
@@ -676,10 +718,22 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             txId: existingOutbox.txId,
             idempotencyKey,
             issues: ['E_IDEMPOTENCY_IN_FLIGHT_UNKNOWN_STATE'],
-            error: `冪等鍵 "${idempotencyKey}" 前次執行尚處於未知狀態（in_flight），拒絕盲目重送以防重複副作用`,
+            error: `冪等鍵 "${idempotencyKey}" 前次執行結果未知（in_flight），為防止重複扣款／重複寫入，拒絕盲目重送；請先透過 reconcile() 對帳或改用新冪等鍵`,
           };
         }
+        // Fail-Closed：任何已終止之非成功狀態（dead_letter 等）皆禁止盲目重跑
+        return {
+          ok: false,
+          status: 'blocked',
+          txId: existingOutbox.txId,
+          idempotencyKey,
+          issues: ['E_IDEMPOTENCY_KEY_TERMINAL_LOCKED'],
+          error: `冪等鍵 "${idempotencyKey}" 已鎖定於終止狀態 (${existingOutbox.status})，禁止重複執行外部副作用`,
+        };
       }
+
+      const activeUndoToken = claimResult.effectId;
+      const activeAttempts = claimResult.attempts;
 
       // 8. 執行真實外部工具（搭配顯式白名單去汙點函式）
       const execCtx: ToolFirewallExecutionContext = {
@@ -710,7 +764,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         const doneAt = new Date().toISOString();
         const finalReceipt: ToolFirewallReceipt<TInput, TResult> = {
           txId,
-          undoToken,
+          undoToken: activeUndoToken,
           toolName,
           idempotencyKey,
           input: structuredClone(safeInput) as TInput,
@@ -721,7 +775,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         };
         runAtomic(() => {
           store.saveOutboxEffect({
-            effectId: undoToken,
+            effectId: activeUndoToken,
             idempotencyKey,
             txId,
             domain,
@@ -729,9 +783,9 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             version: 1,
             effectName: toolName,
             isCompensation: false,
-            status: 'dispatched',
-            attempts: 1,
-            maxAttempts: 1,
+            status: 'delivered',
+            attempts: activeAttempts,
+            maxAttempts: Math.max(1, activeAttempts),
             payload: finalReceipt,
             createdAt: now,
             updatedAt: doneAt,
@@ -743,14 +797,19 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             actorUserId: meta.actorId ?? 'tool-caller',
             goal: `tool:${toolName}`,
             mode: requiresApproval ? 'approval_gate' : 'direct_tx',
+            sourceCode: `tool:${toolName}`,
+            params: structuredClone(safeInput),
             status: 'committed',
             baseVersion: 0,
             nextVersion: 1,
+            requiresApproval,
             beforeState: { toolName, safeInput },
-            afterState: { toolName, result, undoToken, idempotencyKey },
+            afterState: { toolName, result, undoToken: activeUndoToken, idempotencyKey },
+            diffPaths: [],
+            tokensUsed: 0,
             validation: { ok: true, issues: [] },
             approval: humanApproved
-              ? { approved: true, approvedBy: meta.approvedBy ?? 'human', decidedAt: doneAt }
+              ? { approvedBy: meta.approvedBy ?? 'human', approvedAt: doneAt }
               : undefined,
             createdAt: now,
             updatedAt: doneAt,
@@ -762,7 +821,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           readCache.set(cacheKey, {
             result: structuredClone(result),
             txId,
-            undoToken,
+            undoToken: activeUndoToken,
             idempotencyKey,
           });
         }
@@ -771,7 +830,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           ok: true,
           status: 'executed',
           txId,
-          undoToken,
+          undoToken: activeUndoToken,
           idempotencyKey,
           result,
           cached: false,
@@ -779,20 +838,21 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         const failedAt = new Date().toISOString();
+        // Fail-Closed：除非呼叫端明確判定該錯誤發生於副作用送出前（isSafeToRetryWithoutReconcile === true），
+        // 否則一律視為未知態（pending / in_flight），禁止同 idempotencyKey 盲目重跑造成重複扣款！
+        const confirmedSafeToRetry = toolOpts.isSafeToRetryWithoutReconcile?.(err) === true;
         const failedReceipt: ToolFirewallReceipt<TInput, TResult> = {
           txId,
-          undoToken,
+          undoToken: activeUndoToken,
           toolName,
           idempotencyKey,
           input: structuredClone(safeInput) as TInput,
-          status: 'failed',
+          status: confirmedSafeToRetry ? 'failed' : 'in_flight',
           createdAt: now,
           updatedAt: failedAt,
         };
-        // 若拋出明確網路超時，保留 pending（未知態）以強制走對帳；其餘可確認失敗標為 failed
-        const isUnknownTimeout = /timeout|ETIMEDOUT|ECONNRESET|socket hang up|aborted/i.test(errMsg);
         store.saveOutboxEffect({
-          effectId: undoToken,
+          effectId: activeUndoToken,
           idempotencyKey,
           txId,
           domain,
@@ -800,11 +860,11 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           version: 1,
           effectName: toolName,
           isCompensation: false,
-          status: isUnknownTimeout ? 'pending' : 'failed',
-          attempts: 1,
-          maxAttempts: 1,
+          status: confirmedSafeToRetry ? 'failed_retryable' : 'pending',
+          attempts: activeAttempts,
+          maxAttempts: Math.max(1, activeAttempts),
           lastError: errMsg,
-          payload: isUnknownTimeout ? { ...failedReceipt, status: 'in_flight' } : failedReceipt,
+          payload: failedReceipt,
           createdAt: now,
           updatedAt: failedAt,
         });
@@ -815,19 +875,36 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           actorUserId: meta.actorId ?? 'tool-caller',
           goal: `tool:${toolName}`,
           mode: 'direct_tx',
+          sourceCode: `tool:${toolName}`,
+          params: structuredClone(safeInput),
           status: 'failed',
           baseVersion: 0,
+          nextVersion: 0,
+          requiresApproval,
           beforeState: { toolName, safeInput },
+          diffPaths: [],
+          tokensUsed: 0,
+          validation: {
+            ok: false,
+            issues: [
+              {
+                code: confirmedSafeToRetry ? 'E_TOOL_EXECUTION_FAILED' : 'E_EXTERNAL_EXECUTION_UNKNOWN_STATE',
+                path: toolName,
+                message: errMsg,
+                severity: 'error',
+              },
+            ],
+          },
           error: errMsg,
           createdAt: now,
           updatedAt: failedAt,
         });
         return {
           ok: false,
-          status: isUnknownTimeout ? 'unknown_state_in_flight' : 'execution_error',
+          status: confirmedSafeToRetry ? 'execution_error' : 'unknown_state_in_flight',
           txId,
           idempotencyKey,
-          issues: [isUnknownTimeout ? 'E_EXTERNAL_TIMEOUT_UNKNOWN_STATE' : 'E_TOOL_EXECUTION_FAILED'],
+          issues: [confirmedSafeToRetry ? 'E_TOOL_EXECUTION_FAILED' : 'E_EXTERNAL_EXECUTION_UNKNOWN_STATE'],
           error: errMsg,
         };
       }
@@ -870,21 +947,21 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       if (target.status === 'compensated') {
         return { ok: false, error: `undoToken "${undoToken}" 已完成補償回滾，不可重複補償` };
       }
-      if (target.status !== 'dispatched') {
+      if (target.status !== 'delivered' && target.status !== ('dispatched' as OutboxEffectRecord['status'])) {
         return { ok: false, error: `執行紀錄狀態為 "${target.status}"，無法補償` };
       }
       const compensator = compensators.get(target.effectName);
       if (!compensator) {
         return { ok: false, error: `工具 "${target.effectName}" 未註冊 compensate 補償函式` };
       }
-      const receipt = target.payload as ToolFirewallReceipt;
+      const receipt = target.payload as unknown as ToolFirewallReceipt;
       await compensator(receipt);
       const now = new Date().toISOString();
       runAtomic(() => {
         store.saveOutboxEffect({
           ...target,
           status: 'compensated',
-          payload: { ...receipt, status: 'compensated', updatedAt: now },
+          payload: { ...receipt, status: 'compensated', updatedAt: now } as unknown as Record<string, unknown>,
           updatedAt: now,
         });
         store.saveOutboxEffect({
@@ -896,7 +973,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           version: target.version,
           effectName: target.effectName,
           isCompensation: true,
-          status: 'dispatched',
+          status: 'delivered',
           attempts: 1,
           maxAttempts: 1,
           payload: { reason, compensatedEffectId: undoToken },

@@ -3,7 +3,12 @@
 // 專注於 95% 開發者第一天需要的能力：開箱防護工廠、交易核心、SQLite 多進程驅動、
 // 工具防火牆、CaMeL 汙點隔離、0-Token 動作結晶與跨會話 VeteranLesson。
 // ============================================================================
-export { StateKernel, StaleTransactionError, FlowTransitionError } from '../kernel/kernel.ts';
+export {
+  StateKernel,
+  StaleTransactionError,
+  FlowTransitionError,
+  type StateKernelOptions,
+} from '../kernel/kernel.ts';
 export {
   createGuardedKernel,
   createDeclarativeRuleValidator,
@@ -32,7 +37,6 @@ export {
   type StateDriver,
   type StateSnapshot,
   type StateCommitMeta,
-  type StateKernelOptions,
   type StateValidator,
   type KernelTransaction,
   type VeteranLesson,

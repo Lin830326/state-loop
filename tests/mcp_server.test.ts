@@ -180,7 +180,7 @@ test('StateLoopMcpServer：全閉環（初始化、A-Lang 攔截、結晶、重�
       assert.equal((ctxRes.veteranLessons as unknown[]).length, 1);
       assert.ok((ctxRes.availableActions as unknown[]).length >= 1);
 
-      // 7. sl_undo 一鍵回滾至 v1
+      // 7. sl_undo 一鍵回滾（單調遞增為 v3，狀態還原至 v1，永不重用 v2）
       const undoRes = parseToolText(
         await server2.handleMessage({
           jsonrpc: '2.0',
@@ -193,7 +193,8 @@ test('StateLoopMcpServer：全閉環（初始化、A-Lang 攔截、結晶、重�
         }),
       );
       assert.equal(undoRes.ok, true);
-      assert.equal(undoRes.currentVersion, 1);
+      assert.equal(undoRes.currentVersion, 3);
+      assert.equal(((undoRes.restoredState as { items: unknown[] }).items ?? []).length, 1);
 
       // 8. sl_invoke_bridge：計算 SHA-256、驗真執行、以及竄改攔截
       const scriptFile = join(workA, 'echo_bridge.mjs');

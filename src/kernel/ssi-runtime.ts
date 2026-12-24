@@ -447,6 +447,18 @@ const SSI_WORKER_SCRIPT = `
 const { parentPort } = require('node:worker_threads');
 const vm = require('node:vm');
 
+function rejectDynamicImport() {
+  const e = new Error('禁止在 SSI 零能力沙盒中使用動態 import()');
+  e.name = 'DeterministicViolationError';
+  e.code = 'RUNTIME_NONDETERMINISTIC_API';
+  throw e;
+}
+
+process.on('unhandledRejection', () => {});
+process.on('uncaughtException', () => {
+  process.exit(1);
+});
+
 parentPort.on('message', (req) => {
   const {
     id,
@@ -881,12 +893,16 @@ parentPort.on('message', (req) => {
     if (mode !== 'readonly') {
       actionsObj = vm.runInContext('Object.create(null)', ctx, { timeout: timeoutMs });
       for (const [name, code] of Object.entries(actionSources || {})) {
-        const actScript = new vm.Script('"use strict"; (\\n' + code + '\\n)');
+        const actScript = new vm.Script('"use strict"; (\\n' + code + '\\n)', {
+          importModuleDynamically: rejectDynamicImport,
+        });
         actionsObj[name] = actScript.runInContext(ctx, { timeout: timeoutMs });
       }
     }
 
-    const userScript = new vm.Script('"use strict"; (\\n' + sourceCode + '\\n)');
+    const userScript = new vm.Script('"use strict"; (\\n' + sourceCode + '\\n)', {
+      importModuleDynamically: rejectDynamicImport,
+    });
     let userFn;
     try {
       userFn = userScript.runInContext(ctx, { timeout: timeoutMs });
@@ -1001,6 +1017,7 @@ interface PooledSSIWorkerEntry {
   worker: Worker;
   maxMemoryMb: number;
   busy: boolean;
+  dead: boolean;
 }
 
 /**
@@ -1016,6 +1033,14 @@ export class SSIZeroCapabilityWorkerPool {
     this.maxIdlePerBucket = Math.max(1, maxIdlePerBucket);
   }
 
+  private evictEntry(entry: PooledSSIWorkerEntry): void {
+    entry.dead = true;
+    const bucket = this.idleBuckets.get(entry.maxMemoryMb);
+    if (!bucket) return;
+    const idx = bucket.indexOf(entry);
+    if (idx !== -1) bucket.splice(idx, 1);
+  }
+
   private spawnWorker(maxMemoryMb: number): PooledSSIWorkerEntry {
     const worker = new Worker(SSI_WORKER_SCRIPT, {
       eval: true,
@@ -1025,13 +1050,24 @@ export class SSIZeroCapabilityWorkerPool {
         maxYoungGenerationSizeMb: Math.max(8, Math.floor(maxMemoryMb / 4)),
       },
     });
-    return { worker, maxMemoryMb, busy: true };
+    const entry: PooledSSIWorkerEntry = { worker, maxMemoryMb, busy: true, dead: false };
+    worker.on('error', () => {
+      this.evictEntry(entry);
+      if (!entry.busy) {
+        void worker.terminate();
+      }
+    });
+    worker.on('exit', () => {
+      this.evictEntry(entry);
+    });
+    return entry;
   }
 
   private acquire(maxMemoryMb: number): PooledSSIWorkerEntry {
     const bucket = this.idleBuckets.get(maxMemoryMb);
     while (bucket && bucket.length > 0) {
       const entry = bucket.pop()!;
+      if (entry.dead) continue;
       entry.busy = true;
       entry.worker.ref();
       return entry;
@@ -1041,6 +1077,10 @@ export class SSIZeroCapabilityWorkerPool {
 
   private release(entry: PooledSSIWorkerEntry): void {
     entry.busy = false;
+    if (entry.dead) {
+      void entry.worker.terminate();
+      return;
+    }
     let bucket = this.idleBuckets.get(entry.maxMemoryMb);
     if (!bucket) {
       bucket = [];
@@ -1296,6 +1336,12 @@ function assertSyncSsiSourceCode(sourceCode: string): void {
     throw new RuntimeSecurityError(
       'RUNTIME_NONDETERMINISTIC_API',
       '禁止在確定性 SSI 沙盒中使用 async 非同步函式或微任務排程',
+    );
+  }
+  if (/(?:^|[^\w$.])import\s*(?:\(|\.)/.test(skeleton)) {
+    throw new RuntimeSecurityError(
+      'RUNTIME_NONDETERMINISTIC_API',
+      '禁止在確定性 SSI 沙盒中使用動態 import() 或 import.meta',
     );
   }
 }

@@ -149,16 +149,16 @@ test('Kernel 持久記憶：SQLite 跨重啟恢復版本鏈、觀察紀錄與 0-
       assert.equal(tx.tokensUsed, 0);
       assert.equal(tx.nextVersion, 7);
 
-      await app2.kernel.undo(EDITOR, '撤銷 v7 回到 v6');
-      assert.equal(app2.driver.getCurrentVersion(), 6);
+      await app2.kernel.undo(EDITOR, '撤銷 v7 還原 v6 狀態為單調遞增 v8');
+      assert.equal(app2.driver.getCurrentVersion(), 8);
     } finally {
       await app2.dispose();
     }
 
-    // 階段 3：再次重啟確認 undo 後的版本 v6 不會回彈回 v7，且 usageCount 也被記住
+    // 階段 3：再次重啟確認 undo 後的單調版本 v8 完整持久化不回彈，且 usageCount 也被記住
     const app3 = await createTimelineEditorKernel(DEFAULT_TIMELINE_STATE, { dbPath });
     try {
-      assert.equal(app3.driver.getCurrentVersion(), 6);
+      assert.equal(app3.driver.getCurrentVersion(), 8);
       const action = app3.kernel.listActions('tenant-alpha')[0];
       assert.equal(action.name, restoredActionName);
       assert.equal(action.usageCount, 1);

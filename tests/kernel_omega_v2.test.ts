@@ -684,10 +684,10 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
     });
     assert.equal(tx2.status, 'committed');
 
-    // 回滾回 v0（製造版本號回到 v0 之 ABA 假象，同時推進單調圍欄至 15）
+    // 回滾還原 v0 狀態（單調遞增至 v3 絕不重用舊版本號，同時推進單調圍欄至 15）
     const rolled = await kernel.rollbackTo(0, ADMIN_ACTOR, 'ABA 測試回滾', 15);
     assert.equal(rolled.value, 0);
-    assert.equal(kernel.driver.getCurrentVersion(), 0);
+    assert.equal(kernel.driver.getCurrentVersion(), 3);
 
     // 1. 殭屍執行緒持過期 fencingToken=11 在相同版本 v0 嘗試提交 -> E_STALE_FENCING_TOKEN
     await assert.rejects(
