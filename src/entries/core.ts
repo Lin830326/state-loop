@@ -7,6 +7,7 @@ export {
   StateKernel,
   StaleTransactionError,
   FlowTransitionError,
+  TransactionDecisionError,
   type StateKernelOptions,
 } from '../kernel/kernel.ts';
 export {

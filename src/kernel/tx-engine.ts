@@ -2,8 +2,10 @@ import type { KernelStore } from './store.ts';
 import type {
   FencingWatermarkRecord,
   KernelTransaction,
+  OutboxEffectRecord,
   StateDriver,
 } from './types.ts';
+import type { ActorContext } from '../core/types.ts';
 
 // ============================================================================
 // StateKernel 內部交易持久化引擎（自 kernel.ts 拆出之高內聚模組）
@@ -43,4 +45,86 @@ export function persistCommittedTransactionAtomically<TState>(
     input.store.saveWatermark?.(input.watermark);
     input.enqueueEffects();
   });
+}
+
+// ============================================================================
+// 事務決策與 Outbox 租約的純判定規則
+// ============================================================================
+
+export type TxAction = 'approve' | 'reject' | 'advance' | 'rebase' | 'commit';
+
+/** 事務能否接受這個動作（唯一判定點）；可以時回傳 undefined */
+export function decisionRefusal(
+  tx: KernelTransaction<unknown>,
+  action: TxAction,
+  principalKind?: ActorContext['principalKind'],
+): { code: string; message: string } | undefined {
+  const verb = { approve: '核准', reject: '駁回', advance: '推進流程', rebase: 'Rebase', commit: 'Commit' }[action];
+  if (tx.status !== 'staged') {
+    return { code: 'TX_NOT_STAGED', message: `事務 ${tx.txId} 目前狀態為 ${tx.status}，無法${verb}` };
+  }
+  if (tx.commitClaim && tx.commitClaim.expiresAt > Date.now()) {
+    return { code: 'TX_COMMIT_IN_PROGRESS', message: `事務 ${tx.txId} 正在提交中，無法${verb}` };
+  }
+  if (action === 'approve' && principalKind === 'agent') {
+    return {
+      code: 'E_AGENT_APPROVAL_FORBIDDEN',
+      message: `agent 主體不可核准事務 ${tx.txId}：請由人類（principalKind: 'human'）核准`,
+    };
+  }
+  if ((action === 'approve' || action === 'reject') && tx.approval) {
+    return {
+      code: 'TX_ALREADY_DECIDED',
+      message: `事務 ${tx.txId} 已由 ${tx.approval.approvedBy} 核准，無法再${verb}（需改判請先 rebaseTransaction()）`,
+    };
+  }
+  return undefined;
+}
+
+/** 讀取當下的決策相關欄位指紋；寫回前比對，避免蓋掉併發的決策 */
+export function txRevision(tx: KernelTransaction<unknown>): string {
+  return JSON.stringify([
+    tx.status,
+    tx.updatedAt,
+    tx.baseVersion,
+    tx.rebaseCount ?? 0,
+    tx.approval ?? null,
+    tx.flowContext ?? null,
+  ]);
+}
+
+/** 同一筆正向副作用（事務 + 副作用名稱）的補償紀錄，不論冪等鍵是新舊哪種格式 */
+export function compensationsOf(
+  effects: OutboxEffectRecord[],
+  of: Pick<OutboxEffectRecord, 'txId' | 'effectName'>,
+): OutboxEffectRecord[] {
+  return effects.filter((e) => e.isCompensation && e.txId === of.txId && e.effectName === of.effectName);
+}
+
+export const DISPATCH_LEASE_EXPIRED = 'E_DISPATCH_LEASE_EXPIRED';
+/** 0.9.x 的派發中紀錄沒有租約：超過此時間才視為中斷 */
+const LEGACY_DISPATCH_GRACE_MS = 5 * 60_000;
+
+/** 只認 StateKernel 自己派發的紀錄；ToolFirewall 的租約由它自己處理 */
+export function isAbandonedDispatch(e: OutboxEffectRecord, now: number): boolean {
+  if (e.status !== 'dispatching') return false;
+  if (e.leaseExpiresAt !== undefined) {
+    return Boolean(e.leaseHolder?.startsWith('kernel-')) && e.leaseExpiresAt <= now;
+  }
+  const kernelKey =
+    e.idempotencyKey === `${e.txId}:${e.effectName}` || e.idempotencyKey.startsWith('compensate:');
+  return kernelKey && Date.parse(e.updatedAt) + LEGACY_DISPATCH_GRACE_MS <= now;
+}
+
+/** 長時間工作期間定期續租；renew 回傳 false 代表已失去租約。回傳停止函式 */
+export function keepRenewing(renew: () => boolean, leaseMs: number): () => void {
+  const timer = setInterval(() => {
+    try {
+      if (!renew()) clearInterval(timer);
+    } catch {
+      // 資料庫暫時忙碌：下一輪再續；一直續不到就讓租約自然到期
+    }
+  }, Math.floor(leaseMs / 3));
+  timer.unref();
+  return () => clearInterval(timer);
 }

@@ -414,6 +414,8 @@ export interface KernelTransaction<TState = unknown> {
   capabilityToken?: CapabilityToken;
   /** 錨定至 .alang-cas RFC-6962 透明稽核樹之 Merkle Root */
   casMerkleRoot?: string;
+  /** 非共享儲存的驅動器提交期間的佔用標記；到期視為持有者已中斷 */
+  commitClaim?: { holder: string; expiresAt: number };
 }
 
 export type VeteranLessonKind = 'self_heal' | 'action_fallback' | 'manual_note' | 'apprenticeship';
