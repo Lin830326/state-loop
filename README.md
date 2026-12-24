@@ -60,10 +60,30 @@ npx state-loop ui --db ./.state-loop/kernel.sqlite   # open the printed URL (car
 
 #### What the PreToolUse hook does (and does not do)
 
+It is a **deny list, not a security boundary**: it recognises known dangerous shapes in command text and file paths. Keep permission prompts on, and isolate untrusted agents in a real sandbox or container.
+
 - **Silent unless it blocks.** When no rule matches, the hook prints nothing and exits 0, so your agent's own permission prompts still apply. It never answers `allow`.
-- **Fails closed.** Bad input, bad flags or an unusable audit database give a `deny` (exit 2 if no JSON can be written). `init` also sets `timeout` and `onFailure: "block"` (Claude Code 2.1.295+) so that a crashed or hung hook does not let the call through; older versions ignore it.
-- **Several directories:** repeat `--workspace` or use `--add-dir <dir>`. Commands and paths above 512 KiB are denied.
-- **A seat belt, not a sandbox.** It matches known dangerous shapes in command text and file paths. Variables, aliases, scripts written to disk, other interpreters, database or cloud CLIs and many other routes are not detected. Keep permission prompts on, and isolate untrusted agents in a real sandbox or container.
+- **What it looks for:** recursive deletes of root, home, system or out-of-workspace folders; `git push --force`, `git reset --hard`, `git clean -f`, `git checkout/restore -- .`; a download or base64 decode piped into a shell or interpreter; encoded PowerShell, `dd` to a device, `mkfs`; reading, overwriting or uploading `.env`, SSH, cloud and package-manager credential files; file tools that write outside the workspace.
+- **Guard settings** (`.claude/settings*.json`, `.git/hooks`, `.state-loop/project.json`, `.cursor/hooks.json`, `.codex/hooks.json`, `.codex/config.toml`, `.agents/hooks.json`, `.gemini/settings.json`): denied when a file tool writes them, or when a shell command that is not a known read-only one names them or their folder (redirects, copy, move, delete, download, `git checkout`/`restore`, `cd` into the folder first, inline `node -e` / `python -c` code).
+- **Text is not a command:** quoted arguments and quoted-delimiter heredocs that are not fed to a shell or interpreter are treated as data.
+- **Not detected:** variables and aliases, scripts written to disk and run later, paths built at run time, `find`/`xargs` pipelines that receive file names, readers it does not know (`sort`, `nl`, shell redirection into a variable), database and cloud CLIs, and many other routes.
+- **Limits:** commands and paths above 512 KiB or 60,000 words, a path above 4096 characters or 256 segments (8192 segments in total), and arguments nested more than 64 deep are denied.
+- **Failures:** bad input, bad flags or an unusable audit database give a `deny` (exit 2 if no JSON can be written).
+- **Several directories:** repeat `--workspace` or use `--add-dir <dir>`.
+
+#### Hook setup per agent
+
+`state-loop init --agent <name>` prints the snippet, the file it goes in (`hookConfigFile`) and the limits (`notes`). `init` refuses paths containing `$`, a backtick, quotes or `%` (`E_INIT_UNSAFE_PATH`).
+
+| `--agent` | File | If the hook crashes or times out | Status |
+| :--- | :--- | :--- | :--- |
+| `claude-code` | `.claude/settings.json` | blocked with `onFailure: "block"` (2.1.295+), otherwise allowed | written from the documentation |
+| `codex` | `.codex/hooks.json` | allowed | **unverified**: trust the hook with `/hooks` first |
+| `cursor` | `.cursor/hooks.json` | allowed (`failClosed` is not set, because a silent hook would then block everything) | **unverified**; shell and MCP calls only |
+| `gemini` | `.gemini/settings.json` | allowed | **unverified** |
+| `antigravity` | `.agents/hooks.json` | allowed | **unverified** |
+
+"Unverified" means the snippet follows the vendor's published hook documentation but has not been run inside that product. After installing, check that `git reset --hard` in an empty folder is blocked.
 
 #### Path 2 — For Node.js / TypeScript AI Backends (5-Line Tool Firewall)
 
