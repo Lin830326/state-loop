@@ -895,6 +895,8 @@ test('Hook：引號範圍不確定時，引號裡外的指令都要看', async (
       doc(`echo "$(echo " <<'EOF' ")"`),
       doc("echo ${x:-" + 'a'.repeat(70) + "<<'EOF' }"),
       `cat <<'A' > docs/a.md\nA\r\n"\nA\n${push}\n"`,
+      `<<\r ${push}\n`,
+      `<<\v ${push}\n`,
       `cat <\\\n<'A'\ncat <<'B'\nA\n${push}\nB`,
     ]);
     expectAll(ws, 'Bash', true, [

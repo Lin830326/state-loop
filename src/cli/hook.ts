@@ -456,7 +456,9 @@ function lexShell(
     const next = cmd[i + 1] ?? '';
     // \v、\f 在 PowerShell 是空白；一律當分隔字元，寧可多掃
     if (c === ' ' || c === '\t' || c === '\r' || c === '\v' || c === '\f') {
-      endWord();
+      // << 後面緊接這些字元時，它們就是 heredoc 的結尾字
+      if (heredocNext && !has && !ps && c !== ' ' && c !== '\t') add(c);
+      else endWord();
       i += 1;
     } else if (c === '\n') {
       endSegment(false, pending.length === 0);
