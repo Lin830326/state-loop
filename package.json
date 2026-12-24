@@ -1,6 +1,6 @@
 {
   "name": "state-loop",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "type": "module",
   "license": "Apache-2.0",
   "author": "Lin830326",
@@ -18,6 +18,7 @@
     "runtime-kernel",
     "camel",
     "prompt-injection",
+    "tool-firewall",
     "sandbox",
     "mcp",
     "sqlite",
@@ -26,9 +27,45 @@
     "zero-dependency",
     "state-over-action"
   ],
-  "description": "Zero-dependency Node.js >= 24 AI execution gateway & transactional state guard — draft/verify/commit/rollback, tainted-input isolation, zero-token workflow caching, MCP stdio server, and optional Z3/A-Lang policy checks.",
+  "description": "Zero-dependency Node.js (>= 22.12 / 24) AI execution gateway, Tool Firewall & transactional state guard — PreToolUse hook, skill supply-chain audit, CaMeL taint isolation, 0-token replay, 1s undo, 12-tool MCP & Inspector UI.",
   "engines": {
-    "node": ">=24"
+    "node": ">=22.12"
+  },
+  "main": "./dist/src/entries/core.mjs",
+  "types": "./dist/src/entries/core.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/entries/core.d.ts",
+      "import": "./dist/src/entries/core.mjs"
+    },
+    "./firewall": {
+      "types": "./dist/src/entries/firewall.d.ts",
+      "import": "./dist/src/entries/firewall.mjs"
+    },
+    "./mcp": {
+      "types": "./dist/src/entries/mcp.d.ts",
+      "import": "./dist/src/entries/mcp.mjs"
+    },
+    "./alang": {
+      "types": "./dist/src/entries/alang.d.ts",
+      "import": "./dist/src/entries/alang.mjs"
+    },
+    "./evolution": {
+      "types": "./dist/src/entries/evolution.d.ts",
+      "import": "./dist/src/entries/evolution.mjs"
+    },
+    "./runner": {
+      "types": "./dist/src/entries/runner.d.ts",
+      "import": "./dist/src/entries/runner.mjs"
+    },
+    "./legacy": {
+      "types": "./dist/src/entries/legacy.d.ts",
+      "import": "./dist/src/entries/legacy.mjs"
+    },
+    "./full": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.mjs"
+    }
   },
   "files": [
     "LICENSE",
@@ -38,30 +75,35 @@
     "CONTRIBUTING.md",
     "AGENTS.md",
     "llms.txt",
+    "dist/",
     "src/",
     "specs/",
     "generated/",
     "skills/",
-    "scripts/",
     "docs/translations/"
   ],
   "bin": {
-    "state-loop-mcp": "./src/mcp/cli.ts"
+    "state-loop": "./dist/src/cli.mjs",
+    "state-loop-mcp": "./dist/src/mcp/cli.mjs"
   },
   "dependencies": {},
   "devDependencies": {},
   "scripts": {
-    "spec:check": "alang check specs/run_lifecycle.alang --z3 --strict",
-    "spec:build": "alang build specs/run_lifecycle.alang --out generated/run_lifecycle.ts --target ts --z3 --strict --emit-tests generated/run_lifecycle.test.ts",
+    "build": "node scripts/build-dist.ts",
+    "prepack": "npm run build && node scripts/oss-preflight.ts",
+    "spec:check": "alang check specs/run_lifecycle.alang --z3 --strict && alang check specs/tool_firewall.alang --z3 --strict",
+    "spec:build": "alang build specs/run_lifecycle.alang --out generated/run_lifecycle.ts --target ts --z3 --strict --emit-tests generated/run_lifecycle.test.ts && alang build specs/tool_firewall.alang --out generated/tool_firewall.ts --target ts --z3 --strict --emit-tests generated/tool_firewall.test.ts",
     "spec:explain": "alang explain specs/run_lifecycle.alang --z3 --strict",
-    "test": "node --test generated/run_lifecycle.test.ts tests/lifecycle.test.ts tests/sandbox.test.ts tests/dual_loop.test.ts tests/adapters_e2e.test.ts tests/architecture.test.ts tests/store_persistence.test.ts tests/executors.test.ts tests/console_http.test.ts tests/kernel_security.test.ts tests/runner_http.test.ts tests/kernel_evolution.test.ts tests/kernel_maturation.test.ts tests/kernel_production.test.ts tests/kernel_omega_v2.test.ts tests/kernel_remote_driver.test.ts tests/grounded_verifier.test.ts tests/external_bridge_evolution.test.ts tests/skill_portability.test.ts tests/pilot_v4_grounded_pipeline.test.ts tests/pilot_potao_deck.test.ts tests/alang-relay-sandbox.test.ts tests/alang-pack-world.test.ts tests/blind-wind-tunnel.test.ts tests/veteran_lessons.test.ts tests/aesa_v3_ssi_runtime.test.ts tests/aesa_v3_assets.test.ts tests/aesa_v3_dual_llm_and_sleep.test.ts tests/aesa_v3_kernel_e2e.test.ts tests/aesa_v3_closed_loop.test.ts tests/apprenticeship_loop.test.ts tests/pilot_site_change_order.test.ts tests/pilot_aesthetic_frontend.test.ts tests/pilot_market_pulse.test.ts tests/pilot_kigumi_tower.test.ts tests/mcp_server.test.ts tests/security_redteam_demo.test.ts tests/presets_and_dual_sandbox.test.ts tests/live_redteam_and_holdout_bench.test.ts tests/ablation_benchmarks.test.ts tests/cross_domain_and_evolution.test.ts tests/redteam-v1-v11-regression.test.ts tests/lesson_distillation.test.ts tests/security_hardening_regression.test.ts tests/cross_boundary_hardening_regression.test.ts",
-    "test:node": "node --test generated/run_lifecycle.test.ts tests/lifecycle.test.ts tests/sandbox.test.ts tests/dual_loop.test.ts tests/architecture.test.ts tests/store_persistence.test.ts tests/executors.test.ts tests/console_http.test.ts tests/kernel_security.test.ts tests/runner_http.test.ts tests/grounded_verifier.test.ts tests/external_bridge_evolution.test.ts tests/aesa_v3_ssi_runtime.test.ts tests/aesa_v3_assets.test.ts tests/aesa_v3_dual_llm_and_sleep.test.ts tests/presets_and_dual_sandbox.test.ts tests/live_redteam_and_holdout_bench.test.ts tests/ablation_benchmarks.test.ts tests/cross_domain_and_evolution.test.ts",
+    "test": "node --test generated/run_lifecycle.test.ts generated/tool_firewall.test.ts tests/lifecycle.test.ts tests/sandbox.test.ts tests/dual_loop.test.ts tests/adapters_e2e.test.ts tests/architecture.test.ts tests/store_persistence.test.ts tests/sqlite_multiprocess_concurrency.test.ts tests/tool_firewall.test.ts tests/cli_hook_and_skill_audit.test.ts tests/inspector_ui.test.ts tests/executors.test.ts tests/console_http.test.ts tests/kernel_security.test.ts tests/runner_http.test.ts tests/kernel_evolution.test.ts tests/kernel_maturation.test.ts tests/kernel_production.test.ts tests/kernel_omega_v2.test.ts tests/kernel_remote_driver.test.ts tests/grounded_verifier.test.ts tests/external_bridge_evolution.test.ts tests/skill_portability.test.ts tests/pilot_v4_grounded_pipeline.test.ts tests/pilot_potao_deck.test.ts tests/alang-relay-sandbox.test.ts tests/alang-pack-world.test.ts tests/blind-wind-tunnel.test.ts tests/veteran_lessons.test.ts tests/aesa_v3_ssi_runtime.test.ts tests/aesa_v3_assets.test.ts tests/aesa_v3_dual_llm_and_sleep.test.ts tests/aesa_v3_kernel_e2e.test.ts tests/aesa_v3_closed_loop.test.ts tests/apprenticeship_loop.test.ts tests/pilot_site_change_order.test.ts tests/pilot_aesthetic_frontend.test.ts tests/pilot_market_pulse.test.ts tests/pilot_kigumi_tower.test.ts tests/mcp_server.test.ts tests/security_redteam_demo.test.ts tests/presets_and_dual_sandbox.test.ts tests/live_redteam_and_holdout_bench.test.ts tests/ablation_benchmarks.test.ts tests/cross_domain_and_evolution.test.ts tests/redteam-v1-v11-regression.test.ts tests/lesson_distillation.test.ts tests/security_hardening_regression.test.ts tests/cross_boundary_hardening_regression.test.ts",
+    "test:node": "node --test generated/run_lifecycle.test.ts generated/tool_firewall.test.ts tests/lifecycle.test.ts tests/sandbox.test.ts tests/dual_loop.test.ts tests/architecture.test.ts tests/store_persistence.test.ts tests/sqlite_multiprocess_concurrency.test.ts tests/tool_firewall.test.ts tests/cli_hook_and_skill_audit.test.ts tests/inspector_ui.test.ts tests/executors.test.ts tests/console_http.test.ts tests/kernel_security.test.ts tests/runner_http.test.ts tests/grounded_verifier.test.ts tests/external_bridge_evolution.test.ts tests/aesa_v3_ssi_runtime.test.ts tests/aesa_v3_assets.test.ts tests/aesa_v3_dual_llm_and_sleep.test.ts tests/presets_and_dual_sandbox.test.ts tests/live_redteam_and_holdout_bench.test.ts tests/ablation_benchmarks.test.ts tests/cross_domain_and_evolution.test.ts",
     "test:core": "npm run test:node",
-    "oss:check": "node scripts/oss-preflight.ts",
+    "oss:check": "npm run build && node scripts/oss-preflight.ts",
     "oss:export": "node scripts/oss-preflight.ts --export",
     "runner": "node src/runner/cli.ts",
     "mcp": "node src/mcp/cli.ts",
-    "demo": "node src/demo.ts",
+    "ui": "node src/cli.ts ui",
+    "demo": "node src/cli.ts demo",
+    "demo:file-bridge": "node src/demo.ts",
     "demo:kernel": "node examples/embedded-apps/demo-kernel.ts",
     "demo:security": "node examples/security-redteam-demo/run.ts",
     "demo:security:node": "node examples/security-redteam-demo/run.ts --no-alang",

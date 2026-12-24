@@ -33,6 +33,9 @@ jobs:
             console.log('Zero npm dependencies verified.');
           "
 
+      - name: Build zero-dependency dist/*.mjs and run OSS hygiene check
+        run: npm run oss:check
+
       - name: Run pure Node 24 core test suites
         run: npm run test:node
 

@@ -36,7 +36,9 @@ import {
   exportActiveSkillPackToDir,
   importSkillDirAsApprenticeship,
 } from '../kernel/skill-portability.ts';
-import { InMemoryStateDriver, type StateValidator } from '../kernel/types.ts';
+import { SqliteStateDriver } from '../kernel/sqlite-driver.ts';
+import { SqliteKernelStore } from '../kernel/store.ts';
+import type { StateDriver, StateValidator } from '../kernel/types.ts';
 
 // ============================================================================
 // State-Loop 零依賴標準 MCP Server（Model Context Protocol / JSON-RPC 2.0）
@@ -46,7 +48,7 @@ import { InMemoryStateDriver, type StateValidator } from '../kernel/types.ts';
 // ============================================================================
 
 export const STATE_LOOP_MCP_SERVER_NAME = 'state-loop';
-export const STATE_LOOP_MCP_SERVER_VERSION = '0.8.1';
+export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.0';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
 
 export interface McpJsonRpcRequest {
@@ -123,7 +125,7 @@ interface LoadedWorkspaceHandle {
   workspaceDir: string;
   configPath: string;
   config: PersistedMcpProjectConfig;
-  driver: InMemoryStateDriver<Record<string, unknown>>;
+  driver: StateDriver<Record<string, unknown>>;
   kernel: StateKernel<Record<string, unknown>>;
   packs: AlangRulePack[];
   detectedUntrustedPaths: string[];
@@ -875,16 +877,18 @@ export class StateLoopMcpServer {
     });
     const hasUntrusted = inferred.allProtectedPaths.length > 0;
 
-    const driver = new InMemoryStateDriver<Record<string, unknown>>({
+    const sharedStore = new SqliteKernelStore(cfg.dbPath);
+    const driver = new SqliteStateDriver<Record<string, unknown>>({
       domain: cfg.domain,
+      store: sharedStore,
       initialState: structuredClone(cfg.initialState ?? {}),
     });
     const kernel = new StateKernel<Record<string, unknown>>({
       driver,
+      store: sharedStore,
       governanceMode: 'direct_tx',
       rulePacks: packs,
       validators,
-      dbPath: cfg.dbPath,
       crystallizationMode: 'auto',
       crystallizationThreshold:
         cfg.crystallizationThreshold ?? (cfg.preset === 'fast_cache_workflow' ? 2 : 3),

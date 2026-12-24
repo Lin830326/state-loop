@@ -68,6 +68,17 @@ export const DEFAULT_TIMEOUT_MS = 1000;
 export const DEFAULT_MAX_MEMORY_MB = 64;
 export const DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024; // 10 MiB
 
+/** 依 Node 版本回傳對應權限模型旗標（Node >= 23.5 / 24 用 --permission；Node 22.12 LTS 用 --experimental-permission） */
+export function getNodePermissionExecArgv(): string[] {
+  const parts = process.versions.node.split('.');
+  const major = Number.parseInt(parts[0] ?? '24', 10);
+  const minor = Number.parseInt(parts[1] ?? '0', 10);
+  if (major >= 24 || (major === 23 && minor >= 5)) {
+    return ['--permission'];
+  }
+  return ['--experimental-permission'];
+}
+
 export interface IsolatedTransformResult<TState = unknown> {
   nextState: TState;
   durationMs: number;
@@ -1074,7 +1085,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
 export async function probeRuntimePermissionModel(): Promise<RuntimePermissionProbe> {
   const worker = new Worker(PERMISSION_PROBE_SCRIPT, {
     eval: true,
-    execArgv: ['--permission'],
+    execArgv: getNodePermissionExecArgv(),
   });
   try {
     return await new Promise<RuntimePermissionProbe>((resolvePromise, rejectPromise) => {
@@ -1261,7 +1272,7 @@ export class ZeroCapabilityWorkerPool {
   private spawnWorker(maxMemoryMb: number): PooledWorkerEntry {
     const worker = new Worker(POOLED_ISOLATED_WORKER_SCRIPT, {
       eval: true,
-      execArgv: ['--permission'],
+      execArgv: getNodePermissionExecArgv(),
       resourceLimits: {
         maxOldGenerationSizeMb: maxMemoryMb,
         maxYoungGenerationSizeMb: Math.max(8, Math.floor(maxMemoryMb / 4)),

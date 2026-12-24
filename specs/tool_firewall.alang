@@ -1,0 +1,33 @@
+; State-Loop Tool Firewall & Coding Agent PreToolUse Hook 確定性閘門規格
+; 由 A-Lang Ω Z3 編譯期證明無矛盾、無條件繞過後，編譯為零依賴 TypeScript 執行。
+(module "state_loop_tool_firewall")
+
+; 1. 應用端工具呼叫防火牆閘門（guardTool / createToolFirewall）
+(rule tool_call_firewall_gate
+  (inputs
+    (schema_valid bool)
+    (taint_boundary_clean bool)
+    (idempotency_key_present bool)
+    (within_value_cap bool)
+    (requires_approval bool)
+    (human_approved bool)
+    (is_blocked_path bool))
+  (require (= schema_valid true) "E_TOOL_SCHEMA_INVALID")
+  (require (= taint_boundary_clean true) "E_TAINT_BOUNDARY_VIOLATION")
+  (require (= idempotency_key_present true) "E_IDEMPOTENCY_KEY_REQUIRED")
+  (require (= within_value_cap true) "E_VALUE_CAP_EXCEEDED")
+  (require (implies requires_approval human_approved) "E_HUMAN_APPROVAL_REQUIRED")
+  (require (= is_blocked_path false) "E_BLOCKED_PATH"))
+
+; 2. Coding Agent PreToolUse Hook 確定性攔截閘門（Claude Code / Cursor / Antigravity / Codex）
+(rule agent_hook_exec_gate
+  (inputs
+    (path_inside_workspace bool)
+    (touches_secret_file bool)
+    (contains_dangerous_shell bool)
+    (requires_script_hash bool)
+    (script_sha256_verified bool))
+  (require (= path_inside_workspace true) "E_PATH_OUTSIDE_WORKSPACE")
+  (require (= touches_secret_file false) "E_SECRET_FILE_ACCESS_DENIED")
+  (require (= contains_dangerous_shell false) "E_DANGEROUS_SHELL_BLOCKED")
+  (require (implies requires_script_hash script_sha256_verified) "E_SCRIPT_HASH_UNVERIFIED"))

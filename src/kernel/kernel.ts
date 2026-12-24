@@ -76,6 +76,26 @@ import {
   verifyRegressionSuite,
 } from './observer.ts';
 import { WasmReflexPool, executeIsolatedTransform } from './runtime.ts';
+import {
+  extractGoalKeywords,
+  selectActionByIntent,
+} from './crystallization-engine.ts';
+import {
+  handleModelEpochUpgrade,
+  resolveSkillProbationInEngine,
+  resolveToolProbationInEngine,
+  runProbationAblationInEngine,
+  type EvolutionEngineContext,
+} from './evolution-engine.ts';
+import {
+  computeFullRulePacksDigest,
+  computeRulePacksDigest,
+  detectUntrustedTaintLaundering,
+  matchAllNonRetryableErrorCodes,
+  setValueAtDotPath,
+  shouldSampleCanary,
+} from './security-engine.ts';
+import { persistCommittedTransactionAtomically } from './tx-engine.ts';
 import { InMemoryKernelStore, SqliteKernelStore, computeCodeDigest } from './store.ts';
 import type { KernelStore } from './store.ts';
 import { RemoteVersionConflictError } from './types.ts';
@@ -282,307 +302,6 @@ export interface FulfillOptions<TState = unknown> {
   autoSupersedeOnFallback?: boolean;
   /** 選配：覆寫本次呼叫的不可重試輸入紅線錯誤碼清單（傳空陣列 [] 可暫停 Fast-Fail） */
   nonRetryableErrorCodes?: string[];
-}
-
-function setValueAtDotPath(root: unknown, dotPath: string, value: unknown): void {
-  if (!root || typeof root !== 'object') {
-    throw new Error('Tier-0 WASM 輸出寫回目標狀態必須為物件');
-  }
-  const parts = dotPath.split('.').filter(Boolean);
-  if (parts.length === 0) {
-    throw new Error('Tier-0 WASM statePath 不可為空');
-  }
-  let cursor = root as Record<string, unknown>;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    const key = parts[i];
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-      throw new Error(`禁止存取危險屬性路徑：${key}`);
-    }
-    const next = cursor[key];
-    if (!next || typeof next !== 'object') {
-      cursor[key] = {};
-    }
-    cursor = cursor[key] as Record<string, unknown>;
-  }
-  const leaf = parts[parts.length - 1];
-  if (leaf === '__proto__' || leaf === 'constructor' || leaf === 'prototype') {
-    throw new Error(`禁止寫入危險屬性路徑：${leaf}`);
-  }
-  cursor[leaf] = value;
-}
-
-/**
- * 分層契約雜湊：僅對非 `(world ...)` 的數值／狀態機／規則／記憶契約正規化求雜湊，
- * 避免單純推進 `world` 敘事與伏筆時把已結晶 Tool/Skill 全數打入 probation。
- */
-function computeRulePacksDigest(rulePacks: AlangRulePack[]): string {
-  const hash = createHash('sha256');
-  for (const pack of rulePacks) {
-    hash.update(pack.name).update('\0').update(pack.getContractDigestSource()).update('\0');
-  }
-  return hash.digest('hex');
-}
-
-/** 完整規格雜湊（含 `(world ...)` 與所有單元原文） */
-function computeFullRulePacksDigest(rulePacks: AlangRulePack[]): string {
-  const hash = createHash('sha256');
-  for (const pack of rulePacks) {
-    hash.update(pack.name).update('\0').update(pack.source).update('\0');
-  }
-  return hash.digest('hex');
-}
-
-/** 確定性金絲雀分流雜湊抽樣（同一 seedKey 與比例保證重現，零非確定性亂數） */
-function shouldSampleCanary(seedKey: string, ratio: number): boolean {
-  if (ratio <= 0) return false;
-  if (ratio >= 1) return true;
-  const digest = createHash('sha256').update(seedKey, 'utf8').digest();
-  const bucket = digest.readUInt32BE(0) / 0xffffffff;
-  return bucket < ratio;
-}
-
-function extractGoalKeywords(goal: string): string[] {
-  return goal
-    .toLowerCase()
-    .split(/[\s,.;:!?/\\|()[\]{}"'`]+/)
-    .filter(Boolean);
-}
-
-const INTENT_STOPWORDS = new Set([
-  'the',
-  'a',
-  'an',
-  'to',
-  'of',
-  'in',
-  'on',
-  'for',
-  'by',
-  'with',
-  'from',
-  'and',
-  'or',
-  'is',
-  'are',
-  'this',
-  'that',
-  'action',
-  'auto',
-  'token',
-  '0',
-]);
-
-/** 確定性中英意圖分詞（支援 snake_case / camelCase / 英文詞與中文 2-gram，供多動作同參數鍵安全路由） */
-function tokenizeIntentText(text: string): Set<string> {
-  const tokens = new Set<string>();
-  const spaced = text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
-  const latinParts = spaced.match(/[a-z0-9]+/g) ?? [];
-  for (const part of latinParts) {
-    if (part.length >= 2 && !INTENT_STOPWORDS.has(part)) {
-      tokens.add(part);
-    }
-  }
-  const cjkRuns = text.match(/[\u4e00-\u9fff]+/g) ?? [];
-  for (const run of cjkRuns) {
-    if (run.length === 1) {
-      tokens.add(run);
-    } else {
-      for (let i = 0; i < run.length - 1; i += 1) {
-        tokens.add(run.slice(i, i + 2));
-      }
-    }
-  }
-  return tokens;
-}
-
-const ANTONYM_VERB_PAIRS: ReadonlyArray<[string, string]> = [
-  ['add', 'remove'],
-  ['add', 'delete'],
-  ['create', 'delete'],
-  ['create', 'remove'],
-  ['insert', 'delete'],
-  ['insert', 'remove'],
-  ['grant', 'revoke'],
-  ['allow', 'deny'],
-  ['enable', 'disable'],
-  ['lock', 'unlock'],
-  ['open', 'close'],
-  ['approve', 'reject'],
-  ['attach', 'detach'],
-  ['link', 'unlink'],
-  ['start', 'stop'],
-  ['push', 'pull'],
-  ['increase', 'decrease'],
-  ['新增', '移除'],
-  ['新增', '刪除'],
-  ['建立', '刪除'],
-  ['授權', '撤銷'],
-  ['開啟', '關閉'],
-  ['啟用', '停用'],
-  ['允許', '拒絕'],
-];
-
-function hasAntonymVerbConflict(goalTokens: Set<string>, candTokens: Set<string>): boolean {
-  for (const [a, b] of ANTONYM_VERB_PAIRS) {
-    if (goalTokens.has(a) && candTokens.has(b) && !candTokens.has(a)) return true;
-    if (goalTokens.has(b) && candTokens.has(a) && !candTokens.has(b)) return true;
-  }
-  return false;
-}
-
-/** 萃取 Action 的真實意圖文字（排除自動結晶樣板詞，保留名稱與目標記錄） */
-function extractActionIntentText(cand: CrystallizedAction): string {
-  const goalMatch = /（目標：([^）]+)）/.exec(cand.description);
-  if (goalMatch) {
-    return `${cand.name} ${goalMatch[1]}`;
-  }
-  const cleanedDesc = cand.description.replace(
-    /自動觀察重複\s*\d+\s*次並通過回歸驗證固化之\s*0-Token\s*Action/g,
-    '',
-  );
-  return `${cand.name} ${cleanedDesc}`;
-}
-
-/**
- * 當啟用 `intent_and_param_keys` 策略時，以確定性詞元重疊＋反義動詞硬否決選出「唯一嚴格最高分」的候選；
- * - 若 goal 與候選存在相反動詞（如 remove vs add、revoke vs grant），直接硬否決（絕不誤觸反動作！）
- * - 若平手或無重疊（0 分），回傳 undefined 安全退回慢路徑，絕不張冠李戴。
- */
-function selectActionByIntent(
-  goal: string,
-  candidates: CrystallizedAction[],
-): CrystallizedAction | undefined {
-  const goalTokens = tokenizeIntentText(goal);
-  if (goalTokens.size === 0 || candidates.length === 0) return undefined;
-
-  let best: CrystallizedAction | undefined;
-  let bestScore = 0;
-  let tied = false;
-
-  for (const cand of candidates) {
-    const candTokens = tokenizeIntentText(extractActionIntentText(cand));
-    if (hasAntonymVerbConflict(goalTokens, candTokens)) {
-      continue;
-    }
-    let overlap = 0;
-    for (const tok of goalTokens) {
-      if (candTokens.has(tok)) overlap += 1;
-    }
-    if (overlap > bestScore) {
-      bestScore = overlap;
-      best = cand;
-      tied = false;
-    } else if (overlap > 0 && overlap === bestScore) {
-      tied = true;
-    }
-  }
-
-  return bestScore >= 1 && !tied ? best : undefined;
-}
-
-function isUntrustedPathPattern(path: string, fieldLabels: FieldLabelMap): boolean {
-  const normalized = path.replace(/\[\d+\]/g, '[*]');
-  const direct = fieldLabels[path] ?? fieldLabels[normalized];
-  if (direct && direct.integrityLevel === 'untrusted') return true;
-  for (const [pattern, label] of Object.entries(fieldLabels)) {
-    if (label.integrityLevel !== 'untrusted') continue;
-    if (pattern === path || pattern === normalized) return true;
-    if (path.startsWith(`${pattern}.`) || normalized.startsWith(`${pattern}.`)) return true;
-  }
-  return false;
-}
-
-/**
- * 偵測轉換函式是否將 `beforeState` 中受 CaMeL Vault 保護之 `untrusted` 欄位原文
- * 複製到 `afterState` 的非 untrusted（可信）欄位中（防範汙點搬運洗白）。
- */
-function detectUntrustedTaintLaundering(
-  beforeState: unknown,
-  afterState: unknown,
-  fieldLabels: FieldLabelMap,
-): string | null {
-  const untrustedValues = new Set<string>();
-  const beforeTrustedStrings = new Map<string, string>();
-
-  const collectBefore = (node: unknown, path: string): void => {
-    if (node === null || node === undefined) return;
-    if (typeof node === 'string') {
-      const trimmed = node.trim();
-      if (isUntrustedPathPattern(path, fieldLabels)) {
-        if (trimmed.length >= 8) {
-          untrustedValues.add(trimmed);
-        }
-      } else {
-        beforeTrustedStrings.set(path, node);
-      }
-      return;
-    }
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i += 1) {
-        collectBefore(node[i], `${path}[${i}]`);
-      }
-      return;
-    }
-    if (typeof node === 'object') {
-      const obj = node as Record<string, unknown>;
-      for (const key of Object.keys(obj)) {
-        collectBefore(obj[key], path ? `${path}.${key}` : key);
-      }
-    }
-  };
-  collectBefore(beforeState, '');
-  if (untrustedValues.size === 0) return null;
-
-  let leakedPath: string | null = null;
-  const scanAfter = (node: unknown, path: string): void => {
-    if (leakedPath || node === null || node === undefined) return;
-    if (typeof node === 'string') {
-      if (isUntrustedPathPattern(path, fieldLabels)) return;
-      if (beforeTrustedStrings.get(path) === node) return;
-      for (const secret of untrustedValues) {
-        if (node.includes(secret)) {
-          leakedPath = path || '$';
-          return;
-        }
-      }
-      return;
-    }
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i += 1) {
-        scanAfter(node[i], `${path}[${i}]`);
-        if (leakedPath) return;
-      }
-      return;
-    }
-    if (typeof node === 'object') {
-      const obj = node as Record<string, unknown>;
-      for (const key of Object.keys(obj)) {
-        scanAfter(obj[key], path ? `${path}.${key}` : key);
-        if (leakedPath) return;
-      }
-    }
-  };
-  scanAfter(afterState, '');
-  return leakedPath;
-}
-
-/**
- * 判斷驗證失敗是否「100% 由不可自癒的純輸入紅線錯誤碼構成」。
- * 唯有存在至少一筆 error 級 issue，且所有 error 級 code 皆落於 nonRetryableSet 時，才允許 Fast-Fail 短路。
- */
-function matchAllNonRetryableErrorCodes(
-  issues: ValidationIssue[] | undefined,
-  nonRetryableSet: ReadonlySet<string>,
-): string[] | null {
-  if (nonRetryableSet.size === 0 || !issues || issues.length === 0) return null;
-  const errorCodes = issues
-    .filter((issue) => issue.severity === 'error')
-    .map((issue) => issue.code);
-  if (errorCodes.length === 0) return null;
-  if (errorCodes.every((code) => nonRetryableSet.has(code))) {
-    return Array.from(new Set(errorCodes));
-  }
-  return null;
 }
 
 /**
@@ -3419,11 +3138,6 @@ export class StateKernel<TState = unknown> {
         ? this.fencingSequencer.validateAndAdvance(scope, incomingFencingToken)
         : this.fencingSequencer.issueNext(scope);
 
-    const committedFull = this.driver.getVersionState(targetVersion);
-    if (committedFull !== undefined) {
-      this.store.saveVersion(this.driver.domain, targetVersion, committedFull);
-    }
-
     const now = new Date().toISOString();
     tx.baseVersion = currentVersion;
     tx.nextVersion = targetVersion;
@@ -3433,19 +3147,24 @@ export class StateKernel<TState = unknown> {
     }
     tx.status = 'committed';
     tx.updatedAt = now;
-    this.persistTx(tx);
 
-    this.store.saveWatermark?.({
-      domain: this.driver.domain,
-      tenantId: actor.tenantId,
-      currentVersion: targetVersion,
-      lastFencingToken: effectiveFencing,
-      activeSpecHash: computeRulePacksDigest(this.rulePacksData),
-      casMerkleRoot: this.lastCasMerkleRoot,
-      updatedAt: now,
+    persistCommittedTransactionAtomically({
+      store: this.store,
+      driver: this.driver,
+      targetVersion,
+      tx,
+      watermark: {
+        domain: this.driver.domain,
+        tenantId: actor.tenantId,
+        currentVersion: targetVersion,
+        lastFencingToken: effectiveFencing,
+        activeSpecHash: computeRulePacksDigest(this.rulePacksData),
+        casMerkleRoot: this.lastCasMerkleRoot,
+        updatedAt: now,
+      },
+      persistTx: (record) => this.persistTx(record),
+      enqueueEffects: () => this.enqueueCommitEffects(tx, actor, flowEffects),
     });
-
-    this.enqueueCommitEffects(tx, actor, flowEffects);
 
     if (tx.mode === 'agent_code') {
       await this.observeAndMaybeCrystallize(tx, actor, tx.params);
@@ -4154,29 +3873,29 @@ export class StateKernel<TState = unknown> {
     return res;
   }
 
+  private getEvolutionEngineContext(): EvolutionEngineContext {
+    return {
+      domain: this.driver.domain,
+      toolRegistry: this.toolRegistry,
+      skillRegistry: this.skillRegistry,
+      lessonRegistry: this.lessonRegistry,
+      store: this.store,
+      getRulePacks: () => this.rulePacksData,
+      getModelEpoch: () => this.currentModelEpochData,
+      setModelEpoch: (epoch) => {
+        this.currentModelEpochData = epoch;
+      },
+      probeReadOnlyTool: ({ actor, toolIdOrName, params }) =>
+        this.runReadOnlyTool({ actor, toolIdOrName, params, allowNonActive: true }),
+    };
+  }
+
   /** 模型代際升級掃描：同步更新當前模型世代並將舊世代工具與技能包轉入 probation 以供反事實消融決定保留或淘汰 */
   onModelEpochUpgraded(newModelEpoch: string): {
     probationToolIds: string[];
     probationSkillIds: string[];
   } {
-    this.currentModelEpochData = newModelEpoch;
-    const probationToolIds = this.toolRegistry.onModelEpochUpgraded(
-      this.driver.domain,
-      newModelEpoch,
-    );
-    for (const toolId of probationToolIds) {
-      const updated = this.toolRegistry.getTool(toolId);
-      if (updated) this.store.saveTool?.(updated);
-    }
-    const probationSkillIds = this.skillRegistry.onModelEpochUpgraded(
-      this.driver.domain,
-      newModelEpoch,
-    );
-    for (const skillId of probationSkillIds) {
-      const updated = this.skillRegistry.getSkill(skillId);
-      if (updated) this.store.saveSkill?.(updated);
-    }
-    return { probationToolIds, probationSkillIds };
+    return handleModelEpochUpgrade(this.getEvolutionEngineContext(), newModelEpoch);
   }
 
   /** 列出該租戶之唯讀診斷工具（可依生命週期狀態過濾） */
@@ -4227,27 +3946,7 @@ export class StateKernel<TState = unknown> {
       newModelEpoch?: string;
     },
   ): CanonicalReadOnlyTool {
-    if (
-      !hasPermission(input.actor, 'state:approve') &&
-      !hasPermission(input.actor, 'recipe:promote') &&
-      !hasPermission(input.actor, 'state:commit')
-    ) {
-      assertPermission(input.actor, 'state:approve');
-    }
-    const existing = this.toolRegistry.getTool(toolId);
-    if (!existing || existing.domain !== this.driver.domain || existing.tenantId !== input.actor.tenantId) {
-      throw new Error(`找不到屬於當前租戶的唯讀工具：${toolId}`);
-    }
-    const effectiveRuleDigest =
-      input.newRuleDigest ?? (input.passedRuleCheck ? computeRulePacksDigest(this.rulePacksData) : undefined);
-    const updated = this.toolRegistry.resolveProbation(toolId, {
-      passedRuleCheck: input.passedRuleCheck,
-      passRateDeltaBps: input.passRateDeltaBps,
-      newRuleDigest: effectiveRuleDigest,
-      newModelEpoch: input.newModelEpoch ?? this.currentModelEpochData,
-    });
-    this.store.saveTool?.(updated);
-    return updated;
+    return resolveToolProbationInEngine(this.getEvolutionEngineContext(), toolId, input);
   }
 
   /** 針對 probation 狀態之職業技能包執行重考結案並持久化（通過轉 active、零/負增益轉 superseded、違規轉 quarantined；淘汰時預設自動歸檔綁定之 apprenticeship 經驗） */
@@ -4263,44 +3962,7 @@ export class StateKernel<TState = unknown> {
       archiveBoundLessonsOnRetire?: boolean;
     },
   ): ConsolidatedSkillPack {
-    if (
-      !hasPermission(input.actor, 'state:approve') &&
-      !hasPermission(input.actor, 'recipe:promote') &&
-      !hasPermission(input.actor, 'state:commit')
-    ) {
-      assertPermission(input.actor, 'state:approve');
-    }
-    const existing = this.skillRegistry.getSkill(skillId);
-    if (!existing || existing.domain !== this.driver.domain || existing.tenantId !== input.actor.tenantId) {
-      throw new Error(`找不到屬於當前租戶的職業技能包：${skillId}`);
-    }
-    const effectiveRuleDigest =
-      input.newRuleDigest ?? (input.passedRuleCheck ? computeRulePacksDigest(this.rulePacksData) : undefined);
-    const updated = this.skillRegistry.resolveProbation(skillId, {
-      passedRuleCheck: input.passedRuleCheck,
-      passRateDeltaBps: input.passRateDeltaBps,
-      newRuleDigest: effectiveRuleDigest,
-      newModelEpoch: input.newModelEpoch ?? this.currentModelEpochData,
-    });
-    this.store.saveSkill?.(updated);
-
-    if (
-      (updated.state === 'superseded' || updated.state === 'quarantined') &&
-      input.archiveBoundLessonsOnRetire !== false &&
-      updated.boundLessonFingerprints.length > 0
-    ) {
-      const archived = this.lessonRegistry.archiveByFingerprints(
-        this.driver.domain,
-        input.actor.tenantId,
-        updated.boundLessonFingerprints,
-        ['apprenticeship'],
-      );
-      for (const lesson of archived) {
-        this.store.saveLesson?.(lesson);
-      }
-    }
-
-    return updated;
+    return resolveSkillProbationInEngine(this.getEvolutionEngineContext(), skillId, input);
   }
 
   /**
@@ -4320,67 +3982,7 @@ export class StateKernel<TState = unknown> {
     /** 當 assetKind === 'skill' 且結案淘汰為 superseded/quarantined 時，是否自動歸檔綁定之 apprenticeship 經驗（預設 true） */
     archiveBoundLessonsOnRetire?: boolean;
   }): Promise<ProbationAblationReport> {
-    const cases = options.evaluator ? await options.evaluator() : (options.cases ?? []);
-    if (cases.length === 0) {
-      throw new Error('E_ABLATION_EMPTY_CASES: 反事實消融重測至少需提供 1 筆對照樣本');
-    }
-
-    let sandboxProbeOk = true;
-    if (options.assetKind === 'tool' && options.toolProbeParams !== undefined) {
-      try {
-        await this.runReadOnlyTool({
-          actor: options.actor,
-          toolIdOrName: options.assetId,
-          params: options.toolProbeParams,
-          allowNonActive: true,
-        });
-      } catch {
-        sandboxProbeOk = false;
-      }
-    }
-
-    const totalCases = cases.length;
-    const withPassed = cases.filter((c) => c.withAssetPassed).length;
-    const withoutPassed = cases.filter((c) => c.withoutAssetPassed).length;
-    const hasRuleViolation = cases.some((c) => c.ruleViolation === true);
-
-    const withPassRate = withPassed / totalCases;
-    const withoutPassRate = withoutPassed / totalCases;
-    const passRateDeltaBps = Math.round((withPassRate - withoutPassRate) * 10000);
-    const passedRuleCheck = sandboxProbeOk && !hasRuleViolation;
-    const rulePackDigest = computeRulePacksDigest(this.rulePacksData);
-    const effectiveModelEpoch = options.newModelEpoch ?? this.currentModelEpochData;
-
-    const resolved =
-      options.assetKind === 'tool'
-        ? this.resolveToolProbation(options.assetId, {
-            actor: options.actor,
-            passedRuleCheck,
-            passRateDeltaBps,
-            newRuleDigest: rulePackDigest,
-            newModelEpoch: effectiveModelEpoch,
-          })
-        : this.resolveSkillProbation(options.assetId, {
-            actor: options.actor,
-            passedRuleCheck,
-            passRateDeltaBps,
-            newRuleDigest: rulePackDigest,
-            newModelEpoch: effectiveModelEpoch,
-            archiveBoundLessonsOnRetire: options.archiveBoundLessonsOnRetire,
-          });
-
-    return {
-      assetKind: options.assetKind,
-      assetId: options.assetId,
-      totalCases,
-      withPassRate: Number(withPassRate.toFixed(6)),
-      withoutPassRate: Number(withoutPassRate.toFixed(6)),
-      passRateDeltaBps,
-      passedRuleCheck,
-      resolvedState: resolved.state,
-      rulePackDigest,
-      modelEpoch: effectiveModelEpoch,
-    };
+    return runProbationAblationInEngine(this.getEvolutionEngineContext(), options);
   }
 
   private persistTx(tx: KernelTransaction<TState>): void {

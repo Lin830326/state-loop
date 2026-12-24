@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { StateKernel, StaleTransactionError } from '../src/kernel/kernel.ts';
+import { SqliteStateDriver } from '../src/kernel/sqlite-driver.ts';
+import { SqliteKernelStore } from '../src/kernel/store.ts';
+import type { ActorContext } from '../src/core/types.ts';
+
+const ROOT_DIR = resolve(import.meta.dirname, '..');
+
+const ADMIN_ACTOR: ActorContext = {
+  userId: 'concurrency-tester',
+  tenantId: 'tenant-main',
+  roles: ['editor', 'approver'],
+  permissions: ['snapshot:read', 'state:commit', 'state:approve', 'state:rollback'],
+  rlsScope: {},
+};
+
+function runChildWorker(dbPath: string, workerId: number, increments: number): Promise<void> {
+  const script = `
+    import { StateKernel, StaleTransactionError } from ${JSON.stringify(`file://${resolve(ROOT_DIR, 'src/kernel/kernel.ts').replace(/\\/g, '/')}`)};
+    import { SqliteStateDriver } from ${JSON.stringify(`file://${resolve(ROOT_DIR, 'src/kernel/sqlite-driver.ts').replace(/\\/g, '/')}`)};
+    import { SqliteKernelStore } from ${JSON.stringify(`file://${resolve(ROOT_DIR, 'src/kernel/store.ts').replace(/\\/g, '/')}`)};
+
+    const dbPath = ${JSON.stringify(dbPath)};
+    const workerId = ${workerId};
+    const increments = ${increments};
+    const actor = {
+      userId: 'worker-' + workerId,
+      tenantId: 'tenant-main',
+      roles: ['editor'],
+      permissions: ['snapshot:read', 'state:commit', 'state:rollback'],
+      rlsScope: {},
+    };
+
+    const store = new SqliteKernelStore(dbPath);
+    const driver = new SqliteStateDriver({
+      domain: 'multi-proc-counter',
+      store,
+      initialState: { count: 0, log: [] },
+    });
+    const kernel = new StateKernel({
+      driver,
+      store,
+      governanceMode: 'direct_tx',
+      crystallizationMode: 'suggest',
+      runtimeLimits: { fallbackMode: 'vm_isolated_fallback', timeoutMs: 2000 },
+    });
+
+    try {
+      for (let i = 0; i < increments; i++) {
+        let committed = false;
+        for (let retry = 0; retry < 40; retry++) {
+          try {
+            const res = await kernel.evolveState({
+              actor,
+              goal: 'increment_counter',
+              params: { tag: 'w' + workerId + '-' + i },
+              transformCode: '(s, p) => ({ count: s.count + 1, log: [...s.log, p.tag] })',
+            });
+            if (res.status === 'committed') {
+              committed = true;
+              break;
+            }
+            throw new Error('Unexpected status: ' + res.status + ' ' + (res.error ?? ''));
+          } catch (err) {
+            if (err instanceof StaleTransactionError || (err && err.code === 'TX_STALE_BASE_VERSION')) {
+              await new Promise((r) => setTimeout(r, 2 + (retry % 7)));
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (!committed) {
+          throw new Error('Worker ' + workerId + ' failed to commit increment ' + i + ' after retries');
+        }
+      }
+    } finally {
+      kernel.close();
+    }
+  `;
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: ROOT_DIR,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on('error', rejectPromise);
+    child.on('exit', (code) => {
+      if (code === 0) resolvePromise();
+      else rejectPromise(new Error(`Worker ${workerId} exited with ${code}: ${stderr}`));
+    });
+  });
+}
+
+test('SqliteStateDriver：單進程跨實例共享同一 SQLite 檔零腦裂與 CAS 衝突偵測', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sl-sqlite-driver-'));
+  const dbPath = join(dir, 'kernel.sqlite');
+  const storeA = new SqliteKernelStore(dbPath);
+  const storeB = new SqliteKernelStore(dbPath);
+  try {
+    const driverA = new SqliteStateDriver({
+      domain: 'shared-doc',
+      store: storeA,
+      initialState: { count: 0 },
+    });
+    const driverB = new SqliteStateDriver({
+      domain: 'shared-doc',
+      store: storeB,
+      initialState: { count: 0 },
+    });
+
+    const kernelA = new StateKernel({
+      driver: driverA,
+      store: storeA,
+      governanceMode: 'direct_tx',
+      crystallizationMode: 'suggest',
+      runtimeLimits: { fallbackMode: 'vm_isolated_fallback' },
+    });
+    const kernelB = new StateKernel({
+      driver: driverB,
+      store: storeB,
+      governanceMode: 'direct_tx',
+      crystallizationMode: 'suggest',
+      runtimeLimits: { fallbackMode: 'vm_isolated_fallback' },
+    });
+
+    // A 推進至 v1，B 立即看見 v1 且不會覆蓋 A 的提交
+    const txA = await kernelA.evolveState({
+      actor: ADMIN_ACTOR,
+      goal: 'inc_a',
+      transformCode: '(s) => ({ count: s.count + 10 })',
+    });
+    assert.equal(txA.status, 'committed');
+    assert.equal(driverB.getCurrentVersion(), 1);
+    assert.deepEqual(await driverB.readState(ADMIN_ACTOR), { count: 10 });
+
+    // B 基於過期 v0 強制嘗試 commitState 必須觸發 RemoteVersionConflictError
+    await assert.rejects(
+      () =>
+        driverB.commitState(
+          { count: 999 },
+          { version: 1, actor: ADMIN_ACTOR, summary: 'stale write' },
+        ),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'REMOTE_VERSION_CONFLICT',
+    );
+
+    // B 透過 kernelB 正常演化會讀到 v1 並推進至 v2
+    const txB = await kernelB.evolveState({
+      actor: ADMIN_ACTOR,
+      goal: 'inc_b',
+      transformCode: '(s) => ({ count: s.count + 5 })',
+    });
+    assert.equal(txB.status, 'committed');
+    assert.equal(driverA.getCurrentVersion(), 2);
+    assert.deepEqual(await driverA.readState(ADMIN_ACTOR), { count: 15 });
+
+    // Undo 回滾至 v1，雙實例一致回退
+    const rolled = await kernelA.undo(ADMIN_ACTOR, 'verify cross-handle undo');
+    assert.deepEqual(rolled, { count: 10 });
+    assert.equal(driverB.getCurrentVersion(), 1);
+
+    kernelA.close();
+    kernelB.close();
+  } finally {
+    storeA.close();
+    storeB.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SqliteStateDriver：4 個真實獨立 Node 子進程併發寫入同一 SQLite 零遺失、零 SQLITE_BUSY', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sl-multiproc-'));
+  const dbPath = join(dir, 'kernel.sqlite');
+
+  // 先建立 v0 種子
+  const seedStore = new SqliteKernelStore(dbPath);
+  seedStore.ensureInitialVersion('multi-proc-counter', { count: 0, log: [] });
+  seedStore.close();
+
+  const workers = 4;
+  const incrementsPerWorker = 15; // 總計 60 筆跨進程真實併發提交
+  try {
+    await Promise.all(
+      Array.from({ length: workers }, (_, idx) => runChildWorker(dbPath, idx + 1, incrementsPerWorker)),
+    );
+
+    const verifyStore = new SqliteKernelStore(dbPath);
+    try {
+      const latest = verifyStore.loadLatestVersion<{ count: number; log: string[] }>(
+        'multi-proc-counter',
+      );
+      assert.ok(latest);
+      assert.equal(latest.version, workers * incrementsPerWorker);
+      assert.equal(latest.state.count, workers * incrementsPerWorker);
+      assert.equal(new Set(latest.state.log).size, workers * incrementsPerWorker);
+    } finally {
+      verifyStore.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

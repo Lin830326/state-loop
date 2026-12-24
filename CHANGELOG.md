@@ -4,6 +4,17 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [0.9.0] - 2026-12-24
+
+### Highlights
+- **Multi-Process SQLite Concurrency & `SqliteStateDriver` (`src/kernel/store.ts`, `src/kernel/sqlite-driver.ts`, `src/mcp/server.ts`)** — Configures `WAL`, `busy_timeout = 5000`, `synchronous = NORMAL`, `temp_store = MEMORY`, `wal_autocheckpoint = 1000`, `BEGIN IMMEDIATE` atomic commits (`runAtomic`), and strict version CAS (`saveVersionCas`); migrates the 12-tool MCP server from `InMemoryStateDriver` to shared `SqliteStateDriver` to eliminate multi-window split-brain and TOCTOU overwrites (verified with 4-process concurrent stress test: 60/60 commits, 0 `SQLITE_BUSY`).
+- **A-Lang Z3 Tool Firewall & 5-Line `guardTool()` SDK (`specs/tool_firewall.alang`, `generated/tool_firewall.ts`, `src/firewall/tool-firewall.ts`)** — Z3-verified `tool_call_firewall_gate` & `agent_hook_exec_gate` compiled to zero-dependency TS; provides `createToolFirewall()` and `guardTool()` with `extra='forbid'` schema checks, prototype-pollution/NaN/bool guards, CaMeL `OpaqueUntrustedValue` masking, SQLite `UNIQUE` `idempotency_key` deduplication, unknown-state `reconcile()`, approval queue, and 1-second `undoToken` compensation.
+- **Unified `state-loop` CLI, `PreToolUse` Hook & Skill Supply-Chain Audit (`src/cli.ts`, `src/cli/hook.ts`, `src/cli/audit-skill.ts`, `src/cli/init.ts`)** — Adds `npx state-loop init | mcp | hook pre-tool | audit-skill | ui | demo`; detects hidden Unicode Tag/BiDi/zero-width injection, `curl|bash`, `irm|iex`, credential harvesting, and emits `SHA256SUMS` manifests.
+- **Local `StateKernel` Inspector UI (`src/inspector/inspector-server.ts`)** — Zero-dependency `127.0.0.1` web UI with DNS-Rebinding `Host` allowlist, per-session CSRF token, live transaction timeline, version diff, `VeteranLessons`, crystallized 0-token actions, and 1-click Undo (audited with headless Chromium `ui-geometry-audit --strict`: 0 errors, 0 warnings).
+- **Modular 8-Subpath Exports & Zero-Dependency `dist/*.mjs` Build (`scripts/build-dist.ts`, `src/entries/*`, `src/kernel/*-engine.ts`)** — Decomposes `kernel.ts` into internal engines (`tx-engine`, `security-engine`, `crystallization-engine`, `evolution-engine`), publishes clean subpath exports (`state-loop`, `/firewall`, `/mcp`, `/alang`, `/evolution`, `/runner`, `/legacy`, `/full`), and compiles pure ESM `dist/*.mjs` via Node 24's built-in `stripTypeScriptTypes` so `npx state-loop` and `node_modules` imports work cleanly on **Node `>= 22.12` LTS and Node 24+** with `dependencies: {}` and `devDependencies: {}`.
+
+---
+
 ## [0.8.1] - 2026-12-19
 
 ### Security & Hardening

@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 320" width="960" height="320" role="img" aria-label="State-Loop v0.9 Architecture: Coding Agent Hook, Tool Firewall, CaMeL Taint Vault, Z3 Gate, SQLite CAS Commit, 0-Token Replay and 1-Second Undo">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#111a2e"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+    </marker>
+    <marker id="arrow-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="320" rx="14" fill="url(#bg)" stroke="#24324d" stroke-width="1.5"/>
+
+  <text x="28" y="34" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="700">State-Loop v0.9 — Controls Outside the Model (Zero npm Dependencies)</text>
+  <text x="28" y="54" fill="#94a3b8" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="12">One local transactional fuse for Coding Agents (MCP / PreToolUse Hook / audit-skill) &amp; Node.js AI Apps (guardTool)</text>
+
+  <!-- Column 1: Inputs -->
+  <rect x="28" y="78" width="210" height="96" rx="10" fill="#162036" stroke="#334155" stroke-width="1.2"/>
+  <text x="42" y="102" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="700">1. AGENT / TOOL CALL</text>
+  <text x="42" y="124" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Claude Code · Cursor · Codex</text>
+  <text x="42" y="143" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Node.js ERP / MCP Endpoints</text>
+  <text x="42" y="162" fill="#f59e0b" font-family="ui-monospace, Consolas, monospace" font-size="11">untrusted mail / skill payload</text>
+
+  <rect x="28" y="190" width="210" height="102" rx="10" fill="#1a1220" stroke="#7f1d1d" stroke-width="1.2"/>
+  <text x="42" y="213" fill="#fca5a5" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="700">BLOCKED BEFORE EXECUTION</text>
+  <text x="42" y="234" fill="#fecaca" font-family="ui-monospace, Consolas, monospace" font-size="11">• Indirect injection → 0.0% ASR</text>
+  <text x="42" y="253" fill="#fecaca" font-family="ui-monospace, Consolas, monospace" font-size="11">• .env / symlink / curl|bash</text>
+  <text x="42" y="272" fill="#fecaca" font-family="ui-monospace, Consolas, monospace" font-size="11">• Poisoned SKILL.md Unicode</text>
+
+  <!-- Column 2: Guard Pipeline -->
+  <rect x="278" y="78" width="320" height="214" rx="10" fill="#131c2e" stroke="#0284c7" stroke-width="1.5"/>
+  <text x="294" y="103" fill="#38bdf8" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="700">2. DETERMINISTIC GUARD KERNEL</text>
+
+  <rect x="294" y="116" width="288" height="44" rx="7" fill="#1e293b" stroke="#334155"/>
+  <text x="306" y="135" fill="#f8fafc" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">CaMeL Taint Vault + Strict Schema</text>
+  <text x="306" y="151" fill="#94a3b8" font-family="ui-monospace, Consolas, monospace" font-size="10.5">Opaque untrusted refs · extra=forbid · SHA-256</text>
+
+  <rect x="294" y="170" width="288" height="44" rx="7" fill="#1e293b" stroke="#334155"/>
+  <text x="306" y="189" fill="#f8fafc" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Draft Sandbox + A-Lang Ω Z3 Gate</text>
+  <text x="306" y="205" fill="#94a3b8" font-family="ui-monospace, Consolas, monospace" font-size="10.5">Worker --permission · vm · 0 runtime Z3 calls</text>
+
+  <rect x="294" y="224" width="288" height="52" rx="7" fill="#0f2922" stroke="#059669"/>
+  <text x="306" y="244" fill="#6ee7b7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Dual-Loop 0-Token Crystallization</text>
+  <text x="306" y="261" fill="#a7f3d0" font-family="ui-monospace, Consolas, monospace" font-size="10.5">VeteranLessons + 0.07s replay (-88.3% tokens)</text>
+
+  <!-- Column 3: Commit & Undo -->
+  <rect x="638" y="78" width="294" height="100" rx="10" fill="#0f2521" stroke="#10b981" stroke-width="1.3"/>
+  <text x="654" y="102" fill="#34d399" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">3. SQLITE CAS + OUTBOX COMMIT</text>
+  <text x="654" y="124" fill="#ecfdf5" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">WAL + BEGIN IMMEDIATE + busy_timeout</text>
+  <text x="654" y="143" fill="#a7f3d0" font-family="ui-monospace, Consolas, monospace" font-size="11">Multi-process safe · UNIQUE idempotency</text>
+  <text x="654" y="162" fill="#a7f3d0" font-family="ui-monospace, Consolas, monospace" font-size="11">Unknown-state reconcile · 0 corruptions</text>
+
+  <rect x="638" y="192" width="294" height="100" rx="10" fill="#172033" stroke="#38bdf8" stroke-width="1.3"/>
+  <text x="654" y="216" fill="#7dd3fc" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">4. INSPECTOR UI &amp; 1-SECOND UNDO</text>
+  <text x="654" y="238" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">npx state-loop ui  (127.0.0.1 + CSRF)</text>
+  <text x="654" y="257" fill="#bae6fd" font-family="ui-monospace, Consolas, monospace" font-size="11">Live Diff · Approval Queue · 1-Click Undo</text>
+  <text x="654" y="276" fill="#bae6fd" font-family="ui-monospace, Consolas, monospace" font-size="11">Compensates Outbox effects atomically</text>
+
+  <!-- Arrows -->
+  <line x1="238" y1="126" x2="274" y2="126" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="278" y1="240" x2="242" y2="240" stroke="#ef4444" stroke-width="2" marker-end="url(#arrow-err)"/>
+  <line x1="598" y1="128" x2="634" y2="128" stroke="#10b981" stroke-width="2" marker-end="url(#arrow-ok)"/>
+  <line x1="785" y1="178" x2="785" y2="188" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+</svg>

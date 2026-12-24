@@ -4,13 +4,13 @@
 
 <h1>State-Loop</h1>
 
-<p><b><code>State over Action</code> + <code>Dual-Loop</code> execution &amp; governance kernel for Node.js AI agents — isolation, experience crystallization, zero silent AI errors, and unshackled AI Desktop &amp; in-app collaboration.</b></p>
+<p><b>Zero-dependency transactional fuse for AI agents — stage drafts before mutation, isolate prompt injection (0.0% ASR), audit untrusted skills, replay recurring workflows at 0 tokens, and roll back in 1 second.</b></p>
 
 <p>
-  <a href="#measured-results"><b>Benchmarks</b></a> ·
   <a href="#get-started-30-seconds"><b>Quickstart</b></a> ·
-  <a href="#how-it-works">How It Works</a> ·
-  <a href="#demos--pilots">Demos</a> ·
+  <a href="#subpath-exports-modular-zero-dependency-surface"><b>Subpath Exports</b></a> ·
+  <a href="#measured-results"><b>Benchmarks</b></a> ·
+  <a href="#how-it-works">Architecture</a> ·
   <a href="llms.txt"><code>llms.txt</code></a> ·
   <b>English</b> ·
   <a href="docs/translations/README.zh-TW.md">繁體中文</a>
@@ -18,23 +18,80 @@
 
 <p>
   <a href="https://github.com/Lin830326/state-loop/releases/latest"><img src="https://img.shields.io/github/v/release/Lin830326/state-loop?color=0b7285" alt="Latest Release"/></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D24-339933?logo=node.js&logoColor=white" alt="Node >= 24"/></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D22.12%20%7C%2024-339933?logo=node.js&logoColor=white" alt="Node >= 22.12 | 24"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"/></a>
-  <a href="src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite-blue" alt="Persistence: node:sqlite"/></a>
+  <a href="src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite%20WAL-blue" alt="Persistence: node:sqlite WAL"/></a>
   <a href="https://github.com/Lin830326/alang"><img src="https://img.shields.io/badge/Optional%20CLI-A--Lang%20%2B%20Z3%20(MIT)-118d4f" alt="Optional CLI: A-Lang + Z3 (MIT)"/></a>
+</p>
+
+<p>
+  <img src="docs/assets/state-loop-hero.svg" alt="State-Loop v0.9 Architecture: Coding Agent Hook, Tool Firewall, CaMeL Taint Vault, Z3 Gate, SQLite CAS Commit, 0-Token Replay and 1-Second Undo" width="100%" />
 </p>
 
 </div>
 
 ---
 
-> **100% user-space Node.js >= 24 · Zero npm dependencies · Zero GPU / zero model training · 100% local.**  
-> Mount as a zero-glue **11-tool MCP governance brain** across AI Desktops (Claude Desktop, Cursor, Codex, Antigravity, Gemini CLI), or embed directly inside your Node.js app via built-in `node:sqlite`, `Worker --permission`, and `vm.createContext` — fully complementary with Docker/container sandboxes.
+> **100% user-space Node.js `>= 22.12` / `24` · Zero npm dependencies (`dependencies: {}`, `devDependencies: {}`) · Zero GPU · 100% local.**  
+> Pick your landing path: **(1) Coding Agent Shield** (`npx state-loop init | mcp | hook | audit-skill | ui` with a **12-tool** multi-process SQLite MCP server), or **(2) 5-line App Tool Firewall** (`guardTool()` / `createToolFirewall()`) for Node.js, ERP, and MCP backends.
 
 **Give this to your coding agent** (Claude Code, Cursor, Codex, Antigravity, Gemini CLI):
 
-> Clone `https://github.com/Lin830326/state-loop`, run `npm run test:core` and `npm run demo:security:node` (Node >= 24, 0 npm deps), then configure `src/mcp/cli.ts` as a stdio MCP server and call `sl_probe_sandbox` to verify sandbox isolation.
+> Clone `https://github.com/Lin830326/state-loop`, run `npm run demo` and `npm run test:core` (0 npm deps), run `node src/cli.ts audit-skill skills/SKILL.md`, and configure `state-loop mcp` + `state-loop hook pre-tool` for this workspace.
+
+### Two Ways to Land State-Loop in 5 Minutes
+
+#### Path 1 — For Coding Agents (Claude Code / Cursor / Antigravity / Codex)
+
+```bash
+# 1. Run the 30-second offline demo (injection block -> approval gate -> idempotent replay -> 1s undo)
+npx state-loop demo
+
+# 2. Scan third-party SKILL.md folders for hidden Unicode / curl|bash / credential exfiltration + emit SHA-256
+npx state-loop audit-skill ./path/to/skill
+
+# 3. Initialize multi-process WAL SQLite ledger + get copy-paste MCP & PreToolUse Hook config
+npx state-loop init --agent claude-code
+
+# 4. Inspect live diffs, blocked tool calls, VeteranLessons & click 1-Second Undo locally (127.0.0.1 + CSRF)
+npx state-loop ui --db ./.state-loop/kernel.sqlite
+```
+
+#### Path 2 — For Node.js / TypeScript AI Backends (5-Line Tool Firewall)
+
+```ts
+import { createToolFirewall } from 'state-loop/firewall';
+
+const firewall = createToolFirewall({
+  dbPath: './.state-loop/erp.sqlite',
+  approvalThreshold: { field: 'amount', maxWithoutApproval: 10_000 },
+});
+
+export const updateOrder = firewall.guardTool({
+  name: 'update_order',
+  inputSchema: {
+    orderId: { type: 'string', pattern: '^PO-[0-9]{4,8}$' },
+    amount: { type: 'number', min: 1, max: 500_000 },
+    emailBody: { type: 'string', untrusted: true }, // CaMeL-masked into opaque Vault ref
+  },
+  execute: async (safeInput) => db.updateOrder(safeInput),
+  compensate: async (receipt) => db.restoreOrder(receipt.result.before),
+});
+// Blocks extra keys / __proto__ / NaN / taint copy; enforces Z3-compiled gate;
+// deduplicates retries via SQLite UNIQUE idempotency_key; returns 1-second undoToken.
+```
+
+### Subpath Exports (Modular Zero-Dependency Surface)
+
+| Subpath | Audience | Key Exports |
+| :--- | :--- | :--- |
+| `state-loop` | Day-1 Core Guard | `createGuardedKernel`, `StateKernel`, `SqliteStateDriver`, `guardTool`, `createToolFirewall`, `UntrustedPayloadVault` |
+| `state-loop/firewall` | App / MCP Tool Backends | `createToolFirewall`, `guardTool`, Z3-compiled `check_tool_call_firewall_gate` & `check_agent_hook_exec_gate` |
+| `state-loop/mcp` | Coding Agent / Desktop | 12-tool `createStateLoopMcpServer`, `evaluatePreToolHook`, `auditSkillTarget`, `initWorkspaceConfig`, `startStateKernelInspector` |
+| `state-loop/alang` | Formal Policy Packs | `AlangRulePack`, `AlangCASClient`, `distillLessonsToAlang`, Ed25519 `CapabilityToken`, `invokeAttestedBridge` |
+| `state-loop/evolution` | Statistical Self-Evolution | SL-AESA v3 (`BurnableHoldoutPool`, `e-Process`, `CUSUM`, `consolidateSkillsOffline`, `ssi-runtime`) |
+| `state-loop/runner` | Polyglot / Container Sidecar | `createTransformRunnerServer` (HTTP/UDS), `HttpStateDriver`, `createRemoteDomainValidator` |
 
 ### Why `State over Action` + `Dual-Loop`?
 
@@ -158,7 +215,7 @@ Core lifecycle invariants verified in [`specs/run_lifecycle.alang`](specs/run_li
 | **User-Space Transform Sandbox** | [`runtime.ts`](src/kernel/runtime.ts) | Runs AI-generated pure transforms inside pre-warmed Node 24 `Worker --permission` (zero fs/child/worker access) + locked `vm.createContext` with strict timeout, OOM, output-byte, and determinism (`Date`/`Math.random`) limits; also runs Tier-0 WASM modules |
 | **Dual-Domain Prompt-Injection Isolation** | [`dual-llm.ts`](src/kernel/dual-llm.ts) / [`ssi-runtime.ts`](src/kernel/ssi-runtime.ts) | Clean-room implementation inspired by the DeepMind CaMeL paper: masks `untrusted` fields into an opaque Vault so the privileged planner never sees raw untrusted text, requiring an isolated extractor + strict schema allowlist (`enum`, `int_range`, `regex_bounded`) to declassify values |
 | **Zero-Config Presets & Auto-Inference** | [`presets.ts`](src/kernel/presets.ts) | 10-line `createGuardedKernel()` factory: auto-infers untrusted external text fields from sample state, runs declarative JSON rules in pure Node 24, and can optionally emit `.alang` for compile-time Z3 contradiction checking |
-| **External Tool Attestation & MCP** | [`external-bridge.ts`](src/kernel/external-bridge.ts) / [`mcp/server.ts`](src/mcp/server.ts) / [`capability.ts`](src/kernel/capability.ts) | Zero-dependency stdio MCP server (11 tools, including `sl_probe_sandbox` dual-sandbox self-check); runs external CLIs with `shell: false` + stdin JSON and pre-exec SHA-256 verification to block supply-chain rug-pulls; Ed25519 separation of duties & millisecond token revocation |
+| **External Tool Attestation & MCP** | [`external-bridge.ts`](src/kernel/external-bridge.ts) / [`mcp/server.ts`](src/mcp/server.ts) / [`capability.ts`](src/kernel/capability.ts) | Zero-dependency stdio MCP server (**12 tools**, multi-process `SqliteStateDriver`, `sl_probe_sandbox` dual-sandbox self-check); runs external CLIs with `shell: false` + stdin JSON and pre-exec SHA-256 verification to block supply-chain rug-pulls; Ed25519 separation of duties & millisecond token revocation |
 | **Optional Compile-Time Rule Engine** | [`alang-pack.ts`](src/kernel/alang-pack.ts) | Integrates optional `.alang` rule packs verified at compile time with Z3 (MIT License) to detect contradictions and prevent unauthorized rule relaxation during policy upgrades |
 | **CPU-Only Quality Monitoring & Portability** | [`assets.ts`](src/kernel/assets.ts) / [`causal-sleep.ts`](src/kernel/causal-sleep.ts) / [`skill-portability.ts`](src/kernel/skill-portability.ts) | Zero-GPU statistical canary promotion, drift circuit-breaking, noise-tool filtering, automatic re-testing when rules or base models upgrade, and safe bidirectional `SKILL.md` import/export |
 | **Cross-Language & Remote Integration** | [`remote.ts`](src/kernel/remote.ts) / [`runner/server.ts`](src/runner/server.ts) / [`sdks/python`](sdks/python/README.md) | `HttpStateDriver` (HTTP/UDS), remote deterministic validators, stateless `sl-runner` service, and Python SDK (`state-loop-runner`) |

@@ -1,6 +1,7 @@
 .state-loop/
 .state-loop-tmp/
 .alang-cas/bus/
+dist/
 node_modules/
 *.log
 *.sqlite

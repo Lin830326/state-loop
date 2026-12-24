@@ -66,8 +66,20 @@ export class ToolIntegrityError extends Error {
  * 保存版本鏈、事務紀錄、行為觀察、結晶候選與已結晶的 0-Token Action。
  */
 export interface KernelStore {
+  /** 選配：在原子交易（如 SQLite BEGIN IMMEDIATE）中執行批次操作 */
+  runAtomic?<T>(fn: () => T): T;
   saveVersion<TState>(domain: string, version: number, state: TState): void;
+  /** 選配：原子比對目前最新版本並寫入下一版（防多進程 TOCTOU） */
+  saveVersionCas?<TState>(
+    domain: string,
+    expectedVersion: number,
+    nextVersion: number,
+    state: TState,
+  ): { ok: true } | { ok: false; actualVersion: number };
   loadVersions<TState>(domain: string): Array<{ version: number; state: TState }>;
+  loadVersion?<TState>(domain: string, version: number): TState | undefined;
+  loadLatestVersion?<TState>(domain: string): { version: number; state: TState } | undefined;
+  getLatestVersionNumber?(domain: string): number;
   pruneVersionsAfter(domain: string, maxVersion: number): void;
   saveTransaction<TState>(tx: KernelTransaction<TState>): void;
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
@@ -114,6 +126,50 @@ export class InMemoryKernelStore implements KernelStore {
   private readonly executionTraces = new Map<string, ExecutionTraceRecord>();
   private readonly effectHandlerStates = new Map<string, EffectHandlerEvolutionState>();
   private readonly revocations = new Map<string, PersistedRevocationRecord>();
+
+  runAtomic<T>(fn: () => T): T {
+    return fn();
+  }
+
+  saveVersionCas<TState>(
+    domain: string,
+    expectedVersion: number,
+    nextVersion: number,
+    state: TState,
+  ): { ok: true } | { ok: false; actualVersion: number } {
+    const actualVersion = this.getLatestVersionNumber(domain);
+    if (actualVersion !== expectedVersion || nextVersion !== expectedVersion + 1) {
+      return { ok: false, actualVersion };
+    }
+    this.saveVersion(domain, nextVersion, state);
+    return { ok: true };
+  }
+
+  loadVersion<TState>(domain: string, version: number): TState | undefined {
+    const state = this.versions.get(domain)?.get(version);
+    return state === undefined ? undefined : (structuredClone(state) as TState);
+  }
+
+  loadLatestVersion<TState>(domain: string): { version: number; state: TState } | undefined {
+    const domainMap = this.versions.get(domain);
+    if (!domainMap || domainMap.size === 0) return undefined;
+    let maxVer = -1;
+    for (const v of domainMap.keys()) {
+      if (v > maxVer) maxVer = v;
+    }
+    if (maxVer < 0) return undefined;
+    return { version: maxVer, state: structuredClone(domainMap.get(maxVer)) as TState };
+  }
+
+  getLatestVersionNumber(domain: string): number {
+    const domainMap = this.versions.get(domain);
+    if (!domainMap || domainMap.size === 0) return 0;
+    let maxVer = 0;
+    for (const v of domainMap.keys()) {
+      if (v > maxVer) maxVer = v;
+    }
+    return maxVer;
+  }
 
   saveVersion<TState>(domain: string, version: number, state: TState): void {
     let domainMap = this.versions.get(domain);
@@ -327,6 +383,7 @@ export class SqliteKernelStore implements KernelStore {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
   private closed = false;
+  private txDepth = 0;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath === ':memory:' ? ':memory:' : resolve(dbPath);
@@ -335,7 +392,13 @@ export class SqliteKernelStore implements KernelStore {
     }
     this.db = new DatabaseSync(this.dbPath);
     if (this.dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA wal_autocheckpoint = 1000;
+      `);
     }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS kernel_versions (
@@ -489,7 +552,148 @@ export class SqliteKernelStore implements KernelStore {
         reason TEXT NOT NULL,
         PRIMARY KEY (domain, kind, value)
       );
+
+      CREATE INDEX IF NOT EXISTS idx_kernel_versions_domain_ver
+        ON kernel_versions (domain, version DESC);
+      CREATE INDEX IF NOT EXISTS idx_kernel_tx_domain_created
+        ON kernel_transactions (domain, tenant_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_kernel_outbox_domain_status
+        ON kernel_outbox (domain, tenant_id, status);
+      CREATE INDEX IF NOT EXISTS idx_kernel_lessons_domain_status
+        ON kernel_lessons (domain, tenant_id, status);
     `);
+  }
+
+  /**
+   * 於 BEGIN IMMEDIATE 寫入交易中執行原子操作（支援巢狀 SAVEPOINT 與 SQLITE_BUSY 有限退避重試）。
+   * 杜絕多進程／多視窗寫入交錯造成半套狀態或資料庫鎖定失敗。
+   */
+  runAtomic<T>(fn: () => T, maxBusyRetries = 12): T {
+    if (this.txDepth > 0) {
+      const spName = `sl_sp_${this.txDepth}`;
+      this.txDepth += 1;
+      this.db.exec(`SAVEPOINT ${spName};`);
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${spName};`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${spName}; RELEASE SAVEPOINT ${spName};`);
+        } catch {
+          // ignore secondary rollback failure
+        }
+        throw err;
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
+
+    for (let attempt = 0; attempt <= maxBusyRetries; attempt += 1) {
+      let began = false;
+      try {
+        this.db.exec('BEGIN IMMEDIATE;');
+        began = true;
+        this.txDepth = 1;
+        const result = fn();
+        this.db.exec('COMMIT;');
+        this.txDepth = 0;
+        return result;
+      } catch (err) {
+        this.txDepth = 0;
+        if (began) {
+          try {
+            this.db.exec('ROLLBACK;');
+          } catch {
+            // ignore rollback error when SQLite auto-rolled back
+          }
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        const isBusy =
+          /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(msg);
+        if (isBusy && attempt < maxBusyRetries) {
+          // 同步短暫退避（僅在罕見多進程寫鎖爭用時觸發，單次 <= 25ms）
+          const delayMs = Math.min(25, 3 + attempt * 2);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('SQLITE_ATOMIC_RETRY_EXHAUSTED');
+  }
+
+  /**
+   * 多進程安全 CAS 寫入：於 BEGIN IMMEDIATE 內核驗目前最新版本確實等於 expectedVersion 後才寫入 nextVersion。
+   */
+  saveVersionCas<TState>(
+    domain: string,
+    expectedVersion: number,
+    nextVersion: number,
+    state: TState,
+  ): { ok: true } | { ok: false; actualVersion: number } {
+    return this.runAtomic(() => {
+      const row = this.db
+        .prepare('SELECT COALESCE(MAX(version), -1) AS max_ver FROM kernel_versions WHERE domain = ?')
+        .get(domain) as { max_ver: number } | undefined;
+      const actualVersion = row && row.max_ver >= 0 ? Number(row.max_ver) : 0;
+      if (actualVersion !== expectedVersion || nextVersion !== expectedVersion + 1) {
+        return { ok: false, actualVersion };
+      }
+      this.db
+        .prepare(
+          `INSERT INTO kernel_versions (domain, version, state_json, saved_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(domain, nextVersion, JSON.stringify(state), new Date().toISOString());
+      return { ok: true };
+    });
+  }
+
+  /** 僅在尚無任何版本紀錄時以原子交易建立 v0 種子狀態 */
+  ensureInitialVersion<TState>(domain: string, initialState: TState): number {
+    return this.runAtomic(() => {
+      const row = this.db
+        .prepare('SELECT COALESCE(MAX(version), -1) AS max_ver FROM kernel_versions WHERE domain = ?')
+        .get(domain) as { max_ver: number } | undefined;
+      if (row && row.max_ver >= 0) {
+        return Number(row.max_ver);
+      }
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO kernel_versions (domain, version, state_json, saved_at)
+           VALUES (?, 0, ?, ?)`,
+        )
+        .run(domain, JSON.stringify(initialState), new Date().toISOString());
+      return 0;
+    });
+  }
+
+  loadVersion<TState>(domain: string, version: number): TState | undefined {
+    const row = this.db
+      .prepare('SELECT state_json FROM kernel_versions WHERE domain = ? AND version = ?')
+      .get(domain, version) as { state_json: string } | undefined;
+    return row ? (JSON.parse(row.state_json) as TState) : undefined;
+  }
+
+  loadLatestVersion<TState>(domain: string): { version: number; state: TState } | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT version, state_json FROM kernel_versions
+         WHERE domain = ?
+         ORDER BY version DESC
+         LIMIT 1`,
+      )
+      .get(domain) as { version: number; state_json: string } | undefined;
+    if (!row) return undefined;
+    return { version: Number(row.version), state: JSON.parse(row.state_json) as TState };
+  }
+
+  getLatestVersionNumber(domain: string): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(version), 0) AS max_ver FROM kernel_versions WHERE domain = ?')
+      .get(domain) as { max_ver: number } | undefined;
+    return row ? Number(row.max_ver) : 0;
   }
 
   saveVersion<TState>(domain: string, version: number, state: TState): void {

@@ -20,6 +20,7 @@ import {
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_TIMEOUT_MS,
   RuntimeSecurityError,
+  getNodePermissionExecArgv,
 } from './runtime.ts';
 
 // ============================================================================
@@ -1018,7 +1019,7 @@ export class SSIZeroCapabilityWorkerPool {
   private spawnWorker(maxMemoryMb: number): PooledSSIWorkerEntry {
     const worker = new Worker(SSI_WORKER_SCRIPT, {
       eval: true,
-      execArgv: ['--permission'],
+      execArgv: getNodePermissionExecArgv(),
       resourceLimits: {
         maxOldGenerationSizeMb: maxMemoryMb,
         maxYoungGenerationSizeMb: Math.max(8, Math.floor(maxMemoryMb / 4)),

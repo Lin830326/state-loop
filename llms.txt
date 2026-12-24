@@ -1,6 +1,16 @@
-# State-Loop (`v0.8.1`)
+# State-Loop (`v0.9.0`)
 
-> Zero-dependency Node.js >= 24 (`node:sqlite`, `Worker --permission`, `vm.createContext`) `State over Action` + `Dual-Loop` execution and governance kernel for AI agents — draft/verify/commit/rollback, CaMeL-inspired dual-domain taint isolation, 0-token action crystallization, 12-tool MCP stdio server, and optional compile-time A-Lang + Z3 policy checks.
+> Zero-dependency Node.js `>= 22.12` / `24` (`node:sqlite` WAL, `Worker --permission`, `vm.createContext`) Tool Firewall, Coding Agent PreToolUse Hook, Skill Supply-Chain Auditor, and `State over Action` + `Dual-Loop` governance kernel — draft/verify/commit/rollback, CaMeL dual-domain taint isolation, multi-process `SqliteStateDriver`, 0-token replay, 12-tool MCP stdio server, local Inspector UI, and optional compile-time A-Lang + Z3 checks.
+
+## Subpath Exports (Modular Zero-Dependency Package)
+
+- `state-loop`: Core guard (`createGuardedKernel`, `StateKernel`, `SqliteStateDriver`, `guardTool`, `createToolFirewall`, `UntrustedPayloadVault`).
+- `state-loop/firewall`: 5-line `createToolFirewall` / `guardTool` middleware + Z3-compiled `check_tool_call_firewall_gate` & `check_agent_hook_exec_gate`.
+- `state-loop/mcp`: 12-tool `createStateLoopMcpServer`, `evaluatePreToolHook`, `auditSkillTarget`, `initWorkspaceConfig`, `startStateKernelInspector`.
+- `state-loop/alang`: Optional `AlangRulePack`, `AlangCASClient`, `distillLessonsToAlang`, Ed25519 `CapabilityToken`, `invokeAttestedBridge`.
+- `state-loop/evolution`: SL-AESA v3 statistical evolution (`BurnableHoldoutPool`, `e-Process`, `CUSUM`, `consolidateSkillsOffline`, `ssi-runtime`).
+- `state-loop/runner`: Stateless HTTP/UDS `createTransformRunnerServer`, `HttpStateDriver`, `createRemoteDomainValidator`.
+- `state-loop/legacy` & `state-loop/full`: Backwards-compatible file-bridge `StateLoopEngine` and full re-export bundle.
 
 ## Architecture & Runtime Guarantees
 
@@ -23,8 +33,17 @@ npm run test:core
 # Full node:test suite (including optional alang Z3 suites)
 npm test
 
-# Open-source release hygiene check (license, zero deps, no private paths/secrets)
+# Build zero-dependency dist/*.mjs (Node >= 22.12 compatible) + OSS release hygiene check
 npm run oss:check
+
+# 30-second offline Tool Firewall + CaMeL + 1s Undo demo
+npx state-loop demo
+
+# Scan third-party SKILL.md for supply-chain poisoning + emit SHA-256 manifest
+npx state-loop audit-skill <path>
+
+# Launch local 127.0.0.1 StateKernel Inspector UI (CSRF-protected 1s Undo)
+npx state-loop ui --db .state-loop/kernel.sqlite
 
 # 6-case offline ERP security & 0-token mechanism verification (pure Node 24)
 npm run demo:security:node
