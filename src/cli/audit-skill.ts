@@ -122,6 +122,23 @@ const WARNING_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; detail: string
   },
 ];
 
+const VENDORED = /(?:^|\/)(?:node_modules|vendor)\//;
+const SCRIPT_EXTENSIONS = new Set(
+  '.sh .bash .zsh .ps1 .cmd .bat .js .mjs .cjs .ts .mts .cts .jsx .tsx .py .rb .pl .lua .php'.split(' '),
+);
+/** 幾乎每個套件都有的檔名，單獨提到不算引用 */
+const COMMON_NAMES = new Set(['readme.md', 'package.json', 'license', 'license.md', 'changelog.md', 'index.md']);
+
+/** 指示裡有沒有提到這個 vendored 檔案：完整路徑、所在目錄、檔名，或 cd 進該目錄 */
+function isMentioned(own: string, rel: string): boolean {
+  const slash = rel.lastIndexOf('/');
+  const dir = rel.slice(0, slash);
+  const name = rel.slice(slash + 1);
+  if (own.includes(rel) || (dir.includes('/') && own.includes(dir))) return true;
+  if (!COMMON_NAMES.has(name.toLowerCase()) && own.includes(name)) return true;
+  return /\b(?:cd|source|pushd)\s{1,8}(?:\.\/)?(?:vendor|node_modules)\b/.test(own);
+}
+
 const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
 
 /** emoji 的呈現選擇器（U+FE0E/FE0F）與 ZWJ 組合序列是正常文字 */
@@ -237,6 +254,9 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
   const { rootDir, files } = collectFiles(abs);
   const findings: SkillAuditFinding[] = [];
   const sha256Manifest: Record<string, string> = {};
+  /** vendored 目錄以外的文字檔內容：用來判斷 vendored 檔案有沒有被引用 */
+  const ownText: string[] = [];
+  const scripts = new Set<string>();
 
   for (const file of files) {
     const rel = relative(rootDir, file).replace(/\\/g, '/') || file;
@@ -261,6 +281,8 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
     }
 
     const content = rawBuf.toString('utf8');
+    if (!VENDORED.test(rel)) ownText.push(content.replace(/\\/g, '/'));
+    if (SCRIPT_EXTENSIONS.has(ext) || content.startsWith('#!')) scripts.add(rel);
     const hidden = detectHiddenUnicode(content);
     if (hidden.count > 0) {
       findings.push({
@@ -325,9 +347,19 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
     }
   }
 
-  // 第三方相依套件不是技能作者寫的指示，最多列為警告
+  // 第三方相依套件裡沒被引用的說明文件不是技能作者寫的指示，降為警告；腳本一律不降
+  const own = ownText.join('\n');
+  const referenced = new Map<string, boolean>();
+  const isReferenced = (rel: string): boolean => {
+    let known = referenced.get(rel);
+    if (known === undefined) {
+      known = isMentioned(own, rel);
+      referenced.set(rel, known);
+    }
+    return known;
+  };
   for (const f of findings) {
-    if (/(?:^|\/)(?:node_modules|vendor)\//.test(f.file)) f.severity = 'warning';
+    if (VENDORED.test(f.file) && !scripts.has(f.file) && !isReferenced(f.file)) f.severity = 'warning';
   }
 
   const hasCritical = findings.some((f) => f.severity === 'critical');
