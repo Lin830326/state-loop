@@ -7,6 +7,7 @@
 - `state-loop`: Core guard (`createGuardedKernel`, `StateKernel`, `SqliteStateDriver`, `guardTool`, `createToolFirewall`, `UntrustedPayloadVault`).
 - `state-loop/firewall`: 5-line `createToolFirewall` / `guardTool` middleware + Z3-compiled `check_tool_call_firewall_gate` & `check_agent_hook_exec_gate`.
 - `state-loop/mcp`: 12-tool `createStateLoopMcpServer`, `evaluatePreToolHook`, `auditSkillTarget`, `initWorkspaceConfig`, `startStateKernelInspector`.
+- Hook (`state-loop hook pre-tool`): prints nothing when no rule matches (never `allow`), denies on internal errors, accepts repeated `--workspace` / `--add-dir`. It is a pattern-based deny list (a seat belt), not a sandbox.
 - `state-loop/alang`: Optional `AlangRulePack`, `AlangCASClient`, `distillLessonsToAlang`, Ed25519 `CapabilityToken`, `invokeAttestedBridge`.
 - `state-loop/evolution`: SL-AESA v3 statistical evolution (`BurnableHoldoutPool`, `e-Process`, `CUSUM`, `consolidateSkillsOffline`, `ssi-runtime`).
 - `state-loop/runner`: Stateless HTTP/UDS `createTransformRunnerServer`, `HttpStateDriver`, `createRemoteDomainValidator`.

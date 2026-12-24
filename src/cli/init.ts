@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SqliteKernelStore } from '../kernel/store.ts';
-import type { PersistedMcpProjectConfig } from '../mcp/server.ts';
+import { STATE_LOOP_MCP_SERVER_VERSION, type PersistedMcpProjectConfig } from '../mcp/server.ts';
 
 export type SupportedAgentClient = 'claude-code' | 'cursor' | 'antigravity' | 'codex';
 
@@ -9,6 +10,8 @@ export interface InitWorkspaceOptions {
   workspaceDir: string;
   domain?: string;
   agent?: SupportedAgentClient;
+  /** 除 workspaceDir 外也允許 hook 寫入的目錄 */
+  addDirs?: string[];
 }
 
 export interface InitWorkspaceResult {
@@ -19,6 +22,15 @@ export interface InitWorkspaceResult {
   created: boolean;
   mcpConfigSnippet: Record<string, unknown>;
   hookConfigSnippet: Record<string, unknown>;
+}
+
+/** 已安裝的 CLI 用絕對路徑；否則釘死版本，避免每次 hook 執行到不同的最新版 */
+function hookRunner(): string {
+  for (const rel of ['../cli.mjs', '../../dist/src/cli.mjs']) {
+    const file = fileURLToPath(new URL(rel, import.meta.url));
+    if (existsSync(file)) return `node "${file.replace(/\\/g, '/')}"`;
+  }
+  return `npx -y state-loop@${STATE_LOOP_MCP_SERVER_VERSION}`;
 }
 
 /** 冪等初始化工作區的 .state-loop/project.json 與 kernel.sqlite，並產出對應 Agent 設定片段 */
@@ -71,7 +83,8 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
   }
 
   const agent: SupportedAgentClient = options.agent ?? 'claude-code';
-  const hookCommand = `npx -y state-loop hook pre-tool --workspace "${workspaceDir}" --audit-db "${dbPath}"`;
+  const addDirs = (options.addDirs ?? []).map((d) => ` --add-dir "${resolve(d)}"`).join('');
+  const hookCommand = `${hookRunner()} hook pre-tool --workspace "${workspaceDir}"${addDirs} --audit-db "${dbPath}"`;
 
   const mcpConfigSnippet: Record<string, unknown> =
     agent === 'codex'
@@ -107,6 +120,7 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
                   {
                     type: 'command',
                     command: `${hookCommand} --format gemini`,
+                    timeout: 10000,
                   },
                 ],
               },
@@ -117,8 +131,8 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
         ? {
             version: 1,
             hooks: {
-              beforeShellExecution: [{ command: hookCommand }],
-              beforeMCPExecution: [{ command: hookCommand }],
+              beforeShellExecution: [{ command: hookCommand, timeout: 10 }],
+              beforeMCPExecution: [{ command: hookCommand, timeout: 10 }],
             },
           }
         : agent === 'codex'
@@ -135,6 +149,9 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
                       {
                         type: 'command',
                         command: hookCommand,
+                        timeout: 10,
+                        // Claude Code 2.1.295+：hook 當掉或逾時也擋下（預設是放行）
+                        onFailure: 'block',
                       },
                     ],
                   },

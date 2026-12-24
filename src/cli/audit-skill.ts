@@ -122,11 +122,28 @@ const WARNING_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; detail: string
   },
 ];
 
+const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
+
+/** emoji 的呈現選擇器（U+FE0E/FE0F）與 ZWJ 組合序列是正常文字 */
+function isEmojiJoiner(chars: string[], i: number): boolean {
+  const ch = chars[i]!;
+  if (ch === '\ufe0f' || ch === '\ufe0e') {
+    const base = chars[i - 1] ?? '';
+    return PICTOGRAPHIC.test(base) || (/^[0-9#*]$/.test(base) && chars[i + 1] === '\u20e3');
+  }
+  if (ch !== '\u200d') return false;
+  let j = i - 1;
+  while (j >= 0 && /^[\ufe0f\u{1F3FB}-\u{1F3FF}]$/u.test(chars[j]!)) j -= 1;
+  return PICTOGRAPHIC.test(chars[j] ?? '') && PICTOGRAPHIC.test(chars[i + 1] ?? '');
+}
+
 /** 偵測零寬字元、軟連字元（U+00AD）、變體選擇器（VS）、BiDi 視覺欺騙與 Unicode Tag Block（U+E0000–U+E007F） */
 function detectHiddenUnicode(content: string): { count: number; samples: string[] } {
   const matches: string[] = [];
   let total = 0;
-  for (const ch of content) {
+  const chars = Array.from(content);
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i]!;
     const cp = ch.codePointAt(0) ?? 0;
     const isZeroWidth =
       cp === 0x00ad ||
@@ -139,6 +156,7 @@ function detectHiddenUnicode(content: string): { count: number; samples: string[
     const isVariationSelector =
       (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef);
     const isTagBlock = cp >= 0xe0000 && cp <= 0xe007f;
+    if (isEmojiJoiner(chars, i)) continue;
     if (isZeroWidth || isBidi || isVariationSelector || isTagBlock) {
       total += 1;
       if (matches.length < 5) {
@@ -305,6 +323,11 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
         });
       }
     }
+  }
+
+  // 第三方相依套件不是技能作者寫的指示，最多列為警告
+  for (const f of findings) {
+    if (/(?:^|\/)(?:node_modules|vendor)\//.test(f.file)) f.severity = 'warning';
   }
 
   const hasCritical = findings.some((f) => f.severity === 'critical');
