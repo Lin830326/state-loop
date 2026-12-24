@@ -57,6 +57,9 @@ Usage:
   state-loop ui [--db <sqlitePath>] [--domain <name>] [--port <4320>] [--approver <id>]
   state-loop demo
   state-loop --version | --help
+
+  ui --approver <id>: show Approve / Reject buttons on staged transactions, deciding as <id>.
+                      Approval is recorded only; the application that staged the change commits it.
 `);
 }
 

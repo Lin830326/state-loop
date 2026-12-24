@@ -58,6 +58,8 @@ npx state-loop init --agent claude-code
 npx state-loop ui --db ./.state-loop/kernel.sqlite   # open the printed URL (carries a launch token); add --approver <id> to allow approve/reject
 ```
 
+**Approving a staged transaction.** Start the Inspector with `--approver <your-id>` and open the printed URL. Every transaction waiting for approval is listed first, with its goal and each changed top-level key (`before → after`), and has **Approve** and **Reject** buttons; both ask for confirmation. The approver is the id given on the command line (the person who created a transaction cannot decide on it). Approving only records the approval: the application that staged the change still calls `kernel.commitTransaction(txId, actor)`. `alang_flow` stages are advanced by the application, not by these buttons.
+
 #### What the PreToolUse hook does (and does not do)
 
 - **Silent unless it blocks.** When no rule matches, the hook prints nothing and exits 0, so your agent's own permission prompts still apply. It never answers `allow`.
