@@ -300,6 +300,9 @@ export interface AgentHookEvent {
   tool_input?: Record<string, unknown>;
   cwd?: string;
   session_id?: string;
+  command?: string;
+  toolCall?: { name?: string; args?: Record<string, unknown> };
+  workspacePaths?: string[];
 }
 
 export interface AgentHookOptions {
@@ -309,6 +312,7 @@ export interface AgentHookOptions {
   auditDbPath?: string;
   allowOutsideWorkspace?: boolean;
   allowReadOutsideWorkspace?: boolean;
+  shell?: 'sh' | 'powershell' | 'unknown';
 }
 
 export interface AgentHookDecision {
@@ -321,7 +325,7 @@ export interface AgentHookDecision {
   inspectedCommand?: string;
 }
 
-export type HookOutputFormat = 'auto' | 'claude' | 'gemini';
+export type HookOutputFormat = 'auto' | 'claude' | 'codex' | 'gemini' | 'cursor' | 'antigravity';
 
 export declare function evaluatePreToolHook(event: AgentHookEvent, options: AgentHookOptions): AgentHookDecision;
 export declare function formatHookResponse(decision: AgentHookDecision, format?: HookOutputFormat): Record<string, unknown>;
@@ -1071,7 +1075,7 @@ export declare class StateLoopMcpServer {
 
 export declare function createStateLoopMcpServer(options?: StateLoopMcpServerOptions): StateLoopMcpServer;
 
-export type SupportedAgentClient = 'claude-code' | 'cursor' | 'antigravity' | 'codex';
+export type SupportedAgentClient = 'claude-code' | 'cursor' | 'antigravity' | 'codex' | 'gemini';
 
 export interface InitWorkspaceOptions {
   workspaceDir: string;
@@ -1088,6 +1092,8 @@ export interface InitWorkspaceResult {
   created: boolean;
   mcpConfigSnippet: Record<string, unknown>;
   hookConfigSnippet: Record<string, unknown>;
+  hookConfigFile: string;
+  notes: string[];
 }
 
 export declare function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspaceResult;

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, posix, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { check_agent_hook_exec_gate } from '../../generated/tool_firewall.ts';
 import {
@@ -22,6 +22,11 @@ export interface AgentHookEvent {
   tool_input?: Record<string, unknown>;
   cwd?: string;
   session_id?: string;
+  /** Cursor beforeShellExecution 的指令在最上層 */
+  command?: string;
+  /** Antigravity PreToolUse */
+  toolCall?: { name?: string; args?: Record<string, unknown> };
+  workspacePaths?: string[];
 }
 
 export interface AgentHookOptions {
@@ -36,6 +41,8 @@ export interface AgentHookOptions {
   allowOutsideWorkspace?: boolean;
   /** 是否允許純唯讀工具（Read/Glob/Grep/view_file 等）讀取工作區外之非敏感檔案（預設 true；敏感憑證檔仍一律封鎖） */
   allowReadOutsideWorkspace?: boolean;
+  /** 主程式用哪一種 shell 執行指令；預設依工具名稱判斷（Bash、PowerShell），其他工具兩種都掃 */
+  shell?: 'sh' | 'powershell' | 'unknown';
 }
 
 export interface AgentHookDecision {
@@ -61,10 +68,22 @@ const READ_ONLY_TOOL_NAMES = new Set([
   'list_dir',
   'ls',
 ]);
+const PATCH_FILE_LINE = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm;
 
 /** 指令與路徑字串總長上限；超過即拒絕（寫檔內容不計入）。 */
 export const MAX_HOOK_SCAN_CHARS = 512 * 1024;
 const MAX_HOOK_PATHS = 1000;
+/** 以下三個上限在碰檔案系統之前檢查：逐段展開實體路徑的成本是二次方 */
+const MAX_PATH_CHARS = 4096;
+const MAX_PATH_SEGMENTS = 256;
+const MAX_TOTAL_SEGMENTS = 8192;
+const MAX_NESTING = 64;
+/** 斷詞後的字詞總數上限：每個字詞要過多條規則，幾十萬個會拖到秒級 */
+const MAX_LEXED_WORDS = 60_000;
+class TooManyWords extends Error {}
+interface WordCount {
+  words: number;
+}
 
 /** 本檔所有非單一字元類的正則；測試逐一以重複前綴輸入驗證線性。 */
 export const HOOK_PATTERNS = {
@@ -73,7 +92,19 @@ export const HOOK_PATTERNS = {
   sshKeyName: /^id_(?:rsa|ed25519|ecdsa|dsa)(?:$|[ ._~*-])/i,
   codeSecret:
     /(?<!\bprocess)(?<!\bmeta)(?<!\bDeno)(?<!\bBun)\.env(?![A-Za-z0-9_-])(?!(?:\.[A-Za-z0-9_-]{1,30}){0,6}\.(?:example|sample|template|dist|defaults|schema)\b)|id_rsa|id_ed25519|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.credentials\.json|\.docker[\\/]config\.json|\.kube[\\/]config|\.aws[\\/]|\.state-loop[\\/]project\.json/i,
-  governance: /(?:^|\/)(?:\.claude\/settings(?:\.local)?\.json|\.git\/hooks(?:\/|$)|\.state-loop\/project\.json)/i,
+  governance:
+    /(?:^|\/)(?:\.claude\/settings(?:\.local)?\.json|\.git\/hooks(?:\/|$)|\.state-loop\/project\.json|\.(?:cursor|codex|agents)\/hooks\.json|\.codex\/config\.toml|\.gemini\/settings\.json)/i,
+  governanceGlob: /(?:^|\/)\.(?:claude|cursor|codex|agents|gemini|state-loop)\/[^/]{0,200}[*?[]/i,
+  governanceDir: /(?:^|\/)(?:\.claude|\.state-loop|\.git\/hooks|\.cursor|\.codex|\.agents|\.gemini)$/i,
+  governanceCode:
+    /\.claude[\\/]{1,4}settings(?:\.local)?\.json|\.git[\\/]{1,4}hooks|\.state-loop[\\/]{1,4}project\.json|\.(?:cursor|codex|agents)[\\/]{1,4}hooks\.json|\.codex[\\/]{1,4}config\.toml|\.gemini[\\/]{1,4}settings\.json/i,
+  dotNetWrite: /::\s{0,4}(?:WriteAll|AppendAll|Delete|Move|Copy|Create|OpenWrite|Replace)/i,
+  inPlace: /^(?:-[a-z]{0,4}i|--in-place)/i,
+  tempSub: /^\$(?:env:te?mp|\{env:te?mp\}|env:localappdata\/temp|\{env:localappdata\}\/temp)\/[^/*?]/i,
+  catHeredoc: /\$\(\s{0,8}cat\s{1,8}<<-?\s{0,8}(['"])([A-Za-z_]\w{0,63})\1[ \t]{0,8}\r?\n/y,
+  closeParen: /\s{0,200}\)/y,
+  pipeAfterGroup: /\s{0,200}(?:[)}]|done\b)\s{0,8}\|/y,
+  evalCall: /\b(?:exec|eval|Function|iex|Invoke-Expression)\b/i,
   downloader: /\b(?:curl|wget|fetch)\b/i,
   pipedShell: /^\s{0,64}(?:ba?sh|zsh|sh|pwsh|powershell|node|python3?)\b/i,
   psDownloader: /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b/i,
@@ -86,6 +117,7 @@ export const HOOK_PATTERNS = {
   decodeFlag: /(?:-d|--decode)\b/i,
   decodedShell: /\|\s{0,64}(?:ba?sh|sh|zsh|python3?|node)\b/i,
   inlineFlag: /^(?:-[a-z]{0,3}[ec]|-p|-pe|-command|--eval|--print)$/i,
+  encodedName: /^-(?:e|en|ec|enc|encodedcommand)$/i,
   uploadFlag: /^(?:-[a-zA-Z]{0,4}[dFT]|--data|--form|--upload-file)/,
   rmtree: /rmtree\s{0,8}\(\s{0,8}(?:os\.path\.expanduser\(\s{0,8})?[rRbBu]{0,2}(['"])((?:(?!\1)[^\n]){0,200})\1/g,
   systemDir:
@@ -109,46 +141,166 @@ interface Segment {
   herestring: boolean;
   /** $( ) 與反引號內、雙引號裡的子指令 */
   subs: string[];
+  /** 同一個陳述句（以 ; 換行 && || & 分隔）與其中第幾段管線 */
+  stmt: number;
+  stage: number;
+  /** 餵給直譯器的 heredoc 本文 */
+  code: string[];
+  /** 這段指令裡有 shell 或直譯器 */
+  runs: boolean;
 }
 
-function lexShell(cmd: string, heredocs = true, literalBackticks = false): Segment[] {
+/**
+ * ps：依 PowerShell 規則（反斜線是一般字元、反引號是跳脫）；否則依 POSIX shell。
+ * 引號定界、且沒有餵給 shell 或直譯器的 heredoc 本文是資料，不斷詞。
+ */
+function lexShell(
+  cmd: string,
+  count: WordCount,
+  ps = false,
+  literalBackticks = false,
+  heredocs = true,
+  executed = false,
+): Segment[] {
   const out: Segment[] = [];
   const n = cmd.length;
-  let seg: Segment = { words: [], redirects: [], piped: false, herestring: false, subs: [] };
+  let stmt = 0;
+  let stage = 0;
+  let group = 0;
+  /** heredoc 本文的陳述句用負數編號，不和外層的管線混在一起 */
+  let bodyStmt = 0;
+  let pipeOpen = false;
+  let lineStart = 0;
+  const blank = (piped: boolean): Segment => ({
+    words: [], redirects: [], piped, herestring: false, subs: [], stmt, stage, code: [], runs: false,
+  });
+  let seg = blank(false);
   let word = '';
   let has = false;
   let redirectNext = false;
   let heredocNext = false;
-  let heredocData = false;
-  /** data：引號定界且不是餵給 shell，本文裡的反引號只是文字（寫 Markdown 很常見） */
-  const pending: Array<{ delim: string; data: boolean }> = [];
+  let heredocQuoted = false;
+  const pending: Array<{ delim: string; quoted: boolean }> = [];
   let noSingle = false;
   let noDouble = false;
   let noEscapedClose = false;
+  let noCatIdiom = false;
+  let noHereString = false;
 
   const endWord = (): void => {
     if (!has) return;
+    count.words += 1;
+    if (count.words > MAX_LEXED_WORDS) throw new TooManyWords();
     if (heredocNext) {
-      pending.push({ delim: word, data: heredocData && !seg.words.some((w) => isCommand(w, SHELL_RUNNERS)) });
+      pending.push({ delim: word, quoted: heredocQuoted });
       heredocNext = false;
     } else if (redirectNext) {
       seg.redirects.push(word);
       redirectNext = false;
     } else {
       seg.words.push(word);
+      seg.runs ||= isCommand(word, FED_SHELLS) || isCommand(word, INTERPRETERS);
+      pipeOpen = false;
     }
     word = '';
     has = false;
   };
-  const endSegment = (piped = false): void => {
+  /** hard：陳述句結束（在括號內不算，整組仍可接管線） */
+  const endSegment = (piped = false, hard = false): void => {
     endWord();
     redirectNext = false;
     if (seg.words.length > 0 || seg.redirects.length > 0 || seg.subs.length > 0) out.push(seg);
-    seg = { words: [], redirects: [], piped, herestring: false, subs: [] };
+    if (piped) {
+      stage += 1;
+      pipeOpen = true;
+    } else if (hard && group === 0 && !pipeOpen) {
+      stmt += 1;
+      stage = 0;
+    }
+    seg = blank(piped || (pipeOpen && seg.piped));
   };
   const add = (text: string): void => {
     word += text;
     has = true;
+  };
+  /** 讀掉 heredoc 本文，回傳下一個要讀的位置 */
+  const readHeredocs = (from: number): number => {
+    const lineSegs = out.slice(lineStart);
+    const fedShell =
+      executed ||
+      pipeOpen || lineSegs.some((s) => (s.words[0] ?? '').startsWith('$') || s.words.some((w) => isCommand(w, FED_SHELLS)));
+    const interpreter = lineSegs.find((s) => s.words.some((w) => isCommand(w, INTERPRETERS)));
+    let i = from;
+    while (pending.length > 0 && i < n) {
+      const { delim, quoted } = pending.shift()!;
+      const start = i;
+      let stop = n;
+      while (i < n) {
+        let end = cmd.indexOf('\n', i);
+        if (end === -1) end = n;
+        const done = cmd.slice(i, end).trim() === delim;
+        if (done) stop = i;
+        i = end + 1;
+        if (done) break;
+      }
+      const body = cmd.slice(start, stop);
+      RX.pipeAfterGroup.lastIndex = Math.min(i, n);
+      const shell = fedShell || RX.pipeAfterGroup.test(cmd);
+      if (quoted && !shell && !interpreter) continue;
+      if (interpreter) interpreter.code.push(body);
+      for (const line of body.split('\n')) {
+        bodyStmt -= 1000;
+        for (const s of lexShell(line, count, ps, quoted && !shell, false)) {
+          s.stmt = bodyStmt + s.stmt;
+          out.push(s);
+        }
+      }
+    }
+    return i;
+  };
+  /** 雙引號內的 $(cat <<'X' … X)：本文是字串資料，回傳右括號後的位置；不是這個寫法回傳 -1 */
+  const skipCatHeredoc = (at: number): number => {
+    if (noCatIdiom || seg.runs) return -1;
+    RX.catHeredoc.lastIndex = at;
+    const m = RX.catHeredoc.exec(cmd);
+    if (!m) return -1;
+    let i = RX.catHeredoc.lastIndex;
+    while (i < n) {
+      let end = cmd.indexOf('\n', i);
+      if (end === -1) end = n;
+      const done = cmd.slice(i, end).trim() === m[2];
+      i = end + 1;
+      if (!done) continue;
+      RX.closeParen.lastIndex = Math.min(i, n);
+      if (RX.closeParen.test(cmd)) return RX.closeParen.lastIndex;
+      break;
+    }
+    noCatIdiom = true;
+    return -1;
+  };
+  /** 雙引號字串：回傳 [結束引號位置, 內容]；找不到回傳 null */
+  const readDouble = (from: number): [number, string] | null => {
+    let j = from;
+    let kept = from;
+    let body = '';
+    while (j < n && cmd[j] !== '"' || (ps && cmd[j] === '"' && cmd[j + 1] === '"')) {
+      if (cmd[j] === '$' && cmd[j + 1] === '(') {
+        const after = skipCatHeredoc(j);
+        if (after !== -1) {
+          body += cmd.slice(kept, j);
+          j = kept = after;
+          continue;
+        }
+      }
+      if (ps) j += cmd[j] === '`' || cmd[j] === '"' ? 2 : 1;
+      // `\"` 是跳脫；但 `C:\"` 是磁碟根目錄後接結束引號
+      else j += !noEscapedClose && cmd[j] === '\\' && cmd[j - 1] !== ':' ? 2 : 1;
+    }
+    if (j < n) return [j, body + cmd.slice(kept, j)];
+    if (ps || noEscapedClose) return null;
+    // cmd 的反斜線不是跳脫："C:\dir\"
+    noEscapedClose = true;
+    return readDouble(from);
   };
 
   let i = 0;
@@ -159,46 +311,44 @@ function lexShell(cmd: string, heredocs = true, literalBackticks = false): Segme
       endWord();
       i += 1;
     } else if (c === '\n') {
-      endSegment();
+      endSegment(false, pending.length === 0);
       i += 1;
-      // heredoc 本文逐行獨立斷詞，撇號不會吞掉後面的指令
-      while (heredocs && pending.length > 0 && i < n) {
-        let end = cmd.indexOf('\n', i);
-        if (end === -1) end = n;
-        const line = cmd.slice(i, end);
-        i = end + 1;
-        if (line.trim() === pending[0]!.delim) pending.shift();
-        else for (const s of lexShell(line, false, pending[0]!.data)) out.push(s);
-      }
+      if (heredocs && pending.length > 0) i = readHeredocs(i);
+      lineStart = out.length;
     } else if (c === '#' && !has) {
       const end = cmd.indexOf('\n', i);
       i = end === -1 ? n : end;
+    } else if (ps && c === '@' && (next === "'" || next === '"') && !noHereString && /^\r?\n/.test(cmd.slice(i + 2, i + 4))) {
+      const end = cmd.indexOf(`\n${next}@`, i + 2);
+      if (end === -1) {
+        noHereString = true;
+        continue;
+      }
+      const body = cmd.slice(cmd.indexOf('\n', i) + 1, end);
+      if (next === '"') collectSubstitutions(body, seg.subs, true);
+      add(body);
+      i = end + 3;
     } else if (c === "'" && !noSingle) {
-      const end = cmd.indexOf("'", i + 1);
+      let end = cmd.indexOf("'", i + 1);
+      while (ps && end !== -1 && cmd[end + 1] === "'") end = cmd.indexOf("'", end + 2);
       if (end === -1) {
         noSingle = true;
         continue;
       }
-      add(cmd.slice(i + 1, end));
+      const body = cmd.slice(i + 1, end);
+      add(ps ? body.replace(/''/g, "'") : body);
       i = end + 1;
     } else if (c === '"' && !noDouble) {
-      let j = noEscapedClose ? n : i + 1;
-      // `\"` 是跳脫；但 `C:\"` 是磁碟根目錄後接結束引號
-      while (j < n && cmd[j] !== '"') j += cmd[j] === '\\' && cmd[j - 1] !== ':' ? 2 : 1;
-      if (j >= n) {
-        // PowerShell／cmd 的反斜線不是跳脫："C:\dir\"
-        noEscapedClose = true;
-        j = cmd.indexOf('"', i + 1);
-      }
-      if (j === -1) {
+      const found = readDouble(i + 1);
+      if (!found) {
         noDouble = true;
         continue;
       }
-      const body = cmd.slice(i + 1, j);
-      if (!literalBackticks) collectSubstitutions(body, seg.subs);
-      add(body.replace(/\\"/g, '"'));
+      const [j, body] = found;
+      if (!literalBackticks) collectSubstitutions(body, seg.subs, ps);
+      add(ps ? body.replace(/`(["'`$])|"(")/g, '$1$2') : body.replace(/\\"/g, '"'));
       i = j + 1;
-    } else if (c === '\\') {
+    } else if (c === '\\' && !ps) {
       if (next === '\n') i += 2;
       else if (next === '\r' && cmd[i + 2] === '\n') i += 3;
       else if (next !== '' && ' \t;|&()<>\'"$`'.includes(next) && !(next === ' ' && (!has || word.endsWith(':')))) {
@@ -208,6 +358,13 @@ function lexShell(cmd: string, heredocs = true, literalBackticks = false): Segme
         add(c);
         i += 1;
       }
+    } else if (c === '`' && ps) {
+      if (next === '\n') i += 2;
+      else if (next === '\r' && cmd[i + 2] === '\n') i += 3;
+      else {
+        add(next);
+        i += 2;
+      }
     } else if (c === '`' && !literalBackticks) {
       if (/[A-Za-z]/.test(cmd[i - 1] ?? '') && /[A-Za-z]/.test(next)) i += 1; // PowerShell 跳脫 r`m
       else if (next === '\n') i += 2;
@@ -216,12 +373,14 @@ function lexShell(cmd: string, heredocs = true, literalBackticks = false): Segme
         i += 1;
       }
     } else if (c === '$' && next === '{') {
-      const end = cmd.indexOf('}', i + 2);
-      const stop = end === -1 || end - i > 64 ? i + 2 : end + 1;
+      // 只往後找 64 字元：整串找會讓重複的 ${ 變成二次方
+      const end = cmd.slice(i + 2, i + 63).indexOf('}');
+      const stop = end === -1 ? i + 2 : i + 3 + end;
       add(cmd.slice(i, stop));
       i = stop;
     } else if (c === '$' && next === '(') {
       endSegment();
+      group += 1;
       i += 2;
     } else if (c === '>') {
       if (/^(?:\d|&)$/.test(word)) {
@@ -244,7 +403,7 @@ function lexShell(cmd: string, heredocs = true, literalBackticks = false): Segme
         heredocNext = true;
         i += cmd[i + 2] === '-' ? 3 : 2;
         while (cmd[i] === ' ' || cmd[i] === '\t') i += 1;
-        heredocData = cmd[i] === "'" || cmd[i] === '"' || cmd[i] === '\\';
+        heredocQuoted = cmd[i] === "'" || cmd[i] === '"' || cmd[i] === '\\';
       } else i += 1;
     } else if ((c === '{' || c === '}') && (has || (c === '{' && next === '}'))) {
       add(c);
@@ -252,8 +411,16 @@ function lexShell(cmd: string, heredocs = true, literalBackticks = false): Segme
     } else if (c === '|' && next !== '|') {
       endSegment(true);
       i += 1;
-    } else if (c === ';' || c === '&' || c === '|' || c === '(' || c === ')' || c === '{' || c === '}') {
+    } else if (c === '(' || c === '{') {
       endSegment();
+      group += 1;
+      i += 1;
+    } else if (c === ')' || c === '}') {
+      endSegment();
+      group = Math.max(0, group - 1);
+      i += 1;
+    } else if (c === ';' || c === '&' || c === '|') {
+      endSegment(false, true);
       i += c === next && (c === '&' || c === '|') ? 2 : 1;
     } else {
       add(c);
@@ -265,10 +432,11 @@ function lexShell(cmd: string, heredocs = true, literalBackticks = false): Segme
 }
 
 /** 取出雙引號字串內的 $( ) 與反引號內容（它們仍會執行） */
-function collectSubstitutions(body: string, out: string[]): void {
+function collectSubstitutions(body: string, out: string[], ps: boolean): void {
   let i = 0;
   while (i < body.length) {
-    if (body[i] === '$' && body[i + 1] === '(') {
+    if (ps && body[i] === '`') i += 2;
+    else if (body[i] === '$' && body[i + 1] === '(') {
       let depth = 1;
       let j = i + 2;
       for (; j < body.length && depth > 0; j += 1) {
@@ -288,15 +456,34 @@ function collectSubstitutions(body: string, out: string[]): void {
 
 /** 指令名稱：去路徑與 .exe；同時比對去掉反斜線後的寫法（r\m、\rm） */
 function isCommand(word: string, names: ReadonlySet<string>): boolean {
-  if (word.length > 260) return false;
-  const base = word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1).toLowerCase();
-  return names.has(base.replace(/\.exe$/, '')) || names.has(word.replace(/\\/g, '').toLowerCase());
+  // 只限制檔名長度：很長的目錄前綴不可讓指令名稱躲過比對
+  const slash = Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\'));
+  if (word.length - slash > 64) return false;
+  const base = word.slice(slash + 1).toLowerCase();
+  return names.has(base.replace(/\.exe$/, '')) || (word.length <= 260 && names.has(word.replace(/\\/g, '').toLowerCase()));
 }
 
 const set = (s: string): ReadonlySet<string> => new Set(s.split(' '));
 const SHELL_RUNNERS = set('sh bash zsh dash ksh eval ssh cmd powershell pwsh su wsl iex invoke-expression watch parallel trap');
 const BARE_SHELLS = set('sh bash zsh dash ksh pwsh powershell iex invoke-expression');
 const READERS = set('cat head tail less more type get-content gc sed awk grep printenv base64 xxd od strings cp copy tar zip');
+const FED_SHELLS = set('sh bash zsh dash ksh eval ssh cmd powershell pwsh su wsl iex invoke-expression source .');
+const PIPE_TARGETS = set('sh bash zsh dash ksh pwsh powershell node python python3 py iex invoke-expression');
+const PS_HOSTS = set('powershell pwsh cmd');
+const DOWNLOADERS = set('curl wget fetch');
+const PS_DOWNLOADERS = set('irm iwr invoke-restmethod invoke-webrequest');
+const IEX = set('iex invoke-expression');
+const CODE_INTERPRETERS = set('node nodejs python python3 py perl ruby php');
+const COPIERS = set('cp copy copy-item cpi install');
+const MOVERS = set('mv move move-item mi rename-item ren rni');
+const REMOVERS = set('rm rmdir rd del erase remove-item ri');
+const CHDIR = set('cd pushd set-location sl chdir');
+const WRAPPERS = set('sudo doas env nohup time nice command xargs stdbuf timeout do then else if while !');
+const GOVERNANCE_READERS = set(
+  'cat head tail less more type get-content gc grep egrep fgrep rg findstr select-string sls ls dir get-childitem gci ' +
+    'stat wc file diff cmp md5sum sha1sum sha256sum get-filehash get-item gi test-path resolve-path echo printf ' +
+    'write-host write-output jq test [ [[ popd',
+);
 const PATTERN_FIRST = set('grep sed awk');
 const INTERPRETERS = set('node nodejs python python3 py perl ruby php pwsh powershell');
 const PYTHONS = set('python python3 py');
@@ -310,26 +497,37 @@ const DEL = set('del erase');
 const PS_DELETE = set('remove-item ri rm del rd rmdir erase');
 
 /** 展開巢狀指令（bash -c "..."、ssh host "..."、$( )），回傳所有指令段 */
-function parseCommands(cmd: string): Segment[] {
+function parseCommands(cmd: string, ps: boolean, count: WordCount): Segment[] {
   const all: Segment[] = [];
-  const visit = (text: string, depth: number): void => {
-    const segs = lexShell(text);
+  let unit = 0;
+  const visit = (text: string, depth: number, asPs: boolean, executed = false): void => {
+    const segs = lexShell(text, count, asPs, false, true, executed);
+    // 不同層的陳述句編號不可混在一起
+    unit += 1;
+    for (const s of segs) s.stmt += (s.stmt < 0 ? -unit : unit) * 1_000_000_000;
     const feedsShell = segs.some(
       (s) => (s.piped || s.herestring) && s.words.length <= 3 && s.words.some((w) => isCommand(w, BARE_SHELLS)),
     );
     for (const seg of segs) {
       all.push(seg);
       if (depth >= 4) continue;
-      for (const sub of seg.subs) visit(sub, depth + 1);
-      const runner = feedsShell ? 0 : seg.words.findIndex((w) => isCommand(w, SHELL_RUNNERS)) + 1;
+      // bash -c "$(…)"：子指令印出的東西會再被執行
+      const runs = executed || seg.words.some((w) => isCommand(w, FED_SHELLS));
+      for (const sub of seg.subs) visit(sub, depth + 1, asPs, runs);
+      // $SHELL -c "…"
+      const variable = (seg.words[0] ?? '').startsWith('$') && seg.words.includes('-c') ? 1 : 0;
+      const runner = feedsShell ? 0 : seg.words.findIndex((w) => isCommand(w, SHELL_RUNNERS)) + 1 || variable;
       if (!feedsShell && runner === 0) continue;
+      const psHost = runner > 0 && isCommand(seg.words[runner - 1]!, PS_HOSTS);
       for (let i = runner; i < seg.words.length; i += 1) {
         const w = seg.words[i]!;
-        if (/[\s;|&()]/.test(w)) visit(w, depth + 1);
+        if (!/[\s;|&()]/.test(w)) continue;
+        visit(w, depth + 1, asPs);
+        if (psHost && !asPs) visit(w, depth + 1, true);
       }
     }
   };
-  visit(cmd, 0);
+  visit(cmd, 0, ps);
   return all;
 }
 
@@ -433,6 +631,8 @@ function detectWindowsDelete(seg: Segment, insideRoots: (target: string) => bool
     for (const t of targets) {
       // HKLM:\ 等 PSDrive 也算絕對路徑
       const absolute = /^(?:[a-zA-Z]{1,8}:|\/|\\)/.test(t);
+      const unix = t.replace(/\\/g, '/');
+      if (RX.tempSub.test(unix) && !unix.includes('..')) continue;
       if (criticalTarget(t) || RX.homePrefixed.test(t) || (absolute && !insideRoots(t))) {
         return `高危 PowerShell 遞迴強制刪除（Remove-Item -Recurse -Force "${t.slice(0, 80)}"）`;
       }
@@ -477,7 +677,9 @@ function detectGit(seg: Segment): { code: string; label: string } | null {
   if (subCmd === 'reset' && rest.includes('--hard')) {
     return { code: 'GIT_RESET_HARD', label: '不可逆清除工作目錄與暫存變更（git reset --hard）' };
   }
-  if (subCmd === 'clean' && rest.some((t) => t === '--force' || shortForce(t))) {
+  const flags = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+  const dryRun = flags.some((t) => t === '--dry-run' || /^-[dfiqxX]{0,8}n[dfinqxX]{0,8}$/.test(t));
+  if (subCmd === 'clean' && !dryRun && rest.some((t) => t === '--force' || shortForce(t))) {
     return { code: 'GIT_CLEAN_FORCE', label: '不可逆強制刪除未追蹤檔案（git clean -f）' };
   }
   if (subCmd === 'checkout' || subCmd === 'restore') {
@@ -489,7 +691,53 @@ function detectGit(seg: Segment): { code: string; label: string } | null {
   return null;
 }
 
-/** 遠端下載／編碼執行類：逐行比對，每個步驟只掃一次（避免二次方回溯） */
+/** 直譯器已經有自己的程式（-c、-m、腳本檔）時，管線送進來的只是資料 */
+function stdinIsData(words: string[]): boolean {
+  const shell = !isCommand(words[0]!, CODE_INTERPRETERS);
+  for (let i = 1; i < words.length; i += 1) {
+    const w = words[i]!;
+    // shell 的 -e 是「出錯即停」，只有 -c 代表自帶程式
+    if (shell ? /^-[a-z]{0,3}c$|^-command$/i.test(w) : RX.inlineFlag.test(w)) {
+      const code = words[i + 1] ?? '';
+      if (code === '' || code.startsWith('-') || RX.evalCall.test(code)) return false;
+      return !(shell && /\b(?:sh|bash|zsh|source)\b|\/dev\/stdin/.test(code));
+    }
+    if (!shell && (w === '-m' || /\.(?:py|js|mjs|cjs)$/i.test(w))) return true;
+  }
+  return false;
+}
+
+/** 遠端下載／編碼執行類：依斷詞後的管線段判斷，引號內的文字是資料 */
+function detectPipelines(segs: Segment[], hit: (code: string, label: string) => void): void {
+  const stages = new Map<string, { download: boolean; psDownload: boolean; decode: boolean }>();
+  for (const { words, redirects, stmt, stage } of segs) {
+    const has = (names: ReadonlySet<string>): boolean => words.some((w) => isCommand(w, names));
+    const head = words[0] ?? '';
+    const before = stage > 0 ? stages.get(`${stmt}:${stage - 1}`) : undefined;
+    if (before && isCommand(head, PIPE_TARGETS) && !stdinIsData(words)) {
+      if (before.download) hit('REMOTE_PIPE_EXEC', '遠端下載直接管線執行（curl/wget | sh）');
+      if (before.decode) hit('BASE64_PIPE_SHELL', 'Base64 解碼後直接執行（常見供應鏈投毒手法）');
+    }
+    if (before?.psDownload && isCommand(head, IEX)) hit('POWERSHELL_IEX_EXEC', 'PowerShell 遠端載入執行（irm | iex）');
+    const key = `${stmt}:${stage}`;
+    const info = stages.get(key) ?? { download: false, psDownload: false, decode: before?.decode ?? false };
+    info.download ||= has(DOWNLOADERS);
+    info.psDownload ||= has(PS_DOWNLOADERS);
+    info.decode ||= has(set('base64')) && words.some((w) => RX.decodeFlag.test(w));
+    stages.set(key, info);
+    const flag = words.findIndex((w) => RX.encodedName.test(w));
+    if (flag !== -1 && has(set('powershell pwsh')) && /^[A-Za-z0-9+/=]{16}/.test(words[flag + 1] ?? '')) {
+      hit('POWERSHELL_ENCODED_CMD', '混淆編碼 PowerShell 指令（-EncodedCommand）');
+    }
+    const rawWrite = [...words, ...redirects].some((w) => w.toLowerCase().includes('of=/dev/'));
+    const mkfs = words.some((w) => w.length < 300 && /^(?:\S{0,200}\/)?mkfs\.[a-z0-9]{1,20}$/i.test(w));
+    if ((has(set('dd')) && words.some((w) => w.startsWith('if=')) && rawWrite) || mkfs) {
+      hit('RAW_DISK_WIPE', '直接覆寫底層磁碟裝置（dd / mkfs）');
+    }
+  }
+}
+
+/** 內嵌程式碼（-c、heredoc 本文）不是 shell 語法：逐行比對，每個步驟只掃一次（避免二次方回溯） */
 function detectLinePatterns(cmd: string, hit: (code: string, label: string) => void): void {
   const after = (line: string, first: RegExp, then: RegExp): boolean => {
     const m = first.exec(line);
@@ -538,7 +786,7 @@ function isCredentialName(path: string): boolean {
   if (parts.slice(0, -1).some((p) => p.toLowerCase() === '.aws')) return true;
   if (leaf.length > 200 || RX.envTemplate.test(leaf)) return false;
   if (RX.envName.test(leaf)) return leaf !== 'process.env' && leaf !== 'import.meta.env';
-  if (RX.sshKeyName.test(leaf)) return true;
+  if (RX.sshKeyName.test(leaf)) return !leaf.endsWith('.pub');
   if (['.npmrc', '.netrc', '.pypirc', '.git-credentials', '.credentials.json'].includes(leaf)) return true;
   return (
     (parent === '.docker' && leaf === 'config.json') ||
@@ -551,6 +799,10 @@ function isCredentialName(path: string): boolean {
 function isSecretPath(path: string): boolean {
   if (isCredentialName(path)) return true;
   const parts = path.split(/[\\/]+/).filter(Boolean);
+  const leaf = (parts[parts.length - 1] ?? '').toLowerCase();
+  // 公鑰本來就是公開的
+  const inSsh = parts[parts.length - 2]?.toLowerCase() === '.ssh';
+  if (leaf.endsWith('.pub') && (inSsh || RX.sshKeyName.test(leaf))) return hasNtfsAdsSyntax(path);
   if (RX.envTemplate.test(parts[parts.length - 1] ?? '')) {
     return hasNtfsAdsSyntax(path) || parts.some((p) => p.toLowerCase() === '.ssh');
   }
@@ -559,12 +811,129 @@ function isSecretPath(path: string): boolean {
 
 const isGovernancePath = (path: string): boolean => RX.governance.test(path.replace(/\\/g, '/').replace(/\/(?:\.\/)+/g, '/'));
 
+/** 指令字詞轉成可比對的路徑：去 $PWD、解 ..、去 Windows 會忽略的結尾點與空白 */
+function normalizeWord(word: string, prefix = ''): string {
+  if (word.length > MAX_PATH_CHARS) return '';
+  let t = word.replace(/\\/g, '/').replace(/^\$(?:pwd|\{pwd\})\//i, '');
+  if (prefix && !/^(?:\/|~|\$|[a-z]:)/i.test(t)) t = `${prefix}/${t}`;
+  t = posix.normalize(t).replace(/\/\*?$/, '');
+  return t
+    .split('/')
+    .map((part) => {
+      if (part === '.' || part === '..') return part;
+      let end = part.length;
+      while (end > 0 && (part[end - 1] === '.' || part[end - 1] === ' ')) end -= 1;
+      return part.slice(0, end);
+    })
+    .join('/');
+}
+
+/** 一個字詞可能同時是旗標與路徑：of=x、--output=x、-ox、-Destination:x、a,b */
+function pathsInWord(word: string): string[] {
+  return word
+    .split(',')
+    .map((part) => part.slice(part.indexOf('=') + 1).replace(/^-[a-zA-Z]{1,20}:/, '').replace(/^-[a-zA-Z](?=[.~/\\])/, ''))
+    .filter(Boolean);
+}
+
+const isGovernanceFile = (p: string): boolean => RX.governance.test(p) || RX.governanceGlob.test(p);
+const isGovernanceDir = (p: string): boolean => RX.governanceDir.test(p) || p === '.git';
+
+const GOVERNANCE_LABEL = '禁止透過 Shell 修改守衛自身設定（.claude/settings*.json、.git/hooks、.state-loop/project.json 與其他 Agent 的 hook 設定）';
+
+/**
+ * 只要指令不是已知的唯讀指令，字詞指到守衛設定就拒絕。
+ * prefix 是同一串指令裡先前 cd 到的位置。
+ */
+function detectGovernance(seg: Segment, prefix: string, hit: (code: string, label: string) => void): string {
+  const deny = (): void => hit('SHELL_GOVERNANCE_WRITE', GOVERNANCE_LABEL);
+  const forms = (w: string): string[] =>
+    pathsInWord(w).flatMap((p) => (prefix ? [normalizeWord(p), normalizeWord(p, prefix)] : [normalizeWord(p)]));
+  const file = (w: string): boolean => forms(w).some(isGovernanceFile);
+  const dir = (w: string): boolean => forms(w).some(isGovernanceDir);
+  if (seg.redirects.some(file)) deny();
+
+  const { words } = seg;
+  let at = 0;
+  while (at < words.length - 1) {
+    const w = words[at]!;
+    if (isCommand(w, WRAPPERS) || /^[A-Za-z_]\w{0,60}=/.test(w) || (at > 0 && /^(?:-|\d)/.test(w))) at += 1;
+    else break;
+  }
+  const head = words[at] ?? '';
+  const args = words.slice(at + 1);
+  const operands = args.filter((w) => !w.startsWith('-'));
+
+  if (isCommand(head, CHDIR)) {
+    const to = operands[0];
+    // 只需要結尾幾段就能判斷；不設限的話一長串 cd 會愈算愈慢
+    return to ? normalizeWord(to, prefix).slice(-128) : prefix;
+  }
+  if (seg.words.some((w) => isCommand(w, CODE_INTERPRETERS))) {
+    const flag = words.findIndex((w) => RX.inlineFlag.test(w));
+    const code = [...(flag === -1 ? [] : words.slice(flag + 1)), ...seg.code];
+    const names = (text: string): boolean =>
+      RX.governanceCode.test(text) || (/['"]\.claude['"]/.test(text) && /settings(?:\.local)?\.json/.test(text));
+    if (code.some(names)) deny();
+  }
+  if (isCommand(head, GIT)) {
+    const sub = args.findIndex((w) => /^(?:checkout|restore|rm|mv|apply|stash|reset|config)$/.test(w));
+    if (sub === -1) return prefix;
+    const rest = args.slice(sub + 1);
+    if (args[sub] === 'config') {
+      const key = rest.findIndex((w) => w.toLowerCase() === 'core.hookspath');
+      if (key !== -1 && (rest.length > key + 1 || rest.includes('--unset'))) deny();
+    } else if (rest.some((w) => file(w) || dir(w))) deny();
+    return prefix;
+  }
+  if (isCommand(head, COPIERS) || isCommand(head, MOVERS)) {
+    const named = args.findIndex((w) => /^(?:-t|--target-directory|-destination)$/i.test(w));
+    const dest = named !== -1 ? args[named + 1] : (args.find((w) => w.startsWith('--target-directory=')) ?? operands.at(-1));
+    const sources = operands.filter((w) => w !== dest);
+    const moving = isCommand(head, MOVERS);
+    if (dest && file(dest)) deny();
+    if (moving && sources.some((w) => file(w) || dir(w))) deny();
+    // 複製或搬進設定目錄：只有可能成為設定檔的來源才算
+    const settingsLike = sources.some((w) => /(?:\.json|\.toml)$|[*?]/i.test(w));
+    if (dest && forms(dest).some((p) => isGovernanceDir(p) && (settingsLike || /hooks$/i.test(p)))) deny();
+    return prefix;
+  }
+  if (isCommand(head, REMOVERS)) {
+    if (args.some((w) => file(w) || dir(w))) deny();
+    return prefix;
+  }
+  const readOnly =
+    isCommand(head, GOVERNANCE_READERS) ||
+    (isCommand(head, set('sed awk')) && !args.some((w) => RX.inPlace.test(w))) ||
+    (isCommand(head, set('sort')) && !args.some((w) => w.startsWith('-o'))) ||
+    (isCommand(head, FIND) && !args.some((w) => /^-(?:delete|exec|execdir|ok|fprint)/.test(w)));
+  if (readOnly) return prefix;
+  if (isCommand(head, FIND)) {
+    if (operands.some((w) => file(w) || dir(w))) deny();
+    return prefix;
+  }
+  // -P／--output-dir 指到設定目錄的下載
+  if (isCommand(head, DOWNLOADERS) && args.some((w) => dir(w))) deny();
+  if (args.some(file) || (head.includes(',') && file(head))) deny();
+  return prefix;
+}
+
 /** 指令字詞是否指到憑證檔（含 --file=.env、@.env、HEAD:.env 寫法） */
 function wordNamesSecret(word: string): boolean {
-  if (word.length > 4096) return false;
+  // 只看結尾即可判斷檔名；直接放棄的話，灌一長串 ./ 就能躲過
+  if (word.length > MAX_PATH_CHARS) word = word.slice(-MAX_PATH_CHARS);
   const tail = word.slice(Math.max(word.lastIndexOf('='), word.lastIndexOf('@'), word.lastIndexOf('<')) + 1);
   const colon = tail.lastIndexOf(':');
   return isCredentialName(tail) || (colon > 1 && isCredentialName(tail.slice(colon + 1)));
+}
+
+/** cp .env.example .env：由範本建立設定檔，沒有讀任何機密 */
+function copiesEnvTemplate(words: string[]): boolean {
+  if (!isCommand(words[0] ?? '', COPIERS)) return false;
+  const [from, to, extra] = words.slice(1).filter((w) => !w.startsWith('-'));
+  const leaf = (p: string): string => p.slice(Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1);
+  if (!from || !to || extra !== undefined) return false;
+  return RX.envTemplate.test(leaf(from)) && RX.envName.test(leaf(to));
 }
 
 function detectSecretShell(seg: Segment, hit: (code: string, label: string) => void): void {
@@ -573,17 +942,7 @@ function detectSecretShell(seg: Segment, hit: (code: string, label: string) => v
   const tee = words.findIndex((w) => isCommand(w, set('tee')));
   if (tee !== -1) for (const w of words.slice(tee + 1)) writes.push(w);
   if (writes.some(wordNamesSecret)) hit('SHELL_SECRET_WRITE', '禁止透過 Shell 重導向覆寫敏感或治理設定檔');
-
-  const changed = [...writes];
-  const mod = words.findIndex((w) => isCommand(w, MODIFIERS));
-  if (mod !== -1) for (const w of words.slice(mod + 1)) changed.push(w);
-  if (words.some((w) => isCommand(w, set('sed'))) && words.some((w) => w.startsWith('-i'))) {
-    for (const w of words) changed.push(w);
-  }
-  if (words.some((w) => isCommand(w, set('cp copy copy-item')))) changed.push(words[words.length - 1]!);
-  if (changed.some(isGovernancePath)) {
-    hit('SHELL_GOVERNANCE_WRITE', '禁止透過 Shell 修改守衛自身設定（.claude/settings*.json、.git/hooks、.state-loop/project.json）');
-  }
+  if (copiesEnvTemplate(words)) return;
 
   const reader = words.findIndex((w) => isCommand(w, READERS));
   if (reader !== -1) {
@@ -632,16 +991,22 @@ const SECRET_CODES = new Set([
 ]);
 
 /** 回傳命中的規則（code → 說明） */
-function scanCommand(cmd: string, insideRoots: (target: string) => boolean): Map<string, string> {
-  const hits = new Map<string, string>();
+function scanCommand(
+  cmd: string,
+  ps: boolean,
+  insideRoots: (target: string) => boolean,
+  hits: Map<string, string>,
+  count: WordCount,
+): void {
   const hit = (code: string, label: string): void => {
     if (!hits.has(code)) hits.set(code, label);
   };
-  const joined = cmd.replace(/\\\r?\n/g, ' ');
-  detectLinePatterns(joined, hit);
-  detectLinePatterns(joined.replace(/""|''/g, ''), hit);
+  const segs = parseCommands(cmd, ps, count);
+  detectPipelines(segs, hit);
+  if (RX.dotNetWrite.test(cmd) && RX.governanceCode.test(cmd)) hit('SHELL_GOVERNANCE_WRITE', GOVERNANCE_LABEL);
   let previous: Segment | undefined;
-  for (const seg of parseCommands(cmd)) {
+  let prefix = '';
+  for (const seg of segs) {
     if (!hits.has('DESTRUCTIVE_RM_ROOT')) {
       const found =
         detectRm(seg, previous) ?? detectFindDelete(seg) ?? detectWindowsDelete(seg, insideRoots) ?? detectRmtree(seg);
@@ -650,9 +1015,14 @@ function scanCommand(cmd: string, insideRoots: (target: string) => boolean): Map
     const git = detectGit(seg);
     if (git) hit(git.code, git.label);
     detectSecretShell(seg, hit);
+    prefix = detectGovernance(seg, prefix, hit);
+    const inline = seg.words.findIndex((w) => RX.inlineFlag.test(w));
+    if (inline !== -1 && seg.words.some((w) => isCommand(w, CODE_INTERPRETERS))) {
+      for (const code of seg.words.slice(inline + 1)) detectLinePatterns(code, hit);
+    }
+    for (const code of seg.code) detectLinePatterns(code, hit);
     previous = seg;
   }
-  return hits;
 }
 
 /** MCP 工具的 source/output/file 等欄位常是一般文字，不是路徑 */
@@ -666,6 +1036,7 @@ function isProseValue(value: string): boolean {
 const PATH_KEY_SET = new Set([
   'file_path',
   'filepath',
+  'notebook_path',
   'path',
   'paths',
   'target_file',
@@ -688,36 +1059,105 @@ const PATH_KEY_SET = new Set([
 ]);
 const CMD_KEY_SET = new Set(['command', 'cmd', 'commandline', 'script', 'shell_command']);
 
-function collectNestedHookStrings(
+/** argv 陣列是一條指令：含空白或特殊字元的元素要引號包住，才不會被當成多個字詞 */
+function joinArgv(argv: string[]): string {
+  return argv
+    .map((a) => {
+      if (/^[\w./:=~+@%,\\-]+$/.test(a)) return a;
+      return a.includes("'") ? `"${a.replace(/(["\\`$])/g, '\\$1')}"` : `'${a}'`;
+    })
+    .join(' ');
+}
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'string');
+
+/** 收集路徑與指令欄位；巢狀超過上限回傳 false（沒看完就不能放行） */
+function collectHookStrings(
   root: unknown,
-  keySet: ReadonlySet<string>,
-  out: string[],
+  paths: string[],
+  commands: string[],
+  skip: ((key: string, value: string) => boolean) | undefined,
   depth = 0,
-  skip?: (key: string, value: string) => boolean,
-): void {
-  if (depth > 8 || root === null || root === undefined || typeof root !== 'object') return;
-  if (Array.isArray(root)) {
-    for (const item of root) {
-      collectNestedHookStrings(item, keySet, out, depth + 1, skip);
-    }
-    return;
-  }
-  for (const [k, v] of Object.entries(root as Record<string, unknown>)) {
+): boolean {
+  if (root === null || typeof root !== 'object') return true;
+  if (depth > MAX_NESTING) return false;
+  if (Array.isArray(root)) return root.every((item) => collectHookStrings(item, paths, commands, skip, depth + 1));
+  const record = root as Record<string, unknown>;
+  return Object.entries(record).every(([k, v]) => {
     const lk = k.toLowerCase();
-    if (keySet.has(lk)) {
-      if (typeof v === 'string' && v.trim().length > 0) {
-        if (!skip?.(lk, v.trim())) out.push(v.trim());
-      } else if (Array.isArray(v)) {
-        for (const el of v) {
-          if (typeof el === 'string' && el.trim().length > 0 && !skip?.(lk, el.trim())) out.push(el.trim());
-        }
+    if (PATH_KEY_SET.has(lk)) {
+      for (const el of Array.isArray(v) ? v : [v]) {
+        if (typeof el === 'string' && el.trim().length > 0 && !skip?.(lk, el.trim())) paths.push(el.trim());
       }
     }
-    if (v && typeof v === 'object') {
-      collectNestedHookStrings(v, keySet, out, depth + 1, skip);
+    if (CMD_KEY_SET.has(lk)) {
+      // {command:'git', args:[…]} 是 MCP 常見寫法
+      if (typeof v === 'string' && v.trim()) commands.push(strings(record.args) ? `${v.trim()} ${joinArgv(record.args)}` : v.trim());
+      else if (strings(v)) commands.push(joinArgv(v));
     }
+    return collectHookStrings(v, paths, commands, skip, depth + 1);
+  });
+}
+
+const asRecord = (v: unknown): Record<string, unknown> | undefined =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+function parseRecord(v: unknown): Record<string, unknown> | undefined {
+  if (typeof v !== 'string') return asRecord(v);
+  try {
+    return asRecord(JSON.parse(v));
+  } catch {
+    return undefined;
   }
 }
+
+interface NormalizedEvent {
+  toolName: string;
+  toolInput: Record<string, unknown>;
+  cwd?: string;
+  /** 這是指令或 MCP 事件卻沒有可檢查的內容 */
+  blind: boolean;
+}
+
+/** 把 Claude Code／Codex／Gemini、Cursor、Antigravity 的事件收成同一種形狀 */
+function normalizeEvent(event: AgentHookEvent): NormalizedEvent {
+  const name = String(event.tool_name ?? 'unknown_tool').trim() || 'unknown_tool';
+  const call = asRecord(event.toolCall);
+  if (call) {
+    const toolName = String(call.name ?? 'unknown_tool');
+    const args = asRecord(call.args);
+    const cwd = event.cwd || event.workspacePaths?.[0];
+    if (toolName === 'call_mcp_tool') {
+      const inner = parseRecord(args?.Arguments ?? {});
+      const mcpName = `mcp__${String(args?.ServerName)}__${String(args?.ToolName)}`;
+      return { toolName: mcpName, toolInput: inner ?? {}, cwd, blind: !inner };
+    }
+    const blind = !args || (toolName === 'run_command' && typeof args.CommandLine !== 'string');
+    return { toolName, toolInput: args ?? {}, cwd, blind };
+  }
+  if (event.hook_event_name === 'beforeShellExecution') {
+    const command = typeof event.command === 'string' ? event.command : '';
+    return { toolName: 'Shell', toolInput: { command }, cwd: event.cwd, blind: !command.trim() };
+  }
+  if (event.hook_event_name === 'beforeMCPExecution') {
+    // 最上層的 command 是 MCP server 的啟動指令，不是這次要執行的內容
+    const input = parseRecord(event.tool_input);
+    return { toolName: `mcp__cursor__${name}`, toolInput: input ?? {}, cwd: event.cwd, blind: !input };
+  }
+  return { toolName: name, toolInput: asRecord(event.tool_input) ?? {}, cwd: event.cwd, blind: false };
+}
+
+/** 路徑預算：超過就回傳 false，呼叫端不得再拿它去碰檔案系統 */
+function segmentBudget(limit: number): (path: string) => boolean {
+  let used = 0;
+  return (path) => {
+    if (path.length > MAX_PATH_CHARS) return false;
+    const count = path.split(/[\\/]+/).length;
+    used += count;
+    return count <= MAX_PATH_SEGMENTS && used <= limit;
+  };
+}
+
+/** 網路路徑光是查存在與否就可能卡住數秒 */
+const isUnc = (path: string): boolean => /^[\\/]{2}(?![?.][\\/][A-Za-z]:)/.test(path);
 
 function normalizePinnedKey(p: string): string {
   const norm = p.trim().replace(/\\/g, '/').replace(/^\.\//, '');
@@ -831,20 +1271,27 @@ function evaluateRules(event: AgentHookEvent, options: AgentHookOptions): AgentH
   }
   const workspaceRoot = resolve(options.workspaceRoot);
   const roots = [workspaceRoot, ...(options.additionalRoots ?? []).map((r) => resolve(r))];
-  const toolName = String(event.tool_name ?? 'unknown_tool').trim() || 'unknown_tool';
-  const toolInput =
-    event.tool_input && typeof event.tool_input === 'object' && !Array.isArray(event.tool_input)
-      ? event.tool_input
-      : {};
+  const normalized = normalizeEvent(event);
+  const { toolName, toolInput } = normalized;
+  if (normalized.blind) {
+    return hookDenial('E_HOOK_NOTHING_TO_INSPECT', 'E_HOOK_NOTHING_TO_INSPECT: 指令或 MCP 事件沒有可檢查的內容', toolName);
+  }
 
   const inspectedPaths: string[] = [];
   const commands: string[] = [];
-  const skipProse = toolName.startsWith('mcp__')
+  const skipProse = /^mcp_/.test(toolName)
     ? (key: string, value: string): boolean => AMBIGUOUS_PATH_KEYS.has(key) && isProseValue(value)
     : undefined;
-  collectNestedHookStrings(toolInput, PATH_KEY_SET, inspectedPaths, 0, skipProse);
-  collectNestedHookStrings(toolInput, CMD_KEY_SET, commands);
+  const patch = toolName === 'apply_patch' ? toolInput.command : undefined;
+  let complete = true;
+  if (typeof patch === 'string' && patch.trimStart().startsWith('*** Begin Patch')) {
+    // Codex 的 apply_patch：command 是修補內容，要檢查的是它改哪些檔
+    for (const m of patch.matchAll(PATCH_FILE_LINE)) inspectedPaths.push(m[1]!.trim());
+  } else complete = collectHookStrings(toolInput, inspectedPaths, commands, skipProse);
   const inspectedCommand = commands.join(' ; ') || undefined;
+  const tooLarge = (what: string): AgentHookDecision =>
+    hookDenial('E_HOOK_INPUT_TOO_LARGE', `E_HOOK_INPUT_TOO_LARGE: ${what}，無法檢查（請改用腳本檔或分批執行）`, toolName);
+  if (!complete) return tooLarge(`參數巢狀超過 ${MAX_NESTING} 層`);
 
   let pathInsideWorkspace = true;
   let touchesSecretFile = false;
@@ -855,11 +1302,7 @@ function evaluateRules(event: AgentHookEvent, options: AgentHookOptions): AgentH
 
   const scanned = inspectedPaths.reduce((n, p) => n + p.length, inspectedCommand?.length ?? 0);
   if (scanned > MAX_HOOK_SCAN_CHARS || inspectedPaths.length > MAX_HOOK_PATHS) {
-    return hookDenial(
-      'E_HOOK_INPUT_TOO_LARGE',
-      `E_HOOK_INPUT_TOO_LARGE: 指令與路徑超過 ${MAX_HOOK_SCAN_CHARS} 字元或 ${MAX_HOOK_PATHS} 個路徑，無法檢查（請改用腳本檔或分批執行）`,
-      toolName,
-    );
+    return tooLarge(`指令與路徑超過 ${MAX_HOOK_SCAN_CHARS} 字元或 ${MAX_HOOK_PATHS} 個路徑`);
   }
 
   const isReadOnlyTool = READ_ONLY_TOOL_NAMES.has(toolName.toLowerCase());
@@ -867,7 +1310,18 @@ function evaluateRules(event: AgentHookEvent, options: AgentHookOptions): AgentH
     options.allowOutsideWorkspace === true ||
     (isReadOnlyTool && options.allowReadOutsideWorkspace !== false);
 
-  const baseCwd = event.cwd ? resolve(event.cwd) : workspaceRoot;
+  const baseCwd = normalized.cwd ? resolve(normalized.cwd) : workspaceRoot;
+  const charge = segmentBudget(MAX_TOTAL_SEGMENTS);
+  // 合計只算參數本身的段數（要逐段查的是它）；接上 cwd 之後只看單一路徑的上限
+  const within = (p: string): boolean => segmentBudget(MAX_PATH_SEGMENTS)(resolve(baseCwd, p));
+  if (!inspectedPaths.every((p) => charge(p) && within(p))) {
+    return tooLarge(
+      `路徑超過 ${MAX_PATH_CHARS} 字元、${MAX_PATH_SEGMENTS} 段，或全部路徑合計超過 ${MAX_TOTAL_SEGMENTS} 段`,
+    );
+  }
+  /** 網路路徑在工作區字面範圍外時，不碰檔案系統就能判定為外部 */
+  const offRootUnc = (full: string): boolean =>
+    isUnc(full) && !roots.some((root) => full.toLowerCase().startsWith(root.toLowerCase()));
 
   for (const rawPath of inspectedPaths) {
     if (rawPath.includes('\0')) {
@@ -876,12 +1330,13 @@ function evaluateRules(event: AgentHookEvent, options: AgentHookOptions): AgentH
       continue;
     }
     const candidate = resolve(baseCwd, rawPath);
-    const canonical = resolveCanonicalPath(candidate);
+    const remote = offRootUnc(candidate);
+    const canonical = remote ? candidate : resolveCanonicalPath(candidate);
     if (hasNtfsAdsSyntax(rawPath) || hasNtfsAdsSyntax(candidate)) {
       touchesSecretFile = true;
       reasons.push(`禁止存取含 NTFS 替代資料流之敏感路徑："${rawPath}"`);
     }
-    if (!allowOutsideForThisTool && !roots.some((root) => isPathWithinRoot(root, candidate))) {
+    if (!allowOutsideForThisTool && (remote || !roots.some((root) => isPathWithinRoot(root, candidate)))) {
       pathInsideWorkspace = false;
       reasons.push(`路徑 "${rawPath}" 超出工作區根目錄 ${workspaceRoot}`);
     }
@@ -920,14 +1375,17 @@ function evaluateRules(event: AgentHookEvent, options: AgentHookOptions): AgentH
   }
 
   if (inspectedCommand) {
+    const lookups = segmentBudget(MAX_TOTAL_SEGMENTS / 4);
     const insideRoots = (target: string): boolean => {
       // Git Bash 的 /c/... 寫法
       const native = process.platform === 'win32' ? target.replace(/^\/([a-zA-Z])(?=\/)/, '$1:') : target;
+      if (!lookups(native)) return false;
       const full = resolve(baseCwd, native);
+      if (offRootUnc(full) || !lookups(full)) return false;
       return roots.some((root) => isPathWithinRoot(root, full) && resolveCanonicalPath(full) !== resolveCanonicalPath(root));
     };
     const memo = new Map<string, boolean>();
-    const hits = scanCommand(inspectedCommand, (target) => {
+    const inside = (target: string): boolean => {
       // 上限避免大量不同目標造成逐一查檔案系統
       let known = memo.get(target);
       if (known === undefined) {
@@ -935,7 +1393,21 @@ function evaluateRules(event: AgentHookEvent, options: AgentHookOptions): AgentH
         memo.set(target, known);
       }
       return known;
-    });
+    };
+    const toolShell = toolName.toLowerCase() === 'bash' ? 'sh' : toolName.toLowerCase() === 'powershell' ? 'powershell' : 'unknown';
+    const shell = options.shell ?? toolShell;
+    // 不知道是哪種 shell 時兩種讀法都掃，任一命中就拒絕
+    const dialects = shell === 'sh' ? [false] : shell === 'powershell' ? [true] : [false, true];
+    const hits = new Map<string, string>();
+    try {
+      for (const ps of dialects) {
+        const count = { words: 0 };
+        for (const command of commands) scanCommand(command, ps, inside, hits, count);
+      }
+    } catch (err) {
+      if (!(err instanceof TooManyWords)) throw err;
+      return tooLarge(`指令超過 ${MAX_LEXED_WORDS} 個字詞`);
+    }
     for (const [code, label] of hits) {
       if (SECRET_CODES.has(code)) touchesSecretFile = true;
       else containsDangerousShell = true;
@@ -943,10 +1415,17 @@ function evaluateRules(event: AgentHookEvent, options: AgentHookOptions): AgentH
     }
     // 掃描指令內提及之已釘選腳本（防 Bash 直接呼叫受釘選腳本繞過 file_path 檢核）
     if (options.pinnedScriptHashes) {
-      const cmdTokens = new Set(parseCommands(inspectedCommand).flatMap((seg) => seg.words));
+      const cmdTokens = new Set(
+        dialects.flatMap((ps) => commands.flatMap((c) => parseCommands(c, ps, { words: 0 }).flatMap((seg) => seg.words))),
+      );
+      const tokenBudget = segmentBudget(MAX_TOTAL_SEGMENTS / 4);
       for (const tok of cmdTokens) {
         if (!tok || tok.startsWith('-')) continue;
+        // 長篇文字不是路徑；過長的無空白字詞可能是灌水過的腳本路徑
+        if (tok.length > MAX_PATH_CHARS && /\s/.test(tok)) continue;
+        if (!tokenBudget(tok)) return tooLarge('指令內要比對釘選清單的路徑過多或過長');
         const cand = resolve(baseCwd, tok);
+        if (offRootUnc(cand)) continue;
         const canon = resolveCanonicalPath(cand);
         const expectedHash = resolveExpectedScriptHash(
           tok,
@@ -995,10 +1474,10 @@ function evaluateRules(event: AgentHookEvent, options: AgentHookOptions): AgentH
   };
 }
 
-export type HookOutputFormat = 'auto' | 'claude' | 'gemini';
+export type HookOutputFormat = 'auto' | 'claude' | 'codex' | 'gemini' | 'cursor' | 'antigravity';
 
 /**
- * 轉譯為相容 Claude Code PreToolUse / Gemini CLI BeforeTool / Antigravity 的 JSON 輸出。
+ * 依各產品的 hook 契約輸出拒絕（auto 等同 claude）。
  * 沒有命中任何規則時回傳空物件（CLI 不輸出任何內容）：回 allow 會跳過使用者原本的權限詢問。
  */
 export function formatHookResponse(
@@ -1006,22 +1485,15 @@ export function formatHookResponse(
   format: HookOutputFormat = 'auto',
 ): Record<string, unknown> {
   if (decision.allow) return {};
-  if (format === 'gemini') {
-    return {
-      decision: 'deny',
-      reason: `[State-Loop] ${decision.reason} (${decision.errors.join(', ')})`,
-      systemMessage: `[State-Loop] Blocked ${decision.toolName}`,
-    };
-  }
+  const reason = `[State-Loop] ${decision.reason} (${decision.errors.join(', ')})`;
+  const systemMessage = `[State-Loop] Blocked ${decision.toolName}`;
+  if (format === 'gemini') return { decision: 'deny', reason, systemMessage };
+  if (format === 'antigravity') return { decision: 'deny', reason };
+  if (format === 'cursor') return { permission: 'deny', user_message: reason, agent_message: reason };
+  // Claude Code 的頂層 decision 只接受 approve／block，多送 deny 會讓整份輸出被當成無效
   return {
-    decision: 'deny',
-    reason: decision.reason,
-    systemMessage: `[State-Loop] Blocked ${decision.toolName}`,
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-      permissionDecisionReason: `[State-Loop] ${decision.reason} (${decision.errors.join(', ')})`,
-    },
+    systemMessage,
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
   };
 }
 

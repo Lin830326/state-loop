@@ -50,9 +50,9 @@ function printHelp(): void {
   console.log(`State-Loop v${STATE_LOOP_MCP_SERVER_VERSION} — Zero-dependency transactional guard & memory kernel for AI agents
 
 Usage:
-  state-loop init [--workspace <dir>] [--add-dir <dir>]... [--agent claude-code|cursor|antigravity|codex] [--domain <name>]
+  state-loop init [--workspace <dir>] [--add-dir <dir>]... [--agent claude-code|cursor|antigravity|gemini|codex] [--domain <name>]
   state-loop mcp
-  state-loop hook pre-tool [--workspace <dir>]... [--add-dir <dir>]... [--audit-db <sqlitePath>] [--format auto|claude|gemini] [--strict-read-root] [--exit-code-2]
+  state-loop hook pre-tool [--workspace <dir>]... [--add-dir <dir>]... [--audit-db <sqlitePath>] [--format auto|claude|codex|gemini|cursor|antigravity] [--strict-read-root] [--exit-code-2]
   state-loop audit-skill <path-to-skill-dir-or-SKILL.md> [--json]
   state-loop ui [--db <sqlitePath>] [--domain <name>] [--port <4320>] [--approver <id>]
   state-loop demo
@@ -126,6 +126,14 @@ async function runDemoInline(): Promise<void> {
 
 const HOOK_VALUE_FLAGS = new Set(['--workspace', '--add-dir', '--audit-db', '--format']);
 const HOOK_BOOL_FLAGS = new Set(['--strict-read-root', '--exit-code-2']);
+const HOOK_FORMATS: readonly string[] = ['auto', 'claude', 'codex', 'gemini', 'cursor', 'antigravity'];
+
+/** --format auto 時由事件形狀判斷是哪個產品 */
+function detectHookFormat(event: AgentHookEvent): HookOutputFormat {
+  if (event.toolCall) return 'antigravity';
+  if (event.hook_event_name === 'BeforeTool') return 'gemini';
+  return /^(?:beforeShellExecution|beforeMCPExecution|preToolUse)$/.test(String(event.hook_event_name)) ? 'cursor' : 'auto';
+}
 
 /** 解析 hook 旗標；任何看不懂的參數都回報錯誤（呼叫端據此拒絕） */
 function parseHookArgs(args: string[]): { values: Map<string, string[]>; flags: Set<string>; error?: string } {
@@ -151,7 +159,7 @@ function parseHookArgs(args: string[]): { values: Map<string, string[]>; flags: 
     }
   }
   const format = values.get('--format')?.at(-1) ?? 'auto';
-  if (!['auto', 'claude', 'gemini'].includes(format)) error ??= `--format 只接受 auto|claude|gemini，收到 ${format}`;
+  if (!HOOK_FORMATS.includes(format)) error ??= `--format 只接受 ${HOOK_FORMATS.join('|')}，收到 ${format}`;
   return { values, flags, error };
 }
 
@@ -159,7 +167,7 @@ function parseHookArgs(args: string[]): { values: Map<string, string[]>; flags: 
 async function runHook(args: string[]): Promise<void> {
   const { values, flags, error } = parseHookArgs(args);
   const rawFormat = values.get('--format')?.at(-1);
-  let format: HookOutputFormat = rawFormat === 'claude' || rawFormat === 'gemini' ? rawFormat : 'auto';
+  let format = (rawFormat && HOOK_FORMATS.includes(rawFormat) ? rawFormat : 'auto') as HookOutputFormat;
   const hardStop = (message: string): void => {
     process.stderr.write(`[State-Loop] ${message}\n`);
     process.exitCode = 2;
@@ -212,7 +220,7 @@ async function runHook(args: string[]): Promise<void> {
     }
 
     const event = parsedRaw as AgentHookEvent;
-    if (format === 'auto' && event.hook_event_name === 'BeforeTool') format = 'gemini';
+    if (format === 'auto') format = detectHookFormat(event);
     const [workspaceRoot = process.cwd(), ...moreWorkspaces] = values.get('--workspace') ?? [];
     emit(
       evaluatePreToolHook(event, {
@@ -220,6 +228,8 @@ async function runHook(args: string[]): Promise<void> {
         additionalRoots: [...moreWorkspaces, ...(values.get('--add-dir') ?? [])],
         auditDbPath: values.get('--audit-db')?.at(-1),
         allowReadOutsideWorkspace: !flags.has('--strict-read-root'),
+        // Codex 把 shell 工具一律叫 Bash，在 Windows 上實際可能是 PowerShell
+        shell: format === 'codex' ? 'unknown' : undefined,
       }),
     );
   } catch (err) {
