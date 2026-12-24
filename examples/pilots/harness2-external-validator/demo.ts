@@ -262,7 +262,7 @@ export async function runEndToEndDemo(options?: { noAlang?: boolean; quiet?: boo
       await validator.dispose();
     }
   } finally {
-    await rm(workRoot, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 

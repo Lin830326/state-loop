@@ -397,7 +397,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
     }
   } finally {
     await pack.dispose();
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 

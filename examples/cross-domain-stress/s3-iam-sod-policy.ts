@@ -533,6 +533,6 @@ export async function runS3IamSodStress(options?: {
       },
     };
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }

@@ -356,7 +356,7 @@ async function main(): Promise<void> {
     console.log('\n=== 全部 6 階段驗證通過，穩定版試車完成 ===');
   } finally {
     if (!customOutDir) {
-      await rm(workRoot, { recursive: true, force: true });
+      await rm(workRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }
   }
 }

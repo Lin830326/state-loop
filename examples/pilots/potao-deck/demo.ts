@@ -153,7 +153,7 @@ async function main(): Promise<void> {
       await app.dispose();
     }
   } finally {
-    await rm(workRoot, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 
