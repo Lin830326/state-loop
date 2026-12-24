@@ -4,6 +4,14 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [0.9.1] - 2026-12-24
+
+### Fixed
+- **Cross-Platform Unix LF Shebang Normalization (`scripts/build-dist.ts`)** — Normalizes line endings to Unix LF (`\n`) for all generated `dist/*.mjs` outputs and enforces a build-time guard confirming `dist/src/cli.mjs` and `dist/src/mcp/cli.mjs` start with `#!/usr/bin/env node\n` (no `\r`), preventing Linux/macOS `env: 'node\r': No such file or directory` errors when packaged on Windows.
+- **Clean npm Metadata (`package.json`)** — Uses canonical `bin` relative paths (`dist/src/cli.mjs`, `dist/src/mcp/cli.mjs`) and `git+https://` `repository.url` for zero-warning npm publishing.
+
+---
+
 ## [0.9.0] - 2026-12-24
 
 ### Highlights

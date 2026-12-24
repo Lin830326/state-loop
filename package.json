@@ -1,12 +1,12 @@
 {
   "name": "state-loop",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "type": "module",
   "license": "Apache-2.0",
   "author": "Lin830326",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Lin830326/state-loop.git"
+    "url": "git+https://github.com/Lin830326/state-loop.git"
   },
   "homepage": "https://github.com/Lin830326/state-loop#readme",
   "bugs": {
@@ -83,8 +83,8 @@
     "docs/translations/"
   ],
   "bin": {
-    "state-loop": "./dist/src/cli.mjs",
-    "state-loop-mcp": "./dist/src/mcp/cli.mjs"
+    "state-loop": "dist/src/cli.mjs",
+    "state-loop-mcp": "dist/src/mcp/cli.mjs"
   },
   "dependencies": {},
   "devDependencies": {},

@@ -18,6 +18,10 @@ const EXECUTABLE_ENTRIES = new Set([
   'src/mcp/cli.ts',
   'src/runner/cli.ts',
 ]);
+const BIN_SHEBANG_ENTRIES = new Set([
+  'src/cli.ts',
+  'src/mcp/cli.ts',
+]);
 
 function collectTsFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
@@ -63,18 +67,22 @@ function build(): void {
     const relPosix = relative(ROOT_DIR, absSrc).replace(/\\/g, '/');
     const rawTs = readFileSync(absSrc, 'utf8');
 
-    // 保留開頭 shebang（stripTypeScriptTypes 預設不保留或可能移動 shebang）
+    // 保留開頭 shebang 並一律正規化為 Unix LF（\n），避免在 Windows 打包後於 Linux/macOS 出現 env: 'node\r' 錯誤
     let shebang = '';
     let bodyTs = rawTs;
     if (bodyTs.startsWith('#!')) {
       const nl = bodyTs.indexOf('\n');
-      shebang = nl === -1 ? `${bodyTs}\n` : bodyTs.slice(0, nl + 1);
+      shebang = (nl === -1 ? `${bodyTs}\n` : bodyTs.slice(0, nl + 1)).replace(/\r\n?/g, '\n');
       bodyTs = nl === -1 ? '' : bodyTs.slice(nl + 1);
     }
 
     const stripped = stripTypeScriptTypes(bodyTs, { mode: 'transform' });
-    const rewritten = rewriteRelativeTsSpecifiers(stripped);
+    const rewritten = rewriteRelativeTsSpecifiers(stripped).replace(/\r\n?/g, '\n');
     const finalCode = `${shebang}${rewritten}`;
+
+    if (BIN_SHEBANG_ENTRIES.has(relPosix) && !finalCode.startsWith('#!/usr/bin/env node\n')) {
+      throw new Error(`CLI binary ${relPosix} must start with Unix LF shebang "#!/usr/bin/env node\\n"`);
+    }
 
     const outRel = relPosix.replace(/\.ts$/, '.mjs');
     const outPath = join(DIST_DIR, outRel);

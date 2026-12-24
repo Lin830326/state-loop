@@ -48,7 +48,7 @@ import type { StateDriver, StateValidator } from '../kernel/types.ts';
 // ============================================================================
 
 export const STATE_LOOP_MCP_SERVER_NAME = 'state-loop';
-export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.0';
+export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.1';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
 
 export interface McpJsonRpcRequest {
