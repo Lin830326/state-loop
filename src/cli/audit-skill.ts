@@ -129,6 +129,16 @@ const SCRIPT_EXTENSIONS = new Set(
 /** 幾乎每個套件都有的檔名，單獨提到不算引用 */
 const COMMON_NAMES = new Set(['readme.md', 'package.json', 'license', 'license.md', 'changelog.md', 'index.md']);
 
+/** folder（結尾帶 /）後面不再接檔名：單獨寫出、句尾或接萬用字元 */
+function namesFolder(own: string, folder: string): boolean {
+  if (!VENDORED.test(folder)) return false;
+  for (let at = own.indexOf(folder); at !== -1; at = own.indexOf(folder, at + 1)) {
+    const next = own.slice(at + folder.length, at + folder.length + 2);
+    if (!/^(?:[\w-]|\.\w)/.test(next) && !/[\w-]/.test(own[at - 1] ?? '')) return true;
+  }
+  return false;
+}
+
 /** 指示裡有沒有提到這個 vendored 檔案：完整路徑、所在目錄、檔名，或 cd 進該目錄 */
 function isMentioned(own: string, rel: string): boolean {
   const slash = rel.lastIndexOf('/');
@@ -136,6 +146,10 @@ function isMentioned(own: string, rel: string): boolean {
   const name = rel.slice(slash + 1);
   if (own.includes(rel) || (dir.includes('/') && own.includes(dir))) return true;
   if (!COMMON_NAMES.has(name.toLowerCase()) && own.includes(name)) return true;
+  // vendor/、node_modules/（或其下任一層）單獨寫出或加萬用字元：底下全部算引用
+  for (let at = rel.indexOf('/'); at !== -1; at = rel.indexOf('/', at + 1)) {
+    if (namesFolder(own, rel.slice(0, at + 1))) return true;
+  }
   return /\b(?:cd|source|pushd)\s{1,8}(?:\.\/)?(?:vendor|node_modules)\b/.test(own);
 }
 
