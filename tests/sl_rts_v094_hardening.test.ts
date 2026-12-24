@@ -521,6 +521,9 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
       assert.equal(noCsrf.status, 403);
 
       // 帶合法 CSRF 退回交易，並驗證 rejected 交易不可再被 commitTransaction 復活
+      const overview = await fetch(`${insp.url}/api/overview`, { headers: { cookie } });
+      const { transactions } = (await overview.json()) as { transactions: Array<{ txId: string; revision?: string }> };
+      const expectedRevision = transactions.find((t) => t.txId === stagedTx.txId)?.revision;
       const rejectRes = await fetch(`${insp.url}/api/approve`, {
         method: 'POST',
         headers: {
@@ -528,7 +531,7 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
           'x-sl-csrf-token': insp.csrfToken,
           cookie,
         },
-        body: JSON.stringify({ txId: stagedTx.txId, decision: 'reject' }),
+        body: JSON.stringify({ txId: stagedTx.txId, decision: 'reject', expectedRevision }),
       });
       assert.equal(rejectRes.status, 200);
 

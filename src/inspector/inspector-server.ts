@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { ActorContext } from '../core/types.ts';
@@ -6,7 +6,7 @@ import { StaleTransactionError, StateKernel } from '../kernel/kernel.ts';
 import { SqliteStateDriver } from '../kernel/sqlite-driver.ts';
 import { SqliteKernelStore } from '../kernel/store.ts';
 import { decisionRefusal, txRevision } from '../kernel/tx-engine.ts';
-import { RemoteVersionConflictError } from '../kernel/types.ts';
+import { type KernelTransaction, RemoteVersionConflictError } from '../kernel/types.ts';
 
 // ============================================================================
 // State-Loop StateKernel 專屬本地 Inspector UI（零依賴 · 純 127.0.0.1）
@@ -162,6 +162,10 @@ function computeTopLevelDiff(
   }
   return diffs;
 }
+
+/** 頁面顯示的那一版事務；簽核時帶回，期間被重算或改過就拒絕 */
+const revisionTag = (tx: KernelTransaction<unknown>): string =>
+  createHash('sha256').update(txRevision(tx)).digest('hex').slice(0, 32);
 
 function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
   const safeToken = safeInlineScriptJson(csrfToken);
@@ -453,7 +457,7 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
         const res = await fetch('/api/approve', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-SL-CSRF-Token': CSRF },
-          body: JSON.stringify({ txId: tx.txId, decision }),
+          body: JSON.stringify({ txId: tx.txId, decision, expectedRevision: tx.revision }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -704,7 +708,7 @@ export async function startStateKernelInspector(
           approver: approverId ?? null,
           latestState: latest?.state ?? null,
           latestDiff,
-          transactions: txs,
+          transactions: txs.map((t) => (t.status === 'staged' ? { ...t, revision: revisionTag(t) } : t)),
           actions: domain ? store.loadActions(domain) : [],
           lessons: domain ? (store.loadLessons?.(domain) ?? []) : [],
           outbox: domain ? store.loadOutboxEffects(domain) : [],
@@ -741,6 +745,14 @@ export async function startStateKernelInspector(
           sendJson(res, 400, { ok: false, error: 'TX_ID_REQUIRED' });
           return;
         }
+        if (typeof body.expectedRevision !== 'string' || !body.expectedRevision) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'E_EXPECTED_REVISION_REQUIRED',
+            message: 'expectedRevision is required: send the revision of the transaction you are looking at (/api/overview).',
+          });
+          return;
+        }
         const targetTx = store.loadTransactionById?.(txId);
         if (!targetTx) {
           sendJson(res, 404, { ok: false, error: 'TX_NOT_FOUND' });
@@ -756,6 +768,15 @@ export async function startStateKernelInspector(
             error: 'E_SELF_APPROVAL',
             message: 'The configured approver created this transaction and cannot decide on it.',
           });
+          return;
+        }
+        const changed = {
+          ok: false,
+          error: 'TX_CONCURRENT_UPDATE',
+          message: 'The transaction changed after you opened it. Check the refreshed content, then decide again.',
+        };
+        if (revisionTag(targetTx) !== body.expectedRevision) {
+          sendJson(res, 409, changed);
           return;
         }
         const now = new Date().toISOString();
@@ -780,13 +801,13 @@ export async function startStateKernelInspector(
         const refusal = store.runAtomic(() => {
           const current = store.loadTransactionById?.(txId) ?? targetTx;
           const no = decisionRefusal(current, decision);
-          if (no) return no.code;
-          if (txRevision(current) !== txRevision(targetTx)) return 'TX_CONCURRENT_UPDATE';
+          if (no) return { ok: false, error: no.code, message: no.message };
+          if (txRevision(current) !== txRevision(targetTx)) return changed;
           store.saveTransaction(nextTx);
           return undefined;
         });
         if (refusal) {
-          sendJson(res, 409, { ok: false, error: refusal });
+          sendJson(res, 409, refusal);
           return;
         }
         sendJson(res, 200, {

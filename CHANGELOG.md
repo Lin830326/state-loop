@@ -18,7 +18,7 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 
 **MCP server and Inspector**
 - `sl_commit` and `sl_undo` require `expectedVersion`, the version you read. `forceOverwrite` is removed.
-- Every Inspector page and API needs the launch token in the printed URL. Approving needs `--approver <id>`, and `decision` must be exactly `approve` or `reject`. `/api/undo` requires `expectedVersion`.
+- Every Inspector page and API needs the launch token in the printed URL. Approving needs `--approver <id>`, `decision` must be exactly `approve` or `reject`, and `/api/approve` requires `expectedRevision` (the `revision` in `/api/overview`), so a transaction that was recalculated in the meantime is not approved unseen. `/api/undo` requires `expectedVersion`.
 
 **PreToolUse hook**
 - The hook prints nothing when no rule matches. Earlier versions answered `allow`, which skipped the agent's own permission prompts.

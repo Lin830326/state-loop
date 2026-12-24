@@ -175,6 +175,8 @@ async function withInspector(
     cookie: string;
     post: (path: string, body: unknown) => Promise<{ status: number; data: Record<string, unknown>; text: string }>;
     staged: () => { status: string; approval?: { approvedBy: string } };
+    decide: (body: Record<string, unknown>) => Promise<{ status: number; data: Record<string, unknown> }>;
+    rebase: () => Promise<unknown>;
   }) => Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'sl-insp-'));
@@ -188,21 +190,31 @@ async function withInspector(
   const inspector = await startStateKernelInspector({ dbPath, port: 0, ...options });
   try {
     const cookie = await login(inspector);
+    const post = async (path: string, body: unknown) => {
+      const res = await fetch(`${inspector.url}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-SL-CSRF-Token': inspector.csrfToken, cookie },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      });
+      const text = await res.text();
+      return { status: res.status, data: JSON.parse(text) as Record<string, unknown>, text };
+    };
     await run({
       inspector,
       dbPath,
       txId,
       cookie,
       staged: () => store.loadTransactionById(txId) as ReturnType<Parameters<typeof run>[0]['staged']>,
-      async post(path, body) {
-        const res = await fetch(`${inspector.url}${path}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-SL-CSRF-Token': inspector.csrfToken, cookie },
-          body: typeof body === 'string' ? body : JSON.stringify(body),
-        });
-        const text = await res.text();
-        return { status: res.status, data: JSON.parse(text) as Record<string, unknown>, text };
+      post,
+      // 與頁面相同：先讀目前顯示的版本再簽核
+      async decide(body) {
+        const overview = await (await fetch(`${inspector.url}/api/overview`, { headers: { cookie } })).json() as {
+          transactions: Array<{ txId: string; revision?: string }>;
+        };
+        const expectedRevision = overview.transactions.find((t) => t.txId === txId)?.revision;
+        return post('/api/approve', { txId, expectedRevision, ...body });
       },
+      rebase: () => gated.rebaseTransaction(txId, ACTOR),
     });
   } finally {
     await inspector.stop();
@@ -246,28 +258,28 @@ test('Inspector：沒有啟動密鑰的本機行程拿不到任何資料與 CSRF
 });
 
 test('Inspector /api/approve：decision 只接受 approve / reject，簽核人只來自伺服器設定', async () => {
-  await withInspector({ approverId: 'boss' }, async ({ post, txId, staged }) => {
+  await withInspector({ approverId: 'boss' }, async ({ decide, staged }) => {
     for (const decision of [undefined, 'rejekt', 'Approve', ' approve', 'deny', '', true, ['approve'], null]) {
-      const res = await post('/api/approve', { txId, decision });
+      const res = await decide({ decision });
       assert.equal(res.status, 400, `decision=${JSON.stringify(decision)}`);
       assert.equal(staged().status, 'staged');
       assert.equal(staged().approval, undefined);
     }
-    const ok = await post('/api/approve', { txId, decision: 'approve', approvedBy: 'someone-else' });
+    const ok = await decide({ decision: 'approve', approvedBy: 'someone-else' });
     assert.equal(ok.status, 200);
     assert.equal(staged().approval?.approvedBy, 'boss');
   });
-  await withInspector({ approverId: 'boss' }, async ({ post, txId, staged }) => {
-    assert.equal((await post('/api/approve', { txId, decision: 'reject' })).status, 200);
+  await withInspector({ approverId: 'boss' }, async ({ decide, staged }) => {
+    assert.equal((await decide({ decision: 'reject' })).status, 200);
     assert.equal(staged().status, 'rejected');
   });
 });
 
 test('Inspector /api/approve：未設定簽核人、或簽核人即發起人時拒絕', async () => {
   for (const [options, code] of [[{}, 'E_APPROVER_NOT_CONFIGURED'], [{ approverId: 'tester' }, 'E_SELF_APPROVAL']] as const) {
-    await withInspector(options, async ({ post, txId, staged }) => {
+    await withInspector(options, async ({ decide, staged }) => {
       for (const decision of ['approve', 'reject']) {
-        const res = await post('/api/approve', { txId, decision, approvedBy: 'boss' });
+        const res = await decide({ decision, approvedBy: 'boss' });
         assert.equal(res.status, 403, JSON.stringify(res.data));
         assert.equal(res.data.error, code);
         assert.equal(staged().status, 'staged');
@@ -275,6 +287,22 @@ test('Inspector /api/approve：未設定簽核人、或簽核人即發起人時�
       }
     });
   }
+});
+
+test('Inspector /api/approve：必須帶頁面顯示的版本，事務被重算後以舊畫面核准會被拒絕', async () => {
+  await withInspector({ approverId: 'boss' }, async ({ inspector, cookie, post, txId, rebase, staged }) => {
+    for (const expectedRevision of [undefined, '', 1, null]) {
+      const res = await post('/api/approve', { txId, decision: 'approve', expectedRevision });
+      assert.deepEqual([res.status, res.data.error], [400, 'E_EXPECTED_REVISION_REQUIRED']);
+    }
+    const page = await openPage(inspector, cookie);
+    await rebase();
+    await page.buttons('Approve')[0]!.listeners.get('click')!();
+    assert.equal(staged().approval, undefined);
+    assert.match(page.rows(), /changed after you opened it/);
+    await page.buttons('Approve')[0]!.listeners.get('click')!();
+    assert.equal(staged().approval?.approvedBy, 'boss', '重新整理後的內容可以核准');
+  });
 });
 
 test('Inspector /api/undo：必須帶頁面顯示的版本，版本不符回 409', async () => {
@@ -459,7 +487,7 @@ async function openPage(inspector: Handle, cookie: string) {
   return page;
 }
 
-test('Inspector 頁面：核准前看得到目標與變更，確認後只送 txId 與 decision', async () => {
+test('Inspector 頁面：核准前看得到目標與變更，確認後送出 txId、decision 與所見版本', async () => {
   await withInspector({ approverId: 'boss' }, async ({ inspector, cookie, txId, staged }) => {
     const page = await openPage(inspector, cookie);
     assert.match(page.rows(), /two/);
@@ -485,14 +513,16 @@ test('Inspector 頁面：核准前看得到目標與變更，確認後只送 txI
 
     assert.equal(page.sent.length, 1);
     assert.equal(page.sent[0]!.path, '/api/approve');
-    assert.deepEqual(JSON.parse(page.sent[0]!.body), { txId, decision: 'approve' });
+    const { expectedRevision, ...sent } = JSON.parse(page.sent[0]!.body) as Record<string, unknown>;
+    assert.deepEqual(sent, { txId, decision: 'approve' });
+    assert.match(String(expectedRevision), /^[0-9a-f]{32}$/);
     assert.equal(page.sent[0]!.headers['X-SL-CSRF-Token'], inspector.csrfToken);
     assert.equal(staged().approval?.approvedBy, 'boss');
     await until(() => /Approved by boss/.test(page.rows()));
     assert.equal(page.buttons('Approve').length, 0);
 
     await page.buttons('Reject')[0]!.listeners.get('click')!();
-    assert.deepEqual(JSON.parse(page.sent[1]!.body), { txId, decision: 'reject' });
+    assert.equal((JSON.parse(page.sent[1]!.body) as { decision: string }).decision, 'reject');
     assert.equal(staged().status, 'rejected');
     assert.equal(page.buttons().length, 0);
   });
