@@ -2,13 +2,14 @@
 // 用法：node scripts/run-tests.ts [--node-only] [--list] [其他 node --test 參數]
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** 需要本機 alang（與 z3）才能通過的測試檔；test:node 略過它們 */
 export const NEEDS_ALANG: readonly string[] = [
   'tests/aesa_v3_closed_loop.test.ts',
   'tests/aesa_v3_kernel_e2e.test.ts',
+  'tests/alang-compat-binary.test.ts',
   'tests/alang-pack-world.test.ts',
   'tests/alang-relay-sandbox.test.ts',
   'tests/apprenticeship_loop.test.ts',
@@ -32,6 +33,22 @@ export const NEEDS_ALANG: readonly string[] = [
   'tests/security_redteam_demo.test.ts',
   'tests/veteran_lessons.test.ts',
 ];
+
+/**
+ * --node-only 時把裝有 alang 的目錄移出 PATH：沒有 alang 的 CI 工作跑的就是這組，
+ * 誤把需要 alang 的測試留在清單外，本機也會立刻失敗（spawn alang ENOENT）。
+ */
+export function envWithoutAlang(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  for (const key of Object.keys(out)) {
+    if (key.toUpperCase() !== 'PATH') continue;
+    out[key] = (out[key] ?? '')
+      .split(delimiter)
+      .filter((dir) => !['alang', 'alang.exe'].some((name) => existsSync(join(dir, name))))
+      .join(delimiter);
+  }
+  return out;
+}
 
 export function selectTests(
   root: string,
@@ -63,6 +80,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const result = spawnSync(process.execPath, ['--test', ...passThrough, ...files], {
       cwd: root,
       stdio: 'inherit',
+      env: args.includes('--node-only') ? envWithoutAlang(process.env) : process.env,
     });
     process.exit(result.status ?? 1);
   }

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const onDisk = ['generated', 'tests']
@@ -38,4 +40,20 @@ test('npm run test:node 只略過明列的 alang 測試檔，且清單中的檔�
     onDisk.filter((file) => !NEEDS_ALANG.includes(file)),
   );
   assert.throws(() => selectTests(ROOT, true, ['tests/已移除.test.ts']), /不存在.*已移除/);
+});
+
+test('test:node 執行時 PATH 上看不到 alang，誤放的 alang 測試在本機就會失敗', async () => {
+  const { envWithoutAlang } = await import('../scripts/run-tests.ts');
+  const root = mkdtempSync(join(tmpdir(), 'sl-path-'));
+  try {
+    const withAlang = join(root, 'with-alang');
+    const plain = join(root, 'plain');
+    mkdirSync(withAlang);
+    mkdirSync(plain);
+    writeFileSync(join(withAlang, process.platform === 'win32' ? 'alang.exe' : 'alang'), '');
+    const env = envWithoutAlang({ Path: [withAlang, plain].join(delimiter), KEEP: '1' });
+    assert.deepEqual(env, { Path: plain, KEEP: '1' });
+  } finally {
+    await removeTempDir(root);
+  }
 });
