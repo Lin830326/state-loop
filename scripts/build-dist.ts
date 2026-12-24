@@ -139,6 +139,7 @@ export interface GuardToolOptions<
   >;
   isSafeToRetryWithoutReconcile?: (err: unknown) => boolean;
   cacheable?: boolean;
+  reconcileTimeoutMs?: number;
 }
 
 export interface GuardToolCallMeta {
@@ -383,14 +384,17 @@ export interface ActorContext {
 
 export interface ValidationIssue {
   code: string;
-  path: string;
+  path?: string;
   message: string;
   severity: 'error' | 'warning';
+  hint?: string;
 }
 
 export interface ValidationReport {
   ok: boolean;
   issues: ValidationIssue[];
+  summary?: Record<string, unknown>;
+  requiresHumanApproval?: boolean;
 }
 
 export interface StateSnapshot<TState = unknown> {
@@ -455,6 +459,9 @@ export interface OutboxEffectRecord {
   leaseHolder?: string;
   leaseExpiresAt?: number;
   resolutions?: Array<{ outcome: string; resolvedBy: string; reason: string; resolvedAt: string }>;
+  al2aSessionId?: string;
+  transcriptMerkleRoot?: string;
+  compensationAttempts?: number;
 }
 
 export interface KernelTransaction<TState = unknown> {
@@ -486,6 +493,10 @@ export interface KernelTransaction<TState = unknown> {
   error?: string;
   fencingToken?: number;
   commitClaim?: { holder: string; expiresAt: number };
+  flowContext?: { state: string; passedGates: string[]; passedRules: string[]; loopCounts: Record<string, number>; history: Array<Record<string, unknown>> };
+  epistemicLevel?: 'axiom' | 'verified' | 'grounded' | 'claim' | 'untrusted';
+  capabilityToken?: Record<string, unknown>;
+  casMerkleRoot?: string;
 }
 
 export interface VeteranLesson {
@@ -493,7 +504,7 @@ export interface VeteranLesson {
   domain: string;
   tenantId: string;
   fingerprint: string;
-  kind: 'self_heal' | 'action_fallback' | 'manual_note';
+  kind: 'self_heal' | 'action_fallback' | 'manual_note' | 'apprenticeship';
   status: 'active' | 'archived';
   goalPattern: string;
   triggerCodes: string[];
@@ -502,6 +513,8 @@ export interface VeteranLesson {
   hits: number;
   createdAt: string;
   updatedAt: string;
+  resolvedDiffPaths: string[];
+  rulePackDigest: string;
 }
 
 export interface CrystallizedAction {
@@ -522,6 +535,21 @@ export interface CrystallizedAction {
   autoCrystallized: boolean;
   usageCount: number;
   regressionCount: number;
+  validatedRuleDigest?: string;
+  invalidatedAt?: string;
+  invalidationReason?: string;
+  tier?: 'tier0_wasm' | 'tier1_isolate';
+  wasmBase64?: string;
+  wasmSha256?: string;
+  albcBase64?: string;
+  albcSha256?: string;
+  wasmTransformName?: string;
+  wasmInputSchema?: Array<{ name: string; paramKey: string; type: unknown }>;
+  wasmOutputSchema?: Array<{ name: string; statePath: string; type: unknown }>;
+  farkasCerts?: unknown[];
+  boundSpecHash?: string;
+  ed25519SigHex?: string;
+  signerPubKeyHex?: string;
 }
 
 export type StateValidator<TState = unknown> = (ctx: {
@@ -541,6 +569,7 @@ export declare class RemoteVersionConflictError extends Error {
 }
 
 export declare class StaleTransactionError extends Error {
+  readonly code: 'TX_STALE_BASE_VERSION';
   readonly txId: string;
   readonly expectedBaseVersion: number;
   readonly actualVersion: number;
@@ -553,12 +582,22 @@ export declare class TransactionDecisionError extends Error {
 }
 
 export declare class FlowTransitionError extends Error {
+  readonly code: 'ALANG_FLOW_TRANSITION_DENIED';
+  readonly flowError: string;
   readonly ruleErrors: string[];
   constructor(message: string, ruleErrors?: string[]);
 }
 
-export declare class ActionIntegrityError extends Error {}
-export declare class ToolIntegrityError extends Error {}
+export declare class ActionIntegrityError extends Error {
+  readonly code: 'ACTION_CODE_INTEGRITY_VIOLATION';
+  readonly actionId: string;
+  readonly actionName: string;
+}
+export declare class ToolIntegrityError extends Error {
+  readonly code: 'TOOL_CODE_INTEGRITY_VIOLATION';
+  readonly toolId: string;
+  readonly toolName: string;
+}
 export declare class RuntimeSecurityError extends Error {
   readonly code: string;
   constructor(code: string, message: string);
@@ -600,6 +639,32 @@ export interface KernelStore {
     nextVersion: number,
     state: TState,
   ): { ok: true } | { ok: false; actualVersion: number };
+  saveObservation(obs: unknown): void;
+  loadObservations(domain: string): unknown[];
+  saveCandidate(candidate: unknown): void;
+  loadCandidates(domain: string): unknown[];
+  saveAction(action: CrystallizedAction): void;
+  loadActions(domain: string): CrystallizedAction[];
+  saveWatermark?(record: unknown): void;
+  loadWatermarks?(domain: string): unknown[];
+  saveLesson?(lesson: VeteranLesson): void;
+  loadLessons?(domain: string): VeteranLesson[];
+  saveTool?(tool: unknown): void;
+  loadTools?(domain: string): unknown[];
+  saveSkill?(skill: unknown): void;
+  loadSkills?(domain: string): unknown[];
+  saveHoldoutEpoch?(epoch: unknown): void;
+  loadHoldoutEpochs?(domain: string): unknown[];
+  saveExecutionTrace?(trace: unknown): void;
+  loadExecutionTraces?(domain: string, tenantId?: string): unknown[];
+  saveEffectHandlerState?(domain: string, state: unknown): void;
+  loadEffectHandlerStates?(domain: string): unknown[];
+  saveRevocation?(domain: string, record: unknown): void;
+  loadRevocations?(domain: string): unknown[];
+  loadVersion?<TState>(domain: string, version: number): TState | undefined;
+  loadLatestVersion?<TState>(domain: string): { version: number; state: TState } | undefined;
+  getLatestVersionNumber?(domain: string): number;
+  loadLegacyOutboxEffects?(domain: string, tenantId: string, toolName: string, matchValue?: string): OutboxEffectRecord[];
   close(): void;
 }
 
@@ -619,8 +684,35 @@ export declare class InMemoryKernelStore implements KernelStore {
     expectedStatuses: readonly OutboxStatus[],
     nextRecord: OutboxEffectRecord,
   ): boolean;
-  rekeyOutboxEffect(effectId: string, nextRecord: OutboxEffectRecord): boolean;
   listDomains(): string[];
+  saveObservation(obs: unknown): void;
+  loadObservations(domain: string): unknown[];
+  saveCandidate(candidate: unknown): void;
+  loadCandidates(domain: string): unknown[];
+  saveAction(action: CrystallizedAction): void;
+  loadActions(domain: string): CrystallizedAction[];
+  saveWatermark(record: unknown): void;
+  loadWatermarks(domain: string): unknown[];
+  saveLesson(lesson: VeteranLesson): void;
+  loadLessons(domain: string): VeteranLesson[];
+  saveTool(tool: unknown): void;
+  loadTools(domain: string): unknown[];
+  saveSkill(skill: unknown): void;
+  loadSkills(domain: string): unknown[];
+  saveHoldoutEpoch(epoch: unknown): void;
+  loadHoldoutEpochs(domain: string): unknown[];
+  saveExecutionTrace(trace: unknown): void;
+  loadExecutionTraces(domain: string, tenantId?: string): unknown[];
+  saveEffectHandlerState(domain: string, state: unknown): void;
+  loadEffectHandlerStates(domain: string): unknown[];
+  saveRevocation(domain: string, record: unknown): void;
+  loadRevocations(domain: string): unknown[];
+  loadVersion<TState>(domain: string, version: number): TState | undefined;
+  loadLatestVersion<TState>(domain: string): { version: number; state: TState } | undefined;
+  getLatestVersionNumber(domain: string): number;
+  saveVersionCas<TState>(domain: string, expectedVersion: number, nextVersion: number, state: TState): { ok: true } | { ok: false; actualVersion: number };
+  runAtomic<T>(fn: () => T): T;
+  allocateNextFencingToken(domain: string, tenantId: string, currentVersion: number, activeSpecHash: string, casMerkleRoot: string): number;
   close(): void;
 }
 
@@ -666,6 +758,31 @@ export declare class SqliteKernelStore implements KernelStore {
     casMerkleRoot: string,
   ): number;
   listDomains(): string[];
+  saveObservation(obs: unknown): void;
+  loadObservations(domain: string): unknown[];
+  saveCandidate(candidate: unknown): void;
+  loadCandidates(domain: string): unknown[];
+  saveAction(action: CrystallizedAction): void;
+  loadActions(domain: string): CrystallizedAction[];
+  saveWatermark(record: unknown): void;
+  loadWatermarks(domain: string): unknown[];
+  saveLesson(lesson: VeteranLesson): void;
+  loadLessons(domain: string): VeteranLesson[];
+  saveTool(tool: unknown): void;
+  loadTools(domain: string): unknown[];
+  saveSkill(skill: unknown): void;
+  loadSkills(domain: string): unknown[];
+  saveHoldoutEpoch(epoch: unknown): void;
+  loadHoldoutEpochs(domain: string): unknown[];
+  saveExecutionTrace(trace: unknown): void;
+  loadExecutionTraces(domain: string, tenantId?: string): unknown[];
+  saveEffectHandlerState(domain: string, state: unknown): void;
+  loadEffectHandlerStates(domain: string): unknown[];
+  saveRevocation(domain: string, record: unknown): void;
+  loadRevocations(domain: string): unknown[];
+  loadLegacyOutboxEffects(domain: string, tenantId: string, toolName: string, matchValue?: string): OutboxEffectRecord[];
+  readonly dbPath: string;
+  getTableColumns(table: string): string[];
   close(): void;
 }
 
@@ -724,6 +841,13 @@ export declare class InMemoryStateDriver<TState = unknown> implements StateDrive
   revertUncommitted(version: number): void;
 }
 
+export interface RuntimeLimits {
+  timeoutMs?: number;
+  maxMemoryMb?: number;
+  maxOutputBytes?: number;
+  fallbackMode?: SandboxFallbackMode;
+}
+
 export interface StateKernelOptions<TState = unknown> {
   driver: StateDriver<TState>;
   store?: KernelStore;
@@ -735,7 +859,26 @@ export interface StateKernelOptions<TState = unknown> {
   crystallizationMode?: 'suggest' | 'auto';
   crystallizationThreshold?: number;
   outboxLeaseMs?: number;
-  [key: string]: unknown;
+  rulePacks?: unknown[];
+  runtimeLimits?: RuntimeLimits;
+  flowPolicy?: { pack: unknown; flowName: string; commitEffect?: string; initialState?: string; actionPermissions?: Record<string, string>; actorContextResolver?: unknown };
+  effectExtractor?: (beforeState: TState, afterState: TState, tx: KernelTransaction<TState>) => Array<{ effectName: string; payload: Record<string, unknown>; idempotencyKey?: string }>;
+  epistemicPolicy?: Record<string, unknown>;
+  casStoreDir?: string;
+  autoDistillLessons?: boolean;
+  maxLessonsInContext?: number;
+  maxSkillsInContext?: number;
+  toolPromotionThreshold?: { minDistinctSessions?: number; minDistinctTasks?: number };
+  fieldLabels?: Record<string, unknown>;
+  fieldLabelsResolver?: (state: TState) => Record<string, unknown>;
+  canaryTrafficRatio?: number;
+  autoTelemetry?: boolean;
+  currentModelEpoch?: string;
+  sanitizeUntrustedInContext?: boolean;
+  actionMatchStrategy?: 'exact_name' | 'param_keys_unique' | 'intent_and_param_keys';
+  autoSupersedeOnFallback?: boolean;
+  allowedBridgeExecutables?: string[];
+  nonRetryableErrorCodes?: string[];
 }
 
 export declare class StateKernel<TState = unknown> {
@@ -798,7 +941,11 @@ export interface CreateGuardedKernelOptions<TState = Record<string, unknown>> {
   verifyRulesWithAlang?: boolean;
   requireAlang?: boolean;
   sandboxFallbackMode?: SandboxFallbackMode;
-  [key: string]: unknown;
+  rulePacks?: unknown[];
+  runtimeLimits?: RuntimeLimits;
+  nonRetryableErrorCodes?: string[];
+  autoSupersedeOnFallback?: boolean;
+  kernelOverrides?: Partial<StateKernelOptions<TState>>;
 }
 
 export interface GuardedKernelBundle<TState = Record<string, unknown>> {
@@ -824,7 +971,12 @@ export interface SandboxCompatibilityReport {
   recommendedFallbackMode: SandboxFallbackMode;
   activeFallbackMode: SandboxFallbackMode;
   diagnostics: string[];
-  [key: string]: unknown;
+  outerContainerHints: string[];
+  innerWorkerPermissionSupported: boolean;
+  innerWorkerZeroPrivilegeVerified: boolean;
+  probeDurationMs: number;
+  errorCode?: string;
+  errorMessage?: string;
 }
 
 export declare const DEFAULT_UNTRUSTED_KEY_PATTERNS: readonly RegExp[];
@@ -908,7 +1060,7 @@ export interface StateLoopMcpServerOptions {
   allowFallbackModeOverride?: boolean;
   defaultTenantId?: string;
   defaultUserId?: string;
-  [key: string]: unknown;
+  registeredBridges?: Record<string, Record<string, unknown>>;
 }
 
 export declare class StateLoopMcpServer {

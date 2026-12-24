@@ -1,6 +1,6 @@
 /**
  * alang 2.4.1 相容性與主體來源回歸：
- *   版本下限、flow 閘門主體只能來自宿主 ActorContext 或已驗簽憑證、匯流排 join PoP。
+ *   版本下限、flow 閘門主體只能來自宿主 ActorContext。需要 alang 執行檔的案例在 alang-compat-binary.test.ts。
  */
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile } from 'node:fs/promises';
@@ -9,18 +9,12 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  AlangBusBridge,
-  AlangBusError,
   AlangRulePack,
-  FlowTransitionError,
-  InMemoryStateDriver,
   LifecycleGateError,
   LiveSampleStore,
   RecipeRegistry,
   ReconciliationJsonAdapter,
-  StateKernel,
   StateLoopEngine,
-  generateEd25519KeyPairHex,
 } from '../src/index.ts';
 import type { ActorContext, HostStateAdapter } from '../src/index.ts';
 import { removeTempDir } from './helpers/tmp.ts';
@@ -96,45 +90,6 @@ test('alang 版本低於下限時給出含版本號與升級指引的錯誤', as
   );
 });
 
-test('human 閘門：主體只認宿主 ActorContext.principalKind，agent 無法靠參數自稱 human', async () => {
-  const flowPack = await AlangRulePack.compileFromFile(join(SPEC_DIR, 'multistage_approval.alang'));
-  const kernel = new StateKernel<{ total: number }>({
-    driver: new InMemoryStateDriver({ domain: 'principal', initialState: { total: 1 } }),
-    governanceMode: 'alang_flow',
-    flowPolicy: { pack: flowPack, flowName: 'three_stage_approval', commitEffect: 'commit_state' },
-    runtimeLimits: { timeoutMs: 10_000 },
-  });
-  try {
-    const tx = await kernel.evolveState({
-      actor: AGENT,
-      goal: 'staged',
-      transformCode: '(s) => ({ total: s.total + 1 })',
-    });
-    await kernel.advanceTransaction(tx.txId, 'submit', AGENT);
-
-    await assert.rejects(
-      kernel.advanceTransaction(tx.txId, 'site_approve', AGENT, {
-        principal: 'human',
-        principalKind: 'human',
-      }),
-      (err: unknown) =>
-        err instanceof FlowTransitionError &&
-        err.flowError === 'principal_forbidden:site_ok:requires_human' &&
-        err.message.includes('principalKind'),
-    );
-
-    const after = await kernel.advanceTransaction(tx.txId, 'site_approve', {
-      ...AGENT,
-      userId: 'site-lead',
-      principalKind: 'human',
-    });
-    assert.equal(after.flowContext?.state, 'pm_pending');
-  } finally {
-    kernel.close();
-    await flowPack.dispose();
-  }
-});
-
 test('legacy Engine：需人工核准的草稿，不接受非 human 主體的核准', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sl-compat-engine-'));
   try {
@@ -169,33 +124,6 @@ test('legacy Engine：需人工核准的草稿，不接受非 human 主體的核
     await engine.approveDraft(run.runId, { ...actor, principalKind: 'human' }, '人工核准');
     const commit = await engine.commitRun(run.runId, adapter, actor);
     assert.equal(commit.version, 1);
-  } finally {
-    await removeTempDir(root);
-  }
-});
-
-test('匯流排 joinSession 缺少私鑰時，錯誤訊息指出要傳 privKeyHex', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'sl-compat-bus-'));
-  try {
-    const bus = new AlangBusBridge({ storeDir: join(root, '.alang-cas') });
-    const opened = await bus.openSession({
-      specPath: join(SPEC_DIR, 'ledger_omega_rules.alang'),
-      protocolName: 'supplier_settlement_protocol',
-    });
-    const { pubKeyHex, privKeyHex } = generateEd25519KeyPairHex();
-    await assert.rejects(
-      bus.joinSession({ sessionId: opened.session_id, role: 'buyer_kernel', pubKeyHex }),
-      (err: unknown) =>
-        err instanceof AlangBusError &&
-        err.code === 'E_JOIN_POP_REQUIRED' &&
-        err.message.includes('privKeyHex'),
-    );
-    const joined = await bus.joinSession({
-      sessionId: opened.session_id,
-      role: 'buyer_kernel',
-      privKeyHex,
-    });
-    assert.equal(joined.pub_key_hex, pubKeyHex);
   } finally {
     await removeTempDir(root);
   }

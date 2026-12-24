@@ -54,7 +54,9 @@ def test_sync_client_context_manager_health_execute_regress() -> None:
                     "ok": True,
                     "service": "sl-runner",
                     "permissionModel": {"enforced": True},
-                    "limits": {"maxConcurrency": 4, "activeExecutions": 1},
+                    "maxConcurrency": 4,
+                    "activeExecutions": 1,
+                    "limits": {"maxBodyBytes": 12582912},
                 },
             )
         if request.url.path == "/v1/execute":
@@ -98,6 +100,7 @@ def test_sync_client_context_manager_health_execute_regress() -> None:
         h = client.health()
         assert h.permission_model_enforced is True
         assert h.max_concurrency == 4
+        assert h.active_executions == 1
         ex = client.execute("(s) => s", {"count": 10}, {"delta": 2})
         assert ex.next_state == {"count": 12}
         assert ex.diff_paths == ("count",)
@@ -224,7 +227,7 @@ async def test_async_client_context_manager() -> None:
                     "ok": True,
                     "service": "sl-runner",
                     "permissionModel": {"enforced": True},
-                    "limits": {"maxConcurrency": 2, "activeExecutions": 0},
+                    "maxConcurrency": 2, "activeExecutions": 0,
                 },
             )
         if request.url.path == "/v1/execute":

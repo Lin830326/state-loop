@@ -307,6 +307,9 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
       display: none;
     }
     .toast.err { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.45); color: #fecaca; }
+    .row-item { overflow-wrap: anywhere; }
+    .row-item pre { margin-top: 6px; padding: 8px; max-height: 180px; white-space: pre-wrap; }
+    .decide { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
     .diff-chip {
       display: inline-block;
       padding: 2px 7px;
@@ -373,6 +376,9 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
     let toastTimer = null;
     // 畫面上顯示的 domain 與版本；Undo 只撤銷使用者看到的那一版
     let shown = null;
+    let deciding = false;
+    // 每筆交易最後一次簽核請求的錯誤；清單重繪後仍留在該列
+    const decisionErrors = new Map();
     function showToast(msg, isErr) {
       const el = document.getElementById('toast');
       if (toastTimer) clearTimeout(toastTimer);
@@ -388,6 +394,82 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
 
     function escapeHtml(s) {
       return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function describeChanges(tx) {
+      const before = tx.beforeState || {};
+      const after = tx.afterState || {};
+      const show = (obj, key) => (Object.prototype.hasOwnProperty.call(obj, key) ? JSON.stringify(obj[key]) : '(none)');
+      return Array.from(new Set(Object.keys(before).concat(Object.keys(after))))
+        .sort()
+        .filter((key) => show(before, key) !== show(after, key))
+        .map((key) => key + ': ' + show(before, key) + ' → ' + show(after, key))
+        .join('\\n') || '(no state change)';
+    }
+
+    function appendStagedDetails(row, tx, approver) {
+      const changes = document.createElement('pre');
+      changes.textContent = describeChanges(tx);
+      row.appendChild(changes);
+      const note = (text, isErr) => {
+        const el = document.createElement('div');
+        el.className = 'muted';
+        if (isErr) el.style.color = '#fca5a5';
+        el.textContent = text;
+        row.appendChild(el);
+      };
+      if (tx.approval) {
+        note('Approved by ' + tx.approval.approvedBy + ' at ' + tx.approval.approvedAt + '. The application still has to commit it.');
+      }
+      if (decisionErrors.has(tx.txId)) note('Error: ' + decisionErrors.get(tx.txId), true);
+      if (!approver) {
+        note('Approve / Reject need an approver: restart with state-loop ui --approver <id>.');
+        return;
+      }
+      const bar = document.createElement('div');
+      bar.className = 'decide';
+      const buttons = [];
+      for (const [decision, label, style] of [['approve', 'Approve', 'primary'], ['reject', 'Reject', 'danger']]) {
+        if (decision === 'approve' && tx.approval) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = style;
+        btn.textContent = label;
+        btn.disabled = deciding;
+        btn.addEventListener('click', () => decide(tx, decision, label, buttons));
+        buttons.push(btn);
+        bar.appendChild(btn);
+      }
+      row.appendChild(bar);
+    }
+
+    async function decide(tx, decision, label, buttons) {
+      if (deciding) return;
+      if (!confirm(label + ' this transaction?\\n\\nGoal: ' + tx.goal + '\\n\\n' + describeChanges(tx).slice(0, 1500))) return;
+      deciding = true;
+      for (const b of buttons) b.disabled = true;
+      decisionErrors.delete(tx.txId);
+      try {
+        const res = await fetch('/api/approve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-SL-CSRF-Token': CSRF },
+          body: JSON.stringify({ txId: tx.txId, decision }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const message = data.message || data.error || (label + ' failed');
+          decisionErrors.set(tx.txId, message);
+          showToast('Error: ' + message, true);
+        } else {
+          showToast(label + ' recorded for ' + tx.txId, false);
+        }
+      } catch (err) {
+        const message = err && err.message ? err.message : String(err);
+        decisionErrors.set(tx.txId, message);
+        showToast('Error: ' + label + ' request failed: ' + message, true);
+      }
+      deciding = false;
+      await loadOverview();
     }
 
     async function loadOverview() {
@@ -428,7 +510,10 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
       document.getElementById('txCount').textContent = (data.transactions?.length || 0) + ' records';
       const txList = document.getElementById('txList');
       txList.innerHTML = '';
-      for (const tx of (data.transactions || []).slice(-30).reverse()) {
+      // 待簽核的一律列出且置頂，不受最近 30 筆限制
+      const all = (data.transactions || []).slice().reverse();
+      const visible = all.filter((t) => t.status === 'staged').concat(all.filter((t) => t.status !== 'staged').slice(0, 30));
+      for (const tx of visible) {
         const div = document.createElement('div');
         div.className = 'row-item';
         const errHtml = tx.error ? '<div class="muted" style="color:#fca5a5;margin-top:4px;">' + escapeHtml(tx.error) + '</div>' : '';
@@ -437,6 +522,7 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
           '<span class="badge ' + escapeHtml(tx.status) + '">' + escapeHtml(tx.status) + '</span></div>' +
           '<div class="muted">' + escapeHtml(tx.txId) + ' · v' + escapeHtml(tx.baseVersion ?? 0) + ' → ' + (tx.nextVersion != null ? 'v' + tx.nextVersion : '—') + ' · ' + escapeHtml(tx.updatedAt || '') + '</div>' +
           errHtml;
+        if (tx.status === 'staged') appendStagedDetails(div, tx, data.approver);
         txList.appendChild(div);
       }
       if (!txList.children.length) {
@@ -614,6 +700,8 @@ export async function startStateKernelInspector(
           currentVersion,
           logicalVersion,
           canUndo: logicalVersion > 0,
+          // 頁面只用來決定要不要顯示簽核按鈕；簽核人仍只由伺服器設定決定
+          approver: approverId ?? null,
           latestState: latest?.state ?? null,
           latestDiff,
           transactions: txs,

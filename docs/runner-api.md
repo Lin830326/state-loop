@@ -99,7 +99,7 @@
 |---|---|---|
 | `400` | `RUNNER_INVALID_REQUEST` / `RUNNER_INVALID_JSON` | 請求格式或型別錯誤 |
 | `413` | `RUNNER_BODY_TOO_LARGE` | 請求本體超過 `SL_RUNNER_MAX_BODY_BYTES` |
-| `422` | `RUNTIME_TIMEOUT` / `RUNTIME_MEMORY_LIMIT_EXCEEDED` / `RUNTIME_OUTPUT_LIMIT_EXCEEDED` / `RUNTIME_NONDETERMINISTIC_API` / `RUNTIME_EXECUTION_ERROR` | `ZeroCapabilityRuntime` 攔截到超時、OOM、超量輸出、非確定性 API（`Math.random`/`Date`）或非法存取；**宿主應記錄稽核並視需要發出安全警示** |
+| `422` | `RUNTIME_TIMEOUT` / `RUNTIME_MEMORY_LIMIT_EXCEEDED` / `RUNTIME_OUTPUT_LIMIT_EXCEEDED` / `RUNTIME_INPUT_LIMIT_EXCEEDED`（`state` 加 `params` 超過 `maxMemoryMb` 的四分之一）/ `RUNTIME_NONDETERMINISTIC_API` / `RUNTIME_EXECUTION_ERROR` | `ZeroCapabilityRuntime` 攔截到超時、OOM、超量輸出、非確定性 API（`Math.random`/`Date`）或非法存取；**宿主應記錄稽核並視需要發出安全警示** |
 | `429` | `RUNNER_BUSY` | 併發執行數已達 `SL_RUNNER_MAX_CONCURRENCY` |
 
 ---
@@ -118,6 +118,7 @@ services:
     networks: [backend, sl_sandbox]
     environment:
       SL_RUNNER_URL: http://sl-runner:8787
+      SL_RUNNER_AUTH_TOKEN: ${SL_RUNNER_AUTH_TOKEN:?set a random token}
 
   sl-runner:
     image: state-loop-runner:v0.3.0-runner
@@ -128,6 +129,9 @@ services:
     mem_limit: 512m
     cpus: "1.0"
     networks: [sl_sandbox]
+    environment:
+      # 映像監聽 0.0.0.0，沒有 Token 會拒絕啟動
+      SL_RUNNER_AUTH_TOKEN: ${SL_RUNNER_AUTH_TOKEN:?set a random token}
     # 不開任何外部 ports、不掛資料 volume、不給任何 API Key
 
 networks:
