@@ -91,7 +91,7 @@
 # 1. 執行純 Node 24 核心測試套件（免裝任何外部二進位工具）
 npm run test:core
 
-# 2. 執行全部 38 支測試檔（178 項測試，含選配 alang Z3 規格套件）
+# 2. 執行全部測試檔（需要 z3 與 alang >= 2.4.1；沒有時改用 npm run test:node）
 npm test
 
 # 3. 執行 6 關採購 ERP 離線攻防與 0-Token 機制驗證（純本機、零 API Key，0.5 秒完成）

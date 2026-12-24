@@ -4,8 +4,8 @@
 
 | Version | Supported | Runtime Requirement |
 | :--- | :---: | :--- |
-| `0.7.x` | Yes | Node.js `>= 24` |
-| `< 0.7.0` | No | Upgrade to `0.7.x` |
+| `0.10.x` | Yes | Node.js `^22.13.0` or `>= 23.4.0` |
+| `< 0.10.0` | No | Upgrade to `0.10.x` |
 
 ## Security Model & Scope
 

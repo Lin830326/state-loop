@@ -53,7 +53,7 @@ import {
 // ============================================================================
 
 export const STATE_LOOP_MCP_SERVER_NAME = 'state-loop';
-export const STATE_LOOP_MCP_SERVER_VERSION = '0.9.4';
+export const STATE_LOOP_MCP_SERVER_VERSION = '0.10.0';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
 /** 本伺服器支援的協定版本（新到舊）；用戶端要求清單外版本時回覆第一項 */
 const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', DEFAULT_MCP_PROTOCOL_VERSION];

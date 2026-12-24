@@ -177,7 +177,7 @@ Requires **Node >= 24** only. (`alang` is optional: the core runs without it; `.
 # 1. Run pure Node 24 core test suite (zero external binaries needed)
 npm run test:core
 
-# 2. Run all 38 test files (178 tests, including optional alang Z3 suites)
+# 2. Run every test file (needs z3 and alang >= 2.4.1; without them use npm run test:node)
 npm test
 
 # 3. Run the 6-case offline ERP security & 0-token mechanism verification (pure Node 24, 0 API keys)
@@ -299,7 +299,7 @@ For teams auditing the underlying formal and statistical primitives inside `src/
 | Script | Purpose |
 | :--- | :--- |
 | `npm run test:core` | Run pure Node 24 core test suites (zero external binaries required) |
-| `npm test` | Run all 41 `node:test` suites (189 tests) |
+| `npm test` | Run every `node:test` file (needs `z3` and `alang >= 2.4.1`) |
 | `npm run oss:check` | Run open-source release hygiene scan (license, zero deps, no private docs/paths/secrets) |
 | `npm run demo:security` | Run the 6-case offline ERP security & 0-token mechanism verification (`--step`, `--json`, `--no-alang`) |
 | `npm run demo:security:live` | Run the 36-case live LLM red-team benchmark (`--model`, `--base-url`, `--out`; Ollama / OpenAI / Gemini) |
