@@ -115,7 +115,7 @@ export function quantizeMemoryBucket(maxMemoryMb: number): number {
   return Math.ceil(clamped / 16) * 16;
 }
 
-/** 依 Node 版本回傳對應權限模型旗標（Node >= 23.5 / 24 用 --permission；Node 22.12 LTS 用 --experimental-permission） */
+/** 依 Node 版本回傳對應權限模型旗標（Node >= 23.5 / 24 用 --permission；Node 22.13+ LTS 用 --experimental-permission） */
 export function getNodePermissionExecArgv(): string[] {
   const parts = process.versions.node.split('.');
   const major = Number.parseInt(parts[0] ?? '24', 10);

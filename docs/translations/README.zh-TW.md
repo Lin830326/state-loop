@@ -18,7 +18,7 @@
 
 <p>
   <a href="https://github.com/Lin830326/state-loop/releases/latest"><img src="https://img.shields.io/github/v/release/Lin830326/state-loop?color=0b7285" alt="Latest Release"/></a>
-  <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D22.12%20%7C%2024-339933?logo=node.js&logoColor=white" alt="Node >= 22.12 | 24"/></a>
+  <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D22.13%20%7C%2024-339933?logo=node.js&logoColor=white" alt="Node >= 22.13 | 24"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"/></a>
   <a href="../../src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite%20WAL-blue" alt="Persistence: node:sqlite WAL"/></a>
@@ -33,7 +33,7 @@
 
 ---
 
-> **100% 應用層 Node.js `>= 22.12` / `24`（不碰 OS 核心）· 零第三方 npm 依賴 · 免 GPU / 不訓模型 · 100% 本地離線運行。**  
+> **100% 應用層 Node.js `>= 22.13` / `24`（不碰 OS 核心）· 零第三方 npm 依賴 · 免 GPU / 不訓模型 · 100% 本地離線運行。**  
 > 兩條 5 分鐘落地入口：**（1）Coding Agent 安全與記憶層**（`npx state-loop init | mcp | hook | audit-skill | ui`，內建多進程安全 SQLite 之 **12 工具** MCP Server）；**（2）Node.js / ERP 5 行工具防火牆**（`guardTool()` / `createToolFirewall()`）。
 
 **直接貼給你的 Coding Agent 開始**（Claude Code、Cursor、Codex、Antigravity、Gemini CLI）：

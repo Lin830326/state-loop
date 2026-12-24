@@ -27,9 +27,9 @@
     "zero-dependency",
     "state-over-action"
   ],
-  "description": "Zero-dependency Node.js (>= 22.12 / 24) AI execution gateway, Tool Firewall & transactional state guard — PreToolUse hook, skill supply-chain audit, CaMeL taint isolation, 0-token replay, 1s undo, 12-tool MCP & Inspector UI.",
+  "description": "Zero-dependency Node.js (>= 22.13 / 24) AI execution gateway, Tool Firewall & transactional state guard — PreToolUse hook, skill supply-chain audit, CaMeL taint isolation, 0-token replay, 1s undo, 12-tool MCP & Inspector UI.",
   "engines": {
-    "node": ">=22.12"
+    "node": "^22.13.0 || >=23.4.0"
   },
   "main": "./dist/src/entries/core.mjs",
   "types": "./dist/src/entries/core.d.ts",
