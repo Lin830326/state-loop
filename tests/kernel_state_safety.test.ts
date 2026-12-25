@@ -714,6 +714,22 @@ test('直接提交沒收到回應：fulfill 停下回報，不會再套用一次
   }
 });
 
+test('核准後提交：變更已套用但紀錄寫不進去時回報結果不明，重試不會再套用', async () => {
+  const { driver, items } = remoteDriver();
+  const store = new InMemoryKernelStore();
+  const kernel = new StateKernel<Items>({ driver, store, governanceMode: 'approval_gate' });
+  const txId = await stagedIn(kernel);
+  await kernel.approveTransaction(txId, ACTOR);
+  const save = store.saveWatermark.bind(store);
+  store.saveWatermark = () => {
+    store.saveWatermark = save;
+    throw new Error('disk full');
+  };
+  await assert.rejects(kernel.commitTransaction(txId, ACTOR), { code: 'TX_COMMIT_OUTCOME_UNKNOWN', message: /disk full/ });
+  await assert.rejects(kernel.commitTransaction(txId, ACTOR));
+  assert.deepEqual(items(), ['x']);
+});
+
 test('直接提交時任何一個寫入點失敗，同一筆變更都不會套用兩次', async () => {
   const append = "(s) => ({ ...s, items: [...s.items, 'x'] })";
   const writes = (store: object) =>

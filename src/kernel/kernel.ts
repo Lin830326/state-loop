@@ -207,10 +207,8 @@ export class TransactionDecisionError extends Error {
 const isOutcomeUnknown = (err: unknown): boolean =>
   err instanceof TransactionDecisionError && err.code === 'TX_COMMIT_OUTCOME_UNKNOWN';
 
-/** 直接提交沒有收到結果時不可當成一般失敗：重試會把同一筆變更套用兩次 */
-function directCommitError(tx: KernelTransaction<unknown>, err: unknown): unknown {
-  if (!tx.commitClaim) return err;
-  tx.commitClaim = undefined;
+/** 提交沒有收到結果時不可當成一般失敗：重試會把同一筆變更套用兩次 */
+function unknownOutcomeError(tx: KernelTransaction<unknown>, err: unknown): TransactionDecisionError {
   const reason = err instanceof Error ? err.message : String(err);
   return new TransactionDecisionError(
     'TX_COMMIT_OUTCOME_UNKNOWN',
@@ -3133,9 +3131,11 @@ export class StateKernel<TState = unknown> {
     const pending = this.pendingRollback;
     if (!pending || pending.tenantId !== actor.tenantId) return undefined;
     assertPermission(actor, 'state:rollback');
+    // 先讀版本：讀取失敗時保留這筆，下次才不會多退一版
+    const { version } = await this.resolveDriverVersion(actor);
+    if (this.pendingRollback !== pending) return undefined;
     pending.write();
     this.pendingRollback = undefined;
-    const { version } = await this.resolveDriverVersion(actor);
     return version === pending.version ? pending : undefined;
   }
 
@@ -3466,8 +3466,7 @@ export class StateKernel<TState = unknown> {
       tx.updatedAt = new Date().toISOString();
       this.persistTx(tx);
       return tx;
-    } catch (thrown) {
-      const err = directCommitError(tx, thrown);
+    } catch (err) {
       tx.status = 'failed';
       tx.error = err instanceof Error ? err.message : String(err);
       tx.updatedAt = new Date().toISOString();
@@ -3611,8 +3610,7 @@ export class StateKernel<TState = unknown> {
       tx.updatedAt = new Date().toISOString();
       this.persistTx(tx);
       return tx;
-    } catch (thrown) {
-      const err = directCommitError(tx, thrown);
+    } catch (err) {
       tx.status = 'failed';
       tx.error = err instanceof Error ? err.message : String(err);
       tx.updatedAt = new Date().toISOString();
@@ -3833,7 +3831,6 @@ export class StateKernel<TState = unknown> {
       // 驅動器提交需要 await：先佔用事務，期間其他決策與提交一律拒絕
       const releaseClaim = this.claimForCommit(tx, loadedRevision);
       let mayBeApplied = true;
-      let recorded = false;
       try {
         try {
           await this.driver.commitState(tx.afterState, {
@@ -3892,7 +3889,6 @@ export class StateKernel<TState = unknown> {
             persistTx: (record) => this.persistTx(record),
             enqueueEffects: () => this.saveOutboxRecords(effects),
           });
-          recorded = true;
         } catch (err) {
           // 記憶體狀態沒有交易可回滾：撤回剛寫入的版本，避免呼叫端重試時套用兩次
           if (
@@ -3905,8 +3901,10 @@ export class StateKernel<TState = unknown> {
           }
           throw err;
         }
+      } catch (err) {
+        throw mayBeApplied ? unknownOutcomeError(tx, err) : err;
       } finally {
-        releaseClaim(mayBeApplied, recorded);
+        releaseClaim(mayBeApplied);
       }
     }
 
@@ -4801,7 +4799,7 @@ export class StateKernel<TState = unknown> {
   private claimForCommit(
     tx: KernelTransaction<TState>,
     loadedRevision: string,
-  ): (mayBeApplied: boolean, recorded: boolean) => void {
+  ): (mayBeApplied: boolean) => void {
     const { txId } = tx;
     const holder = `${this.leaseHolderId}-${randomBytes(4).toString('hex')}`;
     const write = (): boolean =>
@@ -4821,10 +4819,8 @@ export class StateKernel<TState = unknown> {
       return Boolean(stored);
     });
     if (!claimed) {
-      // 直接提交的事務還沒存檔：結果不明的標記先留在物件上
-      return (mayBeApplied, recorded) => {
-        if (mayBeApplied && !recorded) tx.commitClaim = { holder, expiresAt: 0 };
-      };
+      // 直接提交的事務還沒存檔，沒有標記可解除
+      return () => {};
     }
     const stop = keepRenewing(write, COMMIT_CLAIM_MS);
     return (mayBeApplied) => {

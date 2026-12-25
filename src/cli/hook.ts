@@ -301,8 +301,10 @@ function lexShell(
     words: [], redirects: [], piped, herestring: false, subs: [], stmt, stage, code: [], runs: false, textOnly: false,
   });
   let seg = blank(false);
-  /** 每一層括號開始前、還沒寫完的指令 */
-  const open: Array<Segment | undefined> = [];
+  /** 每一層括號開始前、還沒寫完的指令；joins 表示右括號後緊接的文字仍是同一個字詞 */
+  const open: Array<{ outer?: Segment; joins: boolean }> = [];
+  /** 目前的字詞緊接在子指令的右括號後面：$(git remote)-fix 是一個字詞，-fix 不是旗標 */
+  let joined = false;
   let word = '';
   let has = false;
   let redirectNext = false;
@@ -335,6 +337,8 @@ function lexShell(
   let noBlockComment = false;
 
   const endWord = (): void => {
+    const start = joined ? '$_' : '';
+    joined = false;
     if (!has) return;
     count.words += 1;
     if (count.words > MAX_LEXED_WORDS) throw new TooManyWords();
@@ -344,11 +348,11 @@ function lexShell(
       heredocNext = false;
     } else if (redirectNext) {
       seg.redirects.push(word);
-      seg.continues?.redirects.push(word);
+      seg.continues?.redirects.push(start + word);
       redirectNext = false;
     } else {
       seg.words.push(word);
-      seg.continues?.words.push(word);
+      seg.continues?.words.push(start + word);
       seg.runs ||= isCommand(word, FED_SHELLS) || isCommand(word, INTERPRETERS);
       pipeOpen = false;
     }
@@ -376,19 +380,22 @@ function lexShell(
     const outer = seg.continues ?? seg;
     const at = outer.words.length;
     const prefix = feeds === 'word' ? word : '';
+    // PowerShell 的 $(…)-f 是兩個引數，v$(…)-f 才是一個
+    const joins = feeds !== undefined && (!ps || word !== '' || joined);
     endSegment();
     if (feeds) seg.feeds = { outer, at, file: feeds === 'file', prefix };
     // bash 的一般括號不會出現在指令中間；PowerShell 的 (…) 可以當參數
-    open.push((feeds || ps) && outer.words.length > 0 ? outer : undefined);
+    open.push({ outer: (feeds || ps) && outer.words.length > 0 ? outer : undefined, joins });
     group += 1;
   };
   const closeGroup = (): void => {
     endSegment();
     group = Math.max(0, group - 1);
-    const outer = open.pop();
+    const { outer, joins = false } = open.pop() ?? {};
     if (!outer) return;
     seg.continues = outer;
     seg.runs = outer.runs;
+    joined = joins;
   };
   const add = (text: string): void => {
     word += text;

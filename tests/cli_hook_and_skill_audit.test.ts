@@ -943,12 +943,26 @@ test('Hook：子指令後面的參數仍屬於原本的指令', async () => {
       'echo $((1))#; git push --force',
       'bash <<E\n\\\\`git push --force`\nE',
       'git push origin "a:\\$(x " --force ")"',
+      'git push origin $(git remote)-fix --force',
+      'git push origin $(git remote)\\\n --force',
+      'cat $(pwd)/.env',
     ]);
-    expectAll(ws, 'PowerShell', false, ['git push origin (git branch --show-current) --force']);
+    expectAll(ws, 'PowerShell', false, [
+      'git push origin (git branch --show-current) --force',
+      // 引數以 $( 開頭時，PowerShell 把後面的文字當成另一個引數
+      'Remove-Item -Recurse -Force $(Get-Location)\\',
+    ]);
+    expectAll(ws, 'PowerShell', true, ['git push origin v$(Get-Date -Format yyyyMMdd)-fix']);
     expectAll(ws, 'Bash', true, [
       'git push -u origin $(git branch --show-current)',
       'git reset $(git merge-base HEAD main) --soft',
       'rm -rf $(pwd)/dist node_modules',
+      'rm -rf $(pwd)/bin $(git rev-parse --show-toplevel)/lib',
+      "find $(pwd)/bin -name '*.pyc' -delete",
+      'git push origin $(git remote)-fix',
+      'git push -u origin fix/$(date +%s)-ref',
+      'git push origin release/`date +%s`-hotfix',
+      'git push origin $(a)$(b)-final',
       'docker rm $(docker ps -aq) -f',
       `curl -s $(cat url.txt) -o out.json`,
       'npm version patch && cat >> CHANGELOG.md <<EOF\n- hook rejects \\`git push --force\\`\nEOF',
