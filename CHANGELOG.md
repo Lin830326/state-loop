@@ -4,7 +4,7 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
-## [0.10.0] - Unreleased
+## [0.10.0] - 2026-12-25
 
 Fixes defects that could run an outside action twice, lose a committed change, or skip a permission prompt. Several fixes change an API. Each change fails with an error code instead of silently behaving differently.
 
