@@ -79,7 +79,7 @@ Fixes defects that could run an outside action twice, lose a committed change, o
 - Lessons stored by releases before 0.9.4 were not found because the default tenant had changed.
 - On Windows, scripts of the file sandbox could not read their own folder when the temp path contained a short name such as `RUNNER~1`.
 - The hook now also denies downloads that reach an interpreter as a here-string, through `source /dev/stdin`, or as the code of `node -e`, `perl -e`, `ruby -e` and `php -r`.
-- Arguments after a substitution belong to the command again: `git push origin $(git branch --show-current) --force` is denied.
+- Arguments after a substitution or `&>` belong to the command, and text around a substitution is one word: `git push origin $(git branch --show-current) --force` and `echo a >> $(pwd)/.env` are denied, `git push origin $(git remote)-fix` is not.
 - Commands inside nested quotes, `$'...'` strings, escaped backticks, `case` branches or the `${ command; }` form of bash 5.3 were hidden from the hook. When it cannot be sure where a quote or heredoc ends, it now also scans the text without regard to quotes.
 
 ---

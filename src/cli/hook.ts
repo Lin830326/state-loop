@@ -301,10 +301,14 @@ function lexShell(
     words: [], redirects: [], piped, herestring: false, subs: [], stmt, stage, code: [], runs: false, textOnly: false,
   });
   let seg = blank(false);
-  /** 每一層括號開始前、還沒寫完的指令；joins 表示右括號後緊接的文字仍是同一個字詞 */
-  const open: Array<{ outer?: Segment; joins: boolean }> = [];
-  /** 目前的字詞緊接在子指令的右括號後面：$(git remote)-fix 是一個字詞，-fix 不是旗標 */
-  let joined = false;
+  /**
+   * 子指令前後緊接的文字是同一個字詞：fix/$(date)-ref 的 -ref 不是旗標，> $(pwd)/.env 寫入 .env。
+   * before 是右括號之前的部分（子指令以 $_ 代表），redirect 表示這個字詞是重新導向的目標。
+   */
+  type Glue = { before: string; redirect: boolean };
+  let glue: Glue | undefined;
+  /** 每一層括號開始前、還沒寫完的指令與字詞 */
+  const open: Array<{ outer?: Segment; glue?: Glue }> = [];
   let word = '';
   let has = false;
   let redirectNext = false;
@@ -337,22 +341,26 @@ function lexShell(
   let noBlockComment = false;
 
   const endWord = (): void => {
-    const start = joined ? '$_' : '';
-    joined = false;
-    if (!has) return;
+    const joined = glue;
+    glue = undefined;
+    if (!has) {
+      if (joined?.redirect) seg.continues?.redirects.push(joined.before);
+      return;
+    }
+    const whole = (joined?.before ?? '') + word;
     count.words += 1;
     if (count.words > MAX_LEXED_WORDS) throw new TooManyWords();
     if (heredocNext) {
       unclearEnd ||= !RX.plainDelimiter.test(cmd.slice(heredocAt, i));
       pending.push({ delim: word.replace(/\\/g, ''), quoted: heredocQuoted, tabs: heredocTabs });
       heredocNext = false;
-    } else if (redirectNext) {
-      seg.redirects.push(word);
-      seg.continues?.redirects.push(start + word);
+    } else if (redirectNext || joined?.redirect) {
+      seg.redirects.push(whole);
+      seg.continues?.redirects.push(whole);
       redirectNext = false;
     } else {
       seg.words.push(word);
-      seg.continues?.words.push(start + word);
+      seg.continues?.words.push(whole);
       seg.runs ||= isCommand(word, FED_SHELLS) || isCommand(word, INTERPRETERS);
       pipeOpen = false;
     }
@@ -379,23 +387,28 @@ function lexShell(
   const openGroup = (feeds?: 'word' | 'file'): void => {
     const outer = seg.continues ?? seg;
     const at = outer.words.length;
-    const prefix = feeds === 'word' ? word : '';
+    // x=$(a)$(b)：後面那個也只是存起來
+    const prefix = feeds !== 'word' ? '' : word || (/^\w{1,60}\+?=/.test(glue?.before ?? '') ? glue!.before : '');
+    const redirect = redirectNext || (glue?.redirect ?? false);
     // PowerShell 的 $(…)-f 是兩個引數，v$(…)-f 才是一個
-    const joins = feeds !== undefined && (!ps || word !== '' || joined);
+    const joins = feeds !== undefined && (!ps || redirect || word !== '' || glue !== undefined);
+    // 只留頭尾：上萬個子指令連成一個字詞時才不會是二次方
+    const sofar = (glue?.before ?? '') + word;
+    const inner = joins ? { before: `${sofar.length > 120 ? sofar.slice(0, 60) + sofar.slice(-60) : sofar}$_`, redirect } : undefined;
     endSegment();
     if (feeds) seg.feeds = { outer, at, file: feeds === 'file', prefix };
     // bash 的一般括號不會出現在指令中間；PowerShell 的 (…) 可以當參數
-    open.push({ outer: (feeds || ps) && outer.words.length > 0 ? outer : undefined, joins });
+    open.push({ outer: (feeds || ps) && (outer.words.length > 0 || redirect) ? outer : undefined, glue: inner });
     group += 1;
   };
   const closeGroup = (): void => {
     endSegment();
     group = Math.max(0, group - 1);
-    const { outer, joins = false } = open.pop() ?? {};
+    const { outer, glue: around } = open.pop() ?? {};
     if (!outer) return;
     seg.continues = outer;
     seg.runs = outer.runs;
-    joined = joins;
+    glue = around;
   };
   const add = (text: string): void => {
     word += text;
@@ -640,6 +653,10 @@ function lexShell(
       closeGroup();
       // $(cat <<'X') 的本文不在下一行
       unclearEnd ||= pending.length > 0;
+      i += 1;
+    } else if (c === '&' && next === '>' && !ps) {
+      // &> 檔案：重新導向，後面的字詞仍屬於這個指令
+      endWord();
       i += 1;
     } else if (c === ';' || c === '&' || c === '|') {
       endSegment(false, true);
