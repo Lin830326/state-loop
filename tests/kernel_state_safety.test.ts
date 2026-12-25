@@ -714,6 +714,89 @@ test('直接提交沒收到回應：fulfill 停下回報，不會再套用一次
   }
 });
 
+test('直接提交時任何一個寫入點失敗，同一筆變更都不會套用兩次', async () => {
+  const append = "(s) => ({ ...s, items: [...s.items, 'x'] })";
+  const writes = (store: object) =>
+    Object.getOwnPropertyNames(Object.getPrototypeOf(store)).filter((name) => /^(?:save|allocate|transition|rekey|prune|runAtomic)/.test(name));
+  await withDir(async (dir) => {
+    // 每個案例用自己的 domain，共用同一個檔案：連續開關上百個資料庫檔會讓作業系統停頓
+    const sqlite = new SqliteKernelStore(join(dir, 'k.sqlite'));
+    let cases = 0;
+    const setups = {
+      memory: () => {
+        const driver = memoryDriver();
+        return { store: new InMemoryKernelStore(), driver, items: () => driver.getFullState().items };
+      },
+      remote: () => ({ store: new InMemoryKernelStore(), ...remoteDriver() }),
+      overridden: () => {
+        const applied: string[] = [];
+        class Mirror extends InMemoryStateDriver<Items> {
+          override async commitState(...args: Parameters<InMemoryStateDriver<Items>['commitState']>) {
+            await super.commitState(...args);
+            applied.push('x');
+          }
+        }
+        return { store: new InMemoryKernelStore(), driver: new Mirror({ domain: 'd', initialState: { items: [] } }), items: () => applied };
+      },
+      'sqlite shared': () => {
+        const driver = new SqliteStateDriver<Items>({ domain: `d${cases}`, initialState: { items: [] }, store: sqlite });
+        return { store: sqlite, driver, items: () => driver.getFullState().items };
+      },
+      'sqlite separate': () => {
+        const driver = new SqliteStateDriver<Items>({ domain: `d${cases}`, initialState: { items: [] }, store: sqlite });
+        return { store: new InMemoryKernelStore(), driver, items: () => driver.getFullState().items };
+      },
+    };
+    const problems: string[] = [];
+    const routes = new Set<string>();
+    for (const [name, setup] of Object.entries(setups)) {
+      for (const write of writes(setup().store)) {
+        for (const times of [1, Infinity]) {
+          for (const crystallized of [false, true]) {
+            const { store, driver, items } = setup();
+            const kernel = new StateKernel<Items>({ driver, store, governanceMode: 'direct_tx' });
+            if (crystallized) {
+              (kernel as unknown as { actionRegistry: { register(action: object): void } }).actionRegistry.register({
+                name: 'add', description: '', domain: driver.domain, tenantId: ACTOR.tenantId, sourceCode: append, normalizedHash: 'h',
+                diffSignature: 'items', paramKeys: [], promotedBy: 'u', autoCrystallized: false, regressionCount: 0,
+                observationIds: [], usageCount: 0,
+              });
+            }
+            const target = store as unknown as Record<string, (...args: unknown[]) => unknown>;
+            const original = target[write]!;
+            let left = times;
+            target[write] = function (...args) {
+              if (left > 0) {
+                left -= 1;
+                throw new Error('disk full');
+              }
+              return original.apply(this, args);
+            };
+            const result = await kernel
+              .fulfill({ actor: ACTOR, goal: 'add', planner: async () => ({ transformCode: append }) })
+              .then(
+                (r) => {
+                  routes.add(r.route);
+                  return r.tx.status;
+                },
+                (e) => `threw ${e.code ?? e.message}`,
+              );
+            target[write] = original;
+            cases += 1;
+            const label = `${name} ${write}×${times}${crystallized ? ' action' : ''}: ${result}, ${items().length} 次`;
+            if (items().length > 1 || (result === 'committed') !== (items().length === 1 && !result.startsWith('threw'))) problems.push(label);
+            if (result.startsWith('threw') && items().length === 1 && !result.includes('TX_COMMIT_OUTCOME_UNKNOWN')) problems.push(label);
+          }
+        }
+      }
+    }
+    sqlite.close();
+    assert.deepEqual(problems, []);
+    assert.ok(cases > 100, `只跑了 ${cases} 種`);
+    assert.ok(routes.has('crystallized_action') && routes.has('agent_emergent'), [...routes].join());
+  });
+});
+
 test('內建驅動器在寫入前拋錯：確定沒生效，駁回後是「已駁回」', async () => {
   const mergeScoped = () => {
     throw new Error('merge refused');

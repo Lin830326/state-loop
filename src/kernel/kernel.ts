@@ -1554,7 +1554,18 @@ export class StateKernel<TState = unknown> {
     return fps;
   }
 
-  private emitFulfillTelemetry(input: {
+  /** 狀態可能已經提交：執行紀錄寫不進去時不可拋錯，否則 fulfill 會當作失敗再套用一次 */
+  private emitFulfillTelemetry(
+    input: Parameters<StateKernel<TState>['recordFulfillTelemetry']>[0],
+  ): FulfillTelemetryReport | undefined {
+    try {
+      return this.recordFulfillTelemetry(input);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private recordFulfillTelemetry(input: {
     options: FulfillOptions<TState>;
     sessionId: string;
     success: boolean;
@@ -1754,13 +1765,17 @@ export class StateKernel<TState = unknown> {
           });
 
     if (tx.status === 'committed' || tx.status === 'staged') {
-      const updated = this.actionRegistry.recordUsage(
-        this.driver.domain,
-        options.actor.tenantId,
-        action.name,
-      );
-      if (updated) {
-        this.store.saveAction(updated);
+      try {
+        const updated = this.actionRegistry.recordUsage(
+          this.driver.domain,
+          options.actor.tenantId,
+          action.name,
+        );
+        if (updated) {
+          this.store.saveAction(updated);
+        }
+      } catch {
+        // 狀態已經提交：使用次數沒記到不可拋錯，否則呼叫端會再套用一次
       }
     }
     return tx;
@@ -3092,7 +3107,11 @@ export class StateKernel<TState = unknown> {
     try {
       write();
     } catch (err) {
-      if (this.driver instanceof InMemoryStateDriver && this.driver.getCurrentVersion() === afterVersion) {
+      if (
+        this.driver instanceof InMemoryStateDriver &&
+        this.driver.rollbackState === InMemoryStateDriver.prototype.rollbackState &&
+        this.driver.getCurrentVersion() === afterVersion
+      ) {
         this.driver.revertUncommitted(afterVersion);
         throw err;
       }
@@ -3452,7 +3471,11 @@ export class StateKernel<TState = unknown> {
       tx.status = 'failed';
       tx.error = err instanceof Error ? err.message : String(err);
       tx.updatedAt = new Date().toISOString();
-      this.persistTx(tx);
+      try {
+        this.persistTx(tx);
+      } catch {
+        // 紀錄也寫不進去時，仍要讓呼叫端看到原本的錯誤（尤其是「結果不明」）
+      }
       throw err;
     }
   }
@@ -3593,7 +3616,11 @@ export class StateKernel<TState = unknown> {
       tx.status = 'failed';
       tx.error = err instanceof Error ? err.message : String(err);
       tx.updatedAt = new Date().toISOString();
-      this.persistTx(tx);
+      try {
+        this.persistTx(tx);
+      } catch {
+        // 紀錄也寫不進去時，仍要讓呼叫端看到原本的錯誤（尤其是「結果不明」）
+      }
       throw err;
     }
   }
@@ -3868,7 +3895,10 @@ export class StateKernel<TState = unknown> {
           recorded = true;
         } catch (err) {
           // 記憶體狀態沒有交易可回滾：撤回剛寫入的版本，避免呼叫端重試時套用兩次
-          if (this.driver instanceof InMemoryStateDriver) {
+          if (
+            this.driver instanceof InMemoryStateDriver &&
+            this.driver.commitState === InMemoryStateDriver.prototype.commitState
+          ) {
             this.driver.revertUncommitted(targetVersion);
             mayBeApplied = false;
             restoreTx();
@@ -4754,9 +4784,9 @@ export class StateKernel<TState = unknown> {
   /** 提交拋錯後能否確定沒生效：只有內建的本機驅動器不會有遲到的寫入 */
   private knownNotCommitted(targetVersion: number): boolean {
     const { commitState } = this.driver;
-    if (commitState !== InMemoryStateDriver.prototype.commitState && commitState !== SqliteStateDriver.prototype.commitState) {
-      return false;
-    }
+    // 記憶體驅動器只會在寫入前拋錯
+    if (commitState === InMemoryStateDriver.prototype.commitState) return true;
+    if (commitState !== SqliteStateDriver.prototype.commitState) return false;
     try {
       return this.driver.getCurrentVersion() < targetVersion;
     } catch {

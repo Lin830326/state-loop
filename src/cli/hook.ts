@@ -106,7 +106,7 @@ export const HOOK_PATTERNS = {
   emptyParen: /[ \t]{0,8}\)/y,
   plainDelimiter: /^(?:\\?[\w.-]+|'[^'\\\n]+'|"[^"\\$`\n]+")$/,
   /** 這些寫法會讓「哪裡是引號」和 bash 看法不同 */
-  oddQuotes: /\$(?:['"[]|\{(?:[\s|]|(?![^{}'"`$()<\\]{0,60}\})))|\(\(|[)}`]#|\\(?:\r| #)|[$<]\\\n|:\\"|\r(?!\n)|[\0-\x08\v\f\x0e-\x1f]/,
+  oddQuotes: /\$(?:['"[]|\{(?![^{}'"`$()<\\]{0,60}\}))|\(\(|[)}`]#|\\(?:\r| #)|[$<]\\\n|:\\"|\r(?!\n)|[\0-\x08\v\f\x0e-\x1f]/,
   /** heredoc 以外還出現這些寫法時，也不敢確定 heredoc 從哪裡到哪裡 */
   oddHeredoc: /`|(?<![ \t])\\|\\(?!\n)/,
   escapedDelimiter: /<<-?[ \t]{0,8}\\(?=[\w.-])/g,
@@ -115,7 +115,7 @@ export const HOOK_PATTERNS = {
   /** 內層引號裡只有一般字元："$(dirname "$0")"，和 bash 看法一定相同 */
   plainInnerQuotes: /\$\((?:[\w ./:=@%+,~|-]|\$\w|"(?:[\w ./:=@%+,~-]|\$\w){0,200}"){1,400}\)/y,
   allPlainInnerQuotes: /\$\((?:[\w ./:=@%+,~|-]|\$\w|"(?:[\w ./:=@%+,~-]|\$\w){0,200}"){1,400}\)/g,
-  plainArithmetic: /\$\(\([\w +*/%-]{1,60}\)\)/g,
+  plainArithmetic: /\$\(\([\w +*/%-]{1,60}\)\)(?!#)/g,
   plainSub: /^\s{0,8}(?:cat|git|date|pwd|basename|dirname|whoami|hostname)\b[^;|&<>`$()\n]{0,400}$|^(?:dirname|basename)(?:[ "\w./-]|\$\w){1,200}$/,
   runVariable: /^(?:PATH|ENV|IFS|BASH\w{0,40}|LD_\w{0,40}|GIT_\w{0,40}|PROMPT_COMMAND|PS\d|\w{0,40}(?:EDITOR|PAGER))\+?=/,
   systemConfig: /^(?:\/etc\/|~\/\.[^/]{0,100}$)/,
@@ -173,6 +173,8 @@ interface Segment {
   code: string[];
   /** 這段在 <( ) 或 $( ) 裡：輸出成為 outer 的第 at 個字詞 */
   feeds?: { outer: Segment; at: number; file: boolean; prefix: string };
+  /** 這段接在子指令的右括號後面：git push $(…) --force，字詞也屬於 outer 那個指令 */
+  continues?: Segment;
   /** 這段指令裡有 shell 或直譯器 */
   runs: boolean;
   /** 整串指令都只搬動文字 */
@@ -299,6 +301,8 @@ function lexShell(
     words: [], redirects: [], piped, herestring: false, subs: [], stmt, stage, code: [], runs: false, textOnly: false,
   });
   let seg = blank(false);
+  /** 每一層括號開始前、還沒寫完的指令 */
+  const open: Array<Segment | undefined> = [];
   let word = '';
   let has = false;
   let redirectNext = false;
@@ -313,6 +317,7 @@ function lexShell(
   let nestedQuotes = false;
   /** 正在反引號裡：反引號先於引號結束 */
   let ticks = false;
+  let tickDepth = 0;
   /** 這一行是不是 heredoc 的結尾 */
   const endsDoc = (line: string, delim: string, tabs: boolean): boolean => {
     const trimmed = line.trim();
@@ -339,9 +344,11 @@ function lexShell(
       heredocNext = false;
     } else if (redirectNext) {
       seg.redirects.push(word);
+      seg.continues?.redirects.push(word);
       redirectNext = false;
     } else {
       seg.words.push(word);
+      seg.continues?.words.push(word);
       seg.runs ||= isCommand(word, FED_SHELLS) || isCommand(word, INTERPRETERS);
       pipeOpen = false;
     }
@@ -363,6 +370,25 @@ function lexShell(
       stage = 0;
     }
     seg = blank(piped || (pipeOpen && seg.piped));
+  };
+  /** 子指令或括號開始：先結束目前這段並記住它；feeds 表示輸出會成為那個指令的字詞或檔案 */
+  const openGroup = (feeds?: 'word' | 'file'): void => {
+    const outer = seg.continues ?? seg;
+    const at = outer.words.length;
+    const prefix = feeds === 'word' ? word : '';
+    endSegment();
+    if (feeds) seg.feeds = { outer, at, file: feeds === 'file', prefix };
+    // bash 的一般括號不會出現在指令中間；PowerShell 的 (…) 可以當參數
+    open.push((feeds || ps) && outer.words.length > 0 ? outer : undefined);
+    group += 1;
+  };
+  const closeGroup = (): void => {
+    endSegment();
+    group = Math.max(0, group - 1);
+    const outer = open.pop();
+    if (!outer) return;
+    seg.continues = outer;
+    seg.runs = outer.runs;
   };
   const add = (text: string): void => {
     word += text;
@@ -424,7 +450,8 @@ function lexShell(
     let body = '';
     const mark = docs.length;
     while (j < n && cmd[j] !== '"' || (ps && cmd[j] === '"' && cmd[j + 1] === '"')) {
-      if (cmd[j] === '$' && cmd[j + 1] === '(') {
+      // "C:\$(" 的反斜線不當跳脫，但 bash 會：不可當成子指令
+      if (cmd[j] === '$' && cmd[j + 1] === '(' && (ps || cmd[j - 1] !== '\\')) {
         const after = skipCatHeredoc(j);
         if (after !== -1) {
           body += cmd.slice(kept, j);
@@ -530,7 +557,8 @@ function lexShell(
         add(next);
         i += 2;
       } else {
-        add(c);
+        // \push、\-f 就是 push、-f；字詞中間的可能是 Windows 路徑，留著
+        if (has || !/[\w-]/.test(next)) add(c);
         i += 1;
       }
     } else if (c === '`' && ps) {
@@ -543,15 +571,16 @@ function lexShell(
     } else if (c === '`' && !literalBackticks) {
       ticks = !ticks;
       noteCommandSub();
-      const feeds = { outer: seg, at: seg.words.length, file: false, prefix: word };
-      endSegment();
-      seg.feeds = feeds;
+      // 反引號裡的括號沒有成對時，不能確定哪個右括號結束哪一層
+      if (!ticks) nestedQuotes ||= open.length !== tickDepth;
+      if (ticks) openGroup('word');
+      else closeGroup();
+      tickDepth = open.length;
       i += 1;
     } else if (c === '$' && next === '{' && !ps && /[\s|]/.test(cmd[i + 2] ?? '')) {
       // bash 5.3：${ 指令; } 與 ${| 指令; } 會執行裡面的指令
       noteCommandSub();
-      endSegment();
-      group += 1;
+      openGroup('word');
       i += cmd[i + 2] === '|' ? 3 : 2;
     } else if (c === '$' && next === '{') {
       // 只往後找 64 字元：整串找會讓重複的 ${ 變成二次方
@@ -561,10 +590,7 @@ function lexShell(
       i = stop;
     } else if (c === '$' && next === '(') {
       noteCommandSub();
-      const feeds = { outer: seg, at: seg.words.length, file: false, prefix: word };
-      endSegment();
-      seg.feeds = feeds;
-      group += 1;
+      openGroup('word');
       i += 2;
     } else if (c === '>') {
       if (/^(?:\d|&)$/.test(word)) {
@@ -582,6 +608,7 @@ function lexShell(
       endWord();
       if (next === '<' && cmd[i + 2] === '<') {
         seg.herestring = true;
+        if (seg.continues) seg.continues.herestring = true;
         i += 3;
       } else if (next === '<') {
         heredocNext = true;
@@ -600,16 +627,12 @@ function lexShell(
     } else if (c === '(' || c === '{') {
       RX.emptyParen.lastIndex = i + 1;
       if (c === '(' && (has || seg.words.length > 0) && RX.emptyParen.test(cmd)) redefined = true;
-      const feeds = c === '(' && cmd[i - 1] === '<' ? { outer: seg, at: seg.words.length, file: true, prefix: '' } : undefined;
-      endSegment();
-      if (feeds) seg.feeds = feeds;
-      group += 1;
+      openGroup(c === '(' && cmd[i - 1] === '<' ? 'file' : undefined);
       i += 1;
     } else if (c === ')' || c === '}') {
-      endSegment();
+      closeGroup();
       // $(cat <<'X') 的本文不在下一行
       unclearEnd ||= pending.length > 0;
-      group = Math.max(0, group - 1);
       i += 1;
     } else if (c === ';' || c === '&' || c === '|') {
       endSegment(false, true);
@@ -640,6 +663,7 @@ function lexShell(
   if (docs.length === 0) return [...out, ...unquoted];
   // 沒有 shell 會執行文字時，本文裡的反引號是 Markdown，不是子指令
   const literalTicks = !executed && !redefined && !runsOutput && !unclearEnd && !out.some((s) => mayRunText(s, false));
+  const toShell = !ps && (executed || out.some((s) => s.words.some((w) => isCommand(w, FED_SHELLS))));
   const merged: Segment[] = [];
   let taken = 0;
   for (const doc of docs) {
@@ -647,12 +671,14 @@ function lexShell(
     if (doc.quoted && textOnly) continue;
     doc.interpreter?.code.push(doc.body);
     for (const line of doc.body.split('\n')) {
-      bodyStmt -= 1000;
       // 沒加引號的本文交給 shell 時，\` 會先還原成 ` 再執行
-      const text = ps || doc.quoted || textOnly ? line : line.replace(/\\`/g, '`');
-      for (const s of lexShell(text, count, ps, doc.quoted && literalTicks, false)) {
-        s.stmt = bodyStmt + s.stmt;
-        merged.push(s);
+      const readings = toShell && !doc.quoted && line.includes('\\`') ? [line, line.replace(/\\([\\`])/g, '$1')] : [line];
+      for (const text of readings) {
+        bodyStmt -= 1000;
+        for (const s of lexShell(text, count, ps, doc.quoted && literalTicks, false)) {
+          s.stmt = bodyStmt + s.stmt;
+          merged.push(s);
+        }
       }
     }
   }
@@ -663,17 +689,21 @@ function lexShell(
 /** 雙引號內容裡的 $(…) 或反引號是否還有另一層引號、括號或跳脫：看不出它在哪裡結束 */
 function unclearSubs(body: string): boolean {
   const live = body.replace(RX.allPlainInnerQuotes, (sub) => (/\bcase\b/.test(sub) ? sub : '')).replace(/\\[\\$`"]/g, '');
+  if (/\$\{[\s|]/.test(live)) return true;
   if (live.includes('`') && (body.includes('\\`') || live.split('`').length % 2 === 0)) return true;
   return live.includes('$(') && (!RX.plainQuotedSubs.test(live) || /\bcase\b/.test(live) || /\$\([^)]{0,400}\\/.test(body));
 }
 
 /** 引號範圍不確定時的保險：不理會引號與註解，凡是可能在指令位置的文字都當指令看 */
 function scanUnquoted(cmd: string): Segment[] {
+  // 單引號裡只有括號時是文字，不可跟著變成子指令的邊界
   const bare = (text: string): string =>
-    text.replace(/\$?['"]|#/g, '').replace(/`/g, '\n').replace(/\\(?=[\s;|&()<>$])/g, ' ');
+    text.replace(/'[()]{1,9}'/g, '_').replace(/\$?['"]|#/g, '').replace(/`/g, '\n').replace(/\\(?=[\s;|&()<>$])/g, ' ');
   const texts = [bare(cmd)];
   // 註解或引號裡的行尾反斜線不會接續下一行：兩種讀法都看
   if (/\\\r?\n/.test(cmd)) texts.push(bare(cmd.replace(/\\\r?\n/g, '')));
+  // git push `…` --force：反引號後面的字詞仍屬於原本的指令
+  if (cmd.includes('`')) texts.push(bare(cmd.replace(/\\\r?\n/g, '').replace(/`[^`]*`/g, ' ')));
   return texts.flatMap((text, k) => {
     // 會執行的文字一定在某一段的開頭，echo、grep 後面的只是參數
     const segs = lexShell(text, { words: 0 }, false, true, false).filter((s) => !isCommand(headOf(s.words).head, set('echo printf grep egrep fgrep rg')));
@@ -1025,12 +1055,16 @@ function runsHereString(before: string[]): boolean {
   return runsStdin([head, ...args]);
 }
 
+/** 第 at 個字詞之前的部分；只留頭尾，上萬個 $(…) 接在同一個指令後面時才不會是二次方 */
+const wordsBefore = (words: string[], at: number): string[] =>
+  at <= 100 ? words.slice(0, at) : [...words.slice(0, 60), ...words.slice(at - 40, at)];
+
 /** 遠端下載／編碼執行類：依斷詞後的管線段判斷，引號內的文字是資料 */
 function detectPipelines(segs: Segment[], hit: (code: string, label: string) => void): void {
   const stages = new Map<string, { download: boolean; psDownload: boolean; decode: boolean }>();
   for (const { words, redirects, stmt, stage, feeds, herestring } of segs) {
     const has = (names: ReadonlySet<string>): boolean => words.some((w) => isCommand(w, names));
-    const fedTo = feeds ? [...feeds.outer.words.slice(0, feeds.at), feeds.prefix].filter(Boolean) : [];
+    const fedTo = feeds ? [...wordsBefore(feeds.outer.words, feeds.at), feeds.prefix].filter(Boolean) : [];
     // x=$(curl …) 只是存起來
     const stored = feeds?.prefix && headOf(fedTo).head === '';
     // $(which curl) 印出的是路徑
