@@ -251,7 +251,7 @@ function movesTextOnly(words: string[]): boolean {
 
 /** 寫進去不會被系統自動執行的檔案：文件、資料與原始碼；設定檔、腳本與沒有副檔名的不算 */
 const isDocumentFile = (path: string): boolean =>
-  /^\/dev\/(?:null|stdout|stderr|tty)$/.test(path) || (!RX.systemConfig.test(path) && (RX.documentFile.test(path) || /^\/tmp\/[\w-]{1,100}$/.test(path)));
+  /^\/dev\/(?:null|stdout|stderr|tty)$/.test(path) || (!RX.systemConfig.test(path) && (RX.documentFile.test(path) || /^\/tmp\/(?:[\w-]|\$_){1,100}$/.test(path)));
 
 /**
  * 整串指令都只搬動文字、寫出的也都是文件，heredoc 本文才當作資料。
@@ -308,7 +308,7 @@ function lexShell(
   type Glue = { before: string; redirect: boolean };
   let glue: Glue | undefined;
   /** 每一層括號開始前、還沒寫完的指令與字詞 */
-  const open: Array<{ outer?: Segment; glue?: Glue }> = [];
+  const open: Array<{ outer?: Segment; glue?: Glue; heredocs: number }> = [];
   let word = '';
   let has = false;
   let redirectNext = false;
@@ -395,16 +395,23 @@ function lexShell(
     // 只留頭尾：上萬個子指令連成一個字詞時才不會是二次方
     const sofar = (glue?.before ?? '') + word;
     const inner = joins ? { before: `${sofar.length > 120 ? sofar.slice(0, 60) + sofar.slice(-60) : sofar}$_`, redirect } : undefined;
+    if (inner?.redirect && /[/_-]$/.test(word)) {
+      // > docs/$(date).md：右括號之後才知道完整的目標，docs/ 不是目標
+      word = '';
+      has = false;
+    }
     endSegment();
     if (feeds) seg.feeds = { outer, at, file: feeds === 'file', prefix };
     // bash 的一般括號不會出現在指令中間；PowerShell 的 (…) 可以當參數
-    open.push({ outer: (feeds || ps) && (outer.words.length > 0 || redirect) ? outer : undefined, glue: inner });
+    open.push({ outer: (feeds || ps) && (outer.words.length > 0 || redirect) ? outer : undefined, glue: inner, heredocs: pending.length });
     group += 1;
   };
   const closeGroup = (): void => {
     endSegment();
     group = Math.max(0, group - 1);
-    const { outer, glue: around } = open.pop() ?? {};
+    const { outer, glue: around, heredocs: before = 0 } = open.pop() ?? {};
+    // $(cat <<'X') 的本文不在下一行
+    unclearEnd ||= pending.length > before;
     if (!outer) return;
     seg.continues = outer;
     seg.runs = outer.runs;
@@ -651,8 +658,6 @@ function lexShell(
       i += 1;
     } else if (c === ')' || c === '}') {
       closeGroup();
-      // $(cat <<'X') 的本文不在下一行
-      unclearEnd ||= pending.length > 0;
       i += 1;
     } else if (c === '&' && next === '>' && !ps) {
       // &> 檔案：重新導向，後面的字詞仍屬於這個指令
