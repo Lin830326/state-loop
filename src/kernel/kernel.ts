@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { assertPermission, hasPermission } from '../core/adapter.ts';
 import type { ActorContext, ValidationIssue, ValidationReport } from '../core/types.ts';
 import type {
@@ -24,6 +25,7 @@ import type {
   AlangRulePack,
   AlangWorldEvolutionReport,
 } from './alang-pack.ts';
+import { redactedErrorText, redactedIssueSummary, redactIssues } from './agent-redaction.ts';
 import { assertCleanTextField, distillExemplarsPipeline } from './apprenticeship.ts';
 import type { LearnFromExemplarsOptions, LearnFromExemplarsReport } from './apprenticeship.ts';
 import {
@@ -51,7 +53,7 @@ import {
   verifyBridgeScriptAttestation,
 } from './external-bridge.ts';
 import type { AttestedExternalBridgeSpec } from './external-bridge.ts';
-import { executeReadOnlyToolWithWitness } from './ssi-runtime.ts';
+import { computeCanonicalDigest, executeReadOnlyToolWithWitness } from './ssi-runtime.ts';
 import {
   CapabilityRevocationRegistry,
   CapabilitySecurityError,
@@ -95,11 +97,21 @@ import {
   setValueAtDotPath,
   shouldSampleCanary,
 } from './security-engine.ts';
-import { persistCommittedTransactionAtomically } from './tx-engine.ts';
+import {
+  DISPATCH_LEASE_EXPIRED,
+  commitOutcomeUnknown,
+  compensationsOf,
+  decisionRefusal,
+  isAbandonedDispatch,
+  keepRenewing,
+  persistCommittedTransactionAtomically,
+  txRevision,
+  type TxAction,
+} from './tx-engine.ts';
 import { InMemoryKernelStore, SqliteKernelStore, computeCodeDigest } from './store.ts';
 import type { KernelStore } from './store.ts';
 import { SqliteStateDriver } from './sqlite-driver.ts';
-import { RemoteVersionConflictError } from './types.ts';
+import { InMemoryStateDriver, RemoteVersionConflictError } from './types.ts';
 import type {
   AgentKernelContext,
   AlangFlowContextShape,
@@ -154,6 +166,11 @@ interface VersionedEffectHandlerEntry {
   updatedAt: string;
 }
 
+/** 以持久化後的 JSON 形式比對狀態（忽略 undefined、鍵序） */
+function toJsonValue(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value ?? null));
+}
+
 /** 併發事務衝突：草稿所基於的基底版本已過期，必須先執行 Rebase */
 export class StaleTransactionError extends Error {
   readonly code = 'TX_STALE_BASE_VERSION';
@@ -161,9 +178,9 @@ export class StaleTransactionError extends Error {
   readonly expectedBaseVersion: number;
   readonly actualVersion: number;
 
-  constructor(txId: string, expectedBaseVersion: number, actualVersion: number) {
+  constructor(txId: string, expectedBaseVersion: number, actualVersion: number, detail?: string) {
     super(
-      `事務 ${txId} 基底版本過期（預期 v${expectedBaseVersion}，目前主狀態為 v${actualVersion}），請先執行 rebaseTransaction()`,
+      `事務 ${txId} 基底版本過期（${detail ?? `預期 v${expectedBaseVersion}，目前主狀態為 v${actualVersion}`}），請先執行 rebaseTransaction()`,
     );
     this.name = 'StaleTransactionError';
     this.txId = txId;
@@ -172,14 +189,45 @@ export class StaleTransactionError extends Error {
   }
 }
 
+/**
+ * 事務決策或回滾無法完成：code 為
+ * TX_NOT_STAGED / TX_ALREADY_DECIDED / TX_CONCURRENT_UPDATE / TX_COMMIT_IN_PROGRESS / TX_COMMIT_OUTCOME_UNKNOWN /
+ * E_AGENT_APPROVAL_FORBIDDEN / E_ROLLBACK_UNRECORDED
+ */
+export class TransactionDecisionError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'TransactionDecisionError';
+    this.code = code;
+  }
+}
+
+const isOutcomeUnknown = (err: unknown): boolean =>
+  err instanceof TransactionDecisionError && err.code === 'TX_COMMIT_OUTCOME_UNKNOWN';
+
+/** 提交沒有收到結果時不可當成一般失敗：重試會把同一筆變更套用兩次 */
+function unknownOutcomeError(tx: KernelTransaction<unknown>, err: unknown): TransactionDecisionError {
+  const reason = err instanceof Error ? err.message : String(err);
+  return new TransactionDecisionError(
+    'TX_COMMIT_OUTCOME_UNKNOWN',
+    `TX_COMMIT_OUTCOME_UNKNOWN: 事務 ${tx.txId} 開始提交後沒有收到結果，變更可能已經生效；請先核對目前狀態再重試：${reason}`,
+    { cause: err },
+  );
+}
+
+/** 提交佔用標記的租期（期間會自動續租） */
+const COMMIT_CLAIM_MS = 60_000;
+
 /** A-Lang 自訂多關卡狀態機拒絕推進時拋出的錯誤 */
 export class FlowTransitionError extends Error {
   readonly code = 'ALANG_FLOW_TRANSITION_DENIED';
   readonly flowError: string;
   readonly ruleErrors: string[];
 
-  constructor(flowError: string, ruleErrors: string[] = []) {
-    const suffix = ruleErrors.length > 0 ? ` (${ruleErrors.join(', ')})` : '';
+  constructor(flowError: string, ruleErrors: string[] = [], hint = '') {
+    const suffix = (ruleErrors.length > 0 ? ` (${ruleErrors.join(', ')})` : '') + hint;
     super(`A-Lang 流程閘門拒絕推進：${flowError}${suffix}`);
     this.name = 'FlowTransitionError';
     this.flowError = flowError;
@@ -198,6 +246,11 @@ export interface StateKernelOptions<TState = unknown> {
   store?: KernelStore;
   /** 若未提供 store 而指定 dbPath，將自動建立 SqliteKernelStore 實現跨重啟持久記憶 */
   dbPath?: string;
+  /**
+   * 允許 InMemoryStateDriver 搭配持久化儲存（預設 false）。僅適用單一行程且只想保存經驗／Action 的情境：
+   * 多行程併寫會靜默遺失已提交的變更。
+   */
+  allowVolatileState?: boolean;
   /** governanceMode === 'alang_flow' 時必傳，定義自訂 .alang 流程與權限映射 */
   flowPolicy?: AlangFlowPolicy<TState>;
   /** 萃取正式 Commit 後應寫入 Transactional Outbox 的外部副作用 */
@@ -241,6 +294,8 @@ export interface StateKernelOptions<TState = unknown> {
    * fulfill() 將直接 Fast-Fail 拒單（快路徑 0-Token / 毫秒級秒拒），不再徒勞退回模型重試。
    */
   nonRetryableErrorCodes?: string[];
+  /** Outbox 派發租約（毫秒，預設 30000，最小 100）；派發期間自動續租 */
+  outboxLeaseMs?: number;
 }
 
 export interface EvolveStateOptions {
@@ -263,6 +318,8 @@ export interface InvokeActionOptions {
   goal?: string;
   fencingToken?: number;
   epistemicInput?: EpistemicInputEnvelope;
+  /** 呼叫端讀到的版本；主狀態已前進時拋出 StaleTransactionError */
+  expectedBaseVersion?: number;
 }
 
 export interface FulfillOptions<TState = unknown> {
@@ -359,10 +416,24 @@ export class StateKernel<TState = unknown> {
   private effectSeq = 0;
   private traceSeq = 0;
   private lastCasMerkleRoot = '';
+  private readonly outboxLeaseMs: number;
+  private readonly leaseHolderId = `kernel-${process.pid}-${randomBytes(6).toString('hex')}`;
+  /** 驅動器已回滾但紀錄寫入失敗（無法撤回的驅動器）：下次 undo/rollback 先補寫 */
+  private pendingRollback?: {
+    tenantId: string;
+    targetVersion: number;
+    version: number;
+    restored: TState;
+    write: () => void;
+  };
 
   constructor(options: StateKernelOptions<TState>) {
     if (options.governanceMode === 'alang_flow' && !options.flowPolicy) {
       throw new Error('governanceMode 為 "alang_flow" 時必須提供 flowPolicy');
+    }
+    this.outboxLeaseMs = options.outboxLeaseMs ?? 30_000;
+    if (!Number.isInteger(this.outboxLeaseMs) || this.outboxLeaseMs < 100) {
+      throw new Error('outboxLeaseMs 必須是 >= 100 的整數毫秒');
     }
     this.driver = options.driver;
     this.governanceMode = options.governanceMode;
@@ -396,6 +467,29 @@ export class StateKernel<TState = unknown> {
     );
     this.currentModelEpochData = options.currentModelEpoch ?? 'epoch-default';
     this.runtimeLimits = options.runtimeLimits;
+    const persistentPath =
+      options.store instanceof SqliteKernelStore
+        ? options.store.dbPath
+        : options.store
+          ? undefined
+          : options.dbPath;
+    if (
+      !options.allowVolatileState &&
+      options.driver instanceof InMemoryStateDriver &&
+      persistentPath &&
+      persistentPath !== ':memory:'
+    ) {
+      throw Object.assign(
+        new Error(
+          'InMemoryStateDriver 不可搭配持久化儲存：多行程併寫會靜默遺失變更。請改用共享同一 store 的 SqliteStateDriver：\n' +
+            '  const store = new SqliteKernelStore(dbPath);\n' +
+            '  const driver = new SqliteStateDriver({ domain, store, initialState });\n' +
+            '  new StateKernel({ driver, store, governanceMode });\n' +
+            '或使用 createGuardedKernel({ initialState, dbPath })。若確定只有單一行程且只需保存經驗／Action，請傳 allowVolatileState: true。',
+        ),
+        { code: 'E_VOLATILE_STATE_WITH_PERSISTENT_STORE' },
+      );
+    }
     this.store =
       options.store ??
       (options.dbPath ? new SqliteKernelStore(options.dbPath) : new InMemoryKernelStore());
@@ -536,6 +630,29 @@ export class StateKernel<TState = unknown> {
     return Object.keys(merged).length > 0 ? merged : undefined;
   }
 
+  /** 給模型的錯誤訊息是否必須隱去細節（此狀態有 untrusted 欄位且未關閉淨化） */
+  hidesUntrustedDetail(state: TState, enabled = this.sanitizeUntrustedInContext): boolean {
+    if (!enabled) return false;
+    const labels = this.resolveEffectiveFieldLabels(state);
+    return Boolean(labels) && Object.keys(labels!).length > 0;
+  }
+
+  /** 交給模型的狀態一律先經過這裡：untrusted 欄位的原文移進 untrustedVault，只留下參照 */
+  sanitizeStateForAgent(
+    state: TState,
+    enabled = this.sanitizeUntrustedInContext,
+  ): Pick<AgentKernelContext<TState>, 'state' | 'untrustedRefs' | 'untrustedVault'> {
+    const labels = enabled ? this.resolveEffectiveFieldLabels(state) : undefined;
+    if (!labels) return { state };
+    const sanitized = sanitizeStateForPrivilegedPlanner(state, labels);
+    if (sanitized.redactedRefs.length === 0) return { state };
+    return {
+      state: sanitized.sanitizedState as TState,
+      untrustedRefs: sanitized.redactedRefs,
+      untrustedVault: sanitized.vault,
+    };
+  }
+
   /**
    * 取得活在軟體裡的 Agent 上下文：
    *   - 預設啟用 CaMeL 雙域淨化（若 fieldLabels 含 untrusted 欄位，原始資料抽離進 untrustedVault）
@@ -553,21 +670,13 @@ export class StateKernel<TState = unknown> {
     },
   ): Promise<AgentKernelContext<TState>> {
     assertPermission(actor, 'snapshot:read');
-    const { state: rawState } = await this.readDriverSnapshot(actor);
+    const { state: rawState, version: stateVersion } = await this.readDriverSnapshot(actor);
 
-    const shouldSanitize = taskHint?.sanitizeUntrusted ?? this.sanitizeUntrustedInContext;
-    let exposedState: TState = rawState;
-    let untrustedRefs: AgentKernelContext<TState>['untrustedRefs'];
-    let untrustedVault: UntrustedPayloadVault | undefined;
-    const effectiveLabels = shouldSanitize ? this.resolveEffectiveFieldLabels(rawState) : undefined;
-    if (shouldSanitize && effectiveLabels && Object.keys(effectiveLabels).length > 0) {
-      const sanitized = sanitizeStateForPrivilegedPlanner(rawState, effectiveLabels);
-      if (sanitized.redactedRefs.length > 0) {
-        exposedState = sanitized.sanitizedState as TState;
-        untrustedRefs = sanitized.redactedRefs;
-        untrustedVault = sanitized.vault;
-      }
-    }
+    const {
+      state: exposedState,
+      untrustedRefs,
+      untrustedVault,
+    } = this.sanitizeStateForAgent(rawState, taskHint?.sanitizeUntrusted);
 
     const rulesSource = this.rulePacksData.map((pack) => ({
       name: pack.name,
@@ -683,6 +792,7 @@ export class StateKernel<TState = unknown> {
       domain: this.driver.domain,
       actor,
       state: exposedState,
+      stateVersion,
       rulesSource,
       availableActions,
       veteranLessons,
@@ -1106,6 +1216,7 @@ export class StateKernel<TState = unknown> {
           goal: options.goal,
           fencingToken: options.fencingToken,
           epistemicInput: options.epistemicInput,
+          expectedBaseVersion: options.expectedBaseVersion,
         });
         if (tx.status === 'committed' || tx.status === 'staged') {
           const telemetry = this.emitFulfillTelemetry({
@@ -1129,7 +1240,9 @@ export class StateKernel<TState = unknown> {
           };
         }
         lastFailedActionTx = tx;
-        fallbackReason = tx.error ?? `Action "${matchedAction.name}" 未通過確定性驗證`;
+        fallbackReason = this.hidesUntrustedDetail(tx.beforeState, options.sanitizeUntrusted)
+          ? redactedIssueSummary(tx.validation.issues)
+          : tx.error ?? `Action "${matchedAction.name}" 未通過確定性驗證`;
 
         const fastFailCodes = matchAllNonRetryableErrorCodes(tx.validation.issues, nonRetryableSet);
         if (fastFailCodes) {
@@ -1156,7 +1269,11 @@ export class StateKernel<TState = unknown> {
           };
         }
       } catch (err) {
-        fallbackReason = err instanceof Error ? err.message : String(err);
+        if (err instanceof StaleTransactionError || isOutcomeUnknown(err)) throw err;
+        const { state } = await this.readDriverSnapshot(options.actor);
+        fallbackReason = this.hidesUntrustedDetail(state, options.sanitizeUntrusted)
+          ? redactedErrorText(err)
+          : err instanceof Error ? err.message : String(err);
       }
     }
 
@@ -1279,7 +1396,7 @@ export class StateKernel<TState = unknown> {
                   goal: options.goal,
                   paramKeys,
                   fallbackReason,
-                  failedActionIssues: lastFailedActionTx?.validation.issues,
+                  failedActionIssues: lastFailedActionTx?.validation.issues, // 只取用代碼
                   resolvedDiffPaths: tx.diffPaths,
                   rulePackDigest,
                 });
@@ -1346,11 +1463,12 @@ export class StateKernel<TState = unknown> {
           };
         }
 
+        const hidden = this.hidesUntrustedDetail(tx.beforeState, options.sanitizeUntrusted);
         previousErrors.push({
           attempt,
           transformCode: plan.transformCode,
-          error: tx.error ?? '確定性驗證未通過',
-          issues: tx.validation.issues,
+          error: hidden ? redactedIssueSummary(tx.validation.issues) : tx.error ?? '確定性驗證未通過',
+          issues: hidden ? redactIssues(tx.validation.issues) : tx.validation.issues,
         });
 
         const slowFastFail = matchAllNonRetryableErrorCodes(tx.validation.issues, nonRetryableSet);
@@ -1359,10 +1477,13 @@ export class StateKernel<TState = unknown> {
           break;
         }
       } catch (err) {
-        if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError) {
+        if (err instanceof StaleTransactionError || err instanceof RemoteVersionConflictError || isOutcomeUnknown(err)) {
           throw err;
         }
-        const msg = err instanceof Error ? err.message : String(err);
+        const { state } = await this.readDriverSnapshot(options.actor);
+        const msg = this.hidesUntrustedDetail(state, options.sanitizeUntrusted)
+          ? redactedErrorText(err)
+          : err instanceof Error ? err.message : String(err);
         previousErrors.push({
           attempt,
           transformCode: plan.transformCode,
@@ -1431,7 +1552,18 @@ export class StateKernel<TState = unknown> {
     return fps;
   }
 
-  private emitFulfillTelemetry(input: {
+  /** 狀態可能已經提交：執行紀錄寫不進去時不可拋錯，否則 fulfill 會當作失敗再套用一次 */
+  private emitFulfillTelemetry(
+    input: Parameters<StateKernel<TState>['recordFulfillTelemetry']>[0],
+  ): FulfillTelemetryReport | undefined {
+    try {
+      return this.recordFulfillTelemetry(input);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private recordFulfillTelemetry(input: {
     options: FulfillOptions<TState>;
     sessionId: string;
     success: boolean;
@@ -1627,16 +1759,21 @@ export class StateKernel<TState = unknown> {
             tokensUsed: 0,
             epistemicLevel: effectiveEpistemic,
             incomingFencingToken: options.fencingToken,
+            expectedBaseVersion: options.expectedBaseVersion,
           });
 
     if (tx.status === 'committed' || tx.status === 'staged') {
-      const updated = this.actionRegistry.recordUsage(
-        this.driver.domain,
-        options.actor.tenantId,
-        action.name,
-      );
-      if (updated) {
-        this.store.saveAction(updated);
+      try {
+        const updated = this.actionRegistry.recordUsage(
+          this.driver.domain,
+          options.actor.tenantId,
+          action.name,
+        );
+        if (updated) {
+          this.store.saveAction(updated);
+        }
+      } catch {
+        // 狀態已經提交：使用次數沒記到不可拋錯，否則呼叫端會再套用一次
       }
     }
     return tx;
@@ -1657,14 +1794,16 @@ export class StateKernel<TState = unknown> {
     }
 
     const txSnapshot = this.requireTx(txId, actor.tenantId);
-    if (txSnapshot.status !== 'staged') {
-      throw new Error(`只有處於 staged 的事務可以 Rebase（目前為 ${txSnapshot.status}）`);
-    }
+    this.assertDecidable(txSnapshot, 'rebase');
+    const loadedRevision = txRevision(txSnapshot);
 
     const prevBase = txSnapshot.baseVersion;
     const snapshot = await this.readDriverSnapshot(actor);
     const currentVersion = snapshot.version;
     const beforeState = snapshot.state;
+    if (txSnapshot.commitClaim && currentVersion !== prevBase) {
+      throw new TransactionDecisionError('TX_COMMIT_OUTCOME_UNKNOWN', commitOutcomeUnknown(txSnapshot, currentVersion));
+    }
     const draftInputState = this.driver.cloneState(beforeState);
     const availableActions = this.actionRegistry.getSourceMap(
       this.driver.domain,
@@ -1692,41 +1831,50 @@ export class StateKernel<TState = unknown> {
     );
 
     // 驗證完畢後重新核對最新交易狀態，避免期間已被併發 commit/reject 時把已結案交易倒回 staged
-    const latestTx = this.requireTx(txId, actor.tenantId);
-    if (latestTx.status !== 'staged') {
-      throw new Error(`Rebase 衝突：事務 ${txId} 在重算期間已變更為 ${latestTx.status}`);
-    }
+    return this.atomic(() => {
+      const latestTx = { ...this.requireTx(txId, actor.tenantId) };
+      this.assertDecidable(latestTx, 'rebase');
+      if (txRevision(latestTx) !== loadedRevision) {
+        throw new TransactionDecisionError(
+          'TX_CONCURRENT_UPDATE',
+          `事務 ${txId} 在重算期間已被其他呼叫或行程變更（例如剛完成核准），請重新讀取後再試`,
+        );
+      }
+      // 版本沒動但提交結果仍不明時，標記要留著：遲到的提交可能在重算之後才生效
+      this.assertClaimUnchanged(latestTx, txSnapshot);
 
-    latestTx.rebasedFromVersion = prevBase;
-    latestTx.rebaseCount = (latestTx.rebaseCount ?? 0) + 1;
-    latestTx.baseVersion = currentVersion;
-    latestTx.baseRevisionTag = snapshot.revisionTag;
-    latestTx.nextVersion = currentVersion + 1;
-    latestTx.beforeState = beforeState;
-    latestTx.afterState = afterState;
-    latestTx.diffPaths = diffPaths;
-    latestTx.approval = undefined;
+      latestTx.rebasedFromVersion = prevBase;
+      latestTx.rebaseCount = (latestTx.rebaseCount ?? 0) + 1;
+      latestTx.baseVersion = currentVersion;
+      latestTx.baseRevisionTag = snapshot.revisionTag;
+      latestTx.nextVersion = currentVersion + 1;
+      latestTx.beforeState = beforeState;
+      latestTx.baseStateDigest = this.digestVersionState(currentVersion);
+      latestTx.afterState = afterState;
+      latestTx.diffPaths = diffPaths;
+      latestTx.approval = undefined;
 
-    if (this.governanceMode === 'alang_flow' && this.flowPolicy) {
-      latestTx.flowContext = this.flowPolicy.pack.createFlow<AlangFlowContextShape>(
-        this.flowPolicy.flowName,
-      );
-    }
+      if (this.governanceMode === 'alang_flow' && this.flowPolicy) {
+        latestTx.flowContext = this.flowPolicy.pack.createFlow<AlangFlowContextShape>(
+          this.flowPolicy.flowName,
+        );
+      }
 
-    latestTx.validation = validation;
-    latestTx.requiresApproval = Boolean(validation.requiresHumanApproval);
+      latestTx.validation = validation;
+      latestTx.requiresApproval = Boolean(validation.requiresHumanApproval);
 
-    if (!validation.ok) {
-      latestTx.status = 'failed';
-      latestTx.error = validation.issues.map((i) => `${i.code}: ${i.message}`).join('; ');
-    } else {
-      latestTx.status = 'staged';
-      latestTx.error = undefined;
-    }
+      if (!validation.ok) {
+        latestTx.status = 'failed';
+        latestTx.error = validation.issues.map((i) => `${i.code}: ${i.message}`).join('; ');
+      } else {
+        latestTx.status = 'staged';
+        latestTx.error = undefined;
+      }
 
-    latestTx.updatedAt = new Date().toISOString();
-    this.persistTx(latestTx);
-    return latestTx;
+      latestTx.updatedAt = new Date().toISOString();
+      this.persistTx(latestTx);
+      return latestTx;
+    });
   }
 
   /**
@@ -1747,10 +1895,12 @@ export class StateKernel<TState = unknown> {
       throw new Error('只有 governanceMode 為 "alang_flow" 時才能呼叫 advanceTransaction()');
     }
 
-    const tx = this.requireTx(txId, actor.tenantId);
-    if (tx.status !== 'staged' || !tx.flowContext) {
+    const tx = { ...this.requireTx(txId, actor.tenantId) };
+    this.assertDecidable(tx, 'advance');
+    if (!tx.flowContext) {
       throw new Error(`事務 ${txId} 目前狀態為 ${tx.status}，無法推進流程`);
     }
+    const loadedRevision = txRevision(tx);
 
     const requiredPerm = this.flowPolicy.actionPermissions?.[action];
     if (requiredPerm) {
@@ -1769,6 +1919,7 @@ export class StateKernel<TState = unknown> {
     const restrictedGates = passedGates.filter(
       (g) => gatePrincipals[g] === 'human' || gatePrincipals[g] === 'verifier',
     );
+    const tokenVerifiedGates = new Set<string>();
     if (
       restrictedGates.length > 0 &&
       (this.flowPolicy.enforceCapabilityTokens || capabilityToken !== undefined)
@@ -1810,6 +1961,7 @@ export class StateKernel<TState = unknown> {
           requiredGate: gate,
           expectedSpecHash,
         });
+        tokenVerifiedGates.add(gate);
       }
       const flowFenceTenantKey = `${actor.tenantId}::flow`;
       const flowFenceScope = `${this.driver.domain}::${flowFenceTenantKey}`;
@@ -1840,15 +1992,27 @@ export class StateKernel<TState = unknown> {
     // 可信 ruleInputsExtractor 欄位具最高優先權，禁止被呼叫端 extraRuleInputs 覆寫
     const ruleInputs = { ...(extraRuleInputs ?? {}), ...(extracted ?? {}) };
 
+    // 主體只來自已驗簽的憑證或宿主提供的 ActorContext；extraRuleInputs 無法影響
+    const principalKind = actor.principalKind ?? 'agent';
+    const enforceTokens = Boolean(this.flowPolicy.enforceCapabilityTokens);
     const step = this.flowPolicy.pack.stepFlow<AlangFlowContextShape>(
       this.flowPolicy.flowName,
       tx.flowContext,
       action,
       Object.keys(ruleInputs).length > 0 ? ruleInputs : undefined,
+      {
+        authorizeGate: (gate, required) =>
+          tokenVerifiedGates.has(gate) ||
+          (!(enforceTokens && (required === 'human' || required === 'verifier')) &&
+            principalKind === required),
+      },
     );
 
     if (!step.ok) {
-      throw new FlowTransitionError(step.error, step.ruleErrors ?? []);
+      const hint = step.error.startsWith('principal_forbidden:')
+        ? `。目前主體為 '${principalKind}'：請由宿主在 ActorContext.principalKind 宣告已驗證的主體類別，或提供受信任公鑰簽發的 CapabilityToken`
+        : '';
+      throw new FlowTransitionError(step.error, step.ruleErrors ?? [], hint);
     }
 
     const isCommitStep = step.effects.includes(this.flowPolicy.commitEffect);
@@ -1868,17 +2032,23 @@ export class StateKernel<TState = unknown> {
         approvedAt: new Date().toISOString(),
         note: `alang_flow:${action}`,
       };
-      return this.commitVerifiedTransaction(tx, actor, step.effects);
+      return this.commitVerifiedTransaction(tx, actor, step.effects, undefined, loadedRevision);
     }
 
     tx.flowContext = step.ctx;
     const rejectedStates = this.flowPolicy.rejectedStates ?? ['rejected'];
     if (rejectedStates.includes(step.ctx.state)) {
-      tx.status = 'rejected';
-      tx.error = `流程進入駁回終態：${step.ctx.state}`;
+      const unknown = tx.commitClaim !== undefined;
+      const reason = `流程進入駁回終態：${step.ctx.state}`;
+      tx.status = unknown ? 'failed' : 'rejected';
+      tx.error = unknown ? `${commitOutcomeUnknown(tx, currentVersion)}；${reason}` : reason;
     }
     tx.updatedAt = new Date().toISOString();
-    this.persistTx(tx);
+    this.atomic(() => {
+      const stored = this.assertUnchanged(txId, loadedRevision);
+      if (stored) this.assertClaimUnchanged(stored, tx);
+      this.persistTx(tx);
+    });
     return tx;
   }
 
@@ -2337,18 +2507,18 @@ export class StateKernel<TState = unknown> {
     note?: string,
   ): Promise<KernelTransaction<TState>> {
     assertPermission(approver, 'state:approve');
-    const tx = this.requireTx(txId, approver.tenantId);
-    if (tx.status !== 'staged') {
-      throw new Error(`事務 ${txId} 目前狀態為 ${tx.status}，無法核准`);
-    }
-    tx.approval = {
-      approvedBy: approver.userId,
-      approvedAt: new Date().toISOString(),
-      note,
-    };
-    tx.updatedAt = new Date().toISOString();
-    this.persistTx(tx);
-    return tx;
+    return this.atomic(() => {
+      const tx = { ...this.requireTx(txId, approver.tenantId) };
+      this.assertDecidable(tx, 'approve', approver.principalKind);
+      tx.approval = {
+        approvedBy: approver.userId,
+        approvedAt: new Date().toISOString(),
+        note,
+      };
+      tx.updatedAt = new Date().toISOString();
+      this.persistTx(tx);
+      return tx;
+    });
   }
 
   /** 駁回待審事務 */
@@ -2358,15 +2528,21 @@ export class StateKernel<TState = unknown> {
     reason: string,
   ): Promise<KernelTransaction<TState>> {
     assertPermission(actor, 'state:approve');
-    const tx = this.requireTx(txId, actor.tenantId);
-    if (tx.status !== 'staged') {
-      throw new Error(`事務 ${txId} 目前狀態為 ${tx.status}，無法駁回`);
-    }
-    tx.status = 'rejected';
-    tx.error = `事務已被駁回：${reason}`;
-    tx.updatedAt = new Date().toISOString();
-    this.persistTx(tx);
-    return tx;
+    const seen = this.requireTx(txId, actor.tenantId);
+    // 曾開始提交卻沒有留下結果：可能已生效，也可能還在路上，不能宣稱這筆變更沒有生效
+    const head = seen.commitClaim ? (await this.resolveDriverVersion(actor)).version : seen.baseVersion;
+    return this.atomic(() => {
+      const tx = { ...this.requireTx(txId, actor.tenantId) };
+      this.assertDecidable(tx, 'reject');
+      this.assertClaimUnchanged(tx, seen);
+      const unknown = tx.commitClaim !== undefined;
+      tx.error = unknown ? `${commitOutcomeUnknown(tx, head)}；駁回原因：${reason}` : `事務已被駁回：${reason}`;
+      tx.commitClaim = undefined;
+      tx.status = unknown ? 'failed' : 'rejected';
+      tx.updatedAt = new Date().toISOString();
+      this.persistTx(tx);
+      return tx;
+    });
   }
 
   /** 正式提交已通過驗證與核准閘門的事務（含樂觀版本鎖檢查） */
@@ -2379,8 +2555,9 @@ export class StateKernel<TState = unknown> {
       throw new Error('alang_flow 模式請使用 advanceTransaction() 依 .alang 流程推進至 Commit');
     }
 
-    const tx = this.requireTx(txId, actor.tenantId);
-    if (tx.status !== 'staged' || tx.afterState === undefined) {
+    const tx = { ...this.requireTx(txId, actor.tenantId) };
+    this.assertDecidable(tx, 'commit');
+    if (tx.afterState === undefined) {
       throw new Error(`事務 ${txId} 目前狀態為 ${tx.status}，無法 Commit`);
     }
     if (tx.requiresApproval && !tx.approval) {
@@ -2400,6 +2577,7 @@ export class StateKernel<TState = unknown> {
     tenantId?: string,
     options?: { canaryTrafficRatio?: number },
   ): Promise<EffectDispatchReport> {
+    const abandoned = this.deadLetterAbandonedDispatches(tenantId);
     const all = this.store.loadOutboxEffects(this.driver.domain, { tenantId });
     const actionable = all.filter(
       (e) => e.status === 'pending' || e.status === 'failed_retryable',
@@ -2413,38 +2591,70 @@ export class StateKernel<TState = unknown> {
       processed: 0,
       delivered: [],
       retryable: [],
-      deadLettered: [],
+      deadLettered: [...abandoned],
       skippedNoHandler: [],
     };
     const handlerRouting: NonNullable<EffectDispatchReport['handlerRouting']> = [];
     const handlerTransitions: NonNullable<EffectDispatchReport['handlerTransitions']> = [];
 
-    const claimOutboxForDispatch = (effect: OutboxEffectRecord): boolean => {
-      const nowClaim = new Date().toISOString();
-      const nextRec: OutboxEffectRecord = {
-        ...effect,
-        status: 'dispatching',
-        attempts: effect.attempts + 1,
-        updatedAt: nowClaim,
-      };
-      if (this.store.transitionOutboxStatus) {
-        const ok = this.store.transitionOutboxStatus(
-          effect.effectId,
-          ['pending', 'failed_retryable'],
-          nextRec,
-        );
-        if (ok) {
-          effect.status = 'dispatching';
-          effect.attempts = nextRec.attempts;
-          effect.updatedAt = nowClaim;
+    const claimOutboxForDispatch = (effect: OutboxEffectRecord): boolean =>
+      this.atomic(() => {
+        const nowClaim = new Date().toISOString();
+        if (effect.isCompensation) {
+          // 舊版可能已排入重複補償：只有最早那筆可執行，且任一筆已送出後其餘作廢
+          const siblings = compensationsOf(
+            this.store.loadOutboxEffects(this.driver.domain, { tenantId: effect.tenantId, txId: effect.txId }),
+            effect,
+          );
+          const redundant =
+            siblings[0]?.effectId !== effect.effectId ||
+            siblings.some(
+              (s) => s.effectId !== effect.effectId && (s.status === 'delivered' || s.status === 'dispatching'),
+            );
+          if (redundant) {
+            const dropped: OutboxEffectRecord = {
+              ...effect,
+              status: 'dead_letter',
+              lastError: 'DUPLICATE_COMPENSATION_SUPPRESSED',
+              updatedAt: nowClaim,
+            };
+            if (this.store.transitionOutboxStatus) {
+              this.store.transitionOutboxStatus(effect.effectId, ['pending', 'failed_retryable'], dropped);
+            } else {
+              this.store.saveOutboxEffect(dropped);
+            }
+            return false;
+          }
         }
-        return ok;
+        const nextRec: OutboxEffectRecord = {
+          ...effect,
+          status: 'dispatching',
+          attempts: effect.attempts + 1,
+          updatedAt: nowClaim,
+          leaseHolder: this.leaseHolderId,
+          leaseExpiresAt: Date.now() + this.outboxLeaseMs,
+        };
+        if (this.store.transitionOutboxStatus) {
+          if (!this.store.transitionOutboxStatus(effect.effectId, ['pending', 'failed_retryable'], nextRec)) {
+            return false;
+          }
+        } else {
+          this.store.saveOutboxEffect(nextRec);
+        }
+        Object.assign(effect, nextRec);
+        return true;
+      });
+
+    /** 處理器執行期間續租；結束（成功或失敗）即停止並清掉記憶體中的租約欄位 */
+    const runLeased = async (effect: OutboxEffectRecord, run: () => Promise<void> | void): Promise<void> => {
+      const stop = keepRenewing(() => this.renewDispatchLease(effect.effectId), this.outboxLeaseMs);
+      try {
+        await run();
+      } finally {
+        stop();
+        effect.leaseHolder = undefined;
+        effect.leaseExpiresAt = undefined;
       }
-      effect.status = 'dispatching';
-      effect.attempts = nextRec.attempts;
-      effect.updatedAt = nowClaim;
-      this.store.saveOutboxEffect(effect);
-      return true;
     };
 
     const isUnknownStateNonRetryableError = (err: unknown, msg: string): boolean => {
@@ -2463,48 +2673,34 @@ export class StateKernel<TState = unknown> {
         lastError: undefined,
         updatedAt: new Date().toISOString(),
       };
-      if (this.store.transitionOutboxStatus) {
-        const committed = this.store.transitionOutboxStatus(
-          effect.effectId,
-          ['dispatching'],
-          doneRec,
-        );
-        if (!committed) {
-          if (!effect.isCompensation && this.hasCompensatorForEffect(effect.effectName)) {
-            this.effectSeq += 1;
-            const compNow = new Date().toISOString();
-            this.store.saveOutboxEffect({
-              effectId: `eff-${Date.now()}-${this.effectSeq}-${randomBytes(3).toString('hex')}`,
-              idempotencyKey: `compensate:${effect.idempotencyKey}:inflight-barrier`,
-              txId: effect.txId,
-              domain: effect.domain,
-              tenantId: effect.tenantId,
-              version: effect.version,
-              fencingToken: effect.fencingToken,
-              effectName: effect.effectName,
-              isCompensation: true,
-              payload: {
-                ...structuredClone(effect.payload),
-                rollbackReason: 'IN_FLIGHT_DISPATCH_POST_ROLLBACK_COMPENSATION',
-              },
-              status: 'pending',
-              attempts: 0,
-              maxAttempts: effect.maxAttempts,
-              createdAt: compNow,
-              updatedAt: compNow,
-            });
-          }
-          return false;
+      const delivered = this.atomic(() => {
+        if (!this.store.transitionOutboxStatus) {
+          this.store.saveOutboxEffect(doneRec);
+          return true;
         }
-        effect.status = 'delivered';
-        effect.lastError = undefined;
-        effect.updatedAt = doneRec.updatedAt;
-        return true;
-      }
-      effect.status = 'delivered';
-      effect.lastError = undefined;
-      this.store.saveOutboxEffect(effect);
-      return true;
+        if (this.store.transitionOutboxStatus(effect.effectId, ['dispatching'], doneRec)) return true;
+        const current = this.store.loadOutboxEffectById?.(effect.effectId);
+        const expired =
+          current?.status === 'dead_letter' && Boolean(current.lastError?.includes(DISPATCH_LEASE_EXPIRED));
+        // 租約被判過期但原派發者其實成功了：仍要記為已送達
+        if (expired) this.store.transitionOutboxStatus(effect.effectId, ['dead_letter'], doneRec);
+        const rolledBack =
+          !expired || this.store.loadTransactionById?.(effect.txId)?.status === 'rolled_back';
+        if (!effect.isCompensation && rolledBack) {
+          this.enqueueCompensation(
+            effect,
+            compensationsOf(
+              this.store.loadOutboxEffects(effect.domain, { tenantId: effect.tenantId, txId: effect.txId }),
+              effect,
+            ).length > 0,
+            effect.fencingToken,
+            { rollbackReason: 'IN_FLIGHT_DISPATCH_POST_ROLLBACK_COMPENSATION' },
+          );
+        }
+        return expired;
+      });
+      if (delivered) Object.assign(effect, doneRec);
+      return delivered;
     };
 
     for (const effect of actionable) {
@@ -2551,11 +2747,12 @@ export class StateKernel<TState = unknown> {
             );
           }
 
-          if (effect.isCompensation) {
-            await selectedVersioned.compensate!(structuredClone(effect));
-          } else {
-            await selectedVersioned.execute(structuredClone(effect));
-          }
+          const chosen = selectedVersioned;
+          await runLeased(effect, () =>
+            effect.isCompensation
+              ? chosen.compensate!(structuredClone(effect))
+              : chosen.execute(structuredClone(effect)),
+          );
 
           selectedVersioned.invocations += 1;
           selectedVersioned.successes += 1;
@@ -2690,11 +2887,11 @@ export class StateKernel<TState = unknown> {
       report.processed += 1;
 
       try {
-        if (effect.isCompensation) {
-          await handler.compensate!(structuredClone(effect));
-        } else {
-          await handler.execute(structuredClone(effect));
-        }
+        await runLeased(effect, () =>
+          effect.isCompensation
+            ? handler.compensate!(structuredClone(effect))
+            : handler.execute(structuredClone(effect)),
+        );
         if (finalizeDeliveredWithBarrier(effect)) {
           report.delivered.push(effect.effectId);
         }
@@ -2742,6 +2939,43 @@ export class StateKernel<TState = unknown> {
     return report;
   }
 
+  /** 租約過期的派發中紀錄：外部結果不明，轉 dead_letter 供人查證，絕不自動重送 */
+  private deadLetterAbandonedDispatches(tenantId?: string): string[] {
+    const transition = this.store.transitionOutboxStatus?.bind(this.store);
+    if (!transition) return [];
+    return this.atomic(() => {
+      const now = Date.now();
+      return this.store
+        .loadOutboxEffects(this.driver.domain, { tenantId, status: 'dispatching' })
+        .filter(
+          (e) =>
+            isAbandonedDispatch(e, now) &&
+            transition(e.effectId, ['dispatching'], {
+              ...e,
+              status: 'dead_letter',
+              lastError: `UNKNOWN_STATE_NO_BLIND_RETRY: ${DISPATCH_LEASE_EXPIRED} 派發者中斷，外部動作是否已執行不明，請查證後人工處理`,
+              leaseHolder: undefined,
+              leaseExpiresAt: undefined,
+              updatedAt: new Date(now).toISOString(),
+            }),
+        )
+        .map((e) => e.effectId);
+    });
+  }
+
+  private renewDispatchLease(effectId: string): boolean {
+    return this.atomic(() => {
+      const current = this.store.loadOutboxEffectById?.(effectId);
+      if (current?.status !== 'dispatching' || current.leaseHolder !== this.leaseHolderId) return false;
+      return Boolean(
+        this.store.transitionOutboxStatus?.(effectId, ['dispatching'], {
+          ...current,
+          leaseExpiresAt: Date.now() + this.outboxLeaseMs,
+        }),
+      );
+    });
+  }
+
   /** 依據 SQLite/記憶體之 rollback 交易鏈推算實體版本的邏輯源版本，徹底消除 Append-Only Undo 無限乒乓 */
   private resolveLogicalSourceVersion(physicalVersion: number): number {
     const rollbackTargetByVersion = new Map<number, number>();
@@ -2765,8 +2999,17 @@ export class StateKernel<TState = unknown> {
   }
 
   /** 一鍵 Undo 至前一邏輯版本（單調遞增 Append-Only，連按兩次穩定向前回溯至 v0 絕不乒乓） */
-  async undo(actor: ActorContext, reason = '一鍵 Undo'): Promise<TState> {
+  async undo(
+    actor: ActorContext,
+    reason = '一鍵 Undo',
+    expectedCurrentVersion?: number,
+  ): Promise<TState> {
+    const completed = await this.completePendingRollback(actor);
+    if (completed) return completed.restored;
     const { version: current } = await this.resolveDriverVersion(actor);
+    if (expectedCurrentVersion !== undefined && current !== expectedCurrentVersion) {
+      throw new StaleTransactionError('undo', expectedCurrentVersion, current);
+    }
     if (current <= 0) {
       throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
     }
@@ -2774,7 +3017,8 @@ export class StateKernel<TState = unknown> {
     if (logicalCurrent <= 0) {
       throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
     }
-    return this.rollbackTo(logicalCurrent - 1, actor, reason);
+    // 目標是依 current 推算的：期間另一方改了版本就必須失敗，不可拿舊目標回滾
+    return this.rollbackTo(logicalCurrent - 1, actor, reason, undefined, current);
   }
 
   /**
@@ -2789,8 +3033,11 @@ export class StateKernel<TState = unknown> {
     actor: ActorContext,
     reason = '版本回滾',
     incomingFencingToken?: number,
+    expectedCurrentVersion?: number,
   ): Promise<TState> {
     assertPermission(actor, 'state:rollback');
+    const completed = await this.completePendingRollback(actor);
+    if (completed && completed.targetVersion === targetVersion) return completed.restored;
     const scope = `${this.driver.domain}::${actor.tenantId}`;
     this.syncFencingWatermarkFromStore(scope, actor.tenantId);
     if (incomingFencingToken !== undefined) {
@@ -2798,130 +3045,226 @@ export class StateKernel<TState = unknown> {
     }
 
     const { version: prevVersion } = await this.resolveDriverVersion(actor);
+    if (expectedCurrentVersion !== undefined && prevVersion !== expectedCurrentVersion) {
+      throw new StaleTransactionError('rollback', expectedCurrentVersion, prevVersion);
+    }
+
+    const shared =
+      this.driver instanceof SqliteStateDriver && this.driver.store === this.store
+        ? this.driver
+        : undefined;
+    let written: KernelTransaction<TState>[] = [];
+    const record = (restored: TState, afterVersion: number): void => {
+      written = this.writeRollbackRecords({
+        actor,
+        reason,
+        targetVersion,
+        prevVersion,
+        afterVersion,
+        restored,
+        incomingFencingToken,
+      });
+    };
+    const cacheWritten = (): void => {
+      for (const tx of written) this.transactions.set(tx.txId, tx);
+    };
+
+    if (shared) {
+      if (shared.rollbackState !== SqliteStateDriver.prototype.rollbackState) {
+        throw new TransactionDecisionError(
+          'E_ROLLBACK_OVERRIDE_UNSUPPORTED',
+          '共享 store 的 SqliteStateDriver 子類別請改為覆寫 rollbackStateSync()：回滾須與紀錄寫在同一個交易',
+        );
+      }
+      // 版本、回滾紀錄、水位與 Outbox 在同一個交易：全部寫入或全部不寫
+      let restored: TState;
+      try {
+        restored = this.atomic(() => {
+          const state = shared.rollbackStateSync(targetVersion, actor, reason, prevVersion);
+          record(state, prevVersion + 1);
+          return state;
+        });
+      } catch (err) {
+        if (err instanceof RemoteVersionConflictError) {
+          throw new StaleTransactionError('rollback', prevVersion, err.actualVersion ?? prevVersion);
+        }
+        throw err;
+      }
+      cacheWritten();
+      return restored;
+    }
+
     const restored = await this.driver.rollbackState(targetVersion, actor, reason, prevVersion);
-    const afterRollbackVersion = this.driver.getCurrentVersion();
+    // 回滾 CAS 成功時版本必為 prevVersion + 1；事後重讀可能讀到其他行程剛提交的版本
+    const storeBacked = (this.driver as { storeBackedVersions?: boolean }).storeBackedVersions === true;
+    const afterVersion = storeBacked ? prevVersion + 1 : this.driver.getCurrentVersion();
+    const write = (): void => {
+      this.atomic(() => record(restored, afterVersion));
+      cacheWritten();
+    };
+    try {
+      write();
+    } catch (err) {
+      if (
+        this.driver instanceof InMemoryStateDriver &&
+        this.driver.rollbackState === InMemoryStateDriver.prototype.rollbackState &&
+        this.driver.getCurrentVersion() === afterVersion
+      ) {
+        this.driver.revertUncommitted(afterVersion);
+        throw err;
+      }
+      this.pendingRollback = { tenantId: actor.tenantId, targetVersion, version: afterVersion, restored, write };
+      throw new TransactionDecisionError(
+        'E_ROLLBACK_UNRECORDED',
+        `狀態已回滾至 v${targetVersion} 的內容（現為 v${afterVersion}），但回滾紀錄寫入失敗。` +
+          '排除儲存問題後在同一行程重試 undo()，只會補寫紀錄；行程若已結束，請改用 rollbackTo() 指定版本，勿直接 undo()',
+        { cause: err },
+      );
+    }
+    return restored;
+  }
+
+  /** 補寫上次未寫入的回滾紀錄；版本仍停在那次回滾時，回傳它（視為同一次操作完成） */
+  private async completePendingRollback(
+    actor: ActorContext,
+  ): Promise<{ targetVersion: number; restored: TState } | undefined> {
+    const pending = this.pendingRollback;
+    if (!pending || pending.tenantId !== actor.tenantId) return undefined;
+    assertPermission(actor, 'state:rollback');
+    // 先讀版本：讀取失敗時保留這筆，下次才不會多退一版
+    const { version } = await this.resolveDriverVersion(actor);
+    if (this.pendingRollback !== pending) return undefined;
+    pending.write();
+    this.pendingRollback = undefined;
+    return version === pending.version ? pending : undefined;
+  }
+
+  /** 回滾的所有紀錄寫入（呼叫端負責交易邊界）；回傳寫過的事務供成功後更新快取 */
+  private writeRollbackRecords(input: {
+    actor: ActorContext;
+    reason: string;
+    targetVersion: number;
+    prevVersion: number;
+    afterVersion: number;
+    restored: TState;
+    incomingFencingToken?: number;
+  }): KernelTransaction<TState>[] {
+    const { actor, reason, targetVersion, prevVersion, afterVersion, restored } = input;
+    const scope = `${this.driver.domain}::${actor.tenantId}`;
     const specHash = computeRulePacksDigest(this.rulePacksData);
     const rollbackFencing = this.allocateFencingTokenForCommit(
       scope,
       actor.tenantId,
-      afterRollbackVersion,
+      afterVersion,
       specHash,
-      incomingFencingToken,
+      input.incomingFencingToken,
     );
-
     const nowRollback = new Date().toISOString();
-    const runAtomic = this.store.runAtomic
-      ? <T>(fn: () => T): T => this.store.runAtomic!(fn)
-      : <T>(fn: () => T): T => fn();
 
-    runAtomic(() => {
-      if (!(this.driver as { storeBackedVersions?: boolean }).storeBackedVersions) {
-        this.store.saveVersion(this.driver.domain, afterRollbackVersion, restored);
-      }
-      this.store.saveWatermark?.({
-        domain: this.driver.domain,
-        tenantId: actor.tenantId,
-        currentVersion: afterRollbackVersion,
-        lastFencingToken: rollbackFencing,
-        activeSpecHash: specHash,
-        casMerkleRoot: this.lastCasMerkleRoot,
-        updatedAt: nowRollback,
-      });
-
-      this.txSeq += 1;
-      const rollbackTxId = `tx-rb-${Date.now()}-${this.txSeq}-${randomBytes(4).toString('hex')}`;
-      this.persistTx({
-        txId: rollbackTxId,
-        domain: this.driver.domain,
-        tenantId: actor.tenantId,
-        actorUserId: actor.userId,
-        mode: 'rollback',
-        goal: reason,
-        sourceCode: `rollback:v${prevVersion}->v${targetVersion}`,
-        params: { targetVersion, revertedFromVersion: prevVersion },
-        baseVersion: prevVersion,
-        nextVersion: afterRollbackVersion,
-        status: 'committed',
-        requiresApproval: false,
-        validation: { ok: true, issues: [] },
-        beforeState: (this.driver.getVersionState(prevVersion) ?? restored) as TState,
-        afterState: restored,
-        diffPaths: [],
-        tokensUsed: 0,
-        fencingToken: rollbackFencing,
-        createdAt: nowRollback,
-        updatedAt: nowRollback,
-      });
-
-      const persistedTxs = this.store.loadTransactions<TState>(this.driver.domain);
-      for (const tx of persistedTxs) {
-        if (
-          tx.tenantId === actor.tenantId &&
-          tx.status === 'committed' &&
-          tx.mode !== 'rollback' &&
-          tx.nextVersion > targetVersion &&
-          tx.nextVersion <= prevVersion
-        ) {
-          tx.status = 'rolled_back';
-          tx.updatedAt = nowRollback;
-          this.persistTx(tx);
-        }
-      }
-
-      const allTenantEffects = this.store.loadOutboxEffects(this.driver.domain, {
-        tenantId: actor.tenantId,
-      });
-      for (const eff of allTenantEffects) {
-        if (
-          !eff.isCompensation &&
-          eff.version > targetVersion &&
-          eff.version <= prevVersion &&
-          (eff.status === 'pending' || eff.status === 'failed_retryable' || eff.status === 'dispatching')
-        ) {
-          eff.status = 'dead_letter';
-          eff.lastError = 'CANCELLED_BY_FENCED_ROLLBACK';
-          eff.updatedAt = nowRollback;
-          this.store.saveOutboxEffect(eff);
-        }
-      }
-
-      const delivered = this.store.loadOutboxEffects(this.driver.domain, {
-        tenantId: actor.tenantId,
-        status: 'delivered',
-      });
-      for (const eff of delivered) {
-        if (eff.isCompensation || eff.version <= targetVersion || eff.version > prevVersion) continue;
-        if (!this.hasCompensatorForEffect(eff.effectName)) continue;
-
-        this.effectSeq += 1;
-        const compensation: OutboxEffectRecord = {
-          effectId: `eff-${Date.now()}-${this.effectSeq}-${randomBytes(3).toString('hex')}`,
-          idempotencyKey: `compensate:${eff.idempotencyKey}:v${targetVersion}:f${rollbackFencing}`,
-          txId: eff.txId,
-          domain: eff.domain,
-          tenantId: eff.tenantId,
-          version: eff.version,
-          fencingToken: rollbackFencing,
-          effectName: eff.effectName,
-          isCompensation: true,
-          payload: {
-            ...structuredClone(eff.payload),
-            rollbackToVersion: targetVersion,
-            rollbackFencingToken: rollbackFencing,
-            rollbackReason: reason,
-            rolledBackBy: actor.userId,
-          },
-          status: 'pending',
-          attempts: 0,
-          maxAttempts: eff.maxAttempts,
-          createdAt: nowRollback,
-          updatedAt: nowRollback,
-        };
-        this.store.saveOutboxEffect(compensation);
-      }
+    if ((this.driver as { storeBackedVersions?: boolean }).storeBackedVersions !== true) {
+      this.store.saveVersion(this.driver.domain, afterVersion, restored);
+    }
+    this.store.saveWatermark?.({
+      domain: this.driver.domain,
+      tenantId: actor.tenantId,
+      currentVersion: afterVersion,
+      lastFencingToken: rollbackFencing,
+      activeSpecHash: specHash,
+      casMerkleRoot: this.lastCasMerkleRoot,
+      updatedAt: nowRollback,
     });
 
-    return restored;
+    this.txSeq += 1;
+    const rollbackTx: KernelTransaction<TState> = {
+      txId: `tx-rb-${Date.now()}-${this.txSeq}-${randomBytes(4).toString('hex')}`,
+      domain: this.driver.domain,
+      tenantId: actor.tenantId,
+      actorUserId: actor.userId,
+      mode: 'rollback',
+      goal: reason,
+      sourceCode: `rollback:v${prevVersion}->v${targetVersion}`,
+      params: { targetVersion, revertedFromVersion: prevVersion },
+      baseVersion: prevVersion,
+      nextVersion: afterVersion,
+      status: 'committed',
+      requiresApproval: false,
+      validation: { ok: true, issues: [] },
+      beforeState: (this.driver.getVersionState(prevVersion) ?? restored) as TState,
+      afterState: restored,
+      diffPaths: [],
+      tokensUsed: 0,
+      fencingToken: rollbackFencing,
+      createdAt: nowRollback,
+      updatedAt: nowRollback,
+    };
+    const written = [rollbackTx];
+    this.store.saveTransaction(rollbackTx);
+
+    for (const tx of this.store.loadTransactions<TState>(this.driver.domain)) {
+      if (
+        tx.tenantId === actor.tenantId &&
+        tx.status === 'committed' &&
+        tx.mode !== 'rollback' &&
+        tx.nextVersion > targetVersion &&
+        tx.nextVersion <= prevVersion
+      ) {
+        tx.status = 'rolled_back';
+        tx.updatedAt = nowRollback;
+        this.store.saveTransaction(tx);
+        written.push(tx);
+      }
+    }
+
+    const effects = this.store.loadOutboxEffects(this.driver.domain, { tenantId: actor.tenantId });
+    const effectKey = (e: OutboxEffectRecord): string => `${e.txId}\n${e.effectName}`;
+    const compensated = new Set(effects.filter((e) => e.isCompensation).map(effectKey));
+    for (const eff of effects) {
+      if (eff.isCompensation || eff.version <= targetVersion || eff.version > prevVersion) continue;
+      if (eff.status === 'pending' || eff.status === 'failed_retryable' || eff.status === 'dispatching') {
+        eff.status = 'dead_letter';
+        eff.lastError = 'CANCELLED_BY_FENCED_ROLLBACK';
+        eff.updatedAt = nowRollback;
+        this.store.saveOutboxEffect(eff);
+      } else if (eff.status === 'delivered') {
+        this.enqueueCompensation(eff, compensated.has(effectKey(eff)), rollbackFencing, {
+          rollbackToVersion: targetVersion,
+          rollbackFencingToken: rollbackFencing,
+          rollbackReason: reason,
+          rolledBackBy: actor.userId,
+        });
+      }
+    }
+    return written;
+  }
+
+  /** 每筆正向副作用終身只排一次補償（含舊鍵格式、待派發與 dead_letter 的紀錄） */
+  private enqueueCompensation(
+    eff: OutboxEffectRecord,
+    alreadyCompensated: boolean,
+    fencingToken: number | undefined,
+    extraPayload: Record<string, unknown>,
+  ): void {
+    if (!this.hasCompensatorForEffect(eff.effectName)) return;
+    if (alreadyCompensated) return;
+    this.effectSeq += 1;
+    const now = new Date().toISOString();
+    this.store.saveOutboxEffect({
+      effectId: `eff-${Date.now()}-${this.effectSeq}-${randomBytes(3).toString('hex')}`,
+      idempotencyKey: `compensate:${eff.idempotencyKey}`,
+      txId: eff.txId,
+      domain: eff.domain,
+      tenantId: eff.tenantId,
+      version: eff.version,
+      fencingToken,
+      effectName: eff.effectName,
+      isCompensation: true,
+      payload: { ...structuredClone(eff.payload), ...extraPayload },
+      status: 'pending',
+      attempts: 0,
+      maxAttempts: eff.maxAttempts,
+      createdAt: now,
+      updatedAt: now,
+    });
   }
 
   /**
@@ -3118,6 +3461,7 @@ export class StateKernel<TState = unknown> {
         );
       }
 
+      tx.baseStateDigest = this.digestVersionState(tx.baseVersion);
       tx.status = 'staged';
       tx.updatedAt = new Date().toISOString();
       this.persistTx(tx);
@@ -3126,7 +3470,11 @@ export class StateKernel<TState = unknown> {
       tx.status = 'failed';
       tx.error = err instanceof Error ? err.message : String(err);
       tx.updatedAt = new Date().toISOString();
-      this.persistTx(tx);
+      try {
+        this.persistTx(tx);
+      } catch {
+        // 紀錄也寫不進去時，仍要讓呼叫端看到原本的錯誤（尤其是「結果不明」）
+      }
       throw err;
     }
   }
@@ -3257,6 +3605,7 @@ export class StateKernel<TState = unknown> {
         );
       }
 
+      tx.baseStateDigest = this.digestVersionState(tx.baseVersion);
       tx.status = 'staged';
       tx.updatedAt = new Date().toISOString();
       this.persistTx(tx);
@@ -3265,7 +3614,11 @@ export class StateKernel<TState = unknown> {
       tx.status = 'failed';
       tx.error = err instanceof Error ? err.message : String(err);
       tx.updatedAt = new Date().toISOString();
-      this.persistTx(tx);
+      try {
+        this.persistTx(tx);
+      } catch {
+        // 紀錄也寫不進去時，仍要讓呼叫端看到原本的錯誤（尤其是「結果不明」）
+      }
       throw err;
     }
   }
@@ -3344,11 +3697,48 @@ export class StateKernel<TState = unknown> {
     return this.fencingSequencer.issueNext(scope);
   }
 
+  private digestVersionState(version: number): string | undefined {
+    const state = this.driver.getVersionState(version);
+    return state === undefined ? undefined : computeCanonicalDigest(toJsonValue(state));
+  }
+
+  /**
+   * 版本號相同不代表內容相同（0.9.1 於 undo 後會重用版本號），故先前暫存的事務須再比對內容。
+   * 無摘要的舊事務改比對 beforeState（完整狀態或提交者可見範圍任一相符）；
+   * 不保留歷史的遠端驅動器由版本號與 revisionTag 把關。
+   */
+  private async assertStagedBaseUnchanged(
+    tx: KernelTransaction<TState>,
+    actor: ActorContext,
+  ): Promise<void> {
+    const full = this.driver.getVersionState(tx.baseVersion);
+    if (full === undefined) return;
+    const live = toJsonValue(full);
+    let unchanged: boolean;
+    if (tx.baseStateDigest !== undefined) {
+      unchanged = computeCanonicalDigest(live) === tx.baseStateDigest;
+    } else {
+      const before = toJsonValue(tx.beforeState);
+      unchanged =
+        isDeepStrictEqual(before, live) ||
+        isDeepStrictEqual(before, toJsonValue((await this.readDriverSnapshot(actor)).state));
+    }
+    if (!unchanged) {
+      throw new StaleTransactionError(
+        tx.txId,
+        tx.baseVersion,
+        tx.baseVersion,
+        `版本號同為 v${tx.baseVersion}，但狀態內容已與暫存時不同`,
+      );
+    }
+  }
+
   private async commitVerifiedTransaction(
     tx: KernelTransaction<TState>,
     actor: ActorContext,
     flowEffects: string[],
     incomingFencingToken?: number,
+    loadedRevision = txRevision(tx),
   ): Promise<KernelTransaction<TState>> {
     if (tx.afterState === undefined) {
       throw new Error(`事務 ${tx.txId} 缺少 afterState，無法提交`);
@@ -3370,20 +3760,24 @@ export class StateKernel<TState = unknown> {
     ) {
       throw new StaleTransactionError(tx.txId, tx.baseVersion, currentVersion);
     }
+    if (tx.status === 'staged') {
+      await this.assertStagedBaseUnchanged(tx, actor);
+    }
 
     const targetVersion = currentVersion + 1;
     const specHash = computeRulePacksDigest(this.rulePacksData);
     const now = new Date().toISOString();
+    // 提交途中任一步失敗時，事務物件須回到提交前的樣子，才能安全重試
+    const { status, baseVersion, nextVersion, fencingToken, casMerkleRoot, updatedAt } = tx;
+    const restoreTx = (): void => {
+      Object.assign(tx, { status, baseVersion, nextVersion, fencingToken, casMerkleRoot, updatedAt });
+    };
+    tx.commitClaim = undefined;
 
     if (this.driver instanceof SqliteStateDriver && this.driver.store === this.store) {
       try {
-        this.store.runAtomic(() => {
-          const latestStored = this.store.loadTransactionById?.<TState>(tx.txId);
-          if (latestStored && (latestStored.status === 'rejected' || latestStored.status === 'committed')) {
-            throw new Error(
-              `事務 ${tx.txId} 在資料庫中已處於終態 "${latestStored.status}"，拒絕重複提交或復活`,
-            );
-          }
+        this.driver.store.runAtomic(() => {
+          this.assertUnchanged(tx.txId, loadedRevision);
 
           (this.driver as SqliteStateDriver<TState>).commitStateSync(tx.afterState!, {
             version: targetVersion,
@@ -3420,9 +3814,10 @@ export class StateKernel<TState = unknown> {
             casMerkleRoot: this.lastCasMerkleRoot,
             updatedAt: now,
           });
-          this.enqueueCommitEffects(tx, actor, flowEffects);
+          this.saveOutboxRecords(this.buildCommitEffects(tx, actor, flowEffects));
         });
       } catch (err) {
+        restoreTx();
         if (err instanceof RemoteVersionConflictError) {
           throw new StaleTransactionError(
             tx.txId,
@@ -3433,66 +3828,84 @@ export class StateKernel<TState = unknown> {
         throw err;
       }
     } else {
-      const latestStored = this.store.loadTransactionById?.<TState>(tx.txId);
-      if (latestStored && (latestStored.status === 'rejected' || latestStored.status === 'committed')) {
-        throw new Error(
-          `事務 ${tx.txId} 在資料庫中已處於終態 "${latestStored.status}"，拒絕重複提交或復活`,
-        );
-      }
-
+      // 驅動器提交需要 await：先佔用事務，期間其他決策與提交一律拒絕
+      const releaseClaim = this.claimForCommit(tx, loadedRevision);
+      let mayBeApplied = true;
       try {
-        await this.driver.commitState(tx.afterState, {
-          version: targetVersion,
-          actor,
-          summary: tx.goal,
-          approvedBy: tx.approval?.approvedBy,
-          expectedRevisionTag: tx.baseRevisionTag,
-        });
-      } catch (err) {
-        if (err instanceof RemoteVersionConflictError) {
-          throw new StaleTransactionError(
-            tx.txId,
-            tx.baseVersion,
-            err.actualVersion ?? currentVersion,
-          );
+        try {
+          await this.driver.commitState(tx.afterState, {
+            version: targetVersion,
+            actor,
+            summary: tx.goal,
+            approvedBy: tx.approval?.approvedBy,
+            expectedRevisionTag: tx.baseRevisionTag,
+          });
+        } catch (err) {
+          if (err instanceof RemoteVersionConflictError) {
+            mayBeApplied = false;
+            throw new StaleTransactionError(
+              tx.txId,
+              tx.baseVersion,
+              err.actualVersion ?? currentVersion,
+            );
+          }
+          mayBeApplied = !this.knownNotCommitted(targetVersion);
+          throw err;
         }
-        throw err;
+
+        try {
+          const effectiveFencing = this.allocateFencingTokenForCommit(
+            scope,
+            actor.tenantId,
+            targetVersion,
+            specHash,
+            incomingFencingToken,
+          );
+
+          tx.baseVersion = currentVersion;
+          tx.nextVersion = targetVersion;
+          tx.fencingToken = effectiveFencing;
+          if (this.lastCasMerkleRoot) {
+            tx.casMerkleRoot = this.lastCasMerkleRoot;
+          }
+          tx.status = 'committed';
+          tx.updatedAt = now;
+
+          const effects = this.buildCommitEffects(tx, actor, flowEffects);
+          persistCommittedTransactionAtomically({
+            store: this.store,
+            driver: this.driver,
+            targetVersion,
+            tx,
+            watermark: {
+              domain: this.driver.domain,
+              tenantId: actor.tenantId,
+              currentVersion: targetVersion,
+              lastFencingToken: effectiveFencing,
+              activeSpecHash: specHash,
+              casMerkleRoot: this.lastCasMerkleRoot,
+              updatedAt: now,
+            },
+            persistTx: (record) => this.persistTx(record),
+            enqueueEffects: () => this.saveOutboxRecords(effects),
+          });
+        } catch (err) {
+          // 記憶體狀態沒有交易可回滾：撤回剛寫入的版本，避免呼叫端重試時套用兩次
+          if (
+            this.driver instanceof InMemoryStateDriver &&
+            this.driver.commitState === InMemoryStateDriver.prototype.commitState
+          ) {
+            this.driver.revertUncommitted(targetVersion);
+            mayBeApplied = false;
+            restoreTx();
+          }
+          throw err;
+        }
+      } catch (err) {
+        throw mayBeApplied ? unknownOutcomeError(tx, err) : err;
+      } finally {
+        releaseClaim(mayBeApplied);
       }
-
-      const effectiveFencing = this.allocateFencingTokenForCommit(
-        scope,
-        actor.tenantId,
-        targetVersion,
-        specHash,
-        incomingFencingToken,
-      );
-
-      tx.baseVersion = currentVersion;
-      tx.nextVersion = targetVersion;
-      tx.fencingToken = effectiveFencing;
-      if (this.lastCasMerkleRoot) {
-        tx.casMerkleRoot = this.lastCasMerkleRoot;
-      }
-      tx.status = 'committed';
-      tx.updatedAt = now;
-
-      persistCommittedTransactionAtomically({
-        store: this.store,
-        driver: this.driver,
-        targetVersion,
-        tx,
-        watermark: {
-          domain: this.driver.domain,
-          tenantId: actor.tenantId,
-          currentVersion: targetVersion,
-          lastFencingToken: effectiveFencing,
-          activeSpecHash: specHash,
-          casMerkleRoot: this.lastCasMerkleRoot,
-          updatedAt: now,
-        },
-        persistTx: (record) => this.persistTx(record),
-        enqueueEffects: () => this.enqueueCommitEffects(tx, actor, flowEffects),
-      });
     }
 
     if (tx.mode === 'agent_code') {
@@ -3505,11 +3918,17 @@ export class StateKernel<TState = unknown> {
     return tx;
   }
 
-  private enqueueCommitEffects(
+  private saveOutboxRecords(records: OutboxEffectRecord[]): void {
+    for (const record of records) {
+      this.store.saveOutboxEffect(record);
+    }
+  }
+
+  private buildCommitEffects(
     tx: KernelTransaction<TState>,
     actor: ActorContext,
     flowEffects: string[],
-  ): void {
+  ): OutboxEffectRecord[] {
     const items = new Map<
       string,
       { effectName: string; payload: Record<string, unknown>; maxAttempts: number }
@@ -3542,11 +3961,11 @@ export class StateKernel<TState = unknown> {
       }
     }
 
-    for (const item of items.values()) {
+    return Array.from(items.values(), (item) => {
       this.effectSeq += 1;
       const now = new Date().toISOString();
       const record: OutboxEffectRecord = {
-        effectId: `eff-${Date.now()}-${this.effectSeq}`,
+        effectId: `eff-${Date.now()}-${this.effectSeq}-${randomBytes(3).toString('hex')}`,
         idempotencyKey: `${tx.txId}:${item.effectName}`,
         txId: tx.txId,
         domain: tx.domain,
@@ -3570,8 +3989,8 @@ export class StateKernel<TState = unknown> {
         createdAt: now,
         updatedAt: now,
       };
-      this.store.saveOutboxEffect(record);
-    }
+      return record;
+    });
   }
 
   private async observeAndMaybeCrystallize(
@@ -4316,6 +4735,109 @@ export class StateKernel<TState = unknown> {
     archiveBoundLessonsOnRetire?: boolean;
   }): Promise<ProbationAblationReport> {
     return runProbationAblationInEngine(this.getEvolutionEngineContext(), options);
+  }
+
+  private atomic<T>(fn: () => T): T {
+    return this.store.runAtomic ? this.store.runAtomic(fn) : fn();
+  }
+
+  private assertDecidable(
+    tx: KernelTransaction<TState>,
+    action: TxAction,
+    principalKind?: ActorContext['principalKind'],
+  ): void {
+    const refusal = decisionRefusal(tx, action, principalKind);
+    if (refusal) throw new TransactionDecisionError(refusal.code, refusal.message);
+  }
+
+  /** 須在 atomic() 內呼叫：等待期間有人開始提交過，就不能用先前讀到的結果判斷 */
+  private assertClaimUnchanged(latest: KernelTransaction<TState>, seen: KernelTransaction<TState>): void {
+    if (latest.commitClaim?.holder !== seen.commitClaim?.holder) {
+      throw new TransactionDecisionError('TX_CONCURRENT_UPDATE', `事務 ${latest.txId} 在處理期間曾開始提交，請重新讀取後再試`);
+    }
+  }
+
+  /** 須在 atomic() 內呼叫：儲存中的事務自讀取後被別人改過就拒絕寫回 */
+  private assertUnchanged(txId: string, loadedRevision: string): KernelTransaction<TState> | undefined {
+    const stored = this.store.loadTransactionById?.<TState>(txId);
+    if (!stored) return undefined;
+    if (stored.status === 'rejected' || stored.status === 'committed') {
+      throw new TransactionDecisionError(
+        'TX_CONCURRENT_UPDATE',
+        `事務 ${txId} 在資料庫中已處於終態 "${stored.status}"，拒絕重複提交或復活`,
+      );
+    }
+    if (stored.commitClaim && stored.commitClaim.expiresAt > Date.now()) {
+      throw new TransactionDecisionError('TX_COMMIT_IN_PROGRESS', `事務 ${txId} 正在提交中`);
+    }
+    if (txRevision(stored) !== loadedRevision) {
+      throw new TransactionDecisionError(
+        'TX_CONCURRENT_UPDATE',
+        `事務 ${txId} 在處理期間已被其他呼叫或行程變更，請重新讀取後再試`,
+      );
+    }
+    return stored;
+  }
+
+  /** 提交拋錯後能否確定沒生效：只有內建的本機驅動器不會有遲到的寫入 */
+  private knownNotCommitted(targetVersion: number): boolean {
+    const { commitState } = this.driver;
+    // 記憶體驅動器只會在寫入前拋錯
+    if (commitState === InMemoryStateDriver.prototype.commitState) return true;
+    if (commitState !== SqliteStateDriver.prototype.commitState) return false;
+    try {
+      return this.driver.getCurrentVersion() < targetVersion;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 佔用事務供非原子的驅動器提交；回傳解除函式（提交成功時紀錄已覆寫，解除為無作用）。
+   * 變更可能已生效卻沒有記錄到時，留下已過期的標記，之後的駁回與重算才不會當作沒發生。
+   */
+  private claimForCommit(
+    tx: KernelTransaction<TState>,
+    loadedRevision: string,
+  ): (mayBeApplied: boolean) => void {
+    const { txId } = tx;
+    const holder = `${this.leaseHolderId}-${randomBytes(4).toString('hex')}`;
+    const write = (): boolean =>
+      this.atomic(() => {
+        const stored = this.store.loadTransactionById?.<TState>(txId);
+        if (stored?.commitClaim?.holder !== holder) return false;
+        this.store.saveTransaction({ ...stored, commitClaim: { holder, expiresAt: Date.now() + COMMIT_CLAIM_MS } });
+        return true;
+      });
+    let earlier: string | undefined;
+    const claimed = this.atomic(() => {
+      const stored = this.assertUnchanged(txId, loadedRevision);
+      earlier = stored?.commitClaim?.holder;
+      if (stored) {
+        this.store.saveTransaction({ ...stored, commitClaim: { holder, expiresAt: Date.now() + COMMIT_CLAIM_MS } });
+      }
+      return Boolean(stored);
+    });
+    if (!claimed) {
+      // 直接提交的事務還沒存檔，沒有標記可解除
+      return () => {};
+    }
+    const stop = keepRenewing(write, COMMIT_CLAIM_MS);
+    return (mayBeApplied) => {
+      stop();
+      try {
+        this.atomic(() => {
+          const stored = this.store.loadTransactionById?.<TState>(txId);
+          if (stored?.commitClaim?.holder === holder) {
+            // 這次確定沒生效，不代表更早那次也沒有：先前留下的標記要還原
+            const left = mayBeApplied ? holder : earlier;
+            this.store.saveTransaction({ ...stored, commitClaim: left ? { holder: left, expiresAt: 0 } : undefined });
+          }
+        });
+      } catch {
+        // 解除失敗不可蓋掉提交本身的錯誤；佔用標記到期後自動失效
+      }
+    };
   }
 
   private persistTx(tx: KernelTransaction<TState>): void {

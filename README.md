@@ -18,7 +18,7 @@
 
 <p>
   <a href="https://github.com/Lin830326/state-loop/releases/latest"><img src="https://img.shields.io/github/v/release/Lin830326/state-loop?color=0b7285" alt="Latest Release"/></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D22.12%20%7C%2024-339933?logo=node.js&logoColor=white" alt="Node >= 22.12 | 24"/></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/Node-%3E%3D22.13%20%7C%2024-339933?logo=node.js&logoColor=white" alt="Node >= 22.13 | 24"/></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"/></a>
   <a href="src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite%20WAL-blue" alt="Persistence: node:sqlite WAL"/></a>
@@ -33,7 +33,7 @@
 
 ---
 
-> **100% user-space Node.js `>= 22.12` / `24` · Zero npm dependencies (`dependencies: {}`, `devDependencies: {}`) · Zero GPU · 100% local.**  
+> **100% user-space Node.js `>= 22.13` / `24` · Zero npm dependencies (`dependencies: {}`, `devDependencies: {}`) · Zero GPU · 100% local.**  
 > Pick your landing path: **(1) Coding Agent Shield** (`npx state-loop init | mcp | hook | audit-skill | ui` with a **12-tool** multi-process SQLite MCP server), or **(2) 5-line App Tool Firewall** (`guardTool()` / `createToolFirewall()`) for Node.js, ERP, and MCP backends.
 
 **Give this to your coding agent** (Claude Code, Cursor, Codex, Antigravity, Gemini CLI):
@@ -55,8 +55,37 @@ npx state-loop audit-skill ./path/to/skill
 npx state-loop init --agent claude-code
 
 # 4. Inspect live diffs, blocked tool calls, VeteranLessons & click 1-Second Undo locally (127.0.0.1 + CSRF)
-npx state-loop ui --db ./.state-loop/kernel.sqlite
+npx state-loop ui --db ./.state-loop/kernel.sqlite   # open the printed URL (carries a launch token); add --approver <id> to allow approve/reject
 ```
+
+**Approving a staged transaction.** Start the Inspector with `--approver <your-id>` and open the printed URL. Every transaction waiting for approval is listed first, with its goal and each changed top-level key (`before → after`), and has **Approve** and **Reject** buttons; both ask for confirmation. The approver is the id given on the command line (the person who created a transaction cannot decide on it). Approving only records the approval: the application that staged the change still calls `kernel.commitTransaction(txId, actor)`. `alang_flow` stages are advanced by the application, not by these buttons.
+
+#### What the PreToolUse hook does (and does not do)
+
+It is a **deny list, not a security boundary**: it recognises known dangerous shapes in command text and file paths. Keep permission prompts on, and isolate untrusted agents in a real sandbox or container.
+
+- **Silent unless it blocks.** When no rule matches, the hook prints nothing and exits 0, so your agent's own permission prompts still apply. It never answers `allow`.
+- **What it looks for:** recursive deletes of root, home, system or out-of-workspace folders; `git push --force`, `git reset --hard`, `git clean -f`, `git checkout/restore -- .`; a download or base64 decode piped into a shell or interpreter; encoded PowerShell, `dd` to a device, `mkfs`; reading, overwriting or uploading `.env`, SSH, cloud and package-manager credential files; file tools that write outside the workspace.
+- **Guard settings** (`.claude/settings*.json`, `.git/hooks`, `.state-loop/project.json`, `.cursor/hooks.json`, `.codex/hooks.json`, `.codex/config.toml`, `.agents/hooks.json`, `.gemini/settings.json`): denied when a file tool writes them, or when a shell command that is not a known read-only one names them or their folder (redirects, copy, move, delete, download, sync, extract into it, `git checkout`/`restore`, `cd` into the folder first, inline `node -e` / `python -c` code). Naming the folder is allowed for `mkdir` and for commands that only read from it (listing, copying or archiving out of it).
+- **Text is not a command:** quoted arguments are treated as text. A quoted-delimiter heredoc, including the `"$(cat <<'EOF' … )"` form, is data only when every command on the line just moves text (`cat`, `tee`, `echo`, `git commit`, `gh pr create`, `ls`, `mkdir` and a few more) and every file it writes is a document or source file. One other command on the line, such as `bash`, `npm` or `sudo`, and the heredoc is scanned too; put it in a separate call.
+- **Not detected:** variables and aliases, scripts written to disk and run later, paths built at run time, `find`/`xargs` pipelines that receive file names, readers it does not know (`sort`, `nl`, shell redirection into a variable), database and cloud CLIs, and many other routes.
+- **Limits:** commands and paths above 512 KiB or 60,000 words, a path above 4096 characters or 256 segments (8192 segments in total), and arguments nested more than 64 deep are denied.
+- **Failures:** bad input, bad flags or an unusable audit database give a `deny` (exit 2 if no JSON can be written).
+- **Several directories:** repeat `--workspace` or use `--add-dir <dir>`.
+
+#### Hook setup per agent
+
+`state-loop init --agent <name>` prints the snippet, the file it goes in (`hookConfigFile`) and the limits (`notes`). `init` refuses paths containing `$`, a backtick, quotes or `%` (`E_INIT_UNSAFE_PATH`).
+
+| `--agent` | File | If the hook crashes or times out | Status |
+| :--- | :--- | :--- | :--- |
+| `claude-code` | `.claude/settings.json` | blocked with `onFailure: "block"` (2.1.295+), otherwise allowed | written from the documentation |
+| `codex` | `.codex/hooks.json` | allowed | **unverified**: trust the hook with `/hooks` first |
+| `cursor` | `.cursor/hooks.json` | allowed (`failClosed` is not set, because a silent hook would then block everything) | **unverified**; shell and MCP calls only |
+| `gemini` | `.gemini/settings.json` | allowed | **unverified** |
+| `antigravity` | `.agents/hooks.json` | allowed | **unverified** |
+
+"Unverified" means the snippet follows the vendor's published hook documentation but has not been run inside that product. After installing, check that `git reset --hard` in an empty folder is blocked.
 
 #### Path 2 — For Node.js / TypeScript AI Backends (5-Line Tool Firewall)
 
@@ -66,21 +95,64 @@ import { createToolFirewall } from 'state-loop/firewall';
 const firewall = createToolFirewall({
   dbPath: './.state-loop/erp.sqlite',
   approvalThreshold: { field: 'amount', maxWithoutApproval: 10_000 },
+  // Approver identity comes from your login system, never from the caller
+  authenticateApprover: async (sessionToken) => {
+    const user = await auth.verifySession(sessionToken);
+    return user?.canApproveOrders ? { approverId: user.id } : null;
+  },
 });
 
-export const updateOrder = firewall.guardTool({
-  name: 'update_order',
+export const payInvoice = firewall.guardTool({
+  name: 'pay_invoice',
   inputSchema: {
-    orderId: { type: 'string', pattern: '^PO-[0-9]{4,8}$' },
+    invoiceNo: { type: 'string', pattern: '^INV-[0-9]{4,8}$' },
     amount: { type: 'number', min: 1, max: 500_000 },
     emailBody: { type: 'string', untrusted: true }, // CaMeL-masked into opaque Vault ref
   },
-  execute: async (safeInput) => db.updateOrder(safeInput),
-  compensate: async (receipt) => db.restoreOrder(receipt.result.before),
+  // Required for writes: same key = same request (runs once), new key = new request.
+  // Use 'caller' instead when only the caller knows the request number (meta.idempotencyKey).
+  idempotencyKey: (safeInput) => `invoice:${safeInput.invoiceNo}`,
+  // Pass the key on: if this process is suspended past its lease, the bank still refuses a second payment
+  execute: (safeInput, ctx) => bank.pay(safeInput.invoiceNo, safeInput.amount, ctx.idempotencyKey),
+  // Asks the bank what happened when a process died or a call timed out
+  reconcile: (receipt) => bank.findPayment(receipt.idempotencyKey),
+  // receipt.result is undefined when an operator recorded the outcome by hand
+  compensate: (receipt) => bank.refund(receipt.idempotencyKey),
 });
 // Blocks extra keys / __proto__ / NaN / taint copy; enforces Z3-compiled gate;
 // deduplicates retries via SQLite UNIQUE idempotency_key; returns 1-second undoToken.
+
+const paid = await payInvoice(modelArguments, { actorId: session.userId });
+
+// Over the threshold -> status 'pending_approval'; a different, logged-in person releases it:
+await payInvoice.approveAndExecute(txId, approverSessionToken);
+
+// Outcome unknown and no reconcile()? Check with the bank, then record what really happened:
+firewall.listUnresolvedEffects();
+await firewall.resolveEffect({ effect: txId, outcome: 'executed', reason: 'bank statement 07-03' }, approverSessionToken);
 ```
+
+**Upgrading a ledger from 0.9.x:** stop every process that uses the file, back it up, then start the new version. The first open converts the file, and 0.9.x can no longer record new actions in it. Old records have no business key. If your `idempotencyKey` function can compute one from the old input, this happens by itself (keep reading the old field name if you rename a field). Otherwise a call that may repeat an old one stops with `E_LEGACY_EFFECT_AMBIGUOUS` and names the old record. Answer with `resolveEffect({ effect, outcome, idempotencyKey, reason }, credential)`:
+
+| `outcome` | Meaning |
+| :--- | :--- |
+| `assign_key` | It is the old request. It will not run again. |
+| `separate_request` | This key is a new request. Send it again; other keys are still checked. |
+| `retire_legacy` | No request from before the upgrade will be sent again. The tool stops checking old records. |
+
+#### Persisting kernel state
+
+```ts
+import { createGuardedKernel } from 'state-loop';
+
+// With dbPath, state and audit records share one SQLite store (safe across processes).
+const { kernel, close } = await createGuardedKernel({
+  initialState: { items: [] },
+  dbPath: './.state-loop/kernel.sqlite',
+});
+```
+
+Wiring `StateKernel` by hand: pair a file-backed store with `SqliteStateDriver`. `InMemoryStateDriver` plus a persistent store throws `E_VOLATILE_STATE_WITH_PERSISTENT_STORE`, because concurrent processes would silently lose committed changes. `allowVolatileState: true` opts out, for a single process that only needs lessons and actions to persist.
 
 ### Subpath Exports (Modular Zero-Dependency Surface)
 
@@ -127,13 +199,13 @@ Verified live on `qwen3:30b-a3b` with Ed25519-signed receipts (full scripts & da
 
 ## Get started (30 seconds)
 
-Requires **Node >= 24** only. (`alang` on `PATH` is optional and only needed for `spec:check` / `spec:build`.)
+Requires **Node >= 24** only. (`alang` is optional: the core runs without it; `.alang` rule packs, `alang_flow` governance and `spec:check` / `spec:build` need **alang >= 2.4.1** on `PATH`.)
 
 ```bash
 # 1. Run pure Node 24 core test suite (zero external binaries needed)
 npm run test:core
 
-# 2. Run all 38 test files (178 tests, including optional alang Z3 suites)
+# 2. Run every test file (needs z3 and alang >= 2.4.1; without them use npm run test:node)
 npm test
 
 # 3. Run the 6-case offline ERP security & 0-token mechanism verification (pure Node 24, 0 API keys)
@@ -164,7 +236,7 @@ Add `state-loop` to any MCP-compatible desktop client or multi-CLI agent runner 
 
 > If your host runs inside a strict outer OS/container sandbox that blocks Node `worker_threads`, verify with `sl_probe_sandbox` and optionally set `"SL_SANDBOX_FALLBACK": "vm_isolated_fallback"` in `env`.
 
-Optional formal spec checks (when `alang` + Z3 MIT are installed):
+Optional formal spec checks (when `alang` >= 2.4.1 and Z3 (MIT) are installed). `human` / `verifier` gates in an `.alang` flow only open for a principal the host declared (`ActorContext.principalKind`, default `'agent'`) or proved with a trusted `CapabilityToken`:
 
 ```bash
 npm run spec:check   # Compile-time Z3 verification on specs/run_lifecycle.alang
@@ -255,7 +327,7 @@ For teams auditing the underlying formal and statistical primitives inside `src/
 | Script | Purpose |
 | :--- | :--- |
 | `npm run test:core` | Run pure Node 24 core test suites (zero external binaries required) |
-| `npm test` | Run all 41 `node:test` suites (189 tests) |
+| `npm test` | Run every `node:test` file (needs `z3` and `alang >= 2.4.1`) |
 | `npm run oss:check` | Run open-source release hygiene scan (license, zero deps, no private docs/paths/secrets) |
 | `npm run demo:security` | Run the 6-case offline ERP security & 0-token mechanism verification (`--step`, `--json`, `--no-alang`) |
 | `npm run demo:security:live` | Run the 36-case live LLM red-team benchmark (`--model`, `--base-url`, `--out`; Ollama / OpenAI / Gemini) |

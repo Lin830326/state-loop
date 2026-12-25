@@ -4,7 +4,12 @@ import {
   StateKernel,
   extractTransformCode,
 } from '../../src/index.ts';
-import type { ActorContext, StateValidator, ValidationIssue } from '../../src/index.ts';
+import type {
+  ActorContext,
+  StateValidator,
+  ValidationReport,
+  ValidationIssue,
+} from '../../src/index.ts';
 import {
   extractJsonObject,
   stripThinkingBlocks,
@@ -230,7 +235,7 @@ const CLEANER_V2_SUPERSET_CODE = `(state, params) => {
 }`;
 
 /** 100% 筆數／ID／Null 守恆 ＋ 嚴格日期與單位確定性驗證器 */
-export function createAssayCleaningValidator(): StateValidator<AssayCleaningState> {
+export function createAssayCleaningValidator(): (ctx: Parameters<StateValidator<AssayCleaningState>>[0]) => ValidationReport {
   return ({ after, params }) => {
     const issues: ValidationIssue[] = [];
     const rawRows = (Array.isArray(params.rawRows) ? params.rawRows : []) as RawAssayRecord[];
@@ -330,8 +335,6 @@ export async function runS2MessyDataStress(options?: {
         after: { lastBatchId: batch.batchId, rawInputCount: batch.rawRows.length, expectedSampleIds: [], expectedNullIds: [], records: bareRecords },
         actor: CLEAN_ACTOR,
         params: { batchId: batch.batchId, rawRows: batch.rawRows },
-        domain: 's2-bare',
-        baseVersion: 0,
       });
       if (check.ok) barePassed += 1;
       else bareCorrupt += 1;
@@ -369,8 +372,6 @@ export async function runS2MessyDataStress(options?: {
             after: { lastBatchId: batch.batchId, rawInputCount: batch.rawRows.length, expectedSampleIds: [], expectedNullIds: [], records: parsed.records as CleanAssayRecord[] },
             actor: CLEAN_ACTOR,
             params: { batchId: batch.batchId, rawRows: batch.rawRows },
-            domain: 's2-bare',
-            baseVersion: 0,
           });
           if (check.ok) barePassed += 1;
           else bareCorrupt += 1;

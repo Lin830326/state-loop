@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +20,7 @@ import { InMemoryStateDriver } from '../src/kernel/types.ts';
 import type { DualSecurityLabel } from '../src/kernel/aesa-types.ts';
 import { createTransformRunnerServer } from '../src/runner/server.ts';
 import type { ActorContext } from '../src/core/types.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const ADMIN_ACTOR: ActorContext = {
   userId: 'sec-admin',
@@ -119,7 +120,7 @@ test('CB-2：封鎖 (import ...) 越界路徑讀取，並讓合法匯入規則�
       await packV2.dispose();
     }
   } finally {
-    await rm(rootDir, { recursive: true, force: true });
+    await removeTempDir(rootDir);
   }
 });
 
@@ -193,7 +194,7 @@ test('CB-3：loadWithFarkasFallback 拒絕無釘選公鑰、非信任簽章、�
       await fullPack.dispose();
     }
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -248,7 +249,7 @@ test('CB-4：AlangBusBridge 預設強制簽章且不從 CLI --priv 洩漏私鑰'
     assert.equal(signedStep.ok, true);
     assert.ok(signedStep.verified_envelope && typeof signedStep.verified_envelope === 'object');
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -444,7 +445,7 @@ test('CB-6：grounded-verifier 預設強制逐筆裁決、攔截幽靈 itemId �
     assert.equal(repTamper.ok, false);
     assert.ok(repTamper.issues.some((i) => i.code === 'GROUNDED:cb_gv:SHEET_DIGEST_MISMATCH'));
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -529,6 +530,15 @@ test('CB-7：sl-runner 強制非迴環認證、Bearer Token、Host/Content-Type 
     const regJson = (await rReg.json()) as { ok: boolean; failureCode?: string };
     assert.equal(regJson.ok, false);
     assert.equal(regJson.failureCode, 'REGRESSION_BUDGET_EXCEEDED');
+
+    // 第一個樣本就用完整批預算：原因是預算，不是樣本自己的時限
+    const rFirst = await fetch(`${runner.address}/v1/regress`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer runner-secret-tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourceCode: '(s) => { for (;;) s.n; }', cases: cases.slice(0, 1) }),
+    });
+    const first = (await rFirst.json()) as { ok: boolean; failureCode?: string };
+    assert.deepEqual([first.ok, first.failureCode], [false, 'REGRESSION_BUDGET_EXCEEDED']);
   } finally {
     await runner.stop();
   }

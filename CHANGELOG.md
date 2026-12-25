@@ -4,6 +4,97 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [0.10.0] - Unreleased
+
+Fixes defects that could run an outside action twice, lose a committed change, or skip a permission prompt. Several fixes change an API. Each change fails with an error code instead of silently behaving differently.
+
+### Breaking changes
+
+**Tool Firewall**
+- Tools that write must declare `idempotencyKey`: a function of the input, or `'caller'` when every call passes `meta.idempotencyKey`. Otherwise registration throws `E_IDEMPOTENCY_KEY_REQUIRED`. Read-only tools set `readOnly: true`. The automatic content-hash key is gone, because it could not tell a resend from a second order with the same content.
+- The same key with different content is refused (`E_IDEMPOTENCY_KEY_REUSED`), and an undone key stays closed. A key whose action is confirmed as not executed can be corrected and sent again.
+- `approveAndExecute(txId, credential)` passes the credential to the new `authenticateApprover` option. `meta.humanApproved` and `meta.approvedBy` are refused, the requester cannot approve, and actions that need approval must carry `meta.actorId` (`E_ACTOR_REQUIRED`).
+- Drafts of another tenant, domain or tool are not visible. A draft whose content or key no longer matches what was submitted is refused (`E_DRAFT_CONTENT_CHANGED`).
+
+**MCP server and Inspector**
+- `sl_commit` and `sl_undo` require `expectedVersion`, the version you read. `forceOverwrite` is removed.
+- Every Inspector page and API needs the launch token in the printed URL. Approving needs `--approver <id>`, `decision` must be exactly `approve` or `reject`, and `/api/approve` requires `expectedRevision` (the `revision` in `/api/overview`), so a transaction that was recalculated in the meantime is not approved unseen. `/api/undo` requires `expectedVersion`.
+
+**PreToolUse hook**
+- The hook prints nothing when no rule matches. Earlier versions answered `allow`, which skipped the agent's own permission prompts.
+- Bad input, unknown flags and internal errors deny. So do inputs that are too large to scan in time (`E_HOOK_INPUT_TOO_LARGE`) and shell or MCP events without content (`E_HOOK_NOTHING_TO_INSPECT`).
+- Writes to the hook and settings files of the supported agents, `.git/hooks/**` and `.state-loop/project.json` are denied, also from the shell. The hook is a deny list, not a security boundary.
+- Claude Code output has no top-level `decision` or `reason` any more; read `hookSpecificOutput.permissionDecision`.
+- `init --agent cursor`, `codex` and `antigravity` print a different snippet, and Gemini CLI has its own `--agent gemini`. Print the snippet again and replace the old one: the Cursor hook of 0.9.4 let every shell and MCP call through. These four follow the published hook documentation and have not been run inside the products.
+- `init` refuses workspace paths that a shell would rewrite (`E_INIT_UNSAFE_PATH`).
+
+**Kernel, A-Lang and runtime**
+- `InMemoryStateDriver` with a file-backed store throws `E_VOLATILE_STATE_WITH_PERSISTENT_STORE`. Use `SqliteStateDriver` or `createGuardedKernel({ dbPath })`; `allowVolatileState: true` opts out.
+- Committing a staged transaction whose base content has changed throws `StaleTransactionError`, even when the version number is the same.
+- `approveTransaction()` refuses an actor with `principalKind: 'agent'` (`E_AGENT_APPROVAL_FORBIDDEN`). A second approval throws `TX_ALREADY_DECIDED`; an approved transaction can still be rejected until it is committed.
+- Decisions and commits that collide throw `TransactionDecisionError` (`TX_NOT_STAGED`, `TX_CONCURRENT_UPDATE`, `TX_COMMIT_IN_PROGRESS`) instead of a plain `Error`. `undo()` throws `StaleTransactionError` when the version changes while it runs. When a commit through a state driver outside the kernel's store ends without a known result (a timeout, a lost response, a failed record), the transaction keeps that mark: `rebaseTransaction()` throws `TX_COMMIT_OUTCOME_UNKNOWN` once the version has moved, and a rejection always closes it as `failed`, because the change may be applied or may still arrive. The commit itself throws the same code, and in `direct_tx` mode `fulfill()` stops with it instead of planning and committing again. It also no longer repeats a committed change because an execution trace, a usage count or the record of a failure could not be stored.
+- A `SqliteStateDriver` that shares the kernel's store must override `rollbackStateSync` instead of `rollbackState` (`E_ROLLBACK_OVERRIDE_UNSUPPORTED`). Compensation keys are now `compensate:<forward key>`.
+- `sl_undo` refuses a `targetVersion` that is not an integer of 0 or more (`E_INVALID_TARGET_VERSION`) instead of undoing one step.
+- In workspaces with untrusted fields, errors returned to the agent carry only codes; the full text stays in the stored transaction.
+- `alang >= 2.4.1` is required for A-Lang features (`E_ALANG_VERSION_UNSUPPORTED`). `human` and `verifier` gates accept only the host-supplied `ActorContext.principalKind` or a verified `CapabilityToken`.
+- `ArrayBuffer` allocations count toward `maxMemoryMb`; `WebAssembly.Memory` is refused inside transforms.
+- `maxMemoryMb` is now the allowance of the transform itself. The worker's heap limit adds what the input and output need, about 60 MB by default and up to 1-2 GB for states near 10 MiB made of many small objects. Take this into account when you set a container memory limit.
+- A state that could be written can always be read again: input and output share one size rule. States and `params` above the limit are refused (`RUNTIME_INPUT_LIMIT_EXCEEDED`, `RUNTIME_OUTPUT_LIMIT_EXCEEDED`); an older oversized state can still be read by a transform that makes it smaller.
+- TypeScript: declarations match the source. The loose index signatures are gone from option and result types, so a misspelled member is a compile error, and the constructors of `AlangRulePack` and `SandboxRunner` are private.
+- `sl_init_project` refuses an initial state that a transform could not read, and the runner accepts request bodies up to 24 MiB.
+- Node.js `^22.13.0 || >=23.4.0`. Node 22.12 never loaded the package.
+
+### Upgrading
+- Stop every process that uses a ledger file, back the file up, then start 0.10.0. The first open converts the file in one transaction. A record that cannot be read stops the conversion (`E_LEDGER_MIGRATION_FAILED`) and leaves the file unchanged.
+- 0.9.x cannot record new tool actions in a converted ledger, so an old process that is still running fails before it acts.
+- Records made without a key receive one from your `idempotencyKey` function. If that is not possible, a request that may repeat an old one waits (`E_LEGACY_EFFECT_AMBIGUOUS`) for `resolveEffect()`: `assign_key` when it is the old request, `separate_request` when this key is a new one, `retire_legacy` when no request from before the upgrade will be sent again. Renamed, removed or retyped fields do not count as a difference.
+- In 0.9.1 a key was shared by all tenants, domains and tools of a file, so a later execution replaced the record of an earlier one. The conversion restores the replaced records from the transaction log. When only the key of an interrupted action is left, it needs `resolveEffect()`, and its result is never returned for another request (`E_EFFECT_CONTENT_UNKNOWN`). Two cases left no trace in the file and cannot be recognized, so check them by hand if several tenants or tools shared one 0.9.1 file: an attempt that failed with your own key when another tenant or tool used the same key later, and an attempt that was interrupted by a crash between two executions of the same key by others.
+- Downgrading is not supported for undo and rollback: releases up to 0.9.1 do not understand the append-only rollback versions, so an undo after a downgrade can restore the change that had just been undone.
+
+### Added
+- Firewall leases (`effectLeaseMs`): a running action is never reconciled or repeated by another process. After a crash, one process takes over when the lease has expired.
+- `listUnresolvedEffects()` and `resolveEffect()` to record the outcome of an action by hand, with a reason and a verified identity.
+- `reconcileTimeoutMs`, `ctx.idempotencyKey` guidance for outside systems, `SL_RUNNER_ALLOWED_HOSTS`, and `auth_token` in the Python client.
+- Approve and Reject buttons for staged transactions in the Inspector, when it is started with `--approver`.
+- Dispatch leases (`outboxLeaseMs`) in the kernel: an outside action interrupted by a crash becomes `dead_letter` with an unknown result and is not sent again.
+- CI builds the runner image and checks its health.
+- CI runs a type check, the complete suite with Z3 and A-Lang, Windows, and the lowest supported Node version.
+
+### Fixed
+- The MCP server stopped answering after one shared lesson was recorded.
+- `sl_get_context` could return a state and a version from two different reads.
+- `sl_undo` returned untrusted fields in full.
+- Crafted commands could make the hook patterns run past the hook timeout, which lets the command through; the scan is now linear and limited to 512 KiB.
+- PowerShell paths ending in a backslash hid the commands after them from the hook. Commit messages and search patterns that only mention a dangerous command are no longer blocked. Neither is a quoted heredoc, when every command in the line only moves text (`cat`, `git commit`, `gh pr create` and the like) and the target is a document or source file; anything else in the line and the text is scanned.
+- `audit-skill` downgraded scripts and referenced files inside `vendor/` and `node_modules/`.
+- A retry after a storage error could apply a change twice in memory.
+- Undo saved the restored version and its record separately, so a crash or a second process in between could bring back a change that had just been undone.
+- Undo, redo and undo again repeated a compensating action such as a refund.
+- Approve, reject, rebase, commit and flow steps from two processes could overwrite each other without an error.
+- An oversized commit or transform result ended the MCP server or runner process; it now returns an error.
+- `/v1/regress` reported `RUNTIME_TIMEOUT` when the time budget of the whole batch had run out during a case; it now reports `REGRESSION_BUDGET_EXCEEDED`.
+- The runner Docker image did not start because a source file was missing, and its Compose example had no auth token.
+- TypeScript declarations missed options and declared a method that does not exist. Interfaces and types are now copied from the source, and CI compares the rest. The Python client's `health()` reported wrong concurrency values.
+- An undo while another process committed could later restore the wrong version.
+- Lessons stored by releases before 0.9.4 were not found because the default tenant had changed.
+- On Windows, scripts of the file sandbox could not read their own folder when the temp path contained a short name such as `RUNNER~1`.
+- The hook now also denies downloads that reach an interpreter as a here-string, through `source /dev/stdin`, or as the code of `node -e`, `perl -e`, `ruby -e` and `php -r`.
+- Arguments after a substitution or `&>` belong to the command, and text around a substitution is one word: `git push origin $(git branch --show-current) --force` and `echo a >> $(pwd)/.env` are denied, `git push origin $(git remote)-fix` is not.
+- Commands inside nested quotes, `$'...'` strings, escaped backticks, `case` branches or the `${ command; }` form of bash 5.3 were hidden from the hook. When it cannot be sure where a quote or heredoc ends, it now also scans the text without regard to quotes.
+
+---
+
+## [0.9.4] - 2026-12-25
+
+### Fixed
+- Sandbox: comment, template and regex evasions of the static checks; deep JSON; SSI proxy gaps.
+- Tool Firewall: approvals stored in SQLite, atomic undo and reconcile, keys separated by tool and tenant.
+- Kernel: commits in one SQLite transaction, append-only rollback, fencing tokens that only increase.
+- Hook, skill audit, MCP and Inspector: more shell evasions covered, batch JSON-RPC, escaping and CSRF checks in the Inspector.
+- Packaging: CommonJS entry points and complete type declarations for all 8 subpaths.
+
+---
+
 ## [0.9.3] - 2026-12-24
 
 ### Security & CI Hardening

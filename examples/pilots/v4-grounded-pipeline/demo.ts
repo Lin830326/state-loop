@@ -20,6 +20,7 @@ import type {
   BatchGroundedPassSummary,
   ConsolidatedSkillPack,
 } from '../../../src/index.ts';
+import { durableState } from '../../shared/durable-state.ts';
 
 // ============================================================================
 // State-Loop v4 端到端整合 Pilot：
@@ -144,14 +145,13 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
 
     const buildKernel = () =>
       new StateKernel<PipelineState>({
-        driver: new InMemoryStateDriver<PipelineState>({
+        ...durableState<PipelineState>({
           domain: 'v4-publishing-alpha',
           initialState: { batchSeq: 0, assets: [] },
-        }),
+        }, dbPath),
         governanceMode: 'direct_tx',
         rulePacks: [pack],
         validators: [alangValidator, batchGroundedValidator],
-        dbPath,
         canaryTrafficRatio: 1,
         toolPromotionThreshold: { minDistinctSessions: 1, minDistinctTasks: 1 },
         allowedBridgeExecutables: [process.execPath],
@@ -397,7 +397,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
     }
   } finally {
     await pack.dispose();
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 

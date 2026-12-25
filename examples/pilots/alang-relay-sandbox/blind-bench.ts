@@ -59,7 +59,7 @@ async function main(): Promise<void> {
         await cas.commit(f, { author: 'seed' });
         compactCasStatus = await cas.compactStatus();
       } finally {
-        await rm(tmp, { recursive: true, force: true });
+        await rm(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
       }
     }
     const { prompt } = await buildBlindHopPrompt({

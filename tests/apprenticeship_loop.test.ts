@@ -8,6 +8,7 @@ import { AlangRulePack } from '../src/kernel/alang-pack.ts';
 import { StateKernel } from '../src/kernel/kernel.ts';
 import { shutdownSSIRuntimePool } from '../src/kernel/ssi-runtime.ts';
 import { InMemoryStateDriver } from '../src/kernel/types.ts';
+import { durableState } from '../examples/shared/durable-state.ts';
 
 after(async () => {
   await shutdownSSIRuntimePool();
@@ -249,14 +250,13 @@ test('臨摹師承閉環 2：CUSUM 實戰退化降級 → 消融淘汰自動歸�
 
   try {
     const kernel = new StateKernel<CraftState>({
-      driver: new InMemoryStateDriver<CraftState>({
+      ...durableState<CraftState>({
         domain: 'apprenticeship-retire',
         initialState: { items: [{ id: 'base', score: 50 }] },
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
       rulePacks: [pack],
       validators: makeValidators(pack),
-      dbPath,
       crystallizationThreshold: 99,
       canaryTrafficRatio: 1,
       autoTelemetry: true,
@@ -388,14 +388,13 @@ test('臨摹師承閉環 2：CUSUM 實戰退化降級 → 消融淘汰自動歸�
 
     // 冷重啟 SQLite 驗證淘汰狀態與歸檔結果完整持久化
     const restarted = new StateKernel<CraftState>({
-      driver: new InMemoryStateDriver<CraftState>({
+      ...durableState<CraftState>({
         domain: 'apprenticeship-retire',
         initialState: { items: [{ id: 'base', score: 50 }] },
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
       rulePacks: [pack],
       validators: makeValidators(pack),
-      dbPath,
     });
     try {
       const activeAfterRestart = restarted.listLessons(EDITOR.tenantId, false);

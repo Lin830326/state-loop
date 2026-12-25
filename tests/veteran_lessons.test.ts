@@ -8,6 +8,7 @@ import { AlangRulePack } from '../src/kernel/alang-pack.ts';
 import { StateKernel } from '../src/kernel/kernel.ts';
 import { createOpenAICompatiblePlanner } from '../src/kernel/planner.ts';
 import { InMemoryStateDriver } from '../src/kernel/types.ts';
+import { durableState } from '../examples/shared/durable-state.ts';
 
 interface OrderQuoteState {
   orders: Array<{
@@ -124,16 +125,16 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
 
   try {
     // 階段 1：菜鳥時期（第 1 次撞牆，第 2 次自癒成功並自動沉澱 VeteranLesson 寫入 SQLite）
-    const driver1 = new InMemoryStateDriver<OrderQuoteState>({
-      domain: 'quote-veteran-demo',
-      initialState: { orders: [] },
-    });
+    const { driver: driver1, store: store1 } = durableState<OrderQuoteState>(
+      { domain: 'quote-veteran-demo', initialState: { orders: [] } },
+      dbPath,
+    );
     const kernel1 = new StateKernel<OrderQuoteState>({
       driver: driver1,
+      store: store1,
       governanceMode: 'direct_tx',
       rulePacks: [pack],
       validators: [validator],
-      dbPath,
       crystallizationThreshold: 5, // 本測試專注測老員工記憶，不先結晶 Action
     });
 
@@ -161,16 +162,16 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
     }
 
     // 階段 2：重啟行程（以相同 SQLite 檔案重開 StateKernel），驗證跨重啟恢復後首次即一次通過
-    const driver2 = new InMemoryStateDriver<OrderQuoteState>({
-      domain: 'quote-veteran-demo',
-      initialState: { orders: [] },
-    });
+    const { driver: driver2, store: store2 } = durableState<OrderQuoteState>(
+      { domain: 'quote-veteran-demo', initialState: { orders: [] } },
+      dbPath,
+    );
     const kernel2 = new StateKernel<OrderQuoteState>({
       driver: driver2,
+      store: store2,
       governanceMode: 'direct_tx',
       rulePacks: [pack],
       validators: [validator],
-      dbPath,
       crystallizationThreshold: 5,
     });
 

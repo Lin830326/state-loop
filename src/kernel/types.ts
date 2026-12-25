@@ -203,6 +203,13 @@ export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState
     return state === undefined ? undefined : structuredClone(state);
   }
 
+  /** 供 StateKernel 在提交後續步驟失敗時撤回剛寫入的版本（僅限仍為最新版時） */
+  revertUncommitted(version: number): void {
+    if (version !== this.currentVersion) return;
+    this.versions.delete(version);
+    this.currentVersion = version - 1;
+  }
+
   restoreVersions(versions: Array<{ version: number; state: TState }>): void {
     if (versions.length === 0) return;
     this.versions.clear();
@@ -391,6 +398,8 @@ export interface KernelTransaction<TState = unknown> {
   flowContext?: AlangFlowContextShape;
   validation: ValidationReport;
   beforeState: TState;
+  /** 暫存當下基底版本完整狀態（不經 RLS 過濾）的摘要，提交前比對內容用 */
+  baseStateDigest?: string;
   afterState?: TState;
   diffPaths: string[];
   tokensUsed: number;
@@ -405,6 +414,8 @@ export interface KernelTransaction<TState = unknown> {
   capabilityToken?: CapabilityToken;
   /** 錨定至 .alang-cas RFC-6962 透明稽核樹之 Merkle Root */
   casMerkleRoot?: string;
+  /** 非共享儲存的驅動器提交期間的佔用標記；到期視為持有者已中斷 */
+  commitClaim?: { holder: string; expiresAt: number };
 }
 
 export type VeteranLessonKind = 'self_heal' | 'action_fallback' | 'manual_note' | 'apprenticeship';
@@ -473,6 +484,8 @@ export interface AgentKernelContext<TState = unknown> {
   domain: string;
   actor: ActorContext;
   state: TState;
+  /** 與 state 出自同一次讀取的版本號（寫入時作為 expected 版本） */
+  stateVersion: number;
   /** 開發者用 A-Lang 編寫的原始規則規格（直接暴露給 AI 讀，無須猜測） */
   rulesSource: Array<{ name: string; source: string }>;
   /** 目前軟體已沉澱出的 0-Token 原生 Action，可被新程式直接組合呼叫 */
@@ -666,6 +679,32 @@ export interface OutboxEffectRecord {
   /** 若為跨系統聯邦協商觸發之副作用，記錄 AL2A 會話 ID 與 Merkle 稽核根 */
   al2aSessionId?: string;
   transcriptMerkleRoot?: string;
+  /** 目前正在執行、對帳或補償此副作用的持有者；結束或釋放後清空 */
+  leaseHolder?: string;
+  /** 租約到期時間（epoch 毫秒）。到期前其他行程不得接手，到期代表持有者已中斷 */
+  leaseExpiresAt?: number;
+  /** 補償已嘗試的次數；用來辨認晚到的補償完成回報屬於哪一次 */
+  compensationAttempts?: number;
+  /** 人工解鎖紀錄（誰、何時、依據什麼判定結果） */
+  resolutions?: OutboxManualResolution[];
+}
+
+export interface OutboxManualResolution {
+  outcome:
+    | 'executed'
+    | 'not_executed'
+    | 'compensated'
+    | 'not_compensated'
+    | 'assign_key'
+    | 'separate_request'
+    | 'retire_legacy';
+  /** assign_key 與 separate_request 指定的單號 */
+  idempotencyKey?: string;
+  /** separate_request 比對過的舊紀錄 */
+  comparedWithTxId?: string;
+  resolvedBy: string;
+  reason: string;
+  resolvedAt: string;
 }
 
 /** 查詢 Outbox 事件的過濾條件 */

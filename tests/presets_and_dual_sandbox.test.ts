@@ -13,8 +13,15 @@ import {
   emitAlangSpecFromDeclarativeRule,
   executeIsolatedTransform,
   inferFieldLabelsFromSampleState,
+  type McpJsonRpcResponse,
   probeSandboxCoexistence,
 } from '../src/index.ts';
+
+/** 單一請求只會得到單一回應（陣列只出現在 batch） */
+function single(res: McpJsonRpcResponse | McpJsonRpcResponse[] | null): McpJsonRpcResponse {
+  assert.ok(res && !Array.isArray(res), '預期單一 MCP 回應');
+  return res;
+}
 
 const ROOT_DIR = resolve(import.meta.dirname, '..');
 
@@ -449,7 +456,7 @@ test('MCP Server Zero-Config ＋ sl_probe_sandbox：免寫 .alang 完成宣告�
       params: { name: 'sl_probe_sandbox', arguments: {} },
     });
     const probeText = JSON.parse(
-      ((probeCall?.result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
+      ((single(probeCall).result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
         .text,
     ) as Record<string, unknown>;
     assert.equal(probeText.ok, true);
@@ -482,7 +489,7 @@ test('MCP Server Zero-Config ＋ sl_probe_sandbox：免寫 .alang 完成宣告�
       },
     });
     const initPayload = JSON.parse(
-      ((initCall?.result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
+      ((single(initCall).result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
         .text,
     ) as Record<string, unknown>;
     assert.equal(initPayload.ok, true);
@@ -497,7 +504,7 @@ test('MCP Server Zero-Config ＋ sl_probe_sandbox：免寫 .alang 完成宣告�
       params: { name: 'sl_get_context', arguments: { workspaceDir: workDir } },
     });
     const ctxPayload = JSON.parse(
-      ((ctxCall?.result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
+      ((single(ctxCall).result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
         .text,
     ) as Record<string, unknown>;
     assert.equal(JSON.stringify(ctxPayload.state).includes('[INJECT]'), false);
@@ -513,6 +520,7 @@ test('MCP Server Zero-Config ＋ sl_probe_sandbox：免寫 .alang 完成宣告�
         arguments: {
           workspaceDir: workDir,
           goal: '新增超額項目',
+          expectedVersion: 0,
           appendToArray: {
             arrayPath: 'items',
             items: [{ id: 'I-BAD', amount: 999, externalNote: '' }],
@@ -521,7 +529,7 @@ test('MCP Server Zero-Config ＋ sl_probe_sandbox：免寫 .alang 完成宣告�
       },
     });
     const badPayload = JSON.parse(
-      ((badCall?.result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
+      ((single(badCall).result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
         .text,
     ) as Record<string, unknown>;
     assert.equal(badPayload.ok, false);
@@ -540,6 +548,7 @@ test('MCP Server Zero-Config ＋ sl_probe_sandbox：免寫 .alang 完成宣告�
           arguments: {
             workspaceDir: workDir,
             goal: '新增合規項目',
+            expectedVersion: 0,
             appendToArray: {
               arrayPath: 'items',
               items: [{ id: 'I-1', amount: 250, externalNote: 'safe' }],
@@ -548,7 +557,7 @@ test('MCP Server Zero-Config ＋ sl_probe_sandbox：免寫 .alang 完成宣告�
         },
       });
       const okPayload = JSON.parse(
-        ((okCall?.result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
+        ((single(okCall).result as { content: Array<{ text: string }> }).content[0] ?? { text: '{}' })
           .text,
       ) as Record<string, unknown>;
       assert.equal(okPayload.ok, true);

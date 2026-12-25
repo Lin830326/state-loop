@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -30,12 +30,11 @@ import {
 import { SqliteKernelStore } from '../src/kernel/store.ts';
 import { createStateLoopMcpServer } from '../src/mcp/server.ts';
 import { createTransformRunnerServer } from '../src/runner/server.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => Promise<T> | T): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  return Promise.resolve(fn(dir)).finally(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
+  return Promise.resolve(fn(dir)).finally(() => removeTempDir(dir));
 }
 
 const ADMIN_ACTOR: ActorContext = {
@@ -135,7 +134,7 @@ test('SL-RTS P1: SSI Proxy 封鎖 IGNORED_PROPS 洩漏、原型污染幻讀繞�
     env: ENV_FIXED,
     limits: { fallbackMode: 'vm_isolated_fallback' },
     simulateOuterBlocksWorker: true,
-  } as Parameters<typeof executeReadOnlyToolWithWitness>[0]);
+  } as Parameters<typeof executeReadOnlyToolWithWitness<Record<string, unknown>>>[0]);
   assert.deepEqual(fbRes.output, { flags: 'gi', mSize: 1, u0: 7 });
 });
 
@@ -202,6 +201,7 @@ test('SL-RTS P2: ToolFirewall 路徑 ADS/symlink/..notes.txt、NaN、/g pattern 
     try {
       const readTool = fw.guardTool({
         name: 'read_file',
+        readOnly: true,
         inputSchema: {
           file: { type: 'path', required: true, workspaceRoot: dir },
           tag: { type: 'string', required: false, pattern: /^ok-[0-9]+$/g },
@@ -361,12 +361,15 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
     const dbPath = join(dir, 'fw.sqlite');
 
     // 1. 核准後不可透過原物件參考竄改 payload，且支援跨實例恢復
-    const fw1 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath });
+    const authenticateApprover = (credential: unknown) =>
+      credential === 'approver-session' ? { approverId: 'human-approver' } : null;
+    const fw1 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
     let executedAmount = 0;
     const wireDef = {
       name: 'wire',
       inputSchema: { amount: { type: 'number' as const, required: true } },
       approvalThreshold: { field: 'amount', maxWithoutApproval: 100 },
+      idempotencyKey: (inp: { amount: number }) => `wire:${inp.amount}`,
       execute: (inp: { amount: number }) => {
         executedAmount = inp.amount;
         return { paid: inp.amount };
@@ -374,17 +377,17 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
     };
     const wire1 = fw1.guardTool(wireDef);
     const mutableInput = { amount: 500 };
-    const staged = await wire1(mutableInput);
+    const staged = await wire1(mutableInput, { actorId: 'clerk' });
     assert.equal(staged.ok, false);
     assert.equal(staged.status, 'pending_approval');
     mutableInput.amount = 999999; // 嘗試核准前原地竄改
     fw1.close();
 
     // 重建新實例後執行 approveAndExecute
-    const fw2 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath });
+    const fw2 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
     try {
       const wire2 = fw2.guardTool(wireDef);
-      const approved = await wire2.approveAndExecute(staged.txId, 'human-approver');
+      const approved = await wire2.approveAndExecute(staged.txId, 'approver-session');
       assert.equal(approved.ok, true);
       assert.equal(executedAmount, 500);
 
@@ -393,32 +396,34 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
       const charge = fw2.guardTool({
         name: 'charge',
         inputSchema: { sku: { type: 'string', required: true } },
+        idempotencyKey: 'caller',
         execute: (inp) => ({ charged: inp.sku }),
         compensate: async () => {
           await new Promise((r) => setTimeout(r, 20));
           compCalls += 1;
         },
       });
-      const r1 = await charge({ sku: 'A' });
+      const r1 = await charge({ sku: 'A' }, { idempotencyKey: 'order-1' });
       assert.equal(r1.ok, true);
       const [u1, u2] = await Promise.all([fw2.undo(r1.undoToken), fw2.undo(r1.undoToken)]);
       assert.equal([u1, u2].filter((x) => x.ok).length, 1);
       assert.equal(compCalls, 1);
 
-      // 3. undo 後相同輸入可再次正常執行（不再永久磚化），且 A -> B -> A 可執行
-      const r1Again = await charge({ sku: 'A' });
-      assert.equal(r1Again.ok, true);
-      assert.equal(r1Again.status, 'executed');
-      const rB = await charge({ sku: 'B' });
-      assert.equal(rB.ok, true);
-      const rA2 = await charge({ sku: 'A' });
-      assert.equal(rA2.ok, true);
-      assert.equal(rA2.status, 'executed');
+      // 3. undo 後以新單號可再次執行；舊單號的重送不會再執行，A -> B -> A 也只看單號
+      const resent = await charge({ sku: 'A' }, { idempotencyKey: 'order-1' });
+      assert.equal(resent.ok, false);
+      const r1Again = await charge({ sku: 'A' }, { idempotencyKey: 'order-2' });
+      assert.equal(r1Again.ok && r1Again.status, 'executed');
+      const rB = await charge({ sku: 'B' }, { idempotencyKey: 'order-3' });
+      assert.equal(rB.ok && rB.status, 'executed');
+      const rA2 = await charge({ sku: 'A' }, { idempotencyKey: 'order-2' });
+      assert.equal(rA2.ok && rA2.status, 'replayed_idempotent');
 
       // 4. 不同工具使用相同顯式 idempotencyKey 不互相撞車
       const refund = fw2.guardTool({
         name: 'refund',
         inputSchema: { sku: { type: 'string', required: true } },
+        idempotencyKey: 'caller',
         execute: (inp) => ({ refunded: inp.sku }),
       });
       const cSame = await charge({ sku: 'Z' }, { idempotencyKey: 'shared-order-1' });
@@ -500,27 +505,33 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
     });
     xssKernel.close();
 
-    const insp = await startStateKernelInspector({ dbPath, domain: xssDomain, port: 0 });
+    const insp = await startStateKernelInspector({ dbPath, domain: xssDomain, port: 0, approverId: 'reviewer' });
     try {
-      const html = await (await fetch(`${insp.url}/`)).text();
+      const launch = await fetch(insp.launchUrl, { redirect: 'manual' });
+      const cookie = launch.headers.get('set-cookie')!.split(';')[0]!;
+      const html = await (await fetch(`${insp.url}/`, { headers: { cookie } })).text();
       assert.equal(html.includes('</script><img'), false, 'Inline script JSON must escape </script>');
 
       // /api/approve 缺少 CSRF 必回 403
       const noCsrf = await fetch(`${insp.url}/api/approve`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', cookie },
         body: JSON.stringify({ txId: stagedTx.txId, decision: 'reject' }),
       });
       assert.equal(noCsrf.status, 403);
 
       // 帶合法 CSRF 退回交易，並驗證 rejected 交易不可再被 commitTransaction 復活
+      const overview = await fetch(`${insp.url}/api/overview`, { headers: { cookie } });
+      const { transactions } = (await overview.json()) as { transactions: Array<{ txId: string; revision?: string }> };
+      const expectedRevision = transactions.find((t) => t.txId === stagedTx.txId)?.revision;
       const rejectRes = await fetch(`${insp.url}/api/approve`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           'x-sl-csrf-token': insp.csrfToken,
+          cookie,
         },
-        body: JSON.stringify({ txId: stagedTx.txId, decision: 'reject' }),
+        body: JSON.stringify({ txId: stagedTx.txId, decision: 'reject', expectedRevision }),
       });
       assert.equal(rejectRes.status, 200);
 
@@ -601,7 +612,7 @@ test('SL-RTS P3/P5/P6: MCP 防護、createGuardedKernel({ dbPath, rules })、ini
           assert.equal(resObj?.isError, true);
         }
       } finally {
-        rmSync(outsideDir, { recursive: true, force: true });
+        await removeTempDir(outsideDir);
       }
     } finally {
       await mcp.closeAll();

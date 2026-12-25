@@ -18,6 +18,7 @@ import type {
   StateCommitMeta,
   StateDriver,
   StateValidator,
+  ValidationReport,
   ValidationIssue,
 } from '../../src/index.ts';
 import {
@@ -288,7 +289,7 @@ export function build30RoundCurriculum(): LearningRoundSpec[] {
   ];
 }
 
-function createPolicyValidator(policyVersion: PolicyVersion): StateValidator<LearningLedgerState> {
+function createPolicyValidator(policyVersion: PolicyVersion): (ctx: Parameters<StateValidator<LearningLedgerState>>[0]) => ValidationReport {
   return ({ before, after }) => {
     const issues: ValidationIssue[] = [];
     const seen = new Set<string>();
@@ -511,8 +512,6 @@ function gradeDirectRound(
     after,
     actor: CURVE_ACTOR,
     params: round.params as unknown as Record<string, unknown>,
-    domain: 'curve-grade',
-    baseVersion: 0,
   });
 
   if (round.expectedValid && check.ok) {
@@ -800,7 +799,7 @@ async function runStateLoopCurveArm(
   // 留下一筆人工口述紅線（manual_note），驗證 V2 升級時會「自動歸檔過時 self_heal 筆記，但保留人工紅線」
   kernel.recordLesson({
     actor: CURVE_ACTOR,
-    goal: 'process_ledger_entry_v1',
+    goalPattern: 'process_ledger_entry_v1',
     paramKeys: ['approved', 'category', 'discountPct', 'id', 'quantity', 'taxRatePct', 'unitPriceCents'],
     triggerCodes: ['E_ARITHMETIC_MISMATCH'],
     guidance: 'Human baseline invariant: always use Math.round fixed-point cents.',
@@ -829,7 +828,7 @@ async function runStateLoopCurveArm(
           { archiveStaleLessons: true },
         );
         v1ActionsDeactivatedOnUpgrade = evo.revalidation.invalidatedActions.length;
-        staleLessonsArchivedOnUpgrade = evo.archivedLessonIds.length;
+        staleLessonsArchivedOnUpgrade = evo.archivedLessonIds?.length ?? 0;
       }
 
       driver.loadRoundState(makeInitialState(r));
@@ -969,7 +968,7 @@ async function runStateLoopCurveArm(
     kernel.close();
     await packV1?.dispose();
     await packV2?.dispose();
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 

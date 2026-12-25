@@ -31,3 +31,81 @@
   (require (= touches_secret_file false) "E_SECRET_FILE_ACCESS_DENIED")
   (require (= contains_dangerous_shell false) "E_DANGEROUS_SHELL_BLOCKED")
   (require (implies requires_script_hash script_sha256_verified) "E_SCRIPT_HASH_UNVERIFIED"))
+
+; 3. 副作用認領閘門：同一把冪等鍵只准執行一次；同鍵不同內容必須拒絕，不可當成重送
+;    前次確認沒有執行時，單號尚未用掉，可以更正內容後再送
+(rule effect_claim_gate
+  (inputs
+    (has_previous_effect bool)
+    (same_input_as_previous bool)
+    (previous_confirmed_not_executed bool))
+  (require (implies (and has_previous_effect (not previous_confirmed_not_executed)) same_input_as_previous) "E_IDEMPOTENCY_KEY_REUSED")
+  (require (implies (and has_previous_effect same_input_as_previous) previous_confirmed_not_executed) "E_EFFECT_ALREADY_CLAIMED"))
+
+; 4. 副作用狀態轉移閘門：帳本上每一次狀態變更都要先過這一關
+;    is_same_attempt：回報完成的是最近一次執行（或補償）嘗試，不是已被取代的舊嘗試
+;    執行或補償的完成回報即使晚於租約也要採信：外部動作已經發生，忽略它就會再做一次
+(rule effect_transition_gate
+  (inputs
+    (from (enum "pending" "reconciling" "failed_retryable" "delivered" "compensating" "compensated"))
+    (to (enum "pending" "reconciling" "failed_retryable" "delivered" "compensating" "compensated"))
+    (is_lease_holder bool)
+    (lease_alive bool)
+    (is_same_attempt bool)
+    (executor_reports_done bool)
+    (compensator_reports_done bool))
+  (require (not (= from "compensated")) "E_EFFECT_TERMINAL")
+  (require (implies (= from "delivered") (or (= to "compensating") compensator_reports_done)) "E_EFFECT_ALREADY_DELIVERED")
+  (require (implies (= to "compensating") (or (= from "delivered") (= from "compensating"))) "E_COMPENSATE_BEFORE_DELIVERED")
+  (require (implies (= to "compensated") (or (= from "compensating") compensator_reports_done)) "E_COMPENSATED_WITHOUT_LOCK")
+  (require (implies (= from "compensating") (or (= to "compensating") (= to "compensated") (= to "delivered"))) "E_COMPENSATING_CANNOT_RERUN")
+  (require (implies (and (= from "compensating") (= to "compensating")) is_lease_holder) "E_COMPENSATION_ALREADY_STARTED")
+  (require (implies (= to "reconciling") (or (= from "pending") (= from "reconciling"))) "E_NOTHING_TO_RECONCILE")
+  (require (implies (and lease_alive (not is_lease_holder)) (and is_same_attempt (or executor_reports_done compensator_reports_done))) "E_EFFECT_IN_FLIGHT")
+  (require (implies executor_reports_done (and is_same_attempt (= to "delivered") (not (= from "compensating")))) "E_STALE_EXECUTOR")
+  (require (implies compensator_reports_done (and is_same_attempt (= to "compensated") (or (= from "compensating") (= from "delivered")))) "E_STALE_COMPENSATOR"))
+
+; 5. 草稿核可閘門：核可人必須由登入身分驗證而來，且不得是申請人本人
+(rule effect_approval_gate
+  (inputs
+    (same_tenant_and_domain bool)
+    (same_tool bool)
+    (draft_is_staged bool)
+    (approver_authenticated bool)
+    (approver_is_requester bool))
+  (require same_tenant_and_domain "E_DRAFT_OUT_OF_SCOPE")
+  (require same_tool "E_DRAFT_OTHER_TOOL")
+  (require draft_is_staged "E_DRAFT_NOT_STAGED")
+  (require approver_authenticated "E_APPROVER_NOT_AUTHENTICATED")
+  (require (not approver_is_requester) "E_SELF_APPROVAL_FORBIDDEN"))
+
+; 6. 人工解鎖閘門：只處理結果不明、且已沒有人在執行的副作用
+(rule effect_resolution_gate
+  (inputs
+    (status (enum "pending" "reconciling" "failed_retryable" "delivered" "compensating" "compensated"))
+    (outcome (enum "executed" "not_executed" "compensated" "not_compensated"))
+    (lease_alive bool)
+    (resolver_authenticated bool)
+    (reason_present bool))
+  (require resolver_authenticated "E_APPROVER_NOT_AUTHENTICATED")
+  (require reason_present "E_RESOLUTION_REASON_REQUIRED")
+  (require (not lease_alive) "E_EFFECT_IN_FLIGHT")
+  (require (or (= status "pending") (= status "reconciling") (= status "compensating")) "E_EFFECT_NOT_UNRESOLVED")
+  (require (implies (= status "compensating") (or (= outcome "compensated") (= outcome "not_compensated"))) "E_OUTCOME_MUST_DESCRIBE_COMPENSATION")
+  (require (implies (or (= status "pending") (= status "reconciling")) (or (= outcome "executed") (= outcome "not_executed"))) "E_OUTCOME_MUST_DESCRIBE_EXECUTION"))
+
+; 7. 舊紀錄確認閘門：0.9.x 的紀錄沒有單號，由人工回答新請求與它的關係
+;    assign_key：是同一筆；separate_request：這個單號是新單；retire_legacy：該工具舊版時期的請求都不會再重送
+(rule legacy_answer_gate
+  (inputs
+    (answer (enum "assign_key" "separate_request" "retire_legacy"))
+    (is_keyless_legacy bool)
+    (resolver_authenticated bool)
+    (reason_present bool)
+    (request_key_present bool)
+    (request_key_in_use bool))
+  (require resolver_authenticated "E_APPROVER_NOT_AUTHENTICATED")
+  (require reason_present "E_RESOLUTION_REASON_REQUIRED")
+  (require is_keyless_legacy "E_LEGACY_EFFECT_EXPECTED")
+  (require (or request_key_present (= answer "retire_legacy")) "E_IDEMPOTENCY_KEY_REQUIRED")
+  (require (implies request_key_in_use (= answer "retire_legacy")) "E_IDEMPOTENCY_KEY_REUSED"))

@@ -57,6 +57,7 @@ test('P3-1 閉環：VeteranLesson 軟記憶 → sl_propose_hardening (Z3 STRICT_
     const beforeCommit = (await mcp.callTool('sl_commit', {
       workspaceDir: workDir,
       goal: '蒸餾前提交 7200 報價',
+      expectedVersion: 0,
       appendToArray: {
         arrayPath: 'quotes',
         items: [{ id: 'q-before', price: 7200, lead_days: 12 }],
@@ -66,6 +67,7 @@ test('P3-1 閉環：VeteranLesson 軟記憶 → sl_propose_hardening (Z3 STRICT_
     await mcp.callTool('sl_undo', {
       workspaceDir: workDir,
       targetVersion: 0,
+      expectedVersion: 1,
       reason: '清除蒸餾前對照樣本，避免舊 7200 項目留存於陣列',
     });
 
@@ -134,6 +136,7 @@ test('P3-1 閉環：VeteranLesson 軟記憶 → sl_propose_hardening (Z3 STRICT_
     const blockedAfter = (await mcp.callTool('sl_commit', {
       workspaceDir: workDir,
       goal: '蒸餾後提交 7000 報價（應被新紅線 6500 攔截）',
+      expectedVersion: 2,
       appendToArray: {
         arrayPath: 'quotes',
         items: [{ id: 'q-blocked', price: 7000, lead_days: 9 }],
@@ -145,6 +148,7 @@ test('P3-1 閉環：VeteranLesson 軟記憶 → sl_propose_hardening (Z3 STRICT_
     const okAfter = (await mcp.callTool('sl_commit', {
       workspaceDir: workDir,
       goal: '蒸餾後提交 6000 / 9 天合法報價',
+      expectedVersion: 2,
       appendToArray: {
         arrayPath: 'quotes',
         items: [{ id: 'q-ok', price: 6000, lead_days: 9 }],

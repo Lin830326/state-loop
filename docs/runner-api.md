@@ -99,7 +99,7 @@
 |---|---|---|
 | `400` | `RUNNER_INVALID_REQUEST` / `RUNNER_INVALID_JSON` | 請求格式或型別錯誤 |
 | `413` | `RUNNER_BODY_TOO_LARGE` | 請求本體超過 `SL_RUNNER_MAX_BODY_BYTES` |
-| `422` | `RUNTIME_TIMEOUT` / `RUNTIME_MEMORY_LIMIT_EXCEEDED` / `RUNTIME_OUTPUT_LIMIT_EXCEEDED` / `RUNTIME_NONDETERMINISTIC_API` / `RUNTIME_EXECUTION_ERROR` | `ZeroCapabilityRuntime` 攔截到超時、OOM、超量輸出、非確定性 API（`Math.random`/`Date`）或非法存取；**宿主應記錄稽核並視需要發出安全警示** |
+| `422` | `RUNTIME_TIMEOUT` / `RUNTIME_MEMORY_LIMIT_EXCEEDED` / `RUNTIME_OUTPUT_LIMIT_EXCEEDED` / `RUNTIME_INPUT_LIMIT_EXCEEDED`（`state` 超過輸出上限的 4 倍、`params` 超過輸出上限，或物件數量多到解析需超過約 2.5 GB；見「狀態大小上限」）/ `RUNTIME_NONDETERMINISTIC_API` / `RUNTIME_EXECUTION_ERROR` | `ZeroCapabilityRuntime` 攔截到超時、OOM、超量輸出、非確定性 API（`Math.random`/`Date`）或非法存取；**宿主應記錄稽核並視需要發出安全警示** |
 | `429` | `RUNNER_BUSY` | 併發執行數已達 `SL_RUNNER_MAX_CONCURRENCY` |
 
 ---
@@ -118,6 +118,7 @@ services:
     networks: [backend, sl_sandbox]
     environment:
       SL_RUNNER_URL: http://sl-runner:8787
+      SL_RUNNER_AUTH_TOKEN: ${SL_RUNNER_AUTH_TOKEN:?set a random token}
 
   sl-runner:
     image: state-loop-runner:v0.3.0-runner
@@ -125,9 +126,12 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 64
-    mem_limit: 512m
+    mem_limit: 2g
     cpus: "1.0"
     networks: [sl_sandbox]
+    environment:
+      # 映像監聽 0.0.0.0，沒有 Token 會拒絕啟動
+      SL_RUNNER_AUTH_TOKEN: ${SL_RUNNER_AUTH_TOKEN:?set a random token}
     # 不開任何外部 ports、不掛資料 volume、不給任何 API Key
 
 networks:
@@ -152,7 +156,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 64
-    mem_limit: 512m
+    mem_limit: 2g
     environment:
       SL_RUNNER_SOCKET_PATH: /run/sl-runner/runner.sock
     volumes:
@@ -174,7 +178,9 @@ volumes:
 | `SL_RUNNER_SOCKET_PATH` | （未設） | 設定時改監聽 Unix Domain Socket，優先於 TCP |
 | `SL_RUNNER_HOST` | `127.0.0.1`（容器內 `0.0.0.0`） | TCP 監聽位址 |
 | `SL_RUNNER_PORT` | `8787` | TCP 監聽埠 |
-| `SL_RUNNER_MAX_BODY_BYTES` | `12582912` (12 MiB) | 請求 Body 上限 |
+| `SL_RUNNER_ALLOWED_HOSTS` | （未設） | 以逗號分隔的額外允許 `Host` 主機名稱（例如 compose 服務名 `sl-runner`）；迴環名稱一律保留 |
+| `SL_RUNNER_AUTH_TOKEN` | （未設） | Bearer Token；監聽非迴環位址時必填 |
+| `SL_RUNNER_MAX_BODY_BYTES` | `25165824` (24 MiB) | 請求 Body 上限 |
 | `SL_RUNNER_MAX_CONCURRENCY` | `4` | 同時執行隔離 Worker 數上限 |
 | `SL_RUNNER_MAX_TIMEOUT_MS` | `5000` | 單次轉換硬超時上限（ms） |
 | `SL_RUNNER_MAX_MEMORY_MB` | `128` | 單次 Worker 記憶體硬上限（MB） |
@@ -186,6 +192,9 @@ volumes:
 ## 4. 沙盒內建工具與公式確定性規則
 
 - **確定性禁止**：沙盒內禁用 `Math.random()` 與 `Date`（含 `Date.now()` / `new Date()` / `Date()`），呼叫會立即拋出 `RUNTIME_NONDETERMINISTIC_API`（HTTP 422）。
+- **狀態大小上限**：輸入與輸出用同一套量法。輸出 `nextState` 受 `maxOutputBytes`（JSON 的 UTF-8 位元組數）、巢狀深度 128 與物件數量（估算解析記憶體 1.5 GB）限制，寫得出的狀態一定能當下一次的輸入。輸入 `state` 另放寬到輸出上限（至少 10 MiB）的 4 倍，讓超限的舊狀態能用縮小它的轉換處理；`params` 上限等於輸出上限（至少 10 MiB）。
+- **記憶體**：`maxMemoryMb` 是轉換本身的額度；Worker 實際的 heap 上限另加上依輸入結構估算的量與輸出序列化所需（預設約多 60 MB，接近 10 MiB 的大量小物件狀態可到 1～2 GB），部署時容器記憶體需一併考慮。轉換自己配置出遠超過上限的大量物件時，V8 仍可能中止整個行程，請搭配容器重啟策略。
+- **二進位記憶體預算**：`ArrayBuffer`／TypedArray 配置依單次執行**累計**位元組計入 `maxMemoryMb`（釋放不退還、複製可能重複計算），超過即拋出 `RUNTIME_MEMORY_LIMIT_EXCEEDED`；`WebAssembly.Memory` 一律拒絕。
 - **安全深拷貝（v0.3.0+）**：沙盒 `globalThis.structuredClone` 為鎖死 realm 內實作並凍結（支援循環參照、`Array`、`Map`、`Set`、`RegExp`、`ArrayBuffer` 與純資料物件），可直接在純轉換中使用 `structuredClone(state)`，且無法透過 `.constructor.constructor` 逃逸。
 
 ---

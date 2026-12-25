@@ -125,6 +125,7 @@ async function main(): Promise<void> {
 
     const controller: ActorContext = {
       userId: 'finance-lead',
+      principalKind: 'human',
       tenantId: 'tenant-alpha',
       roles: ['approver'],
       permissions: [
@@ -227,7 +228,7 @@ async function main(): Promise<void> {
       `  2027-01 0-Token 對帳 Replay：state=${replayRecon.lifecycle.state}, tokensUsed=${replayRecon.tokensUsed}（仍停在 Draft 等候人工核准）`,
     );
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 

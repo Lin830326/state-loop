@@ -204,12 +204,10 @@ export function declassifyExtractedValue<T = unknown>(input: {
         `去汙點閘口拒絕 ${refId}：偵測到非法控制字元、換行或隱形 Unicode 注入`,
       );
     }
-    const rawPattern =
-      schema.pattern instanceof RegExp ? schema.pattern.source : String(schema.pattern);
-    const flags =
-      schema.pattern instanceof RegExp
-        ? schema.pattern.flags.replace(/[gy]/g, '')
-        : '';
+    // JS 呼叫端也可能直接傳 RegExp
+    const pattern = schema.pattern as string | RegExp;
+    const rawPattern = pattern instanceof RegExp ? pattern.source : String(pattern);
+    const flags = pattern instanceof RegExp ? pattern.flags.replace(/[gy]/g, '') : '';
     const regex = new RegExp(`^(?:${rawPattern})$`, flags);
     if (!regex.test(rawExtraction)) {
       throw new EpistemicSecurityError(

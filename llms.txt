@@ -1,12 +1,13 @@
-# State-Loop (`v0.9.0`)
+# State-Loop (`v0.10.0`)
 
-> Zero-dependency Node.js `>= 22.12` / `24` (`node:sqlite` WAL, `Worker --permission`, `vm.createContext`) Tool Firewall, Coding Agent PreToolUse Hook, Skill Supply-Chain Auditor, and `State over Action` + `Dual-Loop` governance kernel — draft/verify/commit/rollback, CaMeL dual-domain taint isolation, multi-process `SqliteStateDriver`, 0-token replay, 12-tool MCP stdio server, local Inspector UI, and optional compile-time A-Lang + Z3 checks.
+> Zero-dependency Node.js `>= 22.13` / `24` (`node:sqlite` WAL, `Worker --permission`, `vm.createContext`) Tool Firewall, Coding Agent PreToolUse Hook, Skill Supply-Chain Auditor, and `State over Action` + `Dual-Loop` governance kernel — draft/verify/commit/rollback, CaMeL dual-domain taint isolation, multi-process `SqliteStateDriver`, 0-token replay, 12-tool MCP stdio server, local Inspector UI, and optional compile-time A-Lang + Z3 checks.
 
 ## Subpath Exports (Modular Zero-Dependency Package)
 
 - `state-loop`: Core guard (`createGuardedKernel`, `StateKernel`, `SqliteStateDriver`, `guardTool`, `createToolFirewall`, `UntrustedPayloadVault`).
 - `state-loop/firewall`: 5-line `createToolFirewall` / `guardTool` middleware + Z3-compiled `check_tool_call_firewall_gate` & `check_agent_hook_exec_gate`.
 - `state-loop/mcp`: 12-tool `createStateLoopMcpServer`, `evaluatePreToolHook`, `auditSkillTarget`, `initWorkspaceConfig`, `startStateKernelInspector`.
+- Hook (`state-loop hook pre-tool`): prints nothing when no rule matches (never `allow`), denies on internal errors, accepts repeated `--workspace` / `--add-dir`. It is a pattern-based deny list (a seat belt), not a sandbox.
 - `state-loop/alang`: Optional `AlangRulePack`, `AlangCASClient`, `distillLessonsToAlang`, Ed25519 `CapabilityToken`, `invokeAttestedBridge`.
 - `state-loop/evolution`: SL-AESA v3 statistical evolution (`BurnableHoldoutPool`, `e-Process`, `CUSUM`, `consolidateSkillsOffline`, `ssi-runtime`).
 - `state-loop/runner`: Stateless HTTP/UDS `createTransformRunnerServer`, `HttpStateDriver`, `createRemoteDomainValidator`.
@@ -14,7 +15,7 @@
 
 ## Architecture & Runtime Guarantees
 
-- **Zero npm dependencies**: `dependencies: {}` and `devDependencies: {}` in `package.json`; runs purely on Node.js `>= 24` built-ins.
+- **Zero npm dependencies**: `dependencies: {}` and `devDependencies: {}` in `package.json`; runs purely on Node.js built-ins (`^22.13.0 || >=23.4.0`; running the `.ts` sources and `npm run build` need `>= 24`).
 - **State over Action**: Agents mutate versioned JSON drafts (`staged_draft`) instead of being trapped in brittle fixed action menus or executing raw unguarded tool calls.
 - **Controls Outside the Model**:
   - Dual-domain taint masking (`src/kernel/dual-llm.ts`): masks `untrusted` fields into an opaque Vault before privileged planning and requires strict schema allowlist declassification (`enum`, `int_range`, `regex_bounded`).
@@ -33,7 +34,7 @@ npm run test:core
 # Full node:test suite (including optional alang Z3 suites)
 npm test
 
-# Build zero-dependency dist/*.mjs (Node >= 22.12 compatible) + OSS release hygiene check
+# Build zero-dependency dist/*.mjs (Node >= 22.13 compatible) + OSS release hygiene check
 npm run oss:check
 
 # 30-second offline Tool Firewall + CaMeL + 1s Undo demo
@@ -43,7 +44,10 @@ npx state-loop demo
 npx state-loop audit-skill <path>
 
 # Launch local 127.0.0.1 StateKernel Inspector UI (CSRF-protected 1s Undo)
-npx state-loop ui --db .state-loop/kernel.sqlite
+# Open the printed URL: it carries a random launch token (no token/cookie = 401).
+# --approver <id> adds Approve / Reject buttons to staged transactions (POST /api/approve; decision is exactly 'approve' or 'reject').
+# Approval is only recorded; the application that staged the change still commits it.
+npx state-loop ui --db .state-loop/kernel.sqlite --approver <your-id>
 
 # 6-case offline ERP security & 0-token mechanism verification (pure Node 24)
 npm run demo:security:node
@@ -55,9 +59,9 @@ npm run mcp
 ## MCP Server (`src/mcp/cli.ts` — 12 Tools)
 
 - `sl_init_project`: Initialize `<workspaceDir>/.state-loop/project.json` and `kernel.sqlite` with optional `.alang` specs and `listRuleBindings`.
-- `sl_get_context`: Low-token wake-up returning current version, `.alang` rules, `VeteranLesson` pitfall notes, crystallized 0-token actions, and active skills.
-- `sl_commit`: Stage and commit state mutations (`transformCode`, `mergePatch`, or `appendToArray`) through A-Lang/rule gates, auto-crystallizing recurring patterns.
-- `sl_undo`: Roll back committed state to a previous version and record Outbox compensation.
+- `sl_get_context`: Low-token wake-up returning current version (read together with the state), `.alang` rules, `VeteranLesson` pitfall notes, crystallized 0-token actions, and active skills.
+- `sl_commit`: Stage and commit state mutations (`transformCode`, `mergePatch`, or `appendToArray`) through A-Lang/rule gates, auto-crystallizing recurring patterns. Requires `expectedVersion` (the `currentVersion` you read); returns the new `currentVersion`; a stale version returns `status: "conflict"`, a missing or non-integer one `E_EXPECTED_VERSION_REQUIRED`. When the workspace labels untrusted fields, failures report only the error class or rule code and a fixed text; the full message stays in the stored transaction.
+- `sl_undo`: Roll back committed state to a previous version and record Outbox compensation. Requires `expectedVersion` and runs only while it equals the live version; returns the new `currentVersion`. `targetVersion`, when given, must be an integer >= 0 (`E_INVALID_TARGET_VERSION`).
 - `sl_record_lesson`: Persist a deduplicated `VeteranLesson` (`manual_note`) across sessions and restarts.
 - `sl_list_lessons`: List active `VeteranLesson` guidance entries.
 - `sl_evolve_rules`: Upgrade attached `.alang` policy packs with anti-relaxation checks.

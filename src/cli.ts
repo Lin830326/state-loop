@@ -4,6 +4,8 @@ import { auditSkillTarget } from './cli/audit-skill.ts';
 import {
   evaluatePreToolHook,
   formatHookResponse,
+  hookDenial,
+  type AgentHookDecision,
   type AgentHookEvent,
   type HookOutputFormat,
 } from './cli/hook.ts';
@@ -30,6 +32,11 @@ function parseFlag(args: string[], flag: string): string | undefined {
   return undefined;
 }
 
+function parseAll(args: string[], flag: string): string[] {
+  const prefix = `${flag}=`;
+  return args.flatMap((a, i) => (a === flag && args[i + 1] ? [args[i + 1]!] : a.startsWith(prefix) ? [a.slice(prefix.length)] : []));
+}
+
 function readAllStdin(): Promise<string> {
   return new Promise((resolvePromise, rejectPromise) => {
     const chunks: Buffer[] = [];
@@ -43,13 +50,16 @@ function printHelp(): void {
   console.log(`State-Loop v${STATE_LOOP_MCP_SERVER_VERSION} — Zero-dependency transactional guard & memory kernel for AI agents
 
 Usage:
-  state-loop init [--workspace <dir>] [--agent claude-code|cursor|antigravity|codex] [--domain <name>]
+  state-loop init [--workspace <dir>] [--add-dir <dir>]... [--agent claude-code|cursor|antigravity|gemini|codex] [--domain <name>]
   state-loop mcp
-  state-loop hook pre-tool [--workspace <dir>] [--audit-db <sqlitePath>] [--format auto|claude|gemini] [--strict-read-root] [--exit-code-2]
+  state-loop hook pre-tool [--workspace <dir>]... [--add-dir <dir>]... [--audit-db <sqlitePath>] [--format auto|claude|codex|gemini|cursor|antigravity] [--strict-read-root] [--exit-code-2]
   state-loop audit-skill <path-to-skill-dir-or-SKILL.md> [--json]
-  state-loop ui [--db <sqlitePath>] [--domain <name>] [--port <4320>]
+  state-loop ui [--db <sqlitePath>] [--domain <name>] [--port <4320>] [--approver <id>]
   state-loop demo
   state-loop --version | --help
+
+  ui --approver <id>: show Approve / Reject buttons on staged transactions, deciding as <id>.
+                      Approval is recorded only; the application that staged the change commits it.
 `);
 }
 
@@ -61,6 +71,8 @@ async function runDemoInline(): Promise<void> {
     domain: 'demo-erp',
     valueCap: { field: 'amount', max: 100000 },
     approvalThreshold: { field: 'amount', maxWithoutApproval: 10000 },
+    // Stand-in for your login system: turns a session credential into a verified identity.
+    authenticateApprover: (credential) => (credential === 'demo-session' ? { approverId: 'human-reviewer' } : null),
   });
   const updateOrder = fw.guardTool<{ orderId: string; amount: number; emailNote: unknown }, { before: number; after: number }>({
     name: 'update_order',
@@ -69,6 +81,7 @@ async function runDemoInline(): Promise<void> {
       amount: { type: 'number', min: 1, max: 100000 },
       emailNote: { type: 'string', untrusted: true },
     },
+    idempotencyKey: (input) => `order:${input.orderId}:${input.amount}`,
     execute: async (input) => {
       const before = orders.get(input.orderId) ?? 0;
       orders.set(input.orderId, input.amount);
@@ -95,14 +108,11 @@ async function runDemoInline(): Promise<void> {
 
     if (!r2.ok && r2.status === 'pending_approval') {
       console.log('3) Human approves draft -> executes safely with CaMeL-masked emailNote...');
-      const r3 = await updateOrder.approveAndExecute(r2.txId, 'human-reviewer');
+      const r3 = await updateOrder.approveAndExecute(r2.txId, 'demo-session');
       if (r3.ok) {
         console.log(`   Result: COMMITTED PO-1001 = $${orders.get('PO-1001')} | undoToken=${r3.undoToken}`);
         console.log('4) Duplicate retry with identical idempotency key -> replayed without re-execution...');
-        const r4 = await updateOrder(
-          { orderId: 'PO-1001', amount: 25000, emailNote: 'Q4 adjustment' },
-          { humanApproved: true, approvedBy: 'human-reviewer' },
-        );
+        const r4 = await updateOrder({ orderId: 'PO-1001', amount: 25000, emailNote: 'Q4 adjustment' });
         console.log(`   Result: ${r4.ok ? r4.status : r4.status} (cached=${r4.ok ? r4.cached : false})`);
         console.log('5) Triggering 1-second Undo compensation...');
         const u = await fw.undo(r3.undoToken, 'demo rollback');
@@ -111,6 +121,119 @@ async function runDemoInline(): Promise<void> {
     }
   } finally {
     fw.close();
+  }
+}
+
+const HOOK_VALUE_FLAGS = new Set(['--workspace', '--add-dir', '--audit-db', '--format']);
+const HOOK_BOOL_FLAGS = new Set(['--strict-read-root', '--exit-code-2']);
+const HOOK_FORMATS: readonly string[] = ['auto', 'claude', 'codex', 'gemini', 'cursor', 'antigravity'];
+
+/** --format auto 時由事件形狀判斷是哪個產品 */
+function detectHookFormat(event: AgentHookEvent): HookOutputFormat {
+  if (event.toolCall) return 'antigravity';
+  if (event.hook_event_name === 'BeforeTool') return 'gemini';
+  return /^(?:beforeShellExecution|beforeMCPExecution|preToolUse)$/.test(String(event.hook_event_name)) ? 'cursor' : 'auto';
+}
+
+/** 解析 hook 旗標；任何看不懂的參數都回報錯誤（呼叫端據此拒絕） */
+function parseHookArgs(args: string[]): { values: Map<string, string[]>; flags: Set<string>; error?: string } {
+  const values = new Map<string, string[]>();
+  const flags = new Set<string>();
+  let error: string | undefined;
+  for (let i = args[1] === 'pre-tool' ? 2 : 1; i < args.length; i += 1) {
+    const a = args[i]!;
+    const eq = a.indexOf('=');
+    const name = eq === -1 ? a : a.slice(0, eq);
+    if (HOOK_BOOL_FLAGS.has(a)) {
+      flags.add(a);
+    } else if (HOOK_VALUE_FLAGS.has(name)) {
+      const value = eq === -1 ? args[i + 1] : a.slice(eq + 1);
+      if (!value || (eq === -1 && value.startsWith('--'))) {
+        error ??= `${name} 缺少值`;
+        continue;
+      }
+      if (eq === -1) i += 1;
+      values.set(name, [...(values.get(name) ?? []), value]);
+    } else {
+      error ??= `未知參數 ${a}`;
+    }
+  }
+  const format = values.get('--format')?.at(-1) ?? 'auto';
+  if (!HOOK_FORMATS.includes(format)) error ??= `--format 只接受 ${HOOK_FORMATS.join('|')}，收到 ${format}`;
+  return { values, flags, error };
+}
+
+/** 只有拒絕才輸出；任何失敗都拒絕，絕不以 exit 1 結束（多數主程式視為放行） */
+async function runHook(args: string[]): Promise<void> {
+  const { values, flags, error } = parseHookArgs(args);
+  const rawFormat = values.get('--format')?.at(-1);
+  let format = (rawFormat && HOOK_FORMATS.includes(rawFormat) ? rawFormat : 'auto') as HookOutputFormat;
+  const hardStop = (message: string): void => {
+    process.stderr.write(`[State-Loop] ${message}\n`);
+    process.exitCode = 2;
+  };
+  const emit = (decision: AgentHookDecision): void => {
+    if (decision.allow) return;
+    if (flags.has('--exit-code-2')) {
+      hardStop(`${decision.reason} (${decision.errors.join(', ')})`);
+      return;
+    }
+    process.stdout.write(`${JSON.stringify(formatHookResponse(decision, format))}\n`);
+  };
+  const crash = (err: unknown): void => {
+    hardStop(`Hook 失敗（E_HOOK_INTERNAL）：${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  };
+  process.on('uncaughtException', crash);
+  process.stdout.on('error', crash);
+
+  try {
+    const sub = args[1] ?? 'pre-tool';
+    if (sub !== 'pre-tool' && !sub.startsWith('--')) {
+      hardStop(`Unsupported hook subcommand: ${sub}`);
+      return;
+    }
+    const raw = (await readAllStdin()).trim();
+    if (error) {
+      emit(hookDenial('E_HOOK_BAD_ARGUMENT', `Hook 參數錯誤：${error}（Fail-Closed 拒絕放行）`));
+      return;
+    }
+    if (!raw) {
+      emit(hookDenial('E_HOOK_EMPTY_STDIN', 'Hook 未收到任何事件 JSON（Fail-Closed 拒絕放行）'));
+      return;
+    }
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(raw);
+    } catch (parseErr) {
+      emit(
+        hookDenial(
+          'E_HOOK_MALFORMED_JSON',
+          `Hook 收到截斷或無效 JSON（Fail-Closed 拒絕放行）：${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+        ),
+      );
+      return;
+    }
+    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+      emit(hookDenial('E_HOOK_INVALID_EVENT_OBJECT', 'Hook 事件負載必須為非空 JSON 物件（Fail-Closed 拒絕 null／陣列／純量）'));
+      return;
+    }
+
+    const event = parsedRaw as AgentHookEvent;
+    if (format === 'auto') format = detectHookFormat(event);
+    const [workspaceRoot = process.cwd(), ...moreWorkspaces] = values.get('--workspace') ?? [];
+    emit(
+      evaluatePreToolHook(event, {
+        workspaceRoot,
+        additionalRoots: [...moreWorkspaces, ...(values.get('--add-dir') ?? [])],
+        auditDbPath: values.get('--audit-db')?.at(-1),
+        allowReadOutsideWorkspace: !flags.has('--strict-read-root'),
+        // Codex 把 shell 工具一律叫 Bash，在 Windows 上實際可能是 PowerShell
+        shell: format === 'codex' ? 'unknown' : undefined,
+      }),
+    );
+  } catch (err) {
+    emit(hookDenial('E_HOOK_INTERNAL', `Hook 內部錯誤（Fail-Closed 拒絕放行）：${err instanceof Error ? err.message : String(err)}`));
   }
 }
 
@@ -133,88 +256,18 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'init') {
-    const workspaceDir = parseFlag(args, '--workspace') ?? process.cwd();
+    const workspaces = parseAll(args, '--workspace');
+    const workspaceDir = workspaces[0] ?? process.cwd();
+    const addDirs = [...workspaces.slice(1), ...parseAll(args, '--add-dir')];
     const domain = parseFlag(args, '--domain');
     const agent = (parseFlag(args, '--agent') as SupportedAgentClient | undefined) ?? 'claude-code';
-    const res = initWorkspaceConfig({ workspaceDir, domain, agent });
+    const res = initWorkspaceConfig({ workspaceDir, domain, agent, addDirs });
     console.log(JSON.stringify(res, null, 2));
     return;
   }
 
   if (cmd === 'hook') {
-    const sub = args[1] ?? 'pre-tool';
-    if (sub !== 'pre-tool') {
-      console.error(`Unsupported hook subcommand: ${sub}`);
-      process.exitCode = 2;
-      return;
-    }
-    const workspaceRoot = parseFlag(args, '--workspace') ?? process.cwd();
-    const auditDbPath = parseFlag(args, '--audit-db');
-    const rawFormat = parseFlag(args, '--format') ?? 'auto';
-    const format: HookOutputFormat =
-      rawFormat === 'claude' || rawFormat === 'gemini' ? rawFormat : 'auto';
-    const strictReadRoot = args.includes('--strict-read-root');
-    const useExitCode2 = args.includes('--exit-code-2');
-    const raw = (await readAllStdin()).trim();
-    const emitFailClosedDeny = (code: string, reason: string): void => {
-      const effectiveFmt: HookOutputFormat = format === 'gemini' ? 'gemini' : 'claude';
-      const denyDecision = {
-        allow: false,
-        decision: 'deny' as const,
-        errors: [code],
-        reason,
-        toolName: 'invalid_hook_payload',
-        inspectedPaths: [] as string[],
-      };
-      if (useExitCode2) {
-        process.stderr.write(`[State-Loop] ${reason} (${code})\n`);
-        process.exitCode = 2;
-        return;
-      }
-      process.stdout.write(`${JSON.stringify(formatHookResponse(denyDecision, effectiveFmt))}\n`);
-    };
-
-    if (!raw) {
-      emitFailClosedDeny('E_HOOK_EMPTY_STDIN', 'Hook 未收到任何事件 JSON（Fail-Closed 拒絕放行）');
-      return;
-    }
-
-    let parsedRaw: unknown;
-    try {
-      parsedRaw = JSON.parse(raw);
-    } catch (parseErr) {
-      emitFailClosedDeny(
-        'E_HOOK_MALFORMED_JSON',
-        `Hook 收到截斷或無效 JSON（Fail-Closed 拒絕放行）：${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
-      );
-      return;
-    }
-
-    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
-      emitFailClosedDeny(
-        'E_HOOK_INVALID_EVENT_OBJECT',
-        'Hook 事件負載必須為非空 JSON 物件（Fail-Closed 拒絕 null／陣列／純量）',
-      );
-      return;
-    }
-
-    const event = parsedRaw as AgentHookEvent;
-    const decision = evaluatePreToolHook(event, {
-      workspaceRoot,
-      auditDbPath,
-      allowReadOutsideWorkspace: !strictReadRoot,
-    });
-    const effectiveFormat: HookOutputFormat =
-      format === 'auto' && event.hook_event_name === 'BeforeTool' ? 'gemini' : format;
-    // 依 Claude Code PreToolUse 與 Gemini CLI BeforeTool 官方規範：
-    // 結構化 JSON 裁決由 stdout 輸出並以 exit 0 結束（避免 exit 2 導致主程式丟棄 stdout JSON）；
-    // 僅在明確指定 --exit-code-2 時改走 stderr + exit 2 硬煞車模式。
-    if (!decision.allow && useExitCode2) {
-      process.stderr.write(`[State-Loop] ${decision.reason} (${decision.errors.join(', ')})\n`);
-      process.exitCode = 2;
-      return;
-    }
-    process.stdout.write(`${JSON.stringify(formatHookResponse(decision, effectiveFormat))}\n`);
+    await runHook(args);
     return;
   }
 
@@ -252,8 +305,15 @@ async function main(): Promise<void> {
     const dbPath = resolve(parseFlag(args, '--db') ?? '.state-loop/kernel.sqlite');
     const domain = parseFlag(args, '--domain');
     const port = Number.parseInt(parseFlag(args, '--port') ?? '4320', 10);
-    const srv = await startStateKernelInspector({ dbPath, domain, port });
-    console.log(`State-Loop Inspector UI listening at ${srv.url}`);
+    const approverId = parseFlag(args, '--approver')?.trim();
+    if (args.some((a) => a === '--approver' || a.startsWith('--approver=')) && (!approverId || approverId.startsWith('-'))) {
+      console.error('E_APPROVER_VALUE_REQUIRED: --approver needs an approver id, e.g. --approver alice');
+      process.exitCode = 2;
+      return;
+    }
+    const srv = await startStateKernelInspector({ dbPath, domain, port, approverId });
+    console.log(`State-Loop Inspector UI listening at ${srv.launchUrl}`);
+    console.log(approverId ? `Approver: ${approverId}` : 'Approver: not set (approve/reject disabled; use --approver <id>)');
     console.log(`Database: ${dbPath}`);
     console.log('Press Ctrl+C to stop.');
     return;
@@ -271,5 +331,6 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   console.error(`[state-loop] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  // hook 的 exit 1 會被主程式當成放行
+  process.exit(process.argv[2] === 'hook' ? 2 : 1);
 });

@@ -91,29 +91,40 @@ function drainBuffer(flushEof = false): void {
     }
     if (buffer.length === 0) return;
 
-    // 支援標準 LSP/MCP 多標頭框架（允許 Content-Type 在 Content-Length 之前，並支援 \r\n\r\n 或 \n\n）
+    // 支援 LSP/MCP 標頭框架：只有 Content-Length / Content-Type 行能開啟標頭區塊；
+    // 區塊中途出現其他行（或其他 "word:" 雜訊行）一律走下方換行路徑回 parse error
     const peek = buffer.subarray(0, Math.min(64, buffer.length)).toString('ascii');
-    if (/^[A-Za-z0-9-]+:\s/.test(peek)) {
-      let headerEnd = buffer.indexOf('\r\n\r\n');
-      let sepLen = 4;
-      if (headerEnd === -1) {
-        headerEnd = buffer.indexOf('\n\n');
-        sepLen = 2;
+    if (/^content-(length|type)[ \t]*:/i.test(peek)) {
+      let pos = 0;
+      let len: number | undefined;
+      let bodyStart = -1;
+      let stray = false;
+      for (let eol = buffer.indexOf(0x0a, pos); eol !== -1; eol = buffer.indexOf(0x0a, pos)) {
+        const header = buffer.subarray(pos, eol).toString('ascii').trim();
+        pos = eol + 1;
+        if (!header) {
+          bodyStart = pos;
+          break;
+        }
+        const match = /^content-(length|type)[ \t]*:[ \t]*(.*)$/i.exec(header);
+        if (!match) {
+          stray = true;
+          break;
+        }
+        if (match[1]!.toLowerCase() === 'length' && /^\d+$/.test(match[2]!)) len = Number(match[2]);
       }
-      if (headerEnd === -1) return;
-      const headerStr = buffer.subarray(0, headerEnd).toString('ascii');
-      const match = /content-length:\s*(\d+)/i.exec(headerStr);
-      if (!match) {
-        buffer = buffer.subarray(headerEnd + sepLen);
+      if (bodyStart !== -1) {
+        if (len === undefined) {
+          buffer = buffer.subarray(bodyStart);
+          continue;
+        }
+        if (buffer.length < bodyStart + len) return;
+        const body = buffer.subarray(bodyStart, bodyStart + len).toString('utf8');
+        buffer = buffer.subarray(bodyStart + len);
+        enqueueMessage(body);
         continue;
       }
-      const len = Number.parseInt(match[1]!, 10);
-      const bodyStart = headerEnd + sepLen;
-      if (buffer.length < bodyStart + len) return;
-      const body = buffer.subarray(bodyStart, bodyStart + len).toString('utf8');
-      buffer = buffer.subarray(bodyStart + len);
-      enqueueMessage(body);
-      continue;
+      if (!stray && !flushEof) return;
     }
 
     // 標準 MCP stdio 換行分隔 JSON-RPC（EOF 時也 flush 無尾隨換行之完整訊息）

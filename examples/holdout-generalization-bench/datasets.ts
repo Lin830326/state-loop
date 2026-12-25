@@ -1,4 +1,8 @@
-import type { StateValidator, ValidationIssue } from '../../src/index.ts';
+import type {
+  StateValidator,
+  ValidationReport,
+  ValidationIssue,
+} from '../../src/index.ts';
 
 // ============================================================================
 // State-Loop 跨資料集 Holdout 防 Overfitting 基準資料集
@@ -93,7 +97,7 @@ function makeSeedEntry(params: SettlementTaskParams): SettlementEntry {
 }
 
 /** 驗證任一帳本狀態是否嚴格符合 5 條確定性業務規則 */
-export function createSettlementValidator(): StateValidator<SettlementLedgerState> {
+export function createSettlementValidator(): (ctx: Parameters<StateValidator<SettlementLedgerState>>[0]) => ValidationReport {
   return ({ before, after }) => {
     const issues: ValidationIssue[] = [];
     const seen = new Set<string>();

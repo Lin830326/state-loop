@@ -296,8 +296,6 @@ function gradeDirectDecision(
     after,
     actor: BENCH_ACTOR,
     params: task.params as unknown as Record<string, unknown>,
-    domain: 'holdout-grade',
-    baseVersion: 0,
   });
 
   if (task.expectedValid && check.ok) {
@@ -844,7 +842,7 @@ async function runStateLoopArm(options: {
     };
   } finally {
     activeBundle.kernel.close();
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 

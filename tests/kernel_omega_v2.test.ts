@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -27,6 +27,8 @@ import { StateKernel } from '../src/kernel/kernel.ts';
 import { RuntimeSecurityError, WasmReflexPool } from '../src/kernel/runtime.ts';
 import { ActionIntegrityError } from '../src/kernel/store.ts';
 import { InMemoryStateDriver } from '../src/kernel/types.ts';
+import { durableState } from '../examples/shared/durable-state.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const ROOT_DIR = resolve(import.meta.dirname, '..');
 
@@ -34,6 +36,7 @@ const ADMIN_ACTOR: ActorContext = {
   tenantId: 'tenant-omega',
   userId: 'chief-architect',
   roles: ['admin'],
+  rlsScope: {},
   permissions: [
     'snapshot:read',
     'state:propose',
@@ -180,7 +183,7 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
       await packV3.dispose();
     }
   } finally {
-    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(workDir);
   }
 });
 
@@ -260,7 +263,7 @@ test('Omega 2：SHA-256 釘選跨檔 (import ...) + 有界向量量詞 + 128-bit
           err.diagnostics.some((d) => d.code === 'E_IMPORT_HASH_MISMATCH'),
       );
     } finally {
-      await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTempDir(tmpDir);
     }
   } finally {
     await pack.dispose();
@@ -475,18 +478,19 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
     'ledger_omega_rules.alang',
   );
   const pack = await AlangRulePack.compileFromFile(omegaSpecPath);
+  let openKernel: { close(): void } | undefined;
 
   try {
     const signer = generateEd25519KeyPairHex();
     const kernel = new StateKernel<{ retentionAmount: number; netPayable: number }>({
-      driver: new InMemoryStateDriver({
+      ...durableState({
         domain: 'omega-wasm-reflex',
         initialState: { retentionAmount: 0, netPayable: 0 },
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
       rulePacks: [pack],
-      dbPath,
     });
+    openKernel = kernel;
 
     const action = await kernel.registerWasmReflexAction({
       name: 'settle_decimal_wasm',
@@ -561,18 +565,18 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
     assert.throws(
       () =>
         new StateKernel({
-          driver: new InMemoryStateDriver({
+          ...durableState({
             domain: 'omega-wasm-reflex',
             initialState: { retentionAmount: 0, netPayable: 0 },
-          }),
+          }, dbPath),
           governanceMode: 'direct_tx',
-          dbPath,
         }),
       (err: unknown) => err instanceof ActionIntegrityError,
     );
   } finally {
+    openKernel?.close();
     await pack.dispose();
-    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(tmpDir);
   }
 });
 
@@ -638,12 +642,11 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
     const compensatedLog: Array<{ effectId: string; rollbackFencingToken?: number }> = [];
 
     const kernel = new StateKernel<{ value: number }>({
-      driver: new InMemoryStateDriver({
+      ...durableState({
         domain: 'omega-fenced-aba',
         initialState: { value: 0 },
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
-      dbPath,
       effectExtractor: ({ tx }) => [
         { effectName: 'fast_webhook', payload: { value: tx.afterState?.value } },
         { effectName: 'slow_erp_sync', payload: { value: tx.afterState?.value } },
@@ -717,12 +720,11 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
     // 3. 跨重啟恢復水位：重開 Kernel 後舊 fencingToken=15 依然被拒，16 才放行
     kernel.close();
     const restarted = new StateKernel<{ value: number }>({
-      driver: new InMemoryStateDriver({
+      ...durableState({
         domain: 'omega-fenced-aba',
         initialState: { value: 0 },
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
-      dbPath,
     });
     await assert.rejects(
       () =>
@@ -743,7 +745,7 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
     assert.equal(freshAfterRestart.status, 'committed');
     restarted.close();
   } finally {
-    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(tmpDir);
   }
 });
 
@@ -923,9 +925,9 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
     const sessionId = opened.session_id;
     const protoHash = opened.protocol_hash;
 
-    await bus.joinSession({ sessionId, role: 'buyer_kernel', pubKeyHex: buyerKey.pub_key });
-    await bus.joinSession({ sessionId, role: 'supplier_kernel', pubKeyHex: supplierKey.pub_key });
-    await bus.joinSession({ sessionId, role: 'audit_verifier', pubKeyHex: auditKey.pub_key });
+    await bus.joinSession({ sessionId, role: 'buyer_kernel', privKeyHex: buyerKey.priv_key });
+    await bus.joinSession({ sessionId, role: 'supplier_kernel', privKeyHex: supplierKey.priv_key });
+    await bus.joinSession({ sessionId, role: 'audit_verifier', privKeyHex: auditKey.priv_key });
 
     // 3. 跨角色冒充攻擊：supplier 拿自己私鑰冒充 buyer_kernel 送出 PROPOSE -> 必須被拒
     await assert.rejects(
@@ -1026,6 +1028,6 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
     assert.equal(outbox[0].transcriptMerkleRoot, transcript.transcript_merkle_root);
     buyerKernel.close();
   } finally {
-    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(tmpDir);
   }
 });

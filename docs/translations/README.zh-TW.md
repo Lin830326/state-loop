@@ -18,7 +18,7 @@
 
 <p>
   <a href="https://github.com/Lin830326/state-loop/releases/latest"><img src="https://img.shields.io/github/v/release/Lin830326/state-loop?color=0b7285" alt="Latest Release"/></a>
-  <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D22.12%20%7C%2024-339933?logo=node.js&logoColor=white" alt="Node >= 22.12 | 24"/></a>
+  <a href="../../package.json"><img src="https://img.shields.io/badge/Node-%3E%3D22.13%20%7C%2024-339933?logo=node.js&logoColor=white" alt="Node >= 22.13 | 24"/></a>
   <a href="../../package.json"><img src="https://img.shields.io/badge/Deps-0%20npm-0b7285" alt="Zero npm Dependencies"/></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"/></a>
   <a href="../../src/kernel/store.ts"><img src="https://img.shields.io/badge/Persistence-node%3Asqlite%20WAL-blue" alt="Persistence: node:sqlite WAL"/></a>
@@ -33,7 +33,7 @@
 
 ---
 
-> **100% 應用層 Node.js `>= 22.12` / `24`（不碰 OS 核心）· 零第三方 npm 依賴 · 免 GPU / 不訓模型 · 100% 本地離線運行。**  
+> **100% 應用層 Node.js `>= 22.13` / `24`（不碰 OS 核心）· 零第三方 npm 依賴 · 免 GPU / 不訓模型 · 100% 本地離線運行。**  
 > 兩條 5 分鐘落地入口：**（1）Coding Agent 安全與記憶層**（`npx state-loop init | mcp | hook | audit-skill | ui`，內建多進程安全 SQLite 之 **12 工具** MCP Server）；**（2）Node.js / ERP 5 行工具防火牆**（`guardTool()` / `createToolFirewall()`）。
 
 **直接貼給你的 Coding Agent 開始**（Claude Code、Cursor、Codex、Antigravity、Gemini CLI）：
@@ -85,13 +85,13 @@
 
 ## 30 秒快速上手
 
-只需要 **Node >= 24**（`alang` 僅在執行 `spec:check` / `spec:build` 時才需要）。
+需要 **Node >= 22.13**（`^22.13.0 || >=23.4.0`；從原始碼執行 `.ts` 與 `npm run build` 需 Node >= 24）。`alang` 為選配：核心不裝也能跑；`.alang` 規則包、`alang_flow` 治理與 `spec:check` / `spec:build` 需要 `PATH` 上有 **alang >= 2.4.1**。
 
 ```bash
 # 1. 執行純 Node 24 核心測試套件（免裝任何外部二進位工具）
 npm run test:core
 
-# 2. 執行全部 38 支測試檔（178 項測試，含選配 alang Z3 規格套件）
+# 2. 執行全部測試檔（需要 z3 與 alang >= 2.4.1；沒有時改用 npm run test:node）
 npm test
 
 # 3. 執行 6 關採購 ERP 離線攻防與 0-Token 機制驗證（純本機、零 API Key，0.5 秒完成）
@@ -101,6 +101,8 @@ npm run demo:security -- --no-alang
 # 4. 啟動零依賴標準 stdio MCP Server（可直接掛進 Claude Desktop / Cursor / Codex / Antigravity）
 npm run mcp
 ```
+
+**核准待簽核交易。** 執行 `npx state-loop ui --db ./.state-loop/kernel.sqlite --approver <你的代號>`，開啟印出的網址。待簽核交易排在清單最前面，列出目標與每個變更的頂層欄位（`變更前 → 變更後`），並有 **Approve**／**Reject** 按鈕，按下後會再次確認。簽核人就是指令列給的代號（交易發起人不能簽自己的單）。核准只記錄簽核結果，仍須由建立草稿的應用程式呼叫 `kernel.commitTransaction(txId, actor)` 才會寫入；`alang_flow` 的關卡由應用程式推進，不走這兩個按鈕。
 
 ### MCP 一鍵掛載設定（stdio — 6 行 JSON）
 
@@ -213,7 +215,7 @@ npm run console   # 啟動選配本機 DevTools 檢視控制台
 | 指令 | 用途 |
 | :--- | :--- |
 | `npm run test:core` | 執行純 Node 24 核心測試套件（不需安裝外部 `alang` 工具） |
-| `npm test` | 執行全部 41 支 `node:test` 測試套件（189 項測試） |
+| `npm test` | 執行全部 `node:test` 測試檔（需要 `z3` 與 `alang >= 2.4.1`） |
 | `npm run oss:check` | 執行 Apache 2.0 公開倉發佈前衛生掃描（授權、零依賴、無私有備忘／本機路徑／機密） |
 | `npm run demo:security` | 執行 6 關採購 ERP 離線攻防與 0-Token 機制驗證（支援 `--step` / `--json` / `--no-alang`） |
 | `npm run demo:security:live` | 執行 36 題真實 LLM 紅隊基準（支援 Ollama / OpenAI-Compatible / Gemini，`--model` / `--out`） |

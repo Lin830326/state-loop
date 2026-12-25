@@ -72,8 +72,8 @@ async function main(): Promise<void> {
         goal: '精簡第 2 頁標題為 12 字內核心痛點',
         params: { pageIndex: 1, title: '這個標題故意超過十二個字看看會不會被雙層規格擋下' },
         maxAttempts: 3,
-        planner: async ({ attempt }) => {
-          if (attempt === 1) {
+        planner: async (planCtx) => {
+          if (planCtx.attempt === 1) {
             // 第 1 次刻意使用超長字數觸發 A-Lang + validateStory 雙重報錯
             return {
               tokensUsed: 210,
@@ -87,13 +87,8 @@ async function main(): Promise<void> {
           }
           // 第 2 次根據回饋自動精簡成參數化轉換（同時累積自動結晶樣本 #1）
           return selfHealPlanner({
-            actor: editor,
+            ...planCtx,
             goal: '精簡第 2 頁標題',
-            attempt,
-            state: app.driver.getFullState(),
-            rulesSource: ctx.rulesSource,
-            availableActions: [],
-            previousErrors: [],
             params: { pageIndex: 1, title: '三分鐘完成簡報核校' },
           }).then(() => ({
             tokensUsed: 160,
@@ -158,7 +153,7 @@ async function main(): Promise<void> {
       await app.dispose();
     }
   } finally {
-    await rm(workRoot, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
 

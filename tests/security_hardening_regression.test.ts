@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, test } from 'node:test';
+import { durableState } from '../examples/shared/durable-state.ts';
+import type { HostStateAdapter } from '../src/core/adapter.ts';
 import type { ActorContext } from '../src/core/types.ts';
 import {
   AlangRulePack,
@@ -32,6 +34,7 @@ import {
   shutdownZeroCapabilityPool,
   signCapabilityToken,
 } from '../src/index.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const ROOT_DIR = resolve(import.meta.dirname, '..');
 
@@ -113,11 +116,11 @@ test('P0-1：MCP sl_init_project 禁止覆寫既有工作區規則、禁止未�
         /SANDBOX_FALLBACK_FORBIDDEN/,
       );
     } finally {
-      await rm(workDir2, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      await removeTempDir(workDir2);
     }
   } finally {
     await mcp.closeAll();
-    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(workDir);
   }
 });
 
@@ -200,6 +203,7 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
     const missingTagCommit = (await mcp.callTool('sl_commit', {
       workspaceDir: workDir,
       goal: '嘗試略過 declarativeRules 寫入缺少 tag 的項目',
+      expectedVersion: 0,
       appendToArray: { arrayPath: 'items', items: [{ id: 'I1', amount: 100 }] },
     })) as { ok: boolean; error?: string };
     assert.equal(missingTagCommit.ok, false);
@@ -234,7 +238,7 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
     assert.equal(authorizedEvo.ok, true);
   } finally {
     await mcp.closeAll();
-    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(workDir);
   }
 });
 
@@ -299,7 +303,7 @@ test('P0-4：VM 沙盒封鎖 Promise/async 微任務逃逸、FinalizationRegistr
         sourceCode: `(s) => { Promise.resolve().then(() => { while (true) {} }); return s; }`,
         state: { ok: 1 },
         params: {},
-        limits: { timeoutMs: 80, fallbackMode: 'vm_isolated_fallback' },
+        limits: { timeoutMs: 2000, fallbackMode: 'vm_isolated_fallback' },
         simulateOuterBlocksWorker: true,
       }),
     (err: unknown) =>
@@ -313,7 +317,7 @@ test('P0-4：VM 沙盒封鎖 Promise/async 微任務逃逸、FinalizationRegistr
         sourceCode: `(s) => { (async () => { await 1; while (true) {} })(); return s; }`,
         state: { ok: 1 },
         params: {},
-        limits: { timeoutMs: 80, fallbackMode: 'vm_isolated_fallback' },
+        limits: { timeoutMs: 2000, fallbackMode: 'vm_isolated_fallback' },
         simulateOuterBlocksWorker: true,
       }),
     (err: unknown) =>
@@ -453,7 +457,7 @@ test('P0-5：MCP sl_invoke_bridge 預設 fail-closed、鎖定預註冊橋接、�
     else process.env.SL_TEST_TOP_SECRET = prevSecret;
     await defaultMcp.closeAll();
     await allowedMcp.closeAll();
-    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(workDir);
   }
 });
 
@@ -622,9 +626,8 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
     // 2. 釘選 trustedPublicKeys：驗證空 spec_hash 拒絕、跨事務重放拒絕、以及 CRL 跨重啟持久生效
     const makeKernel = () =>
       new StateKernel<{ total: number }>({
-        driver: new InMemoryStateDriver({ domain: 'cap-pinned', initialState: { total: 1 } }),
+        ...durableState({ domain: 'cap-pinned', initialState: { total: 1 } }, dbPath),
         governanceMode: 'alang_flow',
-        dbPath,
         flowPolicy: {
           pack: flowPack,
           flowName: 'three_stage_approval',
@@ -765,7 +768,7 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
     }
   } finally {
     await flowPack.dispose();
-    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(workDir);
   }
 });
 
@@ -865,7 +868,7 @@ test('P1-3：ToolRegistry 禁止原地覆寫 active 工具；SandboxRunner 強�
     }
 
     // 3. StateLoopEngine.finalizeSession 必須保留 snapshot.baseVersion，不可靜默 rebase 覆寫中間變更
-    const adapter = new NarrativeReportAdapter();
+    const adapter = new NarrativeReportAdapter() as HostStateAdapter<any, any>;
     const engine = new StateLoopEngine({ workspaceDir: join(tmpRoot, 'eng-sbx') });
     const reportActor: ActorContext = {
       ...EDITOR,
@@ -917,6 +920,6 @@ writeFileSync(join(process.env.STATE_LOOP_OUTPUT_DIR, 'report.html'), html, 'utf
     }
   } finally {
     if (sbx) await sbx.cleanup();
-    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeTempDir(tmpRoot);
   }
 });

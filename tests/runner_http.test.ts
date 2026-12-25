@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
-import { request as httpRequest } from 'node:http';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { createServer, request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -340,6 +344,84 @@ test('sl-runner：/v1/execute 與 /v1/regress 原生支援沙盒內 structuredCl
     assert.equal(regRes.data.ok, true);
     assert.equal(regRes.data.passedCount, 2);
     assert.equal(regRes.data.totalCount, 2);
+  } finally {
+    await runner.stop();
+  }
+});
+
+function healthWithHost(port: number, host: string): Promise<number> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = httpRequest(
+      { host: '127.0.0.1', port, path: '/health', headers: { Host: host } },
+      (res) => {
+        res.resume();
+        resolvePromise(res.statusCode ?? 0);
+      },
+    );
+    req.on('error', rejectPromise);
+    req.end();
+  });
+}
+
+test('sl-runner：allowedHosts 接受含底線的主機名稱（docker compose 服務名）', async () => {
+  const runner = createTransformRunnerServer({ allowedHosts: ['sl_runner'] });
+  await runner.start();
+  try {
+    const port = Number(new URL(runner.address).port);
+    assert.equal(await healthWithHost(port, `sl_runner:${port}`), 200);
+    assert.equal(await healthWithHost(port, 'sl_runner'), 200);
+    assert.notEqual(await healthWithHost(port, 'other_host'), 200);
+  } finally {
+    await runner.stop();
+  }
+});
+
+test('sl-runner CLI：SL_RUNNER_ALLOWED_HOSTS 以逗號設定允許的 Host', async () => {
+  const probe = createServer();
+  await new Promise<void>((done) => probe.listen(0, '127.0.0.1', done));
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise((done) => probe.close(done));
+
+  const child = spawn(process.execPath, [join(import.meta.dirname, '..', 'src', 'runner', 'cli.ts')], {
+    env: {
+      ...process.env,
+      SL_RUNNER_HOST: '127.0.0.1',
+      SL_RUNNER_PORT: String(port),
+      SL_RUNNER_SOCKET_PATH: '',
+      SL_RUNNER_AUTH_TOKEN: '',
+      SL_RUNNER_ALLOWED_HOSTS: ' sl_runner , runner.internal ',
+    },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  try {
+    await once(child.stdout, 'data');
+    assert.equal(await healthWithHost(port, `sl_runner:${port}`), 200);
+    assert.equal(await healthWithHost(port, 'runner.internal'), 200);
+    assert.equal(await healthWithHost(port, '127.0.0.1'), 200);
+    assert.notEqual(await healthWithHost(port, 'other.internal'), 200);
+  } finally {
+    child.kill();
+  }
+});
+
+test('Dockerfile.runner 的 HEALTHCHECK 在設有 Token 時仍回報健康', async () => {
+  const dockerfile = await readFile(join(import.meta.dirname, '..', 'Dockerfile.runner'), 'utf8');
+  const script = /CMD node -e "(.*)"\s*$/m.exec(dockerfile)?.[1];
+  assert.ok(script, '找不到 HEALTHCHECK 指令');
+  const runner = createTransformRunnerServer({ authToken: 'health-probe-token' });
+  await runner.start();
+  try {
+    const child = spawn(process.execPath, ['-e', script], {
+      env: {
+        ...process.env,
+        SL_RUNNER_SOCKET_PATH: '',
+        SL_RUNNER_PORT: new URL(runner.address).port,
+        SL_RUNNER_AUTH_TOKEN: 'health-probe-token',
+      },
+      stdio: 'ignore',
+    });
+    const [exitCode] = await once(child, 'exit');
+    assert.equal(exitCode, 0);
   } finally {
     await runner.stop();
   }

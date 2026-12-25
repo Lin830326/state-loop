@@ -60,13 +60,14 @@ export interface ReconciliationPayload {
   adjustments: ReconciliationAdjustment[];
 }
 
-export interface ReconciliationCommitMeta {
+// 用 type 而非 interface：interface 沒有隱含索引簽章，不能當 CommitRecord 的 Record<string, unknown>
+export type ReconciliationCommitMeta = {
   period: string;
   entityId: string;
   approvedBy: string;
   netVarianceCents: number;
   adjustmentCount: number;
-}
+};
 
 export interface ReconciliationVersionState {
   version: number;

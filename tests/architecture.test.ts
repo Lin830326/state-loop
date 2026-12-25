@@ -168,6 +168,8 @@ test('Kernel SQLite Schema 純淨度：8 張治理表僅包含領域無關欄位
       'created_at',
       'updated_at',
       'payload_json',
+      'legacy_match',
+      'requires_state_loop_0_10',
     ]);
     assert.deepEqual(store.getTableColumns('kernel_fencing_watermarks'), [
       'domain',

@@ -12,6 +12,7 @@ import { StateKernel } from '../src/kernel/kernel.ts';
 import { createOpenAICompatiblePlanner } from '../src/kernel/planner.ts';
 import { shutdownSSIRuntimePool } from '../src/kernel/ssi-runtime.ts';
 import { InMemoryStateDriver } from '../src/kernel/types.ts';
+import { durableState } from '../examples/shared/durable-state.ts';
 
 after(async () => {
   await shutdownSSIRuntimePool();
@@ -350,13 +351,12 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
 
   try {
     const kernel1 = new StateKernel<InvoiceLedgerState>({
-      driver: new InMemoryStateDriver<InvoiceLedgerState>({
+      ...durableState<InvoiceLedgerState>({
         domain: 'probation-domain',
         initialState: makeInitialState(),
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
       rulePacks: [packV1],
-      dbPath,
       toolPromotionThreshold: { minDistinctSessions: 1, minDistinctTasks: 1 },
       currentModelEpoch: 'model-v1',
     });
@@ -556,13 +556,12 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
 
     // 冷重啟 SQLite 驗證三種結案狀態完整持久化
     const kernel2 = new StateKernel<InvoiceLedgerState>({
-      driver: new InMemoryStateDriver<InvoiceLedgerState>({
+      ...durableState<InvoiceLedgerState>({
         domain: 'probation-domain',
         initialState: makeInitialState(),
-      }),
+      }, dbPath),
       governanceMode: 'direct_tx',
       rulePacks: [packV2],
-      dbPath,
     });
     try {
       assert.equal(kernel2.toolRegistry.getTool(toolKeepId)?.state, 'active');

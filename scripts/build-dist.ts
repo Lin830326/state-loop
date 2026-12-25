@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, wr
 import { stripTypeScriptTypes } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { exportedTypes, loadSources, renderTypesDts, withSourceTypes } from './dts-types.ts';
 
 // ============================================================================
 // State-Loop 零依賴 dist/*.mjs 與標準 .d.ts 建構腳本（Node >= 24 內建 stripTypeScriptTypes）
@@ -51,149 +52,9 @@ function rewriteRelativeTsSpecifiers(jsCode: string): string {
     .replace(/(export\s+\*\s+from\s+['"])(\.\.?\/[^'"]+)\.ts(['"])/g, '$1$2.mjs$3');
 }
 
-const FIREWALL_DTS = `// Type declarations for "state-loop/firewall" (zero-dependency, standard tsc compatible)
-export type ToolFieldSchema =
-  | {
-      type: 'string';
-      required?: boolean;
-      minLength?: number;
-      maxLength?: number;
-      pattern?: string | RegExp;
-      enum?: readonly string[];
-      untrusted?: boolean;
-    }
-  | {
-      type: 'number';
-      required?: boolean;
-      min?: number;
-      max?: number;
-      integer?: boolean;
-      finite?: boolean;
-    }
-  | {
-      type: 'boolean';
-      required?: boolean;
-    }
-  | {
-      type: 'path';
-      required?: boolean;
-      workspaceRoot?: string;
-      allowSecretFiles?: boolean;
-    };
-
-export type ToolInputSchema = Record<string, ToolFieldSchema>;
-
-export interface OpaqueUntrustedValue {
-  readonly __opaqueUntrustedRef: true;
-  readonly refId: string;
-  readonly field: string;
-  readonly sha256: string;
-  readonly byteLength: number;
-}
-
-export interface ToolFirewallExecutionContext {
-  readonly txId: string;
-  readonly idempotencyKey: string;
-  readonly approvedBy?: string;
-  readonly untrustedVault: ReadonlyMap<string, string>;
-  declassifyUntrusted(
-    refId: string,
-    constraint:
-      | { kind: 'enum'; allowedValues: readonly string[] }
-      | { kind: 'regex_bounded'; pattern: RegExp; maxLength: number },
-  ): string;
-}
-
-export interface ToolFirewallReceipt<TInput = Record<string, unknown>, TResult = unknown> {
-  readonly txId: string;
-  readonly undoToken: string;
-  readonly toolName: string;
-  readonly idempotencyKey: string;
-  readonly input: TInput;
-  readonly result?: TResult;
-  readonly status: 'in_flight' | 'executed' | 'compensated' | 'failed';
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
-
-export interface GuardToolOptions<
-  TInput extends Record<string, unknown> = Record<string, unknown>,
-  TResult = unknown,
-> {
-  name: string;
-  inputSchema: ToolInputSchema;
-  allowExtraKeys?: boolean;
-  valueCap?: { field: string; max: number };
-  approvalThreshold?: { field: string; maxWithoutApproval: number };
-  idempotencyKey?: (safeInput: TInput) => string;
-  execute: (safeInput: TInput, ctx: ToolFirewallExecutionContext) => Promise<TResult> | TResult;
-  compensate?: (receipt: ToolFirewallReceipt<TInput, TResult>) => Promise<void> | void;
-  reconcile?: (
-    receipt: ToolFirewallReceipt<TInput, TResult>,
-  ) => Promise<
-    | { resolved: true; result: TResult }
-    | { resolved: false; reason: string; confirmedNotExecuted?: boolean }
-  >;
-  isSafeToRetryWithoutReconcile?: (err: unknown) => boolean;
-  cacheable?: boolean;
-}
-
-export interface GuardToolCallMeta {
-  actorId?: string;
-  humanApproved?: boolean;
-  approvedBy?: string;
-  idempotencyKey?: string;
-}
-
-export type GuardToolResult<TResult = unknown> =
-  | {
-      ok: true;
-      status: 'executed' | 'replayed_idempotent' | 'cached_zero_token';
-      txId: string;
-      undoToken: string;
-      idempotencyKey: string;
-      result: TResult;
-      cached: boolean;
-    }
-  | {
-      ok: false;
-      status: 'blocked' | 'pending_approval' | 'unknown_state_in_flight' | 'execution_error';
-      txId: string;
-      idempotencyKey?: string;
-      issues: string[];
-      error: string;
-    };
-
-export interface CreateToolFirewallOptions {
-  domain?: string;
-  tenantId?: string;
-  dbPath?: string;
-  store?: unknown;
-  untrustedFields?: string[];
-  workspaceRoot?: string;
-  valueCap?: { field: string; max: number };
-  approvalThreshold?: { field: string; maxWithoutApproval: number };
-}
-
-export interface GuardedToolHandle<
-  TInput extends Record<string, unknown> = Record<string, unknown>,
-  TResult = unknown,
-> {
-  readonly name: string;
-  (rawInput: unknown, meta?: GuardToolCallMeta): Promise<GuardToolResult<TResult>>;
-  approveAndExecute(txId: string, approvedBy: string): Promise<GuardToolResult<TResult>>;
-}
-
-export interface ToolFirewall {
-  readonly domain: string;
-  readonly store: unknown;
-  guardTool<
-    TInput extends Record<string, unknown> = Record<string, unknown>,
-    TResult = unknown,
-  >(options: GuardToolOptions<TInput, TResult>): GuardedToolHandle<TInput, TResult>;
-  undo(undoToken: string, reason?: string): Promise<{ ok: true; txId: string } | { ok: false; error: string }>;
-  listTransactions(): Array<Record<string, unknown>>;
-  close(): void;
+const FIREWALL_DTS = `export declare class ToolFirewallConfigError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string);
 }
 
 export declare function createToolFirewall(options?: CreateToolFirewallOptions): ToolFirewall;
@@ -204,29 +65,16 @@ export declare function guardTool<
   options: GuardToolOptions<TInput, TResult> & {
     dbPath?: string;
     workspaceRoot?: string;
+    authenticateApprover?: CreateToolFirewallOptions['authenticateApprover'];
   },
-): GuardedToolHandle<TInput, TResult> & { close(): void; undo: ToolFirewall['undo'] };
+): GuardedToolHandle<TInput, TResult> & {
+  close(): void;
+  undo: ToolFirewall['undo'];
+  resolveEffect: ToolFirewall['resolveEffect'];
+};
 export declare function resolveCanonicalPath(filePath: string): string;
 export declare function isSensitiveSecretFile(filePath: string): boolean;
 export declare function isPathWithinRoot(rootDir: string, targetPath: string): boolean;
-
-export interface ToolCallFirewallGateInput {
-  schema_valid: boolean;
-  taint_boundary_clean: boolean;
-  idempotency_key_present: boolean;
-  within_value_cap: boolean;
-  requires_approval: boolean;
-  human_approved: boolean;
-  is_blocked_path: boolean;
-}
-
-export interface AgentHookExecGateInput {
-  path_inside_workspace: boolean;
-  touches_secret_file: boolean;
-  contains_dangerous_shell: boolean;
-  requires_script_hash: boolean;
-  script_sha256_verified: boolean;
-}
 
 export interface AlangGateCheckResult {
   ok: boolean;
@@ -236,57 +84,9 @@ export interface AlangGateCheckResult {
 export declare function check_tool_call_firewall_gate(input: ToolCallFirewallGateInput): AlangGateCheckResult;
 export declare function check_agent_hook_exec_gate(input: AgentHookExecGateInput): AlangGateCheckResult;
 
-export interface AgentHookEvent {
-  hook_event_name?: string;
-  tool_name?: string;
-  tool_input?: Record<string, unknown>;
-  cwd?: string;
-  session_id?: string;
-}
-
-export interface AgentHookOptions {
-  workspaceRoot: string;
-  pinnedScriptHashes?: Record<string, string>;
-  auditDbPath?: string;
-  allowOutsideWorkspace?: boolean;
-  allowReadOutsideWorkspace?: boolean;
-}
-
-export interface AgentHookDecision {
-  allow: boolean;
-  decision: 'allow' | 'deny';
-  errors: string[];
-  reason: string;
-  toolName: string;
-  inspectedPaths: string[];
-  inspectedCommand?: string;
-}
-
-export type HookOutputFormat = 'auto' | 'claude' | 'gemini';
-
 export declare function evaluatePreToolHook(event: AgentHookEvent, options: AgentHookOptions): AgentHookDecision;
 export declare function formatHookResponse(decision: AgentHookDecision, format?: HookOutputFormat): Record<string, unknown>;
 export declare function formatClaudeHookResponse(decision: AgentHookDecision): Record<string, unknown>;
-
-export type SkillFindingSeverity = 'critical' | 'warning';
-
-export interface SkillAuditFinding {
-  severity: SkillFindingSeverity;
-  code: string;
-  file: string;
-  line?: number;
-  detail: string;
-}
-
-export interface SkillAuditReport {
-  ok: boolean;
-  verdict: 'no_known_patterns_found' | 'warning' | 'critical';
-  caveat: string;
-  target: string;
-  filesScanned: number;
-  findings: SkillAuditFinding[];
-  sha256Manifest: Record<string, string>;
-}
 
 export declare function auditSkillTarget(targetPath: string): SkillAuditReport;
 `;
@@ -297,171 +97,8 @@ export {
   guardTool,
   isPathWithinRoot,
   isSensitiveSecretFile,
-  type ToolFirewall,
-  type GuardToolOptions,
-  type GuardToolCallMeta,
-  type GuardToolResult,
-  type GuardedToolHandle,
-  type ToolInputSchema,
-  type ToolFieldSchema,
-  type OpaqueUntrustedValue,
-  type ToolFirewallExecutionContext,
-  type ToolFirewallReceipt,
-  type CreateToolFirewallOptions,
+  ToolFirewallConfigError,
 } from './firewall.js';
-
-export interface ActorContext {
-  userId: string;
-  tenantId: string;
-  roles: string[];
-  permissions: string[];
-  rlsScope?: Record<string, unknown>;
-}
-
-export interface ValidationIssue {
-  code: string;
-  path: string;
-  message: string;
-  severity: 'error' | 'warning';
-}
-
-export interface ValidationReport {
-  ok: boolean;
-  issues: ValidationIssue[];
-}
-
-export interface StateSnapshot<TState = unknown> {
-  state: TState;
-  version: number;
-  revisionTag?: string;
-}
-
-export interface StateCommitMeta {
-  version: number;
-  actor: ActorContext;
-  summary: string;
-  approvedBy?: string;
-  expectedRevisionTag?: string;
-}
-
-export interface StateDriver<TState = unknown> {
-  readonly domain: string;
-  getCurrentVersion(): number;
-  readState(actor: ActorContext): Promise<TState>;
-  readSnapshot?(actor: ActorContext): Promise<StateSnapshot<TState>>;
-  resolveCurrentVersion?(actor: ActorContext): Promise<{ version: number; revisionTag?: string }>;
-  cloneState(state: TState): TState;
-  commitState(nextState: TState, meta: StateCommitMeta): Promise<void>;
-  rollbackState(
-    targetVersion: number,
-    actor: ActorContext,
-    reason: string,
-    expectedCurrentVersion?: number,
-  ): Promise<TState>;
-  getVersionState(version: number): TState | undefined;
-  restoreVersions?(versions: Array<{ version: number; state: TState }>): void;
-}
-
-export type OutboxStatus =
-  | 'pending'
-  | 'dispatching'
-  | 'reconciling'
-  | 'compensating'
-  | 'delivered'
-  | 'failed_retryable'
-  | 'dead_letter'
-  | 'compensated';
-
-export interface OutboxEffectRecord {
-  effectId: string;
-  idempotencyKey: string;
-  txId: string;
-  domain: string;
-  tenantId: string;
-  version: number;
-  effectName: string;
-  isCompensation: boolean;
-  payload: Record<string, unknown>;
-  status: OutboxStatus;
-  attempts: number;
-  maxAttempts: number;
-  lastError?: string;
-  createdAt: string;
-  updatedAt: string;
-  fencingToken?: number;
-}
-
-export interface KernelTransaction<TState = unknown> {
-  txId: string;
-  domain: string;
-  tenantId: string;
-  actorUserId: string;
-  mode: 'agent_code' | 'crystallized_action' | 'direct_tx' | 'approval_gate' | 'rollback';
-  actionName?: string;
-  goal: string;
-  sourceCode: string;
-  params: Record<string, unknown>;
-  baseVersion: number;
-  baseRevisionTag?: string;
-  nextVersion: number;
-  rebasedFromVersion?: number;
-  rebaseCount?: number;
-  status: 'staged' | 'committed' | 'rolled_back' | 'rejected' | 'failed';
-  requiresApproval: boolean;
-  approval?: { approvedBy: string; approvedAt: string; note?: string };
-  validation: ValidationReport;
-  beforeState: TState;
-  afterState?: TState;
-  diffPaths: string[];
-  tokensUsed: number;
-  createdAt: string;
-  updatedAt: string;
-  error?: string;
-  fencingToken?: number;
-}
-
-export interface VeteranLesson {
-  lessonId: string;
-  domain: string;
-  tenantId: string;
-  fingerprint: string;
-  kind: 'self_heal' | 'action_fallback' | 'manual_note';
-  status: 'active' | 'archived';
-  goalPattern: string;
-  triggerCodes: string[];
-  paramKeys: string[];
-  guidance: string;
-  hits: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface CrystallizedAction {
-  actionId: string;
-  name: string;
-  description: string;
-  domain: string;
-  tenantId: string;
-  sourceCode: string;
-  codeDigest: string;
-  normalizedHash: string;
-  diffSignature: string;
-  paramKeys: string[];
-  observationIds: string[];
-  status: 'active' | 'invalidated';
-  promotedBy: string;
-  promotedAt: string;
-  autoCrystallized: boolean;
-  usageCount: number;
-  regressionCount: number;
-}
-
-export type StateValidator<TState = unknown> = (ctx: {
-  before: TState;
-  after: TState;
-  params: Record<string, unknown>;
-  actor: ActorContext;
-}) => Promise<ValidationReport> | ValidationReport;
 
 export declare class RemoteVersionConflictError extends Error {
   readonly code: 'REMOTE_VERSION_CONFLICT';
@@ -473,61 +110,38 @@ export declare class RemoteVersionConflictError extends Error {
 }
 
 export declare class StaleTransactionError extends Error {
+  readonly code: 'TX_STALE_BASE_VERSION';
   readonly txId: string;
   readonly expectedBaseVersion: number;
   readonly actualVersion: number;
-  constructor(txId: string, expectedBaseVersion: number, actualVersion: number);
+  constructor(txId: string, expectedBaseVersion: number, actualVersion: number, detail?: string);
+}
+
+export declare class TransactionDecisionError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string, options?: { cause?: unknown });
 }
 
 export declare class FlowTransitionError extends Error {
+  readonly code: 'ALANG_FLOW_TRANSITION_DENIED';
+  readonly flowError: string;
   readonly ruleErrors: string[];
   constructor(message: string, ruleErrors?: string[]);
 }
 
-export declare class ActionIntegrityError extends Error {}
-export declare class ToolIntegrityError extends Error {}
+export declare class ActionIntegrityError extends Error {
+  readonly code: 'ACTION_CODE_INTEGRITY_VIOLATION';
+  readonly actionId: string;
+  readonly actionName: string;
+}
+export declare class ToolIntegrityError extends Error {
+  readonly code: 'TOOL_CODE_INTEGRITY_VIOLATION';
+  readonly toolId: string;
+  readonly toolName: string;
+}
 export declare class RuntimeSecurityError extends Error {
   readonly code: string;
   constructor(code: string, message: string);
-}
-
-export interface KernelStore {
-  saveVersion<TState>(domain: string, version: number, state: TState): void;
-  loadVersions<TState>(domain: string): Array<{ version: number; state: TState }>;
-  pruneVersionsAfter(domain: string, maxVersion: number): void;
-  saveTransaction<TState>(tx: KernelTransaction<TState>): void;
-  loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
-  loadTransactionById?<TState>(txId: string): KernelTransaction<TState> | undefined;
-  saveOutboxEffect(effect: OutboxEffectRecord): void;
-  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus }): OutboxEffectRecord[];
-  loadOutboxEffectByKey?(
-    domain: string,
-    tenantId: string,
-    idempotencyKey: string,
-  ): OutboxEffectRecord | undefined;
-  loadOutboxEffectById?(effectId: string): OutboxEffectRecord | undefined;
-  transitionOutboxStatus?(
-    effectId: string,
-    expectedStatuses: readonly OutboxStatus[],
-    nextRecord: OutboxEffectRecord,
-  ): boolean;
-  allocateNextFencingToken?(
-    domain: string,
-    tenantId: string,
-    currentVersion: number,
-    activeSpecHash: string,
-    casMerkleRoot: string,
-  ): number;
-  listDomains?(): string[];
-  runAtomic?<T>(fn: () => T): T;
-  saveVersionCas?<TState>(
-    domain: string,
-    expectedVersion: number,
-    nextVersion: number,
-    state: TState,
-  ): { ok: true } | { ok: false; actualVersion: number };
-  close(): void;
-  [key: string]: unknown;
 }
 
 export declare class InMemoryKernelStore implements KernelStore {
@@ -538,7 +152,7 @@ export declare class InMemoryKernelStore implements KernelStore {
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
   loadTransactionById<TState>(txId: string): KernelTransaction<TState> | undefined;
   saveOutboxEffect(effect: OutboxEffectRecord): void;
-  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus }): OutboxEffectRecord[];
+  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus; txId?: string }): OutboxEffectRecord[];
   loadOutboxEffectByKey(domain: string, tenantId: string, idempotencyKey: string): OutboxEffectRecord | undefined;
   loadOutboxEffectById(effectId: string): OutboxEffectRecord | undefined;
   transitionOutboxStatus(
@@ -547,8 +161,40 @@ export declare class InMemoryKernelStore implements KernelStore {
     nextRecord: OutboxEffectRecord,
   ): boolean;
   listDomains(): string[];
+  saveObservation<TState>(obs: ExecutionObservation<TState>): void;
+  loadObservations<TState>(domain: string): ExecutionObservation<TState>[];
+  saveCandidate(candidate: CrystallizationCandidate): void;
+  loadCandidates(domain: string): CrystallizationCandidate[];
+  saveAction(action: CrystallizedAction): void;
+  loadActions(domain: string): CrystallizedAction[];
+  saveWatermark(record: FencingWatermarkRecord): void;
+  loadWatermarks(domain: string): FencingWatermarkRecord[];
+  saveLesson(lesson: VeteranLesson): void;
+  loadLessons(domain: string): VeteranLesson[];
+  saveTool(tool: CanonicalReadOnlyTool): void;
+  loadTools(domain: string): CanonicalReadOnlyTool[];
+  saveSkill(skill: ConsolidatedSkillPack): void;
+  loadSkills(domain: string): ConsolidatedSkillPack[];
+  saveHoldoutEpoch(epoch: BurnableHoldoutEpoch): void;
+  loadHoldoutEpochs(domain: string): BurnableHoldoutEpoch[];
+  saveExecutionTrace(trace: ExecutionTraceRecord): void;
+  loadExecutionTraces(domain: string, tenantId?: string): ExecutionTraceRecord[];
+  saveEffectHandlerState(domain: string, state: EffectHandlerEvolutionState): void;
+  loadEffectHandlerStates(domain: string): EffectHandlerEvolutionState[];
+  saveRevocation(domain: string, record: PersistedRevocationRecord): void;
+  loadRevocations(domain: string): PersistedRevocationRecord[];
+  loadVersion<TState>(domain: string, version: number): TState | undefined;
+  loadLatestVersion<TState>(domain: string): { version: number; state: TState } | undefined;
+  getLatestVersionNumber(domain: string): number;
+  saveVersionCas<TState>(domain: string, expectedVersion: number, nextVersion: number, state: TState): { ok: true } | { ok: false; actualVersion: number };
+  runAtomic<T>(fn: () => T): T;
+  allocateNextFencingToken(domain: string, tenantId: string, currentVersion: number, activeSpecHash: string, casMerkleRoot: string): number;
   close(): void;
-  [key: string]: unknown;
+}
+
+/** The ledger file cannot be opened safely: written by a newer version, or holds records that cannot be read. */
+export declare class LedgerMigrationError extends Error {
+  readonly code: 'E_LEDGER_SCHEMA_TOO_NEW' | 'E_LEDGER_MIGRATION_FAILED';
 }
 
 export declare class SqliteKernelStore implements KernelStore {
@@ -571,7 +217,7 @@ export declare class SqliteKernelStore implements KernelStore {
   loadTransactions<TState>(domain: string): KernelTransaction<TState>[];
   loadTransactionById<TState>(txId: string): KernelTransaction<TState> | undefined;
   saveOutboxEffect(effect: OutboxEffectRecord): void;
-  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus }): OutboxEffectRecord[];
+  loadOutboxEffects(domain: string, filter?: { tenantId?: string; status?: OutboxStatus; txId?: string }): OutboxEffectRecord[];
   loadOutboxEffectByKey(domain: string, tenantId: string, idempotencyKey: string): OutboxEffectRecord | undefined;
   loadOutboxEffectById(effectId: string): OutboxEffectRecord | undefined;
   transitionOutboxStatus(
@@ -579,6 +225,7 @@ export declare class SqliteKernelStore implements KernelStore {
     expectedStatuses: readonly OutboxStatus[],
     nextRecord: OutboxEffectRecord,
   ): boolean;
+  rekeyOutboxEffect(effectId: string, nextRecord: OutboxEffectRecord): boolean;
   allocateNextFencingToken(
     domain: string,
     tenantId: string,
@@ -587,16 +234,32 @@ export declare class SqliteKernelStore implements KernelStore {
     casMerkleRoot: string,
   ): number;
   listDomains(): string[];
+  saveObservation<TState>(obs: ExecutionObservation<TState>): void;
+  loadObservations<TState>(domain: string): ExecutionObservation<TState>[];
+  saveCandidate(candidate: CrystallizationCandidate): void;
+  loadCandidates(domain: string): CrystallizationCandidate[];
+  saveAction(action: CrystallizedAction): void;
+  loadActions(domain: string): CrystallizedAction[];
+  saveWatermark(record: FencingWatermarkRecord): void;
+  loadWatermarks(domain: string): FencingWatermarkRecord[];
+  saveLesson(lesson: VeteranLesson): void;
+  loadLessons(domain: string): VeteranLesson[];
+  saveTool(tool: CanonicalReadOnlyTool): void;
+  loadTools(domain: string): CanonicalReadOnlyTool[];
+  saveSkill(skill: ConsolidatedSkillPack): void;
+  loadSkills(domain: string): ConsolidatedSkillPack[];
+  saveHoldoutEpoch(epoch: BurnableHoldoutEpoch): void;
+  loadHoldoutEpochs(domain: string): BurnableHoldoutEpoch[];
+  saveExecutionTrace(trace: ExecutionTraceRecord): void;
+  loadExecutionTraces(domain: string, tenantId?: string): ExecutionTraceRecord[];
+  saveEffectHandlerState(domain: string, state: EffectHandlerEvolutionState): void;
+  loadEffectHandlerStates(domain: string): EffectHandlerEvolutionState[];
+  saveRevocation(domain: string, record: PersistedRevocationRecord): void;
+  loadRevocations(domain: string): PersistedRevocationRecord[];
+  loadLegacyOutboxEffects(domain: string, tenantId: string, toolName: string, matchValue?: string): OutboxEffectRecord[];
+  readonly dbPath: string;
+  getTableColumns(table: string): string[];
   close(): void;
-  [key: string]: unknown;
-}
-
-export interface SqliteStateDriverOptions<TState> {
-  domain: string;
-  store: SqliteKernelStore;
-  initialState: TState;
-  scopeFilter?: (fullState: TState, actor: ActorContext) => TState;
-  mergeScoped?: (fullState: TState, nextScopedState: TState, actor: ActorContext) => TState;
 }
 
 export declare class SqliteStateDriver<TState = unknown> implements StateDriver<TState> {
@@ -612,6 +275,7 @@ export declare class SqliteStateDriver<TState = unknown> implements StateDriver<
   cloneState(state: TState): TState;
   commitState(nextState: TState, meta: StateCommitMeta): Promise<void>;
   commitStateSync(nextState: TState, meta: StateCommitMeta): void;
+  rollbackStateSync(targetVersion: number, actor: ActorContext, reason: string, expectedCurrentVersion?: number): TState;
   rollbackState(
     targetVersion: number,
     actor: ActorContext,
@@ -642,105 +306,28 @@ export declare class InMemoryStateDriver<TState = unknown> implements StateDrive
   ): Promise<TState>;
   getVersionState(version: number): TState | undefined;
   restoreVersions(versions: Array<{ version: number; state: TState }>): void;
-}
-
-export interface StateKernelOptions<TState = unknown> {
-  driver: StateDriver<TState>;
-  store?: KernelStore;
-  dbPath?: string;
-  governanceMode?: 'direct_tx' | 'approval_gate' | 'alang_flow';
-  validators?: StateValidator<TState>[];
-  crystallizationMode?: 'suggest' | 'auto';
-  crystallizationThreshold?: number;
-  [key: string]: unknown;
+  revertUncommitted(version: number): void;
 }
 
 export declare class StateKernel<TState = unknown> {
   readonly driver: StateDriver<TState>;
   readonly store: KernelStore;
   constructor(options: StateKernelOptions<TState>);
-  getAgentContext(actor: ActorContext, options?: Record<string, unknown>): Promise<Record<string, unknown>>;
-  evolveState(options: Record<string, unknown>): Promise<KernelTransaction<TState>>;
-  fulfill(options: Record<string, unknown>): Promise<{ tx: KernelTransaction<TState>; route: string; [key: string]: unknown }>;
+  getAgentContext(
+    actor: ActorContext,
+    taskHint?: { goal?: string; params?: Record<string, unknown>; sessionId?: string; includeCanary?: boolean },
+  ): Promise<AgentKernelContext<TState>>;
+  evolveState(options: EvolveStateOptions & { expectedBaseVersion?: number }): Promise<KernelTransaction<TState>>;
+  fulfill(options: FulfillOptions<TState>): Promise<FulfillResult<TState>>;
   approveTransaction(txId: string, actor: ActorContext, note?: string): Promise<KernelTransaction<TState>>;
   commitTransaction(txId: string, actor: ActorContext): Promise<KernelTransaction<TState>>;
   rebaseTransaction(txId: string, actor: ActorContext): Promise<KernelTransaction<TState>>;
-  undo(actor: ActorContext, reason?: string): Promise<TState>;
-  rollbackTo(targetVersion: number, actor: ActorContext, reason?: string, incomingFencingToken?: number): Promise<TState>;
+  undo(actor: ActorContext, reason?: string, expectedCurrentVersion?: number): Promise<TState>;
+  rollbackTo(targetVersion: number, actor: ActorContext, reason?: string, incomingFencingToken?: number, expectedCurrentVersion?: number): Promise<TState>;
   recordLesson(options: { actor: ActorContext; guidance: string; triggerCodes?: string[]; goalPattern?: string; paramKeys?: string[] }): VeteranLesson;
   listLessons(tenantId: string): VeteranLesson[];
   listActions(tenantId: string): CrystallizedAction[];
   close(): void;
-  [key: string]: unknown;
-}
-
-export type GuardPresetName = 'strict_write_guard' | 'fast_cache_workflow' | 'mcp_readonly_inspector';
-export type SandboxFallbackMode = 'fail_closed' | 'vm_isolated_fallback';
-
-export interface DeclarativeRuleSpec {
-  collectionPath: string;
-  idField?: string;
-  uniqueKey?: boolean | string;
-  requiredFields?: string[];
-  numericBounds?: Array<{ field: string; min?: number; max?: number; code?: string; message?: string }>;
-  requireFlagAbove?: Array<{
-    field: string;
-    threshold?: number;
-    thresholdStatePath?: string;
-    flagField: string;
-    code?: string;
-    message?: string;
-  }>;
-  sumCap?: { field: string; maxTotal?: number; maxTotalStatePath?: string; code?: string; message?: string };
-  allowedValues?: Array<{ field: string; values: ReadonlyArray<string | number | boolean>; code?: string; message?: string }>;
-  [key: string]: unknown;
-}
-
-export interface CreateGuardedKernelOptions<TState = Record<string, unknown>> {
-  domain?: string;
-  tenantId?: string;
-  initialState?: TState;
-  driver?: StateDriver<TState>;
-  preset?: GuardPresetName;
-  dbPath?: string;
-  governanceMode?: 'direct_tx' | 'approval_gate' | 'alang_flow';
-  crystallizationMode?: 'suggest' | 'auto';
-  crystallizationThreshold?: number;
-  declarativeRules?: DeclarativeRuleSpec[];
-  rules?: DeclarativeRuleSpec[];
-  validators?: StateValidator<TState>[];
-  untrustedPaths?: string[];
-  excludeUntrustedPaths?: string[];
-  autoDetectUntrusted?: boolean;
-  verifyRulesWithAlang?: boolean;
-  requireAlang?: boolean;
-  sandboxFallbackMode?: SandboxFallbackMode;
-  [key: string]: unknown;
-}
-
-export interface GuardedKernelBundle<TState = Record<string, unknown>> {
-  kernel: StateKernel<TState>;
-  driver: StateDriver<TState>;
-  store: KernelStore;
-  preset: GuardPresetName;
-  fieldLabels: Record<string, unknown>;
-  detectedUntrustedPaths: string[];
-  defaultActor: ActorContext;
-  approverActor: ActorContext;
-  generatedAlangSpecs: Array<{ name: string; source: string }>;
-  alangVerificationStatus: 'not_requested' | 'verified_with_z3' | 'skipped_no_numeric_rules' | 'skipped_binary_unavailable';
-  close(): Promise<void>;
-  [key: string]: unknown;
-}
-
-export interface SandboxCompatibilityReport {
-  nodeVersion: string;
-  outerPermissionModelActive: boolean;
-  outerAllowsWorker: boolean;
-  dualSandboxCoexistence: 'full_dual_isolation' | 'outer_blocks_worker' | 'permission_flag_unavailable';
-  recommendedFallbackMode: SandboxFallbackMode;
-  activeFallbackMode: SandboxFallbackMode;
-  diagnostics: string[];
   [key: string]: unknown;
 }
 
@@ -754,76 +341,40 @@ export declare function createDeclarativeRuleValidator<TState = Record<string, u
 ): StateValidator<TState>;
 export declare function inferFieldLabelsFromSampleState(
   sampleState: unknown,
-  options?: Record<string, unknown>,
-): Record<string, unknown>;
+  options?: InferFieldLabelsOptions,
+): InferredFieldLabelsResult;
 export declare function emitAlangSpecFromDeclarativeRule(options: {
   moduleName?: string;
   ruleName?: string;
   spec: DeclarativeRuleSpec;
   sampleState?: unknown;
 }): string | null;
-export declare function executeIsolatedTransform<TState = unknown>(request: {
-  sourceCode: string;
-  state: TState;
-  params: Record<string, unknown>;
-  availableActions?: Record<string, string>;
-  limits?: { timeoutMs?: number; maxMemoryMb?: number; maxOutputBytes?: number; fallbackMode?: SandboxFallbackMode };
-}): Promise<{ nextState: TState; durationMs: number; outputBytes: number; executionMode?: string }>;
-export declare function probeSandboxCoexistence(options?: {
-  timeoutMs?: number;
-  fallbackMode?: SandboxFallbackMode;
-}): Promise<SandboxCompatibilityReport>;
+export declare function executeIsolatedTransform<TState = unknown>(
+  request: IsolatedTransformRequest<TState>,
+): Promise<IsolatedTransformResult<TState>>;
+export declare function probeSandboxCoexistence(options?: ProbeSandboxOptions): Promise<SandboxCompatibilityReport>;
 export declare class UntrustedPayloadVault {
   [key: string]: unknown;
 }
 export declare function sanitizeStateForPrivilegedPlanner(...args: unknown[]): unknown;
 export declare function runQuarantinedExtraction(...args: unknown[]): Promise<unknown>;
-export declare function createOpenAICompatiblePlanner(options: Record<string, unknown>): unknown;
+export declare function createOpenAICompatiblePlanner<TState = unknown>(options: OpenAICompatiblePlannerOptions): KernelPlanner<TState>;
 `;
 
 const MCP_DTS = `// Type declarations for "state-loop/mcp" (zero-dependency, standard tsc compatible)
+export declare const MAX_HOOK_SCAN_CHARS: number;
+export declare const HOOK_PATTERNS: Record<string, RegExp>;
+export declare function hookDenial(code: string, reason: string, toolName?: string): import('./firewall.js').AgentHookDecision;
 export {
   evaluatePreToolHook,
   formatHookResponse,
   formatClaudeHookResponse,
   auditSkillTarget,
-  type AgentHookEvent,
-  type AgentHookOptions,
-  type AgentHookDecision,
-  type HookOutputFormat,
-  type SkillAuditFinding,
-  type SkillAuditReport,
-  type SkillFindingSeverity,
 } from './firewall.js';
 
 export declare const STATE_LOOP_MCP_SERVER_NAME: string;
 export declare const STATE_LOOP_MCP_SERVER_VERSION: string;
 export declare const DEFAULT_MCP_PROTOCOL_VERSION: string;
-
-export interface McpJsonRpcRequest {
-  jsonrpc: '2.0';
-  id?: string | number | null;
-  method: string;
-  params?: Record<string, unknown>;
-}
-
-export interface McpJsonRpcResponse {
-  jsonrpc: '2.0';
-  id: string | number | null;
-  result?: unknown;
-  error?: { code: number; message: string; data?: unknown };
-}
-
-export interface StateLoopMcpServerOptions {
-  defaultWorkspaceDir?: string;
-  allowedRootDirs?: string[];
-  allowedBridgeExecutables?: string[];
-  trustedHumanPublicKeys?: string[];
-  allowFallbackModeOverride?: boolean;
-  defaultTenantId?: string;
-  defaultUserId?: string;
-  [key: string]: unknown;
-}
 
 export declare class StateLoopMcpServer {
   constructor(options?: StateLoopMcpServerOptions);
@@ -833,24 +384,6 @@ export declare class StateLoopMcpServer {
 
 export declare function createStateLoopMcpServer(options?: StateLoopMcpServerOptions): StateLoopMcpServer;
 
-export type SupportedAgentClient = 'claude-code' | 'cursor' | 'antigravity' | 'codex';
-
-export interface InitWorkspaceOptions {
-  workspaceDir: string;
-  domain?: string;
-  agent?: SupportedAgentClient;
-}
-
-export interface InitWorkspaceResult {
-  workspaceDir: string;
-  agent: SupportedAgentClient;
-  projectJsonPath: string;
-  dbPath: string;
-  created: boolean;
-  mcpConfigSnippet: Record<string, unknown>;
-  hookConfigSnippet: Record<string, unknown>;
-}
-
 export declare function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspaceResult;
 
 export interface InspectorServerOptions {
@@ -859,11 +392,13 @@ export interface InspectorServerOptions {
   host?: string;
   port?: number;
   csrfToken?: string;
+  approverId?: string;
 }
 
 export interface InspectorServerHandle {
   readonly port: number;
   readonly url: string;
+  readonly launchUrl: string;
   readonly csrfToken: string;
   stop(): Promise<void>;
 }
@@ -875,8 +410,6 @@ const ALANG_DTS = `// Type declarations for "state-loop/alang" (zero-dependency,
 export {
   check_tool_call_firewall_gate,
   check_agent_hook_exec_gate,
-  type ToolCallFirewallGateInput,
-  type AgentHookExecGateInput,
   type AlangGateCheckResult,
 } from './firewall.js';
 
@@ -886,14 +419,21 @@ export declare class AlangVerificationError extends Error {
   constructor(fileOrName: string, diagnostics: Array<Record<string, unknown>>, rawOutput?: string);
 }
 
+export declare const MIN_ALANG_VERSION: string;
+export declare class AlangVersionError extends Error {
+  readonly code: 'E_ALANG_VERSION_UNSUPPORTED';
+  constructor(alangBin: string, reported: string);
+}
+export declare function assertAlangVersion(alangBin: string): Promise<void>;
+
 export declare class AlangRulePack {
   readonly name: string;
-  static compileFromSource(name: string, source: string, options?: Record<string, unknown>): Promise<AlangRulePack>;
-  static compileFromFile(filePath: string, options?: Record<string, unknown>): Promise<AlangRulePack>;
+  static compileFromSource(name: string, source: string, options?: CompileAlangOptions): Promise<AlangRulePack>;
+  static compileFromFile(filePath: string, options?: CompileAlangOptions): Promise<AlangRulePack>;
   static loadWithFarkasFallback(
     filePath: string,
-    certPath: string,
-    options?: Record<string, unknown>,
+    certificates: AlangProofCertificate[],
+    options?: CompileAlangOptions,
   ): Promise<AlangRulePack>;
   checkRule(unitName: string, input: Record<string, unknown>): { ok: true } | { ok: false; errors: string[] };
   runTransform(
@@ -904,36 +444,51 @@ export declare class AlangRulePack {
   [key: string]: unknown;
 }
 
-export declare function distillLessonsToAlang(...args: unknown[]): unknown;
+export declare function distillLessonsToAlang(options: DistillLessonsOptions): Promise<HardeningProposalReport>;
 export declare function computeFileSha256(filePath: string): Promise<string>;
-export declare function invokeAttestedBridge(spec: Record<string, unknown>, payload?: unknown): Promise<unknown>;
-export declare function verifyCapabilityToken(...args: unknown[]): unknown;
+export declare function invokeAttestedBridge(
+  spec: AttestedExternalBridgeSpec,
+  stdinPayload: Record<string, unknown>,
+  options?: {
+    allowedExecutables?: string[];
+    requireAllowedExecutables?: boolean;
+    requireScriptPinning?: boolean;
+    env?: Record<string, string>;
+  },
+): Promise<ExternalBridgeResult>;
+export declare function verifyCapabilityToken(token: CapabilityToken, options?: VerifyCapabilityOptions): void;
 `;
 
 const EVOLUTION_DTS = `// Type declarations for "state-loop/evolution" (zero-dependency, standard tsc compatible)
-export declare function createBatchGroundedValidator<TState = unknown>(options: Record<string, unknown>): unknown;
-export declare function exportActiveSkillPackToDir(...args: unknown[]): Promise<unknown>;
-export declare function importSkillDirAsApprenticeship(...args: unknown[]): Promise<unknown>;
+import type { StateKernel } from './core.js';
+export declare function createBatchGroundedValidator<TState = unknown>(options: BatchGroundedValidatorOptions<TState>): StateValidator<TState>;
+export declare function exportActiveSkillPackToDir(
+  pack: ConsolidatedSkillPack,
+  outDir: string,
+  options?: ExportSkillPackOptions,
+): Promise<ExportSkillPackResult>;
+export declare function importSkillDirAsApprenticeship<TState>(
+  kernel: StateKernel<TState>,
+  actor: ActorContext,
+  skillDir: string,
+  options?: ImportSkillDirOptions,
+): Promise<ImportSkillDirResult>;
 export declare function executeReadOnlyToolWithWitness<TState = unknown, TResult = unknown>(
-  request: Record<string, unknown>,
-): Promise<Record<string, unknown>>;
+  request: SSIReadOnlyToolRequest<TState>,
+): Promise<VerifiedExecutionEnvelope<TResult>>;
 export declare function executeTransformWithSSIWitness<TState = unknown>(
-  request: Record<string, unknown>,
-): Promise<Record<string, unknown>>;
+  request: SSITransformRequest<TState>,
+): Promise<VerifiedExecutionEnvelope<TState>>;
 `;
 
 const RUNNER_DTS = `// Type declarations for "state-loop/runner" (zero-dependency, standard tsc compatible)
-export declare function createTransformRunnerServer(options?: Record<string, unknown>): {
-  start(): Promise<void>;
-  stop(): Promise<void>;
-  [key: string]: unknown;
-};
+export declare function createTransformRunnerServer(options?: TransformRunnerOptions): TransformRunnerServer;
 export declare class HttpStateDriver<TState = unknown> {
   readonly domain: string;
   constructor(options: Record<string, unknown>);
   [key: string]: unknown;
 }
-export declare function createRemoteDomainValidator<TState = unknown>(options: Record<string, unknown>): unknown;
+export declare function createRemoteDomainValidator<TState = unknown>(options: RemoteDomainValidatorOptions): StateValidator<TState>;
 `;
 
 const LEGACY_DTS = `// Type declarations for "state-loop/legacy" (zero-dependency, standard tsc compatible)
@@ -957,6 +512,69 @@ export * from './entries/evolution.js';
 export * from './entries/runner.js';
 export * from './entries/legacy.js';
 `;
+
+/**
+ * class 建構子參數的唯一宣告處（含自動補齊的 class）；typecheck/dist-parity.ts 逐一與原始碼比對。
+ * null 代表原始碼的建構子是 private。
+ */
+const CONSTRUCTOR_PARAMS: Record<string, string | null> = {
+  ActionIntegrityError: 'actionId: string, actionName: string, message?: string',
+  ActionRegistry: '',
+  AlangBusBridge: 'options?: AlangBusBridgeOptions',
+  AlangBusError: 'code: string, message: string, rawBody?: unknown',
+  AlangCASClient: 'storeDir?: string, alangBinary?: string',
+  AlangRulePack: null,
+  AlangVerificationError: 'fileOrName: string, diagnostics: AlangDiagnostic[], rawOutput?: string',
+  BurnableHoldoutPool: '',
+  CapabilityRevocationRegistry: '',
+  CapabilitySecurityError: 'code: CapabilityErrorCode, message: string',
+  EpistemicSecurityError: 'code: EpistemicErrorCode, message: string',
+  ExternalBridgeError: 'code: ExternalBridgeErrorCode, bridgeId: string, message: string',
+  FlowTransitionError: 'flowError: string, ruleErrors?: string[], hint?: string',
+  HttpStateDriver: 'options: HttpStateDriverOptions<TState>',
+  InMemoryKernelStore: '',
+  InMemoryRunStore: '',
+  InMemoryStateDriver: 'options: InMemoryStateDriverOptions<TState>',
+  LedgerMigrationError: "code: 'E_LEDGER_SCHEMA_TOO_NEW' | 'E_LEDGER_MIGRATION_FAILED', message: string",
+  LessonRegistry: '',
+  LifecycleGateError: 'error: string, ruleErrors?: string[], state?: string',
+  LiveSampleStore: 'storeDir?: string',
+  MonotonicFencingSequencer: '',
+  NarrativeReportAdapter: 'metrics?: NarrativeMetricRow[]',
+  PatternObserver: 'options?: PatternObserverOptions',
+  PermissionDeniedError: 'userId: string, requiredPermission: string, message?: string',
+  RecipeRegistry: 'storeDir?: string',
+  ReconciliationJsonAdapter: 'bankEntries?: ReconciliationEntry[], ledgerEntries?: ReconciliationEntry[]',
+  RemoteTransportError: 'code: string, message: string, details: { endpoint: string; statusCode?: number; responseBody?: unknown }',
+  RemoteVersionConflictError:
+    'message: string, details?: { expectedVersion?: number; actualVersion?: number; expectedRevisionTag?: string; actualRevisionTag?: string }',
+  RunNotFoundError: 'runId: string',
+  SSIZeroCapabilityWorkerPool: 'maxIdlePerBucket?: number, maxTotalIdle?: number',
+  SandboxIntegrityError: 'details: string[]',
+  SandboxRunner: null,
+  SkillPortabilityError: 'code: SkillPortabilityErrorCode, message: string',
+  SkillRegistry: '',
+  SqliteKernelStore: 'dbPath: string',
+  SqliteRunStore: 'dbPath: string',
+  StaleFencingTokenError: 'scope: string, incomingToken: number, lastSeenToken: number',
+  StateLoopEngine: 'options: StateLoopEngineOptions',
+  TenantIsolationError: 'message: string',
+  ToolIntegrityError: 'toolId: string, toolName: string, message?: string',
+  ToolRegistry: 'options?: ToolRegistryOptions',
+  UntrustedPayloadVault: '',
+  WasmReflexPool: '',
+  ZeroCapabilityWorkerPool: 'maxIdlePerBucket?: number, maxTotalIdle?: number',
+};
+
+function withConstructors(dts: string): string {
+  return dts.replace(/(export declare class (\w+)[^\n]*\{)([\s\S]*?)(\n\})/g, (all, head: string, name: string, body: string, tail: string) => {
+    if (!Object.hasOwn(CONSTRUCTOR_PARAMS, name)) return all;
+    const params = CONSTRUCTOR_PARAMS[name];
+    const rest = body.replace(/\n  (?:private )?constructor\([\s\S]*?\);(?=\n|$)/g, '');
+    const line = params === null ? '  private constructor();' : `  constructor(${params});`;
+    return `${head}${rest}\n${line}${tail}`;
+  });
+}
 
 /** 萃取一份 .d.ts 內所有已宣告或具名 re-export 的值級符號名稱 */
 function extractDeclaredValueExports(dtsSource: string): {
@@ -1075,6 +693,12 @@ async function build(): Promise<void> {
     { id: 'full', dtsFile: 'src/index.d.ts', mjsFile: 'src/index.mjs', baseContent: FULL_INDEX_DTS, isFullIndex: true },
   ];
 
+  // interface / type 由原始碼逐字產生（見 dts-types.ts），各入口只 re-export 自己原始碼匯出的部分
+  const sources = loadSources(ROOT_DIR, SOURCE_DIRS);
+  const typesDts = renderTypesDts(sources, './index.js');
+  writeFileSync(join(DIST_DIR, 'src', 'types.d.ts'), typesDts, 'utf8');
+  const typeNames = [...typesDts.matchAll(/^export (?:interface|type) (\w+)/gm)].map((m) => m[1]!);
+
   // 記錄每個值級匯出的唯一宣告來源（entries/<id>.js），避免 export * 觸發 TS2308 衝突
   const canonicalOwnerBySymbol = new Map<string, string>();
   const allSubpathCoveredSymbols = new Set<string>();
@@ -1143,7 +767,16 @@ async function build(): Promise<void> {
       extraLines.push(...newDecls);
     }
 
-    const normalized = `${item.baseContent.trimEnd()}${extraLines.length > 0 ? `\n${extraLines.join('\n')}` : ''}\n`.replace(/\r\n?/g, '\n');
+    const declared = withConstructors(
+      `${item.baseContent.trimEnd()}${extraLines.length > 0 ? `\n${extraLines.join('\n')}` : ''}`,
+    );
+    const withTypes = withSourceTypes(
+      declared,
+      typeNames,
+      [...exportedTypes(sources, item.dtsFile.replace(/\.d\.ts$/, '.ts')).keys()],
+      item.isFullIndex ? './types.js' : '../types.js',
+    );
+    const normalized = `${withTypes.trimEnd()}\n`.replace(/\r\n?/g, '\n');
     if (/from\s+['"][^'"]+\.ts['"]/.test(normalized)) {
       throw new Error(`Declaration ${item.dtsFile} must not import .ts specifiers (breaks standard tsc without allowImportingTsExtensions)`);
     }
@@ -1153,7 +786,7 @@ async function build(): Promise<void> {
   }
 
   console.log(
-    `Built ${builtCount} zero-dependency ESM modules + ${dtsEntries.length} parity-verified .d.ts files (${autoAddedCount} auto-synced runtime exports) into dist/ (Node >= 22.12 compatible).`,
+    `Built ${builtCount} zero-dependency ESM modules + ${dtsEntries.length} parity-verified .d.ts files (${autoAddedCount} auto-synced runtime exports) into dist/ (Node >= 22.13 compatible).`,
   );
 }
 

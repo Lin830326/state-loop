@@ -18,6 +18,7 @@ import { SqliteStateDriver } from '../src/kernel/sqlite-driver.ts';
 import { executeTransformWithSSIWitness } from '../src/kernel/ssi-runtime.ts';
 import { SqliteKernelStore } from '../src/kernel/store.ts';
 import { createStateLoopMcpServer } from '../src/mcp/server.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const ADMIN_ACTOR: ActorContext = {
   userId: 'admin-v092',
@@ -144,7 +145,7 @@ test('v0.9.2 回歸 2：復原（Undo / Rollback）採單調遞增版本號，�
     assert.equal(driver.getCurrentVersion(), 4);
   } finally {
     kernel.close();
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -158,6 +159,7 @@ test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣
     const chargeCard = fw.guardTool({
       name: 'charge_card',
       inputSchema: { orderId: { type: 'string' }, amount: { type: 'number', min: 1 } },
+      idempotencyKey: 'caller',
       execute: async () => {
         chargeCount += 1;
         if (chargeCount === 1) {
@@ -182,6 +184,7 @@ test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣
     const preflightTool = fw.guardTool({
       name: 'reserve_slot',
       inputSchema: { slotId: { type: 'string' } },
+      idempotencyKey: 'caller',
       isSafeToRetryWithoutReconcile: (err) => err instanceof Error && err.message.includes('PREFLIGHT_LOCAL_ERR'),
       execute: async () => {
         safeRuns += 1;
@@ -203,7 +206,7 @@ test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣
     assert.deepEqual(statuses, ['executed', 'unknown_state_in_flight']);
   } finally {
     fw.close();
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -222,7 +225,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
       method: 'tools/call',
       params: { name, arguments: args },
     });
-    const text = ((resp?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ?? '{}');
+    const text = (((resp as { result?: { content?: Array<{ text: string }> } } | null)?.result)?.content?.[0]?.text ?? '{}');
     return JSON.parse(text) as Record<string, unknown>;
   };
 
@@ -243,6 +246,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
     const commitA = await call(mcpA, 'sl_commit', {
       workspaceDir: ws,
       goal: 'window_a_edit',
+      expectedVersion: 0,
       mergePatch: { title: 'from-A' },
     });
     assert.equal(commitA.ok, true);
@@ -252,6 +256,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
     const commitBStale = await call(mcpB, 'sl_commit', {
       workspaceDir: ws,
       goal: 'window_b_stale_edit',
+      expectedVersion: 0,
       mergePatch: { title: 'from-B' },
     });
     assert.equal(commitBStale.ok, false);
@@ -268,6 +273,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
     const commitBFresh = await call(mcpB, 'sl_commit', {
       workspaceDir: ws,
       goal: 'window_b_merged_edit',
+      expectedVersion: 1,
       mergePatch: { title: 'from-A+B' },
     });
     assert.equal(commitBFresh.ok, true);
@@ -275,11 +281,11 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
   } finally {
     await mcpA.closeAll();
     await mcpB.closeAll();
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
-test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.example 與非機密唯讀，且 CLI 遵守 exit 0 JSON 協定', () => {
+test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.example 與非機密唯讀，且 CLI 遵守 exit 0 JSON 協定', async () => {
   const ws = mkdtempSync(join(tmpdir(), 'sl-v092-hook-'));
   const outsideFile = join(tmpdir(), `sl-outside-readme-${Date.now()}.txt`);
   writeFileSync(outsideFile, 'public doc', 'utf8');
@@ -361,7 +367,7 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
       assert.equal(dec.allow, false, `預期攔截繞過變體：${evasionCmd}`);
     }
   } finally {
-    rmSync(ws, { recursive: true, force: true });
+    await removeTempDir(ws);
     rmSync(outsideFile, { force: true });
   }
 });
@@ -382,6 +388,7 @@ const fw = createToolFirewall({ domain: 'mp-pay', dbPath });
 const pay = fw.guardTool({
   name: 'charge_order',
   inputSchema: { orderId: { type: 'string' }, amount: { type: 'number', min: 1 } },
+  idempotencyKey: 'caller',
   execute: async (input) => {
     appendFileSync(chargeLog, workerId + '\\n', 'utf8');
     await new Promise((r) => setTimeout(r, 40));
@@ -423,7 +430,7 @@ console.log(JSON.stringify({ workerId, ok: res.ok, status: res.status }));
     const executedCount = outcomes.filter((o) => o.status === 'executed').length;
     assert.equal(executedCount, 1);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -442,7 +449,7 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
       method: 'tools/call',
       params: { name, arguments: args },
     });
-    const text = ((resp?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text ?? '{}');
+    const text = (((resp as { result?: { content?: Array<{ text: string }> } } | null)?.result)?.content?.[0]?.text ?? '{}');
     return JSON.parse(text) as Record<string, unknown>;
   };
 
@@ -452,19 +459,19 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
       domain: 'two-win-undo',
       initialState: { val: 'v0' },
     });
-    await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v1', mergePatch: { val: 'v1' } });
+    await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v1', expectedVersion: 0, mergePatch: { val: 'v1' } });
 
     // A 與 B 同讀 v1
     assert.equal((await call(mcpA, 'sl_get_context', { workspaceDir: ws })).currentVersion, 1);
     assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 1);
 
     // A 推進至 v2
-    const cA = await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v2', mergePatch: { val: 'v2' } });
+    const cA = await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v2', expectedVersion: 1, mergePatch: { val: 'v2' } });
     assert.equal(cA.ok, true);
     assert.equal(cA.currentVersion, 2);
 
     // 過期視窗 B 在沒看過 v2 的情況下呼叫 sl_undo → 必須回傳 conflict，絕不靜默撤銷 A 的 v2！
-    const staleUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'stale undo attempt' });
+    const staleUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'stale undo attempt', expectedVersion: 1 });
     assert.equal(staleUndo.ok, false);
     assert.equal(staleUndo.status, 'conflict');
     assert.equal(staleUndo.code, 'E_STALE_WORKSPACE_VERSION');
@@ -473,7 +480,7 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
 
     // B 重新 sl_get_context 看到 v2 後，再呼叫 sl_undo 即可單調遞增至 v3（內容還原 v1）
     assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 2);
-    const okUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'informed undo' });
+    const okUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'informed undo', expectedVersion: 2 });
     assert.equal(okUndo.ok, true);
     assert.equal(okUndo.currentVersion, 3);
     assert.equal((okUndo.restoredState as { val: string }).val, 'v1');
@@ -482,8 +489,8 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
     assert.equal((await call(mcpA, 'sl_get_context', { workspaceDir: ws })).currentVersion, 3);
     assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 3);
     const [raceA, raceB] = await Promise.all([
-      call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'raceA', mergePatch: { val: 'race-A' } }),
-      call(mcpB, 'sl_commit', { workspaceDir: ws, goal: 'raceB', mergePatch: { val: 'race-B' } }),
+      call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'raceA', expectedVersion: 3, mergePatch: { val: 'race-A' } }),
+      call(mcpB, 'sl_commit', { workspaceDir: ws, goal: 'raceB', expectedVersion: 3, mergePatch: { val: 'race-B' } }),
     ]);
     const okCount = [raceA, raceB].filter((r) => r.ok === true).length;
     const conflictCount = [raceA, raceB].filter((r) => r.status === 'conflict').length;
@@ -492,11 +499,11 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
   } finally {
     await mcpA.closeAll();
     await mcpB.closeAll();
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
-test('v0.9.3 回歸 8：編譯產物 dist/*.mjs 通過 --no-experimental-strip-types 純 ESM 相容性壓測（模擬 Node 22 LTS）', () => {
+test('v0.9.3 回歸 8：編譯產物 dist/*.mjs 通過 --no-experimental-strip-types 純 ESM 相容性壓測（模擬 Node 22 LTS）', async () => {
   const distCli = join(REPO_ROOT, 'dist', 'src', 'cli.mjs');
   const distCore = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'core.mjs')).href;
   const distFw = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'firewall.mjs')).href;

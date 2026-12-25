@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence
 
@@ -49,6 +50,11 @@ class SLRunnerConfig:
     default_timeout_ms: int = 5000
     default_max_memory_mb: int = 128
     default_max_output_bytes: int = 10 * 1024 * 1024
+    # Bearer token; repr=False keeps it out of logs and tracebacks.
+    auth_token: Optional[str] = field(
+        default_factory=lambda: os.environ.get("SL_RUNNER_AUTH_TOKEN"),
+        repr=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -125,11 +131,14 @@ def resolve_client_kwargs(
         timeout=cfg.request_timeout_s,
         connect=cfg.connect_timeout_s,
     )
+    token = (cfg.auth_token or "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     if transport is not None:
         return {
             "base_url": cfg.base_url.rstrip("/"),
             "transport": transport,
             "timeout": timeout,
+            "headers": headers,
         }
     if cfg.socket_path:
         uds_transport = (
@@ -141,10 +150,12 @@ def resolve_client_kwargs(
             "base_url": "http://sl-runner.local",
             "transport": uds_transport,
             "timeout": timeout,
+            "headers": headers,
         }
     return {
         "base_url": cfg.base_url.rstrip("/"),
         "timeout": timeout,
+        "headers": headers,
     }
 
 
@@ -265,7 +276,6 @@ def parse_health_response(resp: httpx.Response) -> RunnerHealth:
     data = decode_json_body(resp)
     perm = data.get("permissionModel") if isinstance(data.get("permissionModel"), dict) else {}
     enforced = bool(perm.get("enforced", False))
-    limits = data.get("limits") if isinstance(data.get("limits"), dict) else {}
 
     if resp.status_code != 200 or not bool(data.get("ok")) or not enforced:
         err = data.get("error") if isinstance(data.get("error"), dict) else {}
@@ -277,8 +287,8 @@ def parse_health_response(resp: httpx.Response) -> RunnerHealth:
         ok=True,
         service=str(data.get("service") or "sl-runner"),
         permission_model_enforced=enforced,
-        max_concurrency=int(limits.get("maxConcurrency") or 1),
-        active_executions=int(limits.get("activeExecutions") or 0),
+        max_concurrency=int(data.get("maxConcurrency") or 1),
+        active_executions=int(data.get("activeExecutions") or 0),
         raw=data,
     )
 

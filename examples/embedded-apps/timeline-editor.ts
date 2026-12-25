@@ -2,8 +2,9 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AlangRulePack } from '../../src/kernel/alang-pack.ts';
 import { StateKernel } from '../../src/kernel/kernel.ts';
-import { InMemoryStateDriver } from '../../src/kernel/types.ts';
 import type { ValidationIssue, ValidationReport } from '../../src/core/types.ts';
+import { durableState } from '../shared/durable-state.ts';
+import type { DurableStateDriver } from '../shared/durable-state.ts';
 
 export interface TimelineClip {
   clipId: string;
@@ -69,7 +70,7 @@ export async function createTimelineEditorKernel(
   optionsOrThreshold: number | TimelineEditorOptions = 3,
 ): Promise<{
   kernel: StateKernel<TimelineState>;
-  driver: InMemoryStateDriver<TimelineState>;
+  driver: DurableStateDriver<TimelineState>;
   rulePack: AlangRulePack;
   dispose: () => Promise<void>;
 }> {
@@ -78,10 +79,10 @@ export async function createTimelineEditorKernel(
       ? { crystallizationThreshold: optionsOrThreshold }
       : optionsOrThreshold;
   const rulePack = await AlangRulePack.compileFromFile(opts.specPath ?? SPEC_PATH);
-  const driver = new InMemoryStateDriver<TimelineState>({
+  const { driver, store } = durableState<TimelineState>({
     domain: 'timeline-editor',
     initialState,
-  });
+  }, opts.dbPath);
 
   // 1. 以 A-Lang 編譯出的 clip_bounds_rule 檢查時間軸上的每個片段
   const clipValidator = rulePack.createListRuleValidator<
@@ -158,12 +159,12 @@ export async function createTimelineEditorKernel(
   try {
     kernel = new StateKernel<TimelineState>({
       driver,
+      store,
       governanceMode: 'direct_tx',
       rulePacks: [rulePack],
       validators: [clipValidator, budgetValidator, noOverlapValidator],
       crystallizationMode: 'auto',
       crystallizationThreshold: opts.crystallizationThreshold ?? 3,
-      dbPath: opts.dbPath,
     });
   } catch (err) {
     await rulePack.dispose();

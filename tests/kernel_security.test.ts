@@ -125,7 +125,7 @@ test('ZeroCapabilityRuntime 防線 6：Worker --permission 權限模型確實生
 test('ZeroCapabilityRuntime 防線 7：輸出大小超過 maxOutputBytes 必須被攔截（含 UTF-8 位元組計量）', async () => {
   const okRes = await executeIsolatedTransform<{ text: string }>({
     sourceCode: `(state) => ({ text: 'ok' })`,
-    state: {},
+    state: { text: '' },
     params: {},
     limits: { maxOutputBytes: 64 },
   });
@@ -182,7 +182,7 @@ test('ZeroCapabilityRuntime 防線 8：記憶體上限 maxMemoryMb 觸發 OOM �
   // 驗證主程序仍健康，後續合法轉換可正常完成
   const followUp = await executeIsolatedTransform<{ alive: boolean }>({
     sourceCode: `(state) => ({ alive: true })`,
-    state: {},
+    state: { alive: false },
     params: {},
   });
   assert.deepEqual(followUp.nextState, { alive: true });
@@ -240,7 +240,7 @@ test('ZeroCapabilityRuntime 防線 10：內建確定性 structuredClone 可用�
         hasCircularCopy: b !== a && b.self === b && b.n === 1,
       };
     }`,
-    state: { items: [{ id: 'x', v: 10 }] },
+    state: { items: [{ id: 'x', v: 10 }], orig: 0, hasCircularCopy: false },
     params: { add: 5 },
   });
   assert.deepEqual(okRes.nextState, {

@@ -132,6 +132,13 @@ export interface AlangFlowEdgeSpec {
   passes: string[];
 }
 
+/** flow 閘門的主體檢查；只能由可信宿主填入，不可取自 agent 提供的參數 */
+export interface AlangFlowStepOptions {
+  /** 目前操作主體類別（未提供時視為 agent） */
+  principal?: string;
+  authorizeGate?: (gate: string, requiredPrincipal: string) => boolean;
+}
+
 export interface AlangUnitCatalog {
   rules: string[];
   memories: string[];
@@ -149,7 +156,49 @@ interface CliExecResult {
   stderr: string;
 }
 
-function execAlangCli(alangBin: string, args: string[]): Promise<CliExecResult> {
+/** 支援的最低 alang 版本（全專案唯一定義處） */
+export const MIN_ALANG_VERSION = '2.4.1';
+
+export class AlangVersionError extends Error {
+  readonly code = 'E_ALANG_VERSION_UNSUPPORTED';
+
+  constructor(alangBin: string, reported: string) {
+    super(
+      `E_ALANG_VERSION_UNSUPPORTED: State-Loop 需要 alang >= ${MIN_ALANG_VERSION}，` +
+        `但 "${alangBin} --version" 回報 "${reported}"。請升級 alang，或以 alangBinary 指定新版執行檔。`,
+    );
+    this.name = 'AlangVersionError';
+  }
+}
+
+const checkedAlangBinaries = new Map<string, Promise<void>>();
+
+/** 每個執行檔只查一次版本；失敗不快取，升級後可直接重試 */
+export function assertAlangVersion(alangBin: string): Promise<void> {
+  let pending = checkedAlangBinaries.get(alangBin);
+  if (!pending) {
+    pending = runAlangBinary(alangBin, ['--version']).then((res) => {
+      const found = /^alang\s+v?(\d+)\.(\d+)\.(\d+)/.exec(res.stdout.trim());
+      const min = MIN_ALANG_VERSION.split('.').map(Number);
+      const diff = found
+        ? min.map((m, i) => Number(found[i + 1]) - m).find((d) => d !== 0) ?? 0
+        : -1;
+      if (diff < 0) {
+        throw new AlangVersionError(alangBin, (res.stdout || res.stderr).trim().slice(0, 80));
+      }
+    });
+    checkedAlangBinaries.set(alangBin, pending);
+    pending.catch(() => checkedAlangBinaries.delete(alangBin));
+  }
+  return pending;
+}
+
+async function execAlangCli(alangBin: string, args: string[]): Promise<CliExecResult> {
+  await assertAlangVersion(alangBin);
+  return runAlangBinary(alangBin, args);
+}
+
+function runAlangBinary(alangBin: string, args: string[]): Promise<CliExecResult> {
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(alangBin, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -880,10 +929,14 @@ export class AlangRulePack {
 
   /** 確保本規格在磁碟上有可讀路徑（供子指令呼叫），並在使用完畢後自動清理暫存檔 */
   private async withReadableSpecPath<T>(fn: (resolvedSpecPath: string) => Promise<T>): Promise<T> {
-    try {
-      await readFile(this.specPath, 'utf8');
-      return await fn(this.specPath);
-    } catch {
+    const readable = await readFile(this.specPath, 'utf8').then(
+      () => true,
+      () => false,
+    );
+    if (readable) {
+      return fn(this.specPath);
+    }
+    {
       const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-spec-'));
       try {
         const tmpSpec = join(tempDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec'}.alang`);
@@ -955,17 +1008,7 @@ export class AlangRulePack {
       const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-wasm-'));
       try {
         const outWasm = join(tmpDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec'}.wasm`);
-        const res = await execAlangCli(this.alangBinary, [
-          'build',
-          specPath,
-          '--out',
-          outWasm,
-          '--target',
-          'wasm',
-          '--z3',
-          '--strict',
-        ]);
-        if (res.exitCode !== 0) {
+        const assertOk = (res: CliExecResult): AlangDiagnostic[] => {
           let diags: AlangDiagnostic[] = [];
           try {
             const p = JSON.parse(res.stdout) as { diagnostics?: AlangDiagnostic[] };
@@ -973,7 +1016,27 @@ export class AlangRulePack {
           } catch {
             // ignore
           }
-          throw new AlangVerificationError(this.name, diags, res.stderr || res.stdout);
+          if (res.exitCode !== 0) {
+            throw new AlangVerificationError(this.name, diags, res.stderr || res.stdout);
+          }
+          return diags;
+        };
+        // alang 2.4.1 的 --strict 會把「非數值單元不匯出 wasm」警告當失敗：
+        // 嚴格證明交給 check，build 只容許這一種警告
+        assertOk(await execAlangCli(this.alangBinary, ['check', specPath, '--z3', '--strict']));
+        const unexpected = assertOk(
+          await execAlangCli(this.alangBinary, [
+            'build',
+            specPath,
+            '--out',
+            outWasm,
+            '--target',
+            'wasm',
+            '--z3',
+          ]),
+        ).filter((d) => d.code !== 'W_WASM_UNSUPPORTED_UNIT');
+        if (unexpected.length > 0) {
+          throw new AlangVerificationError(this.name, unexpected);
         }
         const buf = await readFile(outWasm);
         return new Uint8Array(buf);
@@ -1599,16 +1662,17 @@ export class AlangRulePack {
     ctx: TCtx,
     action: string,
     ruleInputs?: Record<string, unknown>,
+    options?: AlangFlowStepOptions,
   ): { ok: true; ctx: TCtx; effects: string[] } | { ok: false; error: string; ruleErrors?: string[] } {
     const fn = this.mod[`step_${flowName}`] as
-      | ((c: TCtx, a: string, r?: Record<string, unknown>) =>
+      | ((c: TCtx, a: string, r?: Record<string, unknown>, o?: AlangFlowStepOptions) =>
           | { ok: true; ctx: TCtx; effects: string[] }
           | { ok: false; error: string; ruleErrors?: string[] })
       | undefined;
     if (typeof fn !== 'function') {
       throw new Error(`A-Lang 規格 "${this.name}" 中找不到 flow "${flowName}"`);
     }
-    return fn(ctx, action, ruleInputs);
+    return fn(ctx, action, ruleInputs, options);
   }
 
   /** 將單一 `.alang` rule 轉成 StateKernel 可直接掛載的確定性驗證器 */

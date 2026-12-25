@@ -11,6 +11,11 @@ export interface ActorContext {
   permissions: string[];
   /** 列級安全（RLS）過濾條件，由宿主 Adapter 強制套用 */
   rlsScope: Record<string, string>;
+  /**
+   * 主體類別，由宿主依已驗證的身分填入（不可取自 agent 或請求內容）。
+   * 未填視為 'agent'，無法通過 .alang flow 的 human / verifier 閘門。
+   */
+  principalKind?: 'human' | 'agent' | 'service' | 'verifier';
 }
 
 /** 快照附屬檔案 */
@@ -69,6 +74,8 @@ export interface ValidationReport {
 /** 人工核准決定紀錄 */
 export interface ApprovalDecision {
   approvedBy: string;
+  /** 核准當下宿主宣告的主體類別 */
+  approverKind?: ActorContext['principalKind'];
   approvedAt: string;
   note?: string;
 }

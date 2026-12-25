@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,7 @@ import { StateKernel, StaleTransactionError } from '../src/kernel/kernel.ts';
 import { SqliteStateDriver } from '../src/kernel/sqlite-driver.ts';
 import { SqliteKernelStore } from '../src/kernel/store.ts';
 import type { ActorContext } from '../src/core/types.ts';
+import { removeTempDir } from './helpers/tmp.ts';
 
 const ROOT_DIR = resolve(import.meta.dirname, '..');
 
@@ -183,7 +184,7 @@ test('SqliteStateDriver：單進程跨實例共享同一 SQLite 檔零腦裂與 
   } finally {
     storeA.close();
     storeB.close();
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });
 
@@ -216,6 +217,6 @@ test('SqliteStateDriver：4 個真實獨立 Node 子進程併發寫入同一 SQL
       verifyStore.close();
     }
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 });

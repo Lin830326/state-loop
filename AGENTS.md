@@ -28,7 +28,8 @@
 ```ts
 import {
   AlangRulePack,
-  InMemoryStateDriver,
+  SqliteKernelStore,
+  SqliteStateDriver,
   StateKernel,
 } from './src/index.ts';
 import type { ActorContext } from './src/index.ts';
@@ -44,13 +45,15 @@ const validator = pack.createListRuleValidator(
 );
 
 // 3. 建立內核（開啟自動結晶、唯一參數鍵自動快路徑與自動遙測）
-const driver = new InMemoryStateDriver({ domain: 'my-domain', initialState: { items: [] } });
+// 狀態與稽核紀錄共享同一個 store（多行程安全、跨重啟持久化）
+const store = new SqliteKernelStore('./my-domain.sqlite');
+const driver = new SqliteStateDriver({ domain: 'my-domain', store, initialState: { items: [] } });
 const kernel = new StateKernel({
   driver,
+  store,
   governanceMode: 'direct_tx',          // 或 'approval_gate' | 'alang_flow'
   rulePacks: [pack],
   validators: [validator],
-  dbPath: './my-domain.sqlite',         // 選配：跨重啟持久化
   crystallizationMode: 'auto',
   crystallizationThreshold: 3,
   actionMatchStrategy: 'param_keys_unique',
@@ -95,6 +98,12 @@ kernel.close();
 await pack.dispose();
 ```
 
+接線規則：
+
+- 要落盤就用 `SqliteStateDriver` 並與 `StateKernel` 共享同一個 `SqliteKernelStore`，或直接用 `createGuardedKernel({ initialState, dbPath })`。
+- `InMemoryStateDriver` 只用於純記憶體（不給 `dbPath`／`store`）。搭配持久化儲存會拋 `E_VOLATILE_STATE_WITH_PERSISTENT_STORE`；若確定只有單一行程、只需保存經驗／Action，才傳 `allowVolatileState: true`。
+- 自訂驅動器（`HttpStateDriver`、宿主 adapter）不受此限制。
+
 ---
 
 ## 4. 最容易猜錯的精確 API 速查表
@@ -104,11 +113,13 @@ await pack.dispose();
 | 編譯 `.alang` 檔案 | `await AlangRulePack.compileFromFile(filePath, { name?, baseDir? })`（優先取 `(module "...")`） |
 | 編譯 `.alang` 字串 | `await AlangRulePack.compileFromSource(name, source, { baseDir? })` |
 | 陣列規則驗證器 | `pack.createListRuleValidator(ruleName, (ctx) => items, (item, index) => ({ path, input }))` |
-| 取得 Agent 上下文 | `await kernel.getAgentContext(actor, { goal?, params?, sessionId? })` → `{ state, rulesSource, availableActions, veteranLessons, activeSkills?, untrustedRefs?, untrustedVault? }` |
+| 取得 Agent 上下文 | `await kernel.getAgentContext(actor, { goal?, params?, sessionId? })` → `{ state, stateVersion, rulesSource, availableActions, veteranLessons, activeSkills?, untrustedRefs?, untrustedVault? }` |
 | `fulfill()` 回傳形狀 | `{ tx: { status, error, beforeState, afterState }, route, attempts, totalTokensUsed, fastFailed?, fastFailCodes?, supersededAction?, distilledLesson?, telemetry? }`（可設 `nonRetryableErrorCodes` 啟用純輸入紅線 0-Token 秒拒、`actionMatchStrategy: 'intent_and_param_keys'` 啟用同參數鍵多動作意圖分流與反義動詞硬否決，以及 `autoSupersedeOnFallback: true` 啟用嚴格超集回歸熱升級） |
 | Outbox 萃取與註冊 | `effectExtractor: ({ tx, actor, flowEffects }) => [{ effectName, payload, maxAttempts? }]` ＋ `kernel.registerEffectHandler(effectName, { execute, compensate? })` |
 | 派發 Outbox 副作用 | `await kernel.dispatchPendingEffects(tenantId?)`（**不是** `dispatchOutbox`） |
-| 一鍵回滾上一版 | `await kernel.undo(actor, reason)`（回傳還原後 `TState`，版本看 `driver.getCurrentVersion()`） |
+| 一鍵回滾上一版 | `await kernel.undo(actor, reason, expectedCurrentVersion?)`（回傳還原後 `TState`；帶版本時，主狀態已前進會拋 `StaleTransactionError`） |
+| MCP 寫入契約 | `sl_commit` / `sl_undo` 必帶 `expectedVersion`（= `sl_get_context` 或前一次寫入回傳的 `currentVersion`），缺少或非整數回 `E_EXPECTED_VERSION_REQUIRED`，過期回 `status: 'conflict'` |
+| Inspector UI | `startStateKernelInspector({ dbPath, approverId? })`：以 `launchUrl`（含啟動密鑰）開頁；`/api/approve` 的 `decision` 僅 `approve`/`reject`，簽核人只取自 `approverId`（CLI `--approver`）；`/api/undo` 必帶 `expectedVersion`，過期回 409 |
 | CaMeL 隔離去汙點萃取 | `const { extracted, declassifiedTo } = await kernel.extractDeclassifiedField({ vault, refId, schema, verifiedBy, qLlmExtractor: ({ rawValue, schema }) => ... })` |
 | 規格熱升級（Z3 演化） | `await kernel.evolveRulePacks(nextPacks, nextValidators, actor, { archiveStaleLessons?: true })`（回傳含 `archivedLessonIds`、`probationToolIds`、`probationSkillIds`） |
 | 模型代際升級掃描 | `kernel.onModelEpochUpgraded(newModelEpoch)`（**不是** `upgradeModelEpoch`） |
@@ -148,6 +159,9 @@ await pack.dispose();
 - **SL-AESA v3 五大閉環與臨摹師承測試**：`tests/aesa_v3_closed_loop.test.ts`、`tests/apprenticeship_loop.test.ts`
 - **接外部 OpenAI / Ollama LLM**：`createOpenAICompatiblePlanner()`（`src/kernel/planner.ts`）
 - **開源授權**：全倉採 **Apache License 2.0**（見 `LICENSE` 與 `NOTICE`），所有核心安全防線（CaMeL 雙域隔離、多模型共識、Ed25519 委派吊銷）與 SL-AESA v3 自主演化引擎皆完整開源。
+- **alang 版本**：需 `alang >= 2.4.1`（常數 `MIN_ALANG_VERSION`，舊版回 `E_ALANG_VERSION_UNSUPPORTED`）。
+- **flow 閘門主體**：`human` / `verifier` 閘門只認宿主填入的 `ActorContext.principalKind`（預設 `'agent'`）或受信任公鑰簽發的 `CapabilityToken`；不可取自 agent 參數。
+- **agent 不可自己核准**：宿主必須為 agent 填 `ActorContext.principalKind: 'agent'`，且不得授予 `state:approve`。`approveTransaction()` 只拒絕明確標為 `'agent'` 者（`E_AGENT_APPROVAL_FORBIDDEN`）；未填視為宿主自行把關。每筆事務只接受一次決策，改判須先 `rebaseTransaction()`。
 - **必跑驗證指令**：
   - `npm run spec:check`（驗證 `specs/run_lifecycle.alang` Z3 `--strict`）
   - `alang cas status --store .alang-cas --compact`（檢視結晶記憶帳本紅線）

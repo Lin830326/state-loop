@@ -14,6 +14,7 @@ COPY --chown=node:node src/core/types.ts ./src/core/types.ts
 COPY --chown=node:node src/kernel/types.ts ./src/kernel/types.ts
 COPY --chown=node:node src/kernel/capability.ts ./src/kernel/capability.ts
 COPY --chown=node:node src/kernel/runtime.ts ./src/kernel/runtime.ts
+COPY --chown=node:node src/kernel/effect-content.ts ./src/kernel/effect-content.ts
 COPY --chown=node:node src/kernel/store.ts ./src/kernel/store.ts
 COPY --chown=node:node src/kernel/capability.ts ./src/kernel/capability.ts
 COPY --chown=node:node src/kernel/observer.ts ./src/kernel/observer.ts
@@ -33,6 +34,6 @@ USER node
 EXPOSE 8787
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
-  CMD node -e "const http=require('node:http');const sock=process.env.SL_RUNNER_SOCKET_PATH;const opts=sock?{socketPath:sock,path:'/health'}:{host:'127.0.0.1',port:Number(process.env.SL_RUNNER_PORT||8787),path:'/health'};const req=http.get(opts,(res)=>{process.exit(res.statusCode===200?0:1)});req.on('error',()=>process.exit(1));req.setTimeout(3000,()=>{req.destroy();process.exit(1);});"
+  CMD node -e "const http=require('node:http');const sock=process.env.SL_RUNNER_SOCKET_PATH;const opts=sock?{socketPath:sock,path:'/health'}:{host:'127.0.0.1',port:Number(process.env.SL_RUNNER_PORT||8787),path:'/health'};const token=(process.env.SL_RUNNER_AUTH_TOKEN||'').trim();if(token)opts.headers={authorization:'Bearer '+token};const req=http.get(opts,(res)=>{process.exit(res.statusCode===200?0:1)});req.on('error',()=>process.exit(1));req.setTimeout(3000,()=>{req.destroy();process.exit(1);});"
 
 CMD ["node", "src/runner/cli.ts"]
