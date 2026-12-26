@@ -67,6 +67,8 @@ export interface HttpStateDriverEndpoints {
 export interface HttpStateDriverOptions<TState = unknown> extends RemoteTransportConfig {
   /** 領域名稱（對應 StateKernel 與治理帳本之 domain） */
   domain: string;
+  /** 這位操作者讀寫的是哪一份資料；整個領域只有一份時填固定字串（見 StateDriver.entityId） */
+  entityId?: StateDriver<TState>['entityId'];
   /** 遠端端點路徑覆寫設定 */
   endpoints?: HttpStateDriverEndpoints;
   /** 讀取快照／版本之 HTTP 方法（預設 'POST' 以安全攜帶完整 actor 與 rlsScope；亦可設為 'GET'） */
@@ -332,6 +334,7 @@ function defaultParseSnapshot<TState>(
  */
 export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
   readonly domain: string;
+  readonly entityId?: StateDriver<TState>['entityId'];
   private readonly options: HttpStateDriverOptions<TState>;
   private readonly readMethod: 'GET' | 'POST';
   private lastKnownVersion = 0;
@@ -342,6 +345,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
     }
     assertTransportConfigured(options, 'HttpStateDriver');
     this.domain = options.domain.trim();
+    this.entityId = options.entityId;
     this.options = options;
     this.readMethod = options.readMethod ?? 'POST';
   }

@@ -84,6 +84,16 @@ export class RemoteVersionConflictError extends Error {
  */
 export interface StateDriver<TState = unknown> {
   readonly domain: string;
+  /**
+   * 選配：這位操作者讀寫的是哪一份資料。還原時只會動到同一份資料的交易與外部動作。
+   * - 函式：一個驅動器服務多份資料、各有自己的版本號時使用。同一份資料必須永遠回傳同一個代號；
+   *   不同租戶一律視為不同份資料。
+   * - 字串：整個領域只有一份資料、共用同一串版本號。
+   * 未設定時，自己保存歷史版本的驅動器視為只有一份資料；其他（遠端）驅動器以 actor.rlsScope 區分，
+   * 分不清楚時 undo() 與 rollbackTo() 會拒絕（E_ROLLBACK_ENTITY_AMBIGUOUS）。
+   * 若遠端依 rlsScope 以外的資訊（例如 userId）決定資料，必須設定。
+   */
+  readonly entityId?: string | ((actor: ActorContext) => string);
   getCurrentVersion(): number;
   readState(actor: ActorContext): Promise<TState>;
   /**
@@ -416,6 +426,8 @@ export interface KernelTransaction<TState = unknown> {
   casMerkleRoot?: string;
   /** 非共享儲存的驅動器提交期間的佔用標記；到期視為持有者已中斷 */
   commitClaim?: { holder: string; expiresAt: number };
+  /** 提交或還原寫進哪一份資料；整個領域只有一份資料時不填，0.10.0 以前的紀錄也沒有 */
+  entityKey?: string;
 }
 
 export type VeteranLessonKind = 'self_heal' | 'action_fallback' | 'manual_note' | 'apprenticeship';
