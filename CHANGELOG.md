@@ -4,6 +4,21 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Security
+
+- A transform can no longer abort the host process by using up memory. In 0.10.0 and earlier, code such as `new Array(2**27).fill(0)`, or a plain loop of `push` or `Map.set`, ended the whole Node process with `JavaScript heap out of memory` (exit code 134). A worker's `resourceLimits` only ask it to stop, and built-in operations do not check for that while they allocate. Each sandbox worker now runs in its own child process, so only that process ends: the call fails with `RUNTIME_MEMORY_LIMIT_EXCEEDED` and the kernel keeps working. This covers `evolveState`, `fulfill`, regression runs, read-only tools, SSI transforms and the runner.
+- **Not covered:** where the host cannot start child processes (an outer `--permission` without `--allow-child-process`, an operating system rule, or an executable that is not `node`, such as Electron), the worker stays in the host process as before, and `probeSandboxCoexistence` / `sl_probe_sandbox` says so in `diagnostics`. `vm_isolated_fallback` also still runs in the host process.
+
+### Changed
+
+- The first transform, and the first one after a timeout or memory failure, takes longer because a process has to start: about 190 ms instead of 35 ms on the Windows test machine. Reused sandboxes are as fast as before (about 3 ms). Start-up does not count toward `timeoutMs`.
+- Each sandbox process uses about 70 MB. At most 4 stay idle per pool, and at most as many as there are CPU cores (minimum 4) run at once; further calls wait, and the wait does not count toward `timeoutMs`. Sandbox processes end together with the host.
+- With an outer `--permission` that allows child processes but not workers, transforms now run instead of failing with `RUNTIME_OUTER_SANDBOX_CONFLICT`.
+
+---
+
 ## [0.10.0] - 2026-12-25
 
 Fixes defects that could run an outside action twice, lose a committed change, or skip a permission prompt. Several fixes change an API. Each change fails with an error code instead of silently behaving differently.

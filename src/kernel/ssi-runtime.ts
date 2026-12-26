@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { types as utilTypes } from 'node:util';
 import vm from 'node:vm';
-import { Worker } from 'node:worker_threads';
 import type {
   DeterministicExecutionEnv,
   DualSecurityLabel,
@@ -37,6 +36,8 @@ import {
   resolveSandboxFallbackMode,
   type SandboxFallbackMode,
 } from './runtime.ts';
+import { startSandboxWorker, takeSandboxSlot } from './sandbox-process.ts';
+import type { SandboxWorker } from './sandbox-process.ts';
 
 // ============================================================================
 // 1. 規範化確定性序列化、路徑解析與精確差異計算
@@ -1120,7 +1121,7 @@ interface SSIWorkerResponsePayload {
 }
 
 interface PooledSSIWorkerEntry {
-  worker: Worker;
+  worker: SandboxWorker;
   maxMemoryMb: number;
   busy: boolean;
   dead: boolean;
@@ -1154,10 +1155,9 @@ export class SSIZeroCapabilityWorkerPool {
     if (lruIdx !== -1) this.idleLru.splice(lruIdx, 1);
   }
 
-  private spawnWorker(heapMb: number): PooledSSIWorkerEntry {
+  private async spawnWorker(heapMb: number): Promise<PooledSSIWorkerEntry> {
     const bucketMb = workerHeapBucket(heapMb);
-    const worker = new Worker(SSI_WORKER_SCRIPT, {
-      eval: true,
+    const worker = await startSandboxWorker(SSI_WORKER_SCRIPT, {
       execArgv: getNodePermissionExecArgv(),
       resourceLimits: {
         maxOldGenerationSizeMb: bucketMb,
@@ -1177,7 +1177,7 @@ export class SSIZeroCapabilityWorkerPool {
     return entry;
   }
 
-  private acquire(heapMb: number): PooledSSIWorkerEntry {
+  private async acquire(heapMb: number): Promise<PooledSSIWorkerEntry> {
     const bucketMb = workerHeapBucket(heapMb);
     const bucket = this.idleBuckets.get(bucketMb);
     while (bucket && bucket.length > 0) {
@@ -1263,6 +1263,7 @@ export class SSIZeroCapabilityWorkerPool {
     const reqId = ++this.reqSeq;
     const fallbackMode = resolveSandboxFallbackMode(input.fallbackMode);
 
+    const releaseSlot = await takeSandboxSlot();
     let entry: PooledSSIWorkerEntry;
     try {
       if (input.simulateOuterBlocksWorker) {
@@ -1272,8 +1273,9 @@ export class SSIZeroCapabilityWorkerPool {
         simErr.code = 'ERR_ACCESS_DENIED';
         throw simErr;
       }
-      entry = this.acquire(heapMb);
+      entry = await this.acquire(heapMb);
     } catch (spawnErr) {
+      releaseSlot();
       if (isOuterSandboxWorkerBlockError(spawnErr)) {
         if (fallbackMode === 'vm_isolated_fallback') {
           return executeSsiInLockedVmFallback<TState, TResult>({
@@ -1460,6 +1462,7 @@ export class SSIZeroCapabilityWorkerPool {
       } else {
         this.release(entry);
       }
+      releaseSlot();
     }
   }
 
@@ -1650,7 +1653,7 @@ function executeSsiInLockedVmFallback<TState, TResult>(input: {
   }
 }
 
-const DEFAULT_SSI_WORKER_POOL = new SSIZeroCapabilityWorkerPool(4);
+const DEFAULT_SSI_WORKER_POOL = new SSIZeroCapabilityWorkerPool(4, 4);
 
 /** 主動關閉全域 SSI 零能力 Worker 池 */
 export async function shutdownSSIRuntimePool(): Promise<void> {

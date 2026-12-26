@@ -193,7 +193,7 @@ volumes:
 
 - **確定性禁止**：沙盒內禁用 `Math.random()` 與 `Date`（含 `Date.now()` / `new Date()` / `Date()`），呼叫會立即拋出 `RUNTIME_NONDETERMINISTIC_API`（HTTP 422）。
 - **狀態大小上限**：輸入與輸出用同一套量法。輸出 `nextState` 受 `maxOutputBytes`（JSON 的 UTF-8 位元組數）、巢狀深度 128 與物件數量（估算解析記憶體 1.5 GB）限制，寫得出的狀態一定能當下一次的輸入。輸入 `state` 另放寬到輸出上限（至少 10 MiB）的 4 倍，讓超限的舊狀態能用縮小它的轉換處理；`params` 上限等於輸出上限（至少 10 MiB）。
-- **記憶體**：`maxMemoryMb` 是轉換本身的額度；Worker 實際的 heap 上限另加上依輸入結構估算的量與輸出序列化所需（預設約多 60 MB，接近 10 MiB 的大量小物件狀態可到 1～2 GB），部署時容器記憶體需一併考慮。轉換自己配置出遠超過上限的大量物件時，V8 仍可能中止整個行程，請搭配容器重啟策略。
+- **記憶體**：`maxMemoryMb` 是轉換本身的額度；Worker 實際的 heap 上限另加上依輸入結構估算的量與輸出序列化所需（預設約多 60 MB，接近 10 MiB 的大量小物件狀態可到 1～2 GB），部署時容器記憶體需一併考慮。每個隔離 Worker 住在自己的子行程（閒置時約 70 MB），轉換用光記憶體時只有該子行程中止並回 `RUNTIME_MEMORY_LIMIT_EXCEEDED`，Runner 照常服務；環境不准開子行程時 Worker 會留在 Runner 行程內，這時仍可能中止整個行程，請搭配容器重啟策略。
 - **二進位記憶體預算**：`ArrayBuffer`／TypedArray 配置依單次執行**累計**位元組計入 `maxMemoryMb`（釋放不退還、複製可能重複計算），超過即拋出 `RUNTIME_MEMORY_LIMIT_EXCEEDED`；`WebAssembly.Memory` 一律拒絕。
 - **安全深拷貝（v0.3.0+）**：沙盒 `globalThis.structuredClone` 為鎖死 realm 內實作並凍結（支援循環參照、`Array`、`Map`、`Set`、`RegExp`、`ArrayBuffer` 與純資料物件），可直接在純轉換中使用 `structuredClone(state)`，且無法透過 `.constructor.constructor` 逃逸。
 
