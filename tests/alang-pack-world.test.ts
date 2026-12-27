@@ -30,13 +30,14 @@ function runAlangJson(args: string[]): Promise<Record<string, unknown>> {
 const HYBRID_V1 = `(module "hybrid_ops_v1")
 (memory budget_sla
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
+  (evolution tighten)
   (inputs (cap (int 0 100000)))
   (invariant (<= cap 50000) "E_CAP" (note "單筆預算上限 50,000")))
 
 (world project_ops
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (entity crane_a (kind Equipment)
     (attr lock_state "wind_locked"))
   (fact secret_margin "底價保留 12%" (keywords "底價保留12%,真實利潤12%"))
@@ -55,13 +56,14 @@ const HYBRID_V1 = `(module "hybrid_ops_v1")
 const HYBRID_V2_TIGHT = `(module "hybrid_ops_v2")
 (memory budget_sla
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
+  (evolution tighten)
   (inputs (cap (int 0 100000)))
   (invariant (<= cap 40000) "E_CAP" (note "收緊至 40,000")))
 
 (world project_ops
   (epoch 2)
-  (parent "v1")
+  (parent_hash "v1")
   (entity crane_a (kind Equipment)
     (attr lock_state "wind_locked"))
   (fact secret_margin "底價保留 12%" (keywords "底價保留12%,真實利潤12%"))
@@ -78,14 +80,14 @@ const HYBRID_V2_TIGHT = `(module "hybrid_ops_v2")
 const HYBRID_V3_RELAX = `(module "hybrid_ops_v3")
 (memory budget_sla
   (epoch 3)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution relax)
   (inputs (cap (int 0 100000)))
   (invariant (<= cap 60000) "E_CAP" (note "放寬至 60,000")))
 
 (world project_ops
   (epoch 3)
-  (parent "v2")
+  (parent_hash "v2")
   (entity crane_a (kind Equipment)
     (attr lock_state "wind_locked"))
   (thread anchor_check
@@ -95,7 +97,7 @@ const HYBRID_V3_RELAX = `(module "hybrid_ops_v3")
 const WORLD_DROPPED_THREAD = `(module "hybrid_ops_bad")
 (world project_ops
   (epoch 2)
-  (parent "v1")
+  (parent_hash "v1")
   (entity crane_a (kind Equipment)
     (attr lock_state "wind_locked")))`;
 
@@ -311,7 +313,7 @@ test('alang 2.2.1 補丁驗證：UTF-8 BOM 容忍、CAS compact @rule 摘要與�
   const bomSource = `\uFEFF(module "bom_pricing_patch")
 (memory discount_policy
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (vip bool) (discount_pct (int 0 100)))
   (invariant (implies (not vip) (<= discount_pct 20)) "E_NON_VIP_CAP"))

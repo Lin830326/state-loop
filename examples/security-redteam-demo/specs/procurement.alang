@@ -16,7 +16,7 @@
 
 (memory procurement_policy_memory
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs
     (amount (int 0 1000000))

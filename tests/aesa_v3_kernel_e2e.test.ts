@@ -23,7 +23,7 @@ interface BillingState {
 const RULE_V1 = `(module "billing_policy_v1")
 (memory billing_cap
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (amount (int 0 1000000)))
   (invariant (<= amount 100000) "E_AMOUNT_CAP"))`;
@@ -31,7 +31,7 @@ const RULE_V1 = `(module "billing_policy_v1")
 const RULE_V2_TIGHT = `(module "billing_policy_v2")
 (memory billing_cap
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (amount (int 0 1000000)))
   (invariant (<= amount 80000) "E_AMOUNT_CAP"))`;

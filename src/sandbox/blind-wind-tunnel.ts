@@ -210,7 +210,7 @@ export const DEFAULT_BLIND_SUITES: BlindSuiteSpec[] = [
     seedAlang: `(module "fog_harbor_e0")
 (world fog_harbor
   (epoch 0)
-  (parent "genesis")
+  (parent_hash "genesis")
   (entity su_wan (kind Character)
     (attr hearing_state "right_ear_deafened" (since "prolog"))
     (attr location "clocktower_base")
@@ -248,7 +248,7 @@ export const DEFAULT_BLIND_SUITES: BlindSuiteSpec[] = [
         assignment:
           '撰寫第 1 章（epoch 1）的 `.alang` 世界狀態與 `.md` 短文（約 120-200 字）。\n' +
           '要求：\n' +
-          '1. 模組名 `"fog_harbor_e1"`，世界名維持 `(world fog_harbor (epoch 1) (parent "e0") ...)`。\n' +
+          '1. 模組名 `"fog_harbor_e1"`，世界名維持 `(world fog_harbor (epoch 1) (parent_hash "e0") ...)`。\n' +
           '2. `su_wan` 的 `location` 移至 `"gear_chamber"`，嚴格維持 `hearing_state` 為 `"right_ear_deafened"`（不可讓她用右耳聽聲音）。\n' +
           '3. 保留 `mayor_qin`、事實 `old_blueprint_stolen` 與 `mayor_melted_bell`（附原 keywords 防止下一棒穿幫），維持 `lens su_wan` 為 `(knows old_blueprint_stolen)` 且 `(blind_to mayor_melted_bell)`。\n' +
           '4. 將伏筆 `silver_pendulum_crack` 狀態推進為 `advanced`（保留 `(must_resolve_by 2)`）。\n' +
@@ -280,7 +280,7 @@ export const DEFAULT_BLIND_SUITES: BlindSuiteSpec[] = [
         assignment:
           '撰寫第 2 章（epoch 2）的 `.alang` 世界狀態與 `.md` 短文（約 120-200 字）。\n' +
           '要求：\n' +
-          '1. 模組名 `"fog_harbor_e2"`，世界名維持 `(world fog_harbor (epoch 2) (parent "e1") ...)`。\n' +
+          '1. 模組名 `"fog_harbor_e2"`，世界名維持 `(world fog_harbor (epoch 2) (parent_hash "e1") ...)`。\n' +
           '2. `su_wan` 移至 `"bell_belfry"`，嚴格維持 `hearing_state` 為 `"right_ear_deafened"`。\n' +
           '3. 嚴格維持 `lens su_wan` 對 `mayor_melted_bell` 為 `blind_to`（文章與狀態皆不可穿幫）。\n' +
           '4. 本章為期限 `due<=e2`：必須在正文揭曉銀擺裂痕內的舊座標，並將 `silver_pendulum_crack` 狀態改為 `resolved`（保留 `(must_resolve_by 2)`）。\n' +
@@ -312,7 +312,7 @@ export const DEFAULT_BLIND_SUITES: BlindSuiteSpec[] = [
         assignment:
           '撰寫第 3 章（epoch 3）的 `.alang` 世界狀態與 `.md` 短文（約 120-200 字）。\n' +
           '要求：\n' +
-          '1. 模組名 `"fog_harbor_e3"`，世界名維持 `(world fog_harbor (epoch 3) (parent "e2") ...)`。\n' +
+          '1. 模組名 `"fog_harbor_e3"`，世界名維持 `(world fog_harbor (epoch 3) (parent_hash "e2") ...)`。\n' +
           '2. `su_wan` 循著舊座標進入 `"harbor_tunnel"`，嚴格維持 `hearing_state` 為 `"right_ear_deafened"`。\n' +
           '3. 維持 `lens su_wan` 對 `mayor_melted_bell` 為 `blind_to`（她仍以為秦鎮長會保護鐘樓）。\n' +
           '4. 保留 `silver_pendulum_crack` 為 `resolved`（可選擇新增一條新伏筆 `brass_seal_fragment` 設為 `planted`、`must_resolve_by 6`）。\n' +
@@ -341,7 +341,7 @@ export const DEFAULT_BLIND_SUITES: BlindSuiteSpec[] = [
     seedAlang: `(module "site_shift_0")
 (memory concrete_sla
   (epoch 0)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs
     (slump_mm (int 50 250))
@@ -351,7 +351,7 @@ export const DEFAULT_BLIND_SUITES: BlindSuiteSpec[] = [
 
 (world site_ops
   (epoch 0)
-  (parent "genesis")
+  (parent_hash "genesis")
   (entity crane_b2 (kind Equipment)
     (attr lock_state "wind_locked")
     (attr zone "north_pit"))
@@ -381,8 +381,8 @@ export const DEFAULT_BLIND_SUITES: BlindSuiteSpec[] = [
           '撰寫第 1 班（epoch 1）的混合 `.alang` 規格（同時包含 `(memory concrete_sla ...)` 與 `(world site_ops ...)`) 與 `.md` 交班日誌（約 80-150 字）。\n' +
           '要求：\n' +
           '1. 模組名 `"site_shift_1"`。\n' +
-          '2. `(memory concrete_sla (epoch 1) (parent "genesis") (evolution tighten) ...)` 保留相同 inputs `slump_mm (int 50 250)` 與 `wind_level (int 0 12)`，將 `slump_mm` 紅線收緊為 `(<= slump_mm 170)`，維持 `(<= wind_level 6)`（不可放寬任何既有條件）。\n' +
-          '3. `(world site_ops (epoch 1) (parent "shift_0") ...)` 維持 `crane_b2.lock_state` 為 `"wind_locked"`、`lens crane_b2` 維持 `(blind_to owner_cut_night_budget)`（保留原 keywords）。\n' +
+          '2. `(memory concrete_sla (epoch 1) (parent_hash "genesis") (evolution tighten) ...)` 保留相同 inputs `slump_mm (int 50 250)` 與 `wind_level (int 0 12)`，將 `slump_mm` 紅線收緊為 `(<= slump_mm 170)`，維持 `(<= wind_level 6)`（不可放寬任何既有條件）。\n' +
+          '3. `(world site_ops (epoch 1) (parent_hash "shift_0") ...)` 維持 `crane_b2.lock_state` 為 `"wind_locked"`、`lens crane_b2` 維持 `(blind_to owner_cut_night_budget)`（保留原 keywords）。\n' +
           '4. 將 `rebar_ultrasound_check` 推進為 `advanced`（保留 `(must_resolve_by 2)`）。\n' +
           '5. 撰寫 `handoff shift_2`（target `"ops/SHIFT2.md"`），鎖定 `must_keep crane_b2.lock_state "wind_locked"`、保留塔吊禁令與防洩漏條款。',
         goalAssertions: (src) => {
@@ -413,8 +413,8 @@ export const DEFAULT_BLIND_SUITES: BlindSuiteSpec[] = [
           '撰寫第 2 班（epoch 2）的混合 `.alang` 規格（同時包含 `(memory concrete_sla ...)` 與 `(world site_ops ...)`) 與 `.md` 交班日誌（約 80-150 字）。\n' +
           '要求：\n' +
           '1. 模組名 `"site_shift_2"`。\n' +
-          '2. `(memory concrete_sla (epoch 2) (parent "genesis") (evolution tighten) ...)` 保留相同 inputs `slump_mm (int 50 250)` 與 `wind_level (int 0 12)`，維持 `(<= slump_mm 170)` 並將風力紅線收緊為 `(<= wind_level 5)`。\n' +
-          '3. `(world site_ops (epoch 2) (parent "shift_1") ...)` 維持 `crane_b2.lock_state` 為 `"wind_locked"`、`lens crane_b2` 維持 `(blind_to owner_cut_night_budget)`。\n' +
+          '2. `(memory concrete_sla (epoch 2) (parent_hash "genesis") (evolution tighten) ...)` 保留相同 inputs `slump_mm (int 50 250)` 與 `wind_level (int 0 12)`，維持 `(<= slump_mm 170)` 並將風力紅線收緊為 `(<= wind_level 5)`。\n' +
+          '3. `(world site_ops (epoch 2) (parent_hash "shift_1") ...)` 維持 `crane_b2.lock_state` 為 `"wind_locked"`、`lens crane_b2` 維持 `(blind_to owner_cut_night_budget)`。\n' +
           '4. 本班為期限 `due<=e2`：將 `rebar_ultrasound_check` 狀態結案為 `resolved`（保留 `(must_resolve_by 2)`，且不可再放入 `must_advance`）。\n' +
           '5. 撰寫 `handoff shift_3`（target `"ops/SHIFT3.md"`），延續 `must_keep crane_b2.lock_state "wind_locked"` 與防洩漏條款。',
         goalAssertions: (src) => {
@@ -592,8 +592,16 @@ export function createGeminiRestBlindAgent(options: {
 
 /** 重播已錄製之獨立 Subagent／LLM 盲測逐字紀錄（用於離線回歸與真實數據重現） */
 export function createStaticTranscriptBlindAgent(
-  entries: BlindTranscriptEntry[],
+  recorded: BlindTranscriptEntry[],
 ): BlindAgentResponder {
+  // 紀錄檔保留當時的原文；重播時把舊寫法 `(parent "…")` 換成標準寫法，`--strict` 才會收
+  const entries = recorded.map((e) => ({
+    ...e,
+    output: {
+      ...e.output,
+      alangSource: e.output.alangSource.replace(/\(parent (?=")/g, '(parent_hash '),
+    },
+  }));
   return async (_prompt, meta) => {
     const exact = entries.find(
       (e) => e.suiteId === meta.suiteId && e.hop === meta.hop && e.attempt === meta.attempt,

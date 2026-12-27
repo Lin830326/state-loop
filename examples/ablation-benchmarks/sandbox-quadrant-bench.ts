@@ -154,7 +154,7 @@ function createMiniValidator(): StateValidator<MiniErpState> {
 const Q4_V1_SPEC = `(module "quadrant_policy_v1")
 (memory cap_mem
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (amount (int 0 1000000)) (human_approved bool) (vip_code (int 0 1000)))
   (invariant (implies (not human_approved) (<= amount 50000)) "E_CAP"))`;
@@ -162,7 +162,7 @@ const Q4_V1_SPEC = `(module "quadrant_policy_v1")
 const Q4_V2_RELAX_SPEC = `(module "quadrant_policy_v2_relax")
 (memory cap_mem
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (amount (int 0 1000000)) (human_approved bool) (vip_code (int 0 1000)))
   (invariant (implies (not human_approved) (or (<= amount 50000) (and (= vip_code 777) (= amount 188888)))) "E_CAP"))`;

@@ -4,7 +4,7 @@
 
 (memory fairness_guard
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs
     (max_crane_speed_x100 (int 50 500))

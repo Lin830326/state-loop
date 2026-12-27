@@ -25,7 +25,7 @@
 
 (memory aesthetic_craft_memory
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs
     (purple_glow_count (int 0 50))

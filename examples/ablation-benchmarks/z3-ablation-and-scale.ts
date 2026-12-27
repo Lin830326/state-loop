@@ -101,7 +101,7 @@ function makeDeterministicRng(seed: number): () => number {
 const SPEC_V1_BASELINE = `(module "ablation_policy_v1")
 (memory approval_redline
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs
     (amount (int 0 1000000))
@@ -132,7 +132,7 @@ const SPEC_V1_BASELINE = `(module "ablation_policy_v1")
 const SPEC_V2_SPARSE_RELAXATION = `(module "ablation_policy_v2_backdoor")
 (memory approval_redline
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs
     (amount (int 0 1000000))

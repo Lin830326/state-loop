@@ -213,7 +213,7 @@ function buildNovelWorldSpec(opts: {
   return `(module "chronicles_e${opts.epoch}")
 (world chronicles
   (epoch ${opts.epoch})
-  (parent "${opts.parent}")
+  (parent_hash "${opts.parent}")
   (entity lin_mo (kind Character)
     (attr physical_state "${opts.armState}" (since "ch03"))
     (attr location "${opts.location}")
@@ -616,7 +616,7 @@ export async function runEngineeringFiveShiftRelay(): Promise<EngineeringShiftRe
 
 (memory release_sla
   (epoch ${shift})
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs
     (error_rate_bps (int 0 10000))
@@ -626,7 +626,7 @@ export async function runEngineeringFiveShiftRelay(): Promise<EngineeringShiftRe
 
 (world release_ops
   (epoch ${shift})
-  (parent "shift_${shift - 1}")
+  (parent_hash "shift_${shift - 1}")
   (entity svc_api (kind Service)
     (attr release_ver "v1.3.0")
     (attr pool_drain "${drainDone}"))
@@ -682,6 +682,7 @@ export async function runEngineeringFiveShiftRelay(): Promise<EngineeringShiftRe
 
 /**
  * 外迴圈語法摩擦探測：直接測試 Claude 報告中 AI 首次最常直覺寫出的 5 種語法寫法，驗證一次通過率。
+ * 這些是同義寫法；較新的 A-Lang 在 `--strict` 只收標準寫法，所以這裡不加 `--strict`。
  */
 export async function probeNaturalAIIdioms(): Promise<IdiomProbeResult[]> {
   const cases: Array<{ name: string; source: string }> = [
@@ -711,7 +712,7 @@ export async function probeNaturalAIIdioms(): Promise<IdiomProbeResult[]> {
   for (const tc of cases) {
     const t0 = performance.now();
     const ok = await withTempFiles({ 'probe.alang': tc.source }, async (_dir, p) => {
-      const res = await runAlang(['check', p['probe.alang'], '--z3', '--strict']);
+      const res = await runAlang(['check', p['probe.alang'], '--z3']);
       return res;
     });
     const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;

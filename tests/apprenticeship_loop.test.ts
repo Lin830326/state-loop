@@ -21,7 +21,7 @@ interface CraftState {
 const POLICY_V1 = `(module "apprenticeship_policy_v1")
 (memory item_score_cap
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (score (int 0 1000)))
   (invariant (<= score 100) "E_SCORE_CAP"))
@@ -32,7 +32,7 @@ const POLICY_V1 = `(module "apprenticeship_policy_v1")
 const POLICY_V2_TIGHT = `(module "apprenticeship_policy_v2")
 (memory item_score_cap
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (score (int 0 1000)))
   (invariant (<= score 80) "E_SCORE_CAP"))
