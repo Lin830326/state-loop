@@ -17,6 +17,7 @@ import { STATE_LOOP_MCP_SERVER_VERSION } from './mcp/server.ts';
 //   init         初始化 .state-loop/ 帳本並輸出 MCP + PreToolUse Hook 設定
 //   mcp          啟動零依賴 12-tool stdio MCP Server（多進程 SQLite 安全）
 //   hook         執行 Coding Agent PreToolUse 確定性安全閘門（JSON stdin/stdout）
+//   rules        看目前生效的規則；rules approve 由人在終端機看過差異後核准
 //   audit-skill  掃描第三方 SKILL.md / 目錄供應鏈投毒指標並產出 SHA-256 清單
 //   ui           啟動 StateKernel 本地 Inspector UI（127.0.0.1，支援 1s Undo）
 //   demo         30 秒免金鑰互動安全機制演示（防注入＋0-Token 結晶＋1s Undo）
@@ -53,11 +54,15 @@ Usage:
   state-loop init [--workspace <dir>] [--add-dir <dir>]... [--agent claude-code|cursor|antigravity|gemini|codex] [--domain <name>]
   state-loop mcp
   state-loop hook pre-tool [--workspace <dir>]... [--add-dir <dir>]... [--audit-db <sqlitePath>] [--format auto|claude|codex|gemini|cursor|antigravity] [--strict-read-root] [--exit-code-2]
+  state-loop rules [--workspace <dir>]
+  state-loop rules approve [--workspace <dir>] [--by <name>]
   state-loop audit-skill <path-to-skill-dir-or-SKILL.md> [--json]
   state-loop ui [--db <sqlitePath>] [--domain <name>] [--port <4320>] [--approver <id>]
   state-loop demo
   state-loop --version | --help
 
+  rules: show which approved rules are in force and how the files on disk differ from them.
+  rules approve: a person reviews the differences and approves them, in an interactive terminal only.
   ui --approver <id>: show Approve / Reject buttons on staged transactions, deciding as <id>.
                       Approval is recorded only; the application that staged the change commits it.
 `);
@@ -268,6 +273,22 @@ async function main(): Promise<void> {
 
   if (cmd === 'hook') {
     await runHook(args);
+    return;
+  }
+
+  if (cmd === 'rules') {
+    const { runRulesCommand } = await import('./cli/rules.ts');
+    const sub = args[1]?.startsWith('--') ? undefined : args[1];
+    if (sub === undefined ? args.includes('approve') : sub !== 'approve') {
+      console.error('Usage: state-loop rules [approve] [--workspace <dir>] [--by <name>]');
+      process.exitCode = 2;
+      return;
+    }
+    process.exitCode = await runRulesCommand({
+      approve: sub === 'approve',
+      workspaceDir: resolve(parseFlag(args, '--workspace') ?? '.'),
+      approvedBy: parseFlag(args, '--by'),
+    });
     return;
   }
 

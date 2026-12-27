@@ -93,11 +93,14 @@ export const HOOK_PATTERNS = {
   codeSecret:
     /(?<!\bprocess)(?<!\bmeta)(?<!\bDeno)(?<!\bBun)\.env(?![A-Za-z0-9_-])(?!(?:\.[A-Za-z0-9_-]{1,30}){0,6}\.(?:example|sample|template|dist|defaults|schema)\b)|id_rsa|id_ed25519|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.credentials\.json|\.docker[\\/]config\.json|\.kube[\\/]config|\.aws[\\/]|\.state-loop[\\/]project\.json/i,
   governance:
-    /(?:^|\/)(?:\.claude\/settings(?:\.local)?\.json|\.git\/hooks(?:\/|$)|\.state-loop\/project\.json|\.(?:cursor|codex|agents)\/hooks\.json|\.codex\/config\.toml|\.gemini\/settings\.json)/i,
+    /(?:^|\/)(?:\.claude\/settings(?:\.local)?\.json|\.git\/hooks(?:\/|$)|\.state-loop\/(?:project\.json|kernel\.sqlite)|\.(?:cursor|codex|agents)\/hooks\.json|\.codex\/config\.toml|\.gemini\/settings\.json)/i,
+  /** 核准規則是人的事：state-loop rules approve，以及直接呼叫同一件事的程式 */
+  approveRules:
+    /(?:state-loop|[\\/]cli\.(?:mjs|ts|js))[^\n]{0,200}?\brules[\s'",[\]()]{1,10}approve\b|\bkernel_rule_approvals\b/i,
   governanceGlob: /(?:^|\/)\.(?:claude|cursor|codex|agents|gemini|state-loop)\/[^/]{0,200}[*?[]/i,
   governanceDir: /(?:^|\/)(?:\.claude|\.state-loop|\.git\/hooks|\.cursor|\.codex|\.agents|\.gemini)$/i,
   governanceCode:
-    /\.claude[\\/]{1,4}settings(?:\.local)?\.json|\.git[\\/]{1,4}hooks|\.state-loop[\\/]{1,4}project\.json|\.(?:cursor|codex|agents)[\\/]{1,4}hooks\.json|\.codex[\\/]{1,4}config\.toml|\.gemini[\\/]{1,4}settings\.json/i,
+    /\.claude[\\/]{1,4}settings(?:\.local)?\.json|\.git[\\/]{1,4}hooks|\.state-loop[\\/]{1,4}(?:project\.json|kernel\.sqlite)|\.(?:cursor|codex|agents)[\\/]{1,4}hooks\.json|\.codex[\\/]{1,4}config\.toml|\.gemini[\\/]{1,4}settings\.json/i,
   dotNetWrite: /::\s{0,4}(?:WriteAll|AppendAll|Delete|Move|Copy|Create|OpenWrite|Replace)/i,
   inPlace: /^(?:-[a-z]{0,4}i|--in-place)/i,
   tempSub: /^\$(?:env:te?mp|\{env:te?mp\}|env:localappdata\/temp|\{env:localappdata\}\/temp)\/[^/*?]/i,
@@ -1236,7 +1239,11 @@ function pathsInWord(word: string): string[] {
 const isGovernanceFile = (p: string): boolean => RX.governance.test(p) || RX.governanceGlob.test(p);
 const isGovernanceDir = (p: string): boolean => RX.governanceDir.test(p) || p === '.git';
 
-const GOVERNANCE_LABEL = '禁止透過 Shell 修改守衛自身設定（.claude/settings*.json、.git/hooks、.state-loop/project.json 與其他 Agent 的 hook 設定）';
+const GOVERNANCE_LABEL = '禁止透過 Shell 修改守衛自身設定（.claude/settings*.json、.git/hooks、.state-loop/project.json、.state-loop/kernel.sqlite 與其他 Agent 的 hook 設定）';
+const APPROVE_LABEL = '規則核准必須由人自己在終端機執行 state-loop rules approve，代理不可代為執行';
+/** state-loop ui／hook 的參數本來就會指到帳本 */
+const LEDGER_FLAGS = set('--db --audit-db');
+const PACKAGE_RUNNERS = set('npx bunx pnpx');
 
 /**
  * 只要指令不是已知的唯讀指令，字詞指到守衛設定就拒絕。
@@ -1258,8 +1265,18 @@ function detectGovernance(seg: Segment, prefix: string, hit: (code: string, labe
     else break;
   }
   const head = words[at] ?? '';
-  const args = words.slice(at + 1);
+  let args = words.slice(at + 1);
   const operands = args.filter((w) => !w.startsWith('-'));
+
+  // 搜尋、印出或寫進 commit 訊息的文字不算執行
+  if (!isCommand(head, GOVERNANCE_READERS) && !isCommand(head, set('git gh glab'))) {
+    const text = [...words, ...seg.code].join(' ');
+    if (RX.approveRules.test(text) || (/\bapproveRules\b/.test(text) && /state-?loop/i.test(text))) {
+      hit('SHELL_GOVERNANCE_WRITE', APPROVE_LABEL);
+    }
+  }
+  const cli = isCommand(head, PACKAGE_RUNNERS) ? operands[0] : head;
+  if (cli && /^state-loop(?:@[\w.^~-]{1,40})?$/.test(cli)) args = args.filter((_, i) => !LEDGER_FLAGS.has(args[i - 1] ?? ''));
 
   if (isCommand(head, CHDIR)) {
     const to = operands[0];
@@ -1299,7 +1316,7 @@ function detectGovernance(seg: Segment, prefix: string, hit: (code: string, labe
     if (dest && file(dest)) deny();
     if (moving && sources.some((w) => file(w) || dir(w))) deny();
     // 複製或搬進設定目錄：只有可能成為設定檔的來源才算
-    const settingsLike = sources.some((w) => /(?:\.json|\.toml|\{\})$|[*?]|\$[^.]{0,200}$/i.test(w));
+    const settingsLike = sources.some((w) => /(?:\.json|\.toml|\.sqlite(?:-[a-z]{1,8})?|\{\})$|[*?]|\$[^.]{0,200}$/i.test(w));
     if (dest && forms(dest).some((p) => isGovernanceDir(p) && (settingsLike || /hooks$/i.test(p)))) deny();
     // 整個資料夾複製或搬進去，裡面可能就有設定檔
     const recursive = moving

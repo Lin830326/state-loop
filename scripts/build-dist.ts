@@ -256,6 +256,9 @@ export declare class SqliteKernelStore implements KernelStore {
   loadEffectHandlerStates(domain: string): EffectHandlerEvolutionState[];
   saveRevocation(domain: string, record: PersistedRevocationRecord): void;
   loadRevocations(domain: string): PersistedRevocationRecord[];
+  appendRuleApproval(record: RuleApprovalRecord, expectedLatestSeq: number): boolean;
+  loadLatestRuleApproval(scope: string): RuleApprovalRecord | undefined;
+  latestRuleApprovalSeq(scope: string): number;
   loadLegacyOutboxEffects(domain: string, tenantId: string, toolName: string, matchValue?: string): OutboxEffectRecord[];
   readonly dbPath: string;
   getTableColumns(table: string): string[];
@@ -379,6 +382,8 @@ export declare const DEFAULT_MCP_PROTOCOL_VERSION: string;
 export declare class StateLoopMcpServer {
   constructor(options?: StateLoopMcpServerOptions);
   handleMessage(req: McpJsonRpcRequest | McpJsonRpcRequest[]): Promise<McpJsonRpcResponse | McpJsonRpcResponse[] | null>;
+  reviewRules(workspaceDir?: string): Promise<RulesReview>;
+  approveRules(review: RulesReview, approvedBy: string): Promise<RuleApprovalRecord>;
   closeAll(): Promise<void>;
 }
 
@@ -430,6 +435,12 @@ export declare class AlangRulePack {
   readonly name: string;
   static compileFromSource(name: string, source: string, options?: CompileAlangOptions): Promise<AlangRulePack>;
   static compileFromFile(filePath: string, options?: CompileAlangOptions): Promise<AlangRulePack>;
+  static readSpecContent(specPath: string, baseDir: string): Promise<AlangSpecContent>;
+  static compileFromContent(
+    name: string,
+    content: AlangSpecContent,
+    options: Omit<CompileAlangOptions, 'name' | 'outDir'> & { baseDir: string },
+  ): Promise<AlangRulePack>;
   static loadWithFarkasFallback(
     filePath: string,
     certificates: AlangProofCertificate[],
@@ -440,6 +451,7 @@ export declare class AlangRulePack {
     unitName: string,
     input: Record<string, unknown>,
   ): { ok: true; value: Record<string, unknown> } | { ok: false; errors: string[] };
+  getLoadedSpec(baseDir: string): AlangSpecContent;
   dispose(): Promise<void>;
   [key: string]: unknown;
 }

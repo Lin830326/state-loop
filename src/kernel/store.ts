@@ -21,6 +21,7 @@ import type {
   OutboxEffectRecord,
   OutboxFilter,
   OutboxStatus,
+  RuleApprovalRecord,
   VeteranLesson,
 } from './types.ts';
 
@@ -137,6 +138,12 @@ export interface KernelStore {
   loadEffectHandlerStates?(domain: string): EffectHandlerEvolutionState[];
   saveRevocation?(domain: string, record: PersistedRevocationRecord): void;
   loadRevocations?(domain: string): PersistedRevocationRecord[];
+  /** 選配：新增一筆規則核准；帳本最新序號不是 expectedLatestSeq 時不寫入，回傳 false */
+  appendRuleApproval?(record: RuleApprovalRecord, expectedLatestSeq: number): boolean;
+  /** 選配：最新一次的規則核准 */
+  loadLatestRuleApproval?(scope: string): RuleApprovalRecord | undefined;
+  /** 選配：最新核准的序號，沒有紀錄為 0 */
+  latestRuleApprovalSeq?(scope: string): number;
   /** 選配：列出目前帳本中所有已知 domain */
   listDomains?(): string[];
   close(): void;
@@ -496,7 +503,8 @@ export type KernelTableName =
   | 'kernel_holdout_epochs'
   | 'kernel_execution_traces'
   | 'kernel_effect_handlers'
-  | 'kernel_revocations';
+  | 'kernel_revocations'
+  | 'kernel_rule_approvals';
 
 /**
  * 基於 Node 24 內建 `node:sqlite` 的 StateKernel 持久記憶儲存：
@@ -750,6 +758,23 @@ export class SqliteKernelStore implements KernelStore {
         reason TEXT NOT NULL,
         PRIMARY KEY (domain, kind, value)
       );
+
+      CREATE TABLE IF NOT EXISTS kernel_rule_approvals (
+        scope TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        via TEXT NOT NULL,
+        approved_by TEXT NOT NULL,
+        approved_at TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY (scope, seq)
+      );
+      CREATE TRIGGER IF NOT EXISTS kernel_rule_approvals_no_update
+        BEFORE UPDATE ON kernel_rule_approvals
+        BEGIN SELECT RAISE(ABORT, 'kernel_rule_approvals is append-only'); END;
+      CREATE TRIGGER IF NOT EXISTS kernel_rule_approvals_no_delete
+        BEFORE DELETE ON kernel_rule_approvals
+        BEGIN SELECT RAISE(ABORT, 'kernel_rule_approvals is append-only'); END;
 
       CREATE INDEX IF NOT EXISTS idx_kernel_versions_domain_ver
         ON kernel_versions (domain, version DESC);
@@ -2058,6 +2083,47 @@ export class SqliteKernelStore implements KernelStore {
       revokedAt: r.revoked_at,
       reason: r.reason,
     }));
+  }
+
+  appendRuleApproval(record: RuleApprovalRecord, expectedLatestSeq: number): boolean {
+    return this.runAtomic(() => {
+      if (this.latestRuleApprovalSeq(record.scope) !== expectedLatestSeq) return false;
+      this.db
+        .prepare(
+          `INSERT INTO kernel_rule_approvals (scope, seq, via, approved_by, approved_at, digest, payload_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(record.scope, record.seq, record.via, record.approvedBy, record.approvedAt, record.digest, record.payload);
+      return true;
+    });
+  }
+
+  loadLatestRuleApproval(scope: string): RuleApprovalRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT seq, via, approved_by, approved_at, digest, payload_json FROM kernel_rule_approvals
+         WHERE scope = ? ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(scope) as
+      | { seq: number; via: string; approved_by: string; approved_at: string; digest: string; payload_json: string }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      scope,
+      seq: Number(row.seq),
+      via: row.via as RuleApprovalRecord['via'],
+      approvedBy: row.approved_by,
+      approvedAt: row.approved_at,
+      digest: row.digest,
+      payload: row.payload_json,
+    };
+  }
+
+  latestRuleApprovalSeq(scope: string): number {
+    const row = this.db
+      .prepare('SELECT MAX(seq) AS seq FROM kernel_rule_approvals WHERE scope = ?')
+      .get(scope) as { seq: number | null };
+    return Number(row.seq ?? 0);
   }
 
   /** 列出帳本中所有出現過的 domain（重用既有連線，避免請求期反覆開啟 SQLite Handle） */

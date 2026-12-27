@@ -17,6 +17,7 @@ State-Loop is a **100% user-space Node.js application-layer execution and transa
 - **Dual-Sandbox Coexistence (`probeSandboxCoexistence`)**: Defaults strictly to `fail_closed` (`RUNTIME_OUTER_SANDBOX_CONFLICT`) if an outer host sandbox blocks Worker creation. The `vm_isolated_fallback` mode is strictly opt-in for environments that already enforce outer OS/container isolation.
 - **Dual-Domain Taint Isolation (`dual-llm.ts`, `ssi-runtime.ts`)**: Masks `untrusted` fields into an opaque vault and restricts declassification through deterministic schema allowlists (`enum`, `int_range`, `regex_bounded`) plus secret-literal leak scanning.
 - **Supply-Chain CLI Attestation (`external-bridge.ts`)**: External tool bridges execute with `shell: false`, JSON over `stdin`, strict output/timeout limits, executable allowlists, and pre-execution SHA-256 verification (`BRIDGE_DIGEST_MISMATCH`).
+- **Approved Rules (`state-loop mcp`)**: The MCP server loads rules only from the append-only approval record in `.state-loop/kernel.sqlite`. Files that differ are reported, not used, and a missing, older or altered record is refused. Loosening a rule needs a signed human token or a person at a terminal (`state-loop rules approve`).
 - **Cryptographic Separation of Duties (`capability.ts`)**: Ed25519 principal tokens prevent agents from self-signing human or verifier gates and support millisecond key revocation.
 
 ### Out of Scope

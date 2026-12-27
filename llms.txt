@@ -49,6 +49,10 @@ npx state-loop audit-skill <path>
 # Approval is only recorded; the application that staged the change still commits it.
 npx state-loop ui --db .state-loop/kernel.sqlite --approver <your-id>
 
+# Show the approved rules in force and how the files differ from them.
+# "state-loop rules approve" is for a person at an interactive terminal; agents must not run it.
+npx state-loop rules
+
 # 6-case offline ERP security & 0-token mechanism verification (pure Node 24)
 npm run demo:security:node
 
@@ -58,13 +62,13 @@ npm run mcp
 
 ## MCP Server (`src/mcp/cli.ts` — 12 Tools)
 
-- `sl_init_project`: Initialize `<workspaceDir>/.state-loop/project.json` and `kernel.sqlite` with optional `.alang` specs and `listRuleBindings`.
+- `sl_init_project`: Initialize `<workspaceDir>/.state-loop/project.json` and `kernel.sqlite` with optional `.alang` specs and `listRuleBindings`. The first load records them as the approved rules; later edits to the files do not take effect and are reported as `rulesDrift`.
 - `sl_get_context`: Low-token wake-up returning current version (read together with the state), `.alang` rules, `VeteranLesson` pitfall notes, crystallized 0-token actions, and active skills.
 - `sl_commit`: Stage and commit state mutations (`transformCode`, `mergePatch`, or `appendToArray`) through A-Lang/rule gates, auto-crystallizing recurring patterns. Requires `expectedVersion` (the `currentVersion` you read); returns the new `currentVersion`; a stale version returns `status: "conflict"`, a missing or non-integer one `E_EXPECTED_VERSION_REQUIRED`. When the workspace labels untrusted fields, failures report only the error class or rule code and a fixed text; the full message stays in the stored transaction.
 - `sl_undo`: Roll back committed state to a previous version and record Outbox compensation. Requires `expectedVersion` and runs only while it equals the live version; returns the new `currentVersion`. `targetVersion`, when given, must be an integer >= 0 (`E_INVALID_TARGET_VERSION`).
 - `sl_record_lesson`: Persist a deduplicated `VeteranLesson` (`manual_note`) across sessions and restarts.
 - `sl_list_lessons`: List active `VeteranLesson` guidance entries.
-- `sl_evolve_rules`: Upgrade attached `.alang` policy packs with anti-relaxation checks.
+- `sl_evolve_rules`: Upgrade attached `.alang` policy packs with anti-relaxation checks and record the result as the approved rules. Existing bindings must keep checking the same array and fields.
 - `sl_propose_hardening`: Compile high-hit lessons into `.alang` candidate rules with Z3 tightening preview.
 - `sl_invoke_bridge`: Compute SHA-256 (`hash`) or execute (`run`) pinned external scripts via `shell: false` + stdin JSON.
 - `sl_export_skill`: Export verified project lessons and crystallized patterns as a portable `SKILL.md`.

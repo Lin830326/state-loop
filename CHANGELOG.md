@@ -4,6 +4,33 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [Unreleased]
+
+The MCP server runs the rules that were approved, not whatever is in the files. This closes the "after a restart" gap listed under 0.10.2. It affects `state-loop mcp` only; code that embeds `StateKernel` is unchanged.
+
+**Before you upgrade:** check your rule files and `.state-loop/project.json`. The first start records what they contain as the approved rules. If you keep `project.json` in version control but not `kernel.sqlite`, leave the new `ruleApproval` field out of the committed file; otherwise a fresh copy is refused until a person approves it.
+
+### Security
+
+- Every approval is recorded in `.state-loop/kernel.sqlite`: the full text of the specifications and their imports, the bindings and the protection settings, with who approved it and when. The server loads rules from that record only. Editing a specification or `project.json` no longer changes the rules, whether the server restarts, reloads the workspace or runs beside another process.
+- The record can only be added to; the database refuses updates and deletes. `project.json` names the approval it expects. When the ledger does not have it, or has an older or altered one, the server refuses to load (`E_RULE_APPROVAL_MISSING`, `E_RULE_APPROVAL_OUTDATED`, `E_RULE_APPROVAL_CORRUPT`, `E_RULE_APPROVAL_MISMATCH`).
+- `sl_evolve_rules` without authorization can no longer point an existing binding at another field, or at a rule with the same name in another pack (`E_RULE_BINDING_ILLEGAL_REMOVAL`). In `patch` mode, packs that are not being replaced keep their approved content instead of being read from disk again.
+- The PreToolUse hook also protects `.state-loop/kernel.sqlite`, and an agent cannot run `state-loop rules approve`. Shell commands that name the ledger are denied unless they only read, copy or list it; `sqlite3 .state-loop/kernel.sqlite` is denied too, so use `state-loop ui` to look inside.
+- **Not covered:** an agent with an unrestricted shell and no hook can still rewrite the ledger. Isolate untrusted agents.
+
+### Added
+
+- `state-loop rules` shows which approved rules are in force and how the files differ from them. `state-loop rules approve` lets a person review the differences and approve them, in an interactive terminal only. Running servers use the new rules from their next call.
+- `sl_init_project`, `sl_get_context` and `sl_evolve_rules` return `rulesApproval`, and `rulesDrift` when files differ from the approved rules.
+- `AlangRulePack.getLoadedSpec()`, `readSpecContent()` and `compileFromContent()` save a specification with its imports and load it again without the files. Hosts can call `reviewRules()` and `approveRules()` on the MCP server object; they are not MCP tools.
+
+### Changed
+
+- To loosen a rule or change other settings, edit the files and run `state-loop rules approve`, or use `sl_evolve_rules` with a signed human token as before. Tightening through `sl_evolve_rules` needs no approval, as before.
+- `kernel.sqlite` has one new table, `kernel_rule_approvals`. No conversion is needed. Version 0.10.x can still open the file, but it ignores the approvals and reads rules from disk as before.
+
+---
+
 ## [0.10.2] - 2026-12-28
 
 Fixes how rule packs are compared when they evolve: in 0.10.1 and earlier, a looser rule could pass without authorization. The database file format is unchanged.

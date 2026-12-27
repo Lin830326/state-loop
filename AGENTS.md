@@ -119,6 +119,7 @@ await pack.dispose();
 | 派發 Outbox 副作用 | `await kernel.dispatchPendingEffects(tenantId?)`（**不是** `dispatchOutbox`） |
 | 一鍵回滾上一版 | `await kernel.undo(actor, reason, expectedCurrentVersion?)`（回傳還原後 `TState`；帶版本時，主狀態已前進會拋 `StaleTransactionError`） |
 | MCP 寫入契約 | `sl_commit` / `sl_undo` 必帶 `expectedVersion`（= `sl_get_context` 或前一次寫入回傳的 `currentVersion`），缺少或非整數回 `E_EXPECTED_VERSION_REQUIRED`，過期回 `status: 'conflict'` |
+| MCP 規則核准 | `state-loop mcp` 只載入 `.state-loop/kernel.sqlite` 裡核准過的規則；改 `.alang` 或 `project.json` 不會生效，只回報 `rulesDrift`。收緊用 `sl_evolve_rules`；放寬或改設定由人在終端機執行 `state-loop rules approve`（代理不可代為執行）。帳本缺少核准紀錄時拒絕載入（`E_RULE_APPROVAL_MISSING`） |
 | Inspector UI | `startStateKernelInspector({ dbPath, approverId? })`：以 `launchUrl`（含啟動密鑰）開頁；`/api/approve` 的 `decision` 僅 `approve`/`reject`，簽核人只取自 `approverId`（CLI `--approver`）；`/api/undo` 必帶 `expectedVersion`，過期回 409 |
 | CaMeL 隔離去汙點萃取 | `const { extracted, declassifiedTo } = await kernel.extractDeclassifiedField({ vault, refId, schema, verifiedBy, qLlmExtractor: ({ rawValue, schema }) => ... })` |
 | 規格熱升級（Z3 演化） | `await kernel.evolveRulePacks(nextPacks, nextValidators, actor, { archiveStaleLessons?: true })`（回傳含 `archivedLessonIds`、`probationToolIds`、`probationSkillIds`） |
@@ -163,6 +164,6 @@ await pack.dispose();
 - **flow 閘門主體**：`human` / `verifier` 閘門只認宿主填入的 `ActorContext.principalKind`（預設 `'agent'`）或受信任公鑰簽發的 `CapabilityToken`；不可取自 agent 參數。
 - **agent 不可自己核准**：宿主必須為 agent 填 `ActorContext.principalKind: 'agent'`，且不得授予 `state:approve`。`approveTransaction()` 只拒絕明確標為 `'agent'` 者（`E_AGENT_APPROVAL_FORBIDDEN`）；未填視為宿主自行把關。每筆事務只接受一次決策，改判須先 `rebaseTransaction()`。
 - **必跑驗證指令**：
-  - `npm run spec:check`（驗證 `specs/run_lifecycle.alang` Z3 `--strict`）
+  - `npm run spec:check`（驗證 `specs/*.alang` Z3 `--strict`）
   - `alang cas status --store .alang-cas --compact`（檢視結晶記憶帳本紅線）
   - `npm test`（執行全部測試套件，含架構純淨度與零依賴檢查）

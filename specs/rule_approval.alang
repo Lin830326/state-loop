@@ -1,0 +1,31 @@
+; State-Loop 規則核准紀錄：帳本裡核准過的那份才是規則，磁碟上的檔案只是提案
+; 由 A-Lang Ω Z3 編譯期證明後，編譯為零依賴 TypeScript，供 MCP 載入與核准時執行。
+(module "state_loop_rule_approval")
+
+; 0 代表沒有：帳本沒有核准紀錄，或 project.json 沒有記號
+(type ApprovalSeq (int 0 1000000000))
+
+; 1. 載入閘門：project.json 的記號說核准過，帳本就必須拿得出那一份，而且不能比記號舊
+(rule approved_rules_load_gate
+  (inputs
+    (record_seq ApprovalSeq)
+    (marker_seq ApprovalSeq)
+    (record_intact bool)
+    (same_digest bool))
+  (require (implies (> marker_seq 0) (> record_seq 0)) "E_RULE_APPROVAL_MISSING")
+  (require (implies (> record_seq 0) record_intact) "E_RULE_APPROVAL_CORRUPT")
+  (require (implies (> record_seq 0) (>= record_seq marker_seq)) "E_RULE_APPROVAL_OUTDATED")
+  (require (implies (and (> record_seq 0) (= record_seq marker_seq)) same_digest) "E_RULE_APPROVAL_MISMATCH"))
+
+; 2. 新增閘門：只能往後加；第一次載入只限還沒有紀錄時，更新要先和核准過的規則比對，人工核准要有人確認
+(rule rule_approval_append_gate
+  (inputs
+    (via (enum "first_load" "update" "human"))
+    (latest_seq ApprovalSeq)
+    (next_seq ApprovalSeq)
+    (compared_with_approved bool)
+    (confirmed_by_human bool))
+  (require (> next_seq latest_seq) "E_RULE_APPROVAL_SEQ")
+  (require (implies (= via "first_load") (= latest_seq 0)) "E_RULE_APPROVAL_NOT_FIRST")
+  (require (implies (= via "update") compared_with_approved) "E_RULE_APPROVAL_NOT_COMPARED")
+  (require (implies (= via "human") confirmed_by_human) "E_RULE_APPROVAL_NOT_CONFIRMED"))
