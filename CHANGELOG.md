@@ -4,7 +4,9 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
-## [Unreleased]
+## [0.10.2] - 2026-12-28
+
+Fixes how rule packs are compared when they evolve: in 0.10.1 and earlier, a looser rule could pass without authorization. The database file format is unchanged.
 
 ### Security
 
