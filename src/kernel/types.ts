@@ -304,6 +304,22 @@ export interface FencingWatermarkRecord {
   updatedAt: string;
 }
 
+/** 一次規則核准：核准過的那份才是規則。只能新增，不能修改或刪除 */
+export interface RuleApprovalRecord {
+  /** 哪一組規則（例如 MCP 工作區）；各自編號 */
+  scope: string;
+  /** 從 1 開始往上加 */
+  seq: number;
+  /** first_load：第一次載入時收下；update：比對過、沒有未授權的放寬；human：人看過差異後核准 */
+  via: 'first_load' | 'update' | 'human';
+  approvedBy: string;
+  approvedAt: string;
+  /** payload 的 SHA-256 */
+  digest: string;
+  /** 規則與設定的完整內容（JSON 文字） */
+  payload: string;
+}
+
 /** 內嵌核心五階認知安全格策略 */
 export interface KernelEpistemicPolicy {
   /** 是否嚴格阻斷未經晉升的 untrusted / claim 輸入（預設 true） */

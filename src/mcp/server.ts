@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertPermission } from '../core/adapter.ts';
 import type { ActorContext } from '../core/types.ts';
@@ -44,9 +44,19 @@ import { SqliteStateDriver } from '../kernel/sqlite-driver.ts';
 import { SqliteKernelStore } from '../kernel/store.ts';
 import {
   RemoteVersionConflictError,
+  type RuleApprovalRecord,
   type StateDriver,
   type StateValidator,
 } from '../kernel/types.ts';
+import {
+  assertApprovedRulesLoadable,
+  buildRuleApproval,
+  findRulesDrift,
+  governanceOf,
+  MCP_RULE_SCOPE,
+  RuleApprovalError,
+} from './approved-rules.ts';
+import type { ApprovedRules, ApprovedSpec, RuleApprovalMarker, RulesDrift, RulesReview } from './approved-rules.ts';
 
 // ============================================================================
 // State-Loop 零依賴標準 MCP Server（Model Context Protocol / JSON-RPC 2.0）
@@ -129,13 +139,20 @@ export interface PersistedMcpProjectConfig {
   sandboxFallbackMode?: SandboxFallbackMode;
   createdAt: string;
   updatedAt: string;
+  /** 帳本裡目前生效的規則核准；由系統寫入 */
+  ruleApproval?: RuleApprovalMarker;
 }
 
 interface LoadedWorkspaceHandle {
   workspaceDir: string;
-  configPath: string;
-  configMtimeMs: number;
+  /** 核准過的設定，不一定等於磁碟上的 project.json */
   config: PersistedMcpProjectConfig;
+  approvalStore: SqliteKernelStore;
+  approval: RuleApprovalRecord;
+  /** 與 config.alangSpecs 一一對應 */
+  approvedSpecs: ApprovedSpec[];
+  /** project.json 沒能同步時的說明；規則仍以帳本為準 */
+  warning?: string;
   driver: StateDriver<Record<string, unknown>>;
   kernel: StateKernel<Record<string, unknown>>;
   packs: AlangRulePack[];
@@ -257,17 +274,109 @@ function evolutionActorForConfig(cfg: PersistedMcpProjectConfig): ActorContext {
   };
 }
 
+/** 取出要存進核准紀錄的規格內容；內聯規格沒有檔名，給固定的名稱 */
+function approvedSpecsOf(workspaceDir: string, specs: McpAlangSpecInput[], packs: AlangRulePack[]): ApprovedSpec[] {
+  return packs.map((pack, i) => {
+    const content = pack.getLoadedSpec(workspaceDir);
+    if (specs[i]!.path) return { name: pack.name, content };
+    const main = `.state-loop-inline-${pack.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.alang`;
+    const files = content.files.map((f) => (f.path === content.main ? { ...f, path: main } : f));
+    return { name: pack.name, content: { main, files } };
+  });
+}
+
+function packOfBinding(packs: AlangRulePack[], binding: McpListRuleBinding): AlangRulePack | undefined {
+  if (binding.packName) return packs.find((p) => p.name === binding.packName);
+  return packs.length === 1 ? packs[0] : packs.find((p) => declaresRule(p, binding.ruleName));
+}
+
+const declaresRule = (pack: AlangRulePack, name: string): boolean =>
+  pack.catalog.rules.includes(name) || pack.catalog.memories.includes(name);
+
+/** 未授權時，既有綁定必須仍然檢查同一個陣列、同樣的欄位；可以多對應新的欄位 */
+function keepsBinding(existing: McpListRuleBinding, next: McpListRuleBinding): boolean {
+  if (next.ruleName !== existing.ruleName || next.arrayPath !== existing.arrayPath) return false;
+  const fields = Object.entries(existing.fieldMap ?? {});
+  const map = next.fieldMap ?? {};
+  return fields.length === 0 ? Object.keys(map).length === 0 : fields.every(([key, field]) => map[key] === field);
+}
+
+/** 未授權時，既有綁定不可移除、改成檢查別的欄位，或改接到另一個規格包的同名規則 */
+function assertBindingsKept(
+  current: { packs: AlangRulePack[]; bindings: McpListRuleBinding[] },
+  /** 還沒編譯時不給 packs，只比對綁定本身 */
+  next: { packs?: AlangRulePack[]; bindings: McpListRuleBinding[] },
+): void {
+  for (const existing of current.bindings) {
+    const from = packOfBinding(current.packs, existing);
+    // 只有一個舊規格包有這條規則時，包名可以換：演化證明就是和它比對的
+    const onlyOne = current.packs.filter((p) => declaresRule(p, existing.ruleName)).length <= 1;
+    const isMemory = (p: AlangRulePack | undefined): boolean => !!p?.catalog.memories.includes(existing.ruleName);
+    const kept = next.bindings.some((b) => {
+      if (!keepsBinding(existing, b)) return false;
+      if (!next.packs) return true;
+      const to = packOfBinding(next.packs, b);
+      return to?.name === from?.name || (onlyOne && isMemory(to) === isMemory(from));
+    });
+    if (!kept) {
+      throw new Error(
+        `E_RULE_BINDING_ILLEGAL_REMOVAL: 未經人類密碼學授權，禁止解綁既有規則 "${existing.ruleName}"（陣列路徑 "${existing.arrayPath}"），也不可改成檢查別的欄位或別的規格包`,
+      );
+    }
+  }
+}
+
+const projectFileOf = (workspaceDir: string): string => join(workspaceDir, '.state-loop', 'project.json');
+const approvalLedgerOf = (workspaceDir: string): string => join(workspaceDir, '.state-loop', 'kernel.sqlite');
+
+/**
+ * 更新 project.json 的部分欄位，其他欄位照舊。先寫暫存檔再換上，別的行程不會讀到寫一半的內容。
+ * 生效的規則以帳本為準，所以寫不進去只回傳說明，不當成失敗。
+ */
+async function updateProjectFile(
+  workspaceDir: string,
+  change: Partial<PersistedMcpProjectConfig>,
+): Promise<string | undefined> {
+  let temp: string | undefined;
+  try {
+    const target = await realpath(projectFileOf(workspaceDir));
+    const disk = JSON.parse(await readFile(target, 'utf8')) as PersistedMcpProjectConfig;
+    const { mode } = await stat(target);
+    temp = `${target}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`;
+    await writeFile(temp, JSON.stringify({ ...disk, ...change }, null, 2), { encoding: 'utf8', mode });
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rename(temp, target);
+        return undefined;
+      } catch (err) {
+        // Windows 上別的程式正在讀取時會暫時無法替換
+        const code = (err as NodeJS.ErrnoException).code ?? '';
+        if (attempt >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(code)) throw err;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+  } catch (err) {
+    if (temp) await rm(temp, { force: true }).catch(() => undefined);
+    return `規則已記進帳本，但 project.json 沒有更新成功：${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+/** approved 有內容的規格從核准紀錄載入，其餘讀取目前的檔案 */
 async function compilePacksAndValidators(
   workspaceDir: string,
   specs: McpAlangSpecInput[],
   bindings: McpListRuleBinding[],
+  approved: Array<ApprovedSpec | undefined> = [],
 ): Promise<{
   packs: AlangRulePack[];
   validators: StateValidator<Record<string, unknown>>[];
 }> {
   const packs: AlangRulePack[] = [];
-  for (const spec of specs) {
-    if (spec.path) {
+  for (const [i, spec] of specs.entries()) {
+    const saved = approved[i];
+    if (saved) {
+      packs.push(await AlangRulePack.compileFromContent(saved.name, saved.content, { baseDir: workspaceDir }));
+    } else if (spec.path) {
       const abs = resolve(workspaceDir, spec.path);
       packs.push(await AlangRulePack.compileFromFile(abs, { name: spec.name, baseDir: workspaceDir }));
     } else if (spec.source) {
@@ -282,15 +391,7 @@ async function compilePacksAndValidators(
 
   const validators: StateValidator<Record<string, unknown>>[] = [];
   for (const binding of bindings) {
-    const targetPack = binding.packName
-      ? packs.find((p) => p.name === binding.packName)
-      : packs.length === 1
-        ? packs[0]
-        : packs.find(
-            (p) =>
-              p.catalog.rules.includes(binding.ruleName) ||
-              p.catalog.memories.includes(binding.ruleName),
-          );
+    const targetPack = packOfBinding(packs, binding);
     if (!targetPack) {
       throw new Error(
         `找不到規則或結晶記憶 "${binding.ruleName}" 所屬之 A-Lang 規格包（packName=${binding.packName ?? 'auto'}）`,
@@ -405,7 +506,7 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_init_project',
     description:
-      '初始化或重新載入指定工作區的 State-Loop 治理帳本（.state-loop/project.json 與 kernel.sqlite），可掛載 A-Lang 規格檔與宣告式清單驗證規則，完全免寫 TypeScript 膠水程式。',
+      '初始化或重新載入指定工作區的 State-Loop 治理帳本（.state-loop/project.json 與 kernel.sqlite），可掛載 A-Lang 規格檔與宣告式清單驗證規則，完全免寫 TypeScript 膠水程式。第一次載入時會把規則記成核准內容，之後改檔案不會生效，只在 rulesDrift 回報差異。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -564,7 +665,7 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_evolve_rules',
     description:
-      '熱升級工作區之 A-Lang 規格與清單驗證綁定，自動執行 Z3 四態演化證明（防止未授權放寬規則）、重驗舊結晶 Action 並歸檔過期自動筆記（保留 manual_note）。',
+      '熱升級工作區之 A-Lang 規格與清單驗證綁定，自動執行 Z3 四態演化證明（防止未授權放寬規則）、重驗舊結晶 Action 並歸檔過期自動筆記（保留 manual_note）。通過後記為新的核准內容；放寬規則或改其他設定，請由人在終端機執行 state-loop rules approve。',
     inputSchema: {
       type: 'object',
       required: ['alangSpecs'],
@@ -900,64 +1001,37 @@ export class StateLoopMcpServer {
   }
 
   private async openOrLoadWorkspace(workspaceDir: string): Promise<LoadedWorkspaceHandle> {
-    const configPath = join(workspaceDir, '.state-loop', 'project.json');
     const existing = this.handles.get(workspaceDir);
-    if (existing) {
-      // 偵測兄弟進程透過 sl_evolve_rules 更新 project.json：mtime 改變時安全重載規則包，否則輕量同步 SQLite 經驗與結晶
-      let currentMtime = existing.configMtimeMs;
-      try {
-        currentMtime = statSync(configPath).mtimeMs;
-      } catch {
-        // ignore stat error
-      }
-      if (currentMtime === existing.configMtimeMs) {
-        this.syncSharedSqliteRegistries(existing);
-        return existing;
-      }
-      // 規則設定已被外部進程演進，走 single-flight 重載
-      const inflightReload = this.mountingPromises.get(workspaceDir);
-      if (inflightReload) return inflightReload;
-      const reloadPromise = (async () => {
-        const raw = await readFile(configPath, 'utf8');
-        const cfg = JSON.parse(raw) as PersistedMcpProjectConfig;
-        return this.mountWorkspace(workspaceDir, configPath, cfg);
-      })().finally(() => {
-        this.mountingPromises.delete(workspaceDir);
-      });
-      this.mountingPromises.set(workspaceDir, reloadPromise);
-      return reloadPromise;
+    // 規則有沒有更新只看帳本的核准序號（別的行程或人工核准都會新增一筆），不看 project.json
+    if (existing && existing.approvalStore.latestRuleApprovalSeq(MCP_RULE_SCOPE) === existing.approval.seq) {
+      this.syncSharedSqliteRegistries(existing);
+      return existing;
     }
-
     const inflight = this.mountingPromises.get(workspaceDir);
     if (inflight) return inflight;
-
-    const mountPromise = (async () => {
-      if (!existsSync(configPath)) {
-        throw new Error(
-          `工作區 "${workspaceDir}" 尚未初始化 State-Loop，請先呼叫 sl_init_project`,
-        );
-      }
-      const raw = await readFile(configPath, 'utf8');
-      const cfg = JSON.parse(raw) as PersistedMcpProjectConfig;
-      return this.mountWorkspace(workspaceDir, configPath, cfg);
-    })().finally(() => {
+    const mountPromise = this.mountWorkspace(workspaceDir).finally(() => {
       this.mountingPromises.delete(workspaceDir);
     });
     this.mountingPromises.set(workspaceDir, mountPromise);
     return mountPromise;
   }
 
-  private async mountWorkspace(
-    workspaceDir: string,
-    configPath: string,
-    cfg: PersistedMcpProjectConfig,
-  ): Promise<LoadedWorkspaceHandle> {
+  private async readProjectFile(workspaceDir: string): Promise<PersistedMcpProjectConfig> {
+    const cfg = JSON.parse(await readFile(projectFileOf(workspaceDir), 'utf8')) as PersistedMcpProjectConfig;
     if (!isWithinDirectory(workspaceDir, cfg.dbPath)) {
       throw new Error(
         `PATH_OUTSIDE_ALLOWED_ROOTS: project.json 內的 dbPath (${cfg.dbPath}) 超出工作區目錄邊界`,
       );
     }
-    for (const spec of cfg.alangSpecs ?? []) {
+    return { ...cfg, alangSpecs: cfg.alangSpecs ?? [], listRuleBindings: cfg.listRuleBindings ?? [] };
+  }
+
+  /** 編譯磁碟上目前的規則，並取出要核准的完整內容 */
+  private async compileRulesFromDisk(
+    workspaceDir: string,
+    cfg: PersistedMcpProjectConfig,
+  ): Promise<{ rules: ApprovedRules; packs: AlangRulePack[]; validators: StateValidator<Record<string, unknown>>[] }> {
+    for (const spec of cfg.alangSpecs) {
       if (spec.path?.trim()) {
         await this.assertExistingRealPathAllowed(
           resolve(workspaceDir, spec.path.trim()),
@@ -966,19 +1040,93 @@ export class StateLoopMcpServer {
         );
       }
     }
+    const compiled = await compilePacksAndValidators(workspaceDir, cfg.alangSpecs, cfg.listRuleBindings);
+    const specs = approvedSpecsOf(workspaceDir, cfg.alangSpecs, compiled.packs);
+    return { ...compiled, rules: { config: governanceOf(workspaceDir, cfg), specs } };
+  }
+
+  /** 取得這個工作區生效的規則：帳本有核准紀錄就只用那一份，第一次載入才收下磁碟上的檔案 */
+  private async loadApprovedRules(
+    workspaceDir: string,
+    approvalStore: SqliteKernelStore,
+  ): Promise<{
+    approval: RuleApprovalRecord;
+    config: PersistedMcpProjectConfig;
+    specs: ApprovedSpec[];
+    packs: AlangRulePack[];
+    validators: StateValidator<Record<string, unknown>>[];
+    warning?: string;
+  }> {
+    const disk = await this.readProjectFile(workspaceDir);
+    for (;;) {
+      const saved = approvalStore.loadLatestRuleApproval(MCP_RULE_SCOPE);
+      assertApprovedRulesLoadable(saved, disk.ruleApproval);
+      let approval = saved;
+      let loaded: Awaited<ReturnType<typeof this.compileRulesFromDisk>>;
+      if (saved) {
+        const rules = JSON.parse(saved.payload) as ApprovedRules;
+        const { alangSpecs, listRuleBindings } = rules.config;
+        const compiled = await compilePacksAndValidators(workspaceDir, alangSpecs, listRuleBindings, rules.specs);
+        loaded = { ...compiled, rules };
+      } else {
+        loaded = await this.compileRulesFromDisk(workspaceDir, disk);
+        approval = buildRuleApproval({
+          via: 'first_load',
+          approvedBy: disk.userId,
+          latestSeq: 0,
+          rules: loaded.rules,
+        });
+        if (!approvalStore.appendRuleApproval(approval, 0)) {
+          // 別的行程剛好先收下了，改用那一份
+          for (const p of loaded.packs) await p.dispose();
+          continue;
+        }
+      }
+      const marker = { seq: approval!.seq, digest: approval!.digest };
+      const warning =
+        disk.ruleApproval?.seq === marker.seq
+          ? undefined
+          : await updateProjectFile(workspaceDir, { ruleApproval: marker });
+      const config: PersistedMcpProjectConfig = {
+        schemaVersion: 1,
+        createdAt: disk.createdAt,
+        updatedAt: disk.updatedAt,
+        ...loaded.rules.config,
+        dbPath: resolve(workspaceDir, loaded.rules.config.dbPath),
+        ruleApproval: marker,
+      };
+      return {
+        approval: approval!,
+        config,
+        specs: loaded.rules.specs,
+        packs: loaded.packs,
+        validators: loaded.validators,
+        warning,
+      };
+    }
+  }
+
+  private async mountWorkspace(workspaceDir: string): Promise<LoadedWorkspaceHandle> {
+    if (!existsSync(projectFileOf(workspaceDir))) {
+      throw new Error(
+        `工作區 "${workspaceDir}" 尚未初始化 State-Loop，請先呼叫 sl_init_project`,
+      );
+    }
+    // 核准紀錄固定放在這裡，不看 project.json 的 dbPath：否則改 dbPath 就等於換掉整份紀錄
+    const approvalPath = approvalLedgerOf(workspaceDir);
+    const approvalStore = new SqliteKernelStore(approvalPath);
+    let loaded: Awaited<ReturnType<typeof this.loadApprovedRules>>;
+    try {
+      loaded = await this.loadApprovedRules(workspaceDir, approvalStore);
+    } catch (err) {
+      approvalStore.close();
+      throw err;
+    }
+    const { approval, config: cfg, packs, validators } = loaded;
 
     const prev = this.handles.get(workspaceDir);
-    if (prev) {
-      prev.kernel.close();
-      for (const p of prev.packs) await p.dispose();
-      this.handles.delete(workspaceDir);
-    }
+    if (prev) await this.closeWorkspace(prev);
 
-    const { packs, validators } = await compilePacksAndValidators(
-      workspaceDir,
-      cfg.alangSpecs ?? [],
-      cfg.listRuleBindings ?? [],
-    );
     if (Array.isArray(cfg.declarativeRules) && cfg.declarativeRules.length > 0) {
       validators.push(createDeclarativeRuleValidator<Record<string, unknown>>(cfg.declarativeRules));
     }
@@ -993,7 +1141,10 @@ export class StateLoopMcpServer {
     });
     const hasUntrusted = inferred.allProtectedPaths.length > 0;
 
-    const sharedStore = new SqliteKernelStore(cfg.dbPath);
+    const sharedStore =
+      resolveCanonicalPath(cfg.dbPath) === resolveCanonicalPath(approvalPath)
+        ? approvalStore
+        : new SqliteKernelStore(cfg.dbPath);
     const driver = new SqliteStateDriver<Record<string, unknown>>({
       domain: cfg.domain,
       store: sharedStore,
@@ -1031,18 +1182,13 @@ export class StateLoopMcpServer {
           : undefined,
     });
 
-    let configMtimeMs = 0;
-    try {
-      configMtimeMs = statSync(configPath).mtimeMs;
-    } catch {
-      configMtimeMs = Date.now();
-    }
-
     const handle: LoadedWorkspaceHandle = {
       workspaceDir,
-      configPath,
-      configMtimeMs,
       config: cfg,
+      approvalStore,
+      approval,
+      approvedSpecs: loaded.specs,
+      warning: loaded.warning,
       driver,
       kernel,
       packs,
@@ -1053,25 +1199,188 @@ export class StateLoopMcpServer {
       const oldestKey = this.handles.keys().next().value;
       if (!oldestKey || oldestKey === workspaceDir) break;
       const oldest = this.handles.get(oldestKey);
-      this.handles.delete(oldestKey);
-      if (oldest) {
-        oldest.kernel.close();
-        for (const p of oldest.packs) {
-          await p.dispose();
-        }
-      }
+      if (oldest) await this.closeWorkspace(oldest);
     }
     return handle;
   }
 
-  async closeAll(): Promise<void> {
-    for (const handle of this.handles.values()) {
-      handle.kernel.close();
-      for (const p of handle.packs) {
-        await p.dispose();
+  private async closeWorkspace(handle: LoadedWorkspaceHandle): Promise<void> {
+    if (this.handles.get(handle.workspaceDir) === handle) this.handles.delete(handle.workspaceDir);
+    handle.kernel.close();
+    handle.approvalStore.close();
+    for (const p of handle.packs) await p.dispose();
+  }
+
+  /** 編譯期間別的行程可能已核准新規則，這時手上的比對基準就過期了 */
+  private assertApprovalUnchanged(handle: LoadedWorkspaceHandle, baseSeq: number): void {
+    if (handle.approvalStore.latestRuleApprovalSeq(MCP_RULE_SCOPE) === baseSeq) return;
+    throw new RuleApprovalError(
+      'E_RULE_APPROVAL_CONFLICT',
+      '規則剛被另一個行程或人工核准更新過，這次更新沒有生效；請重新呼叫 sl_get_context 後再試',
+    );
+  }
+
+  /** 內核比對通過後，把新規則記進帳本並換上；記不進去就整個重新載入，不留下只在記憶體生效的規則 */
+  private async approveUpdate(
+    handle: LoadedWorkspaceHandle,
+    baseSeq: number,
+    next: {
+      alangSpecs: McpAlangSpecInput[];
+      listRuleBindings: McpListRuleBinding[];
+      packs: AlangRulePack[];
+      /** 有簽章授權時，簽署人的公鑰 */
+      signer?: string;
+    },
+  ): Promise<void> {
+    const config: PersistedMcpProjectConfig = {
+      ...handle.config,
+      alangSpecs: next.alangSpecs,
+      listRuleBindings: next.listRuleBindings,
+      updatedAt: new Date().toISOString(),
+    };
+    const specs = approvedSpecsOf(handle.workspaceDir, next.alangSpecs, next.packs);
+    let approval: RuleApprovalRecord;
+    try {
+      approval = buildRuleApproval({
+        via: next.signer ? 'human' : 'update',
+        approvedBy: next.signer ? `ed25519:${next.signer.trim().toLowerCase()}` : config.userId,
+        latestSeq: baseSeq,
+        rules: { config: governanceOf(handle.workspaceDir, config), specs },
+        comparedWithApproved: true,
+        confirmedByHuman: next.signer !== undefined,
+      });
+      if (!handle.approvalStore.appendRuleApproval(approval, baseSeq)) this.assertApprovalUnchanged(handle, baseSeq);
+    } catch (err) {
+      await this.closeWorkspace(handle);
+      throw err;
+    }
+    const oldPacks = handle.packs;
+    const ruleApproval = { seq: approval.seq, digest: approval.digest };
+    Object.assign(handle, { packs: next.packs, config: { ...config, ruleApproval }, approval, approvedSpecs: specs });
+    handle.warning = await updateProjectFile(handle.workspaceDir, {
+      alangSpecs: config.alangSpecs,
+      listRuleBindings: config.listRuleBindings,
+      updatedAt: config.updatedAt,
+      ruleApproval,
+    });
+    for (const p of oldPacks) await p.dispose();
+  }
+
+  /** 回報生效的是哪一次核准，以及磁碟上的檔案有沒有和它不同 */
+  private async describeApproval(
+    handle: LoadedWorkspaceHandle,
+  ): Promise<{ rulesApproval: Record<string, unknown>; rulesDrift?: RulesDrift }> {
+    const { seq, via, approvedBy, approvedAt } = handle.approval;
+    const disk = await this.readProjectFile(handle.workspaceDir).catch(() => undefined);
+    const approved = { config: governanceOf(handle.workspaceDir, handle.config), specs: handle.approvedSpecs };
+    const drift = await findRulesDrift(handle.workspaceDir, approved, disk);
+    return {
+      rulesApproval: { seq, via, approvedBy, approvedAt, ...(handle.warning ? { warning: handle.warning } : {}) },
+      ...(drift ? { rulesDrift: drift } : {}),
+    };
+  }
+
+  /** project.json 不見了，但帳本有核准紀錄：照核准過的設定寫回去，不接受重新初始化成別的規則 */
+  private async restoreProjectFile(workspaceDir: string): Promise<void> {
+    const store = new SqliteKernelStore(approvalLedgerOf(workspaceDir));
+    try {
+      const saved = store.loadLatestRuleApproval(MCP_RULE_SCOPE);
+      if (!saved) return;
+      assertApprovedRulesLoadable(saved, undefined);
+      const { config } = JSON.parse(saved.payload) as ApprovedRules;
+      const restored: PersistedMcpProjectConfig = {
+        schemaVersion: 1,
+        ...config,
+        dbPath: resolve(workspaceDir, config.dbPath),
+        createdAt: saved.approvedAt,
+        updatedAt: saved.approvedAt,
+        ruleApproval: { seq: saved.seq, digest: saved.digest },
+      };
+      await writeFile(projectFileOf(workspaceDir), JSON.stringify(restored, null, 2), 'utf8');
+    } finally {
+      store.close();
+    }
+  }
+
+  /**
+   * 給人核准前看的：磁碟上目前的規則和核准過的差在哪裡。不會讓任何規則生效。
+   * 這兩個方法只給宿主和終端機指令使用，不是 MCP 工具，代理呼叫不到。
+   */
+  async reviewRules(rawWorkspaceDir?: string): Promise<RulesReview> {
+    const workspaceDir = this.resolveWorkspaceDir(rawWorkspaceDir);
+    if (!existsSync(projectFileOf(workspaceDir))) {
+      throw new Error(`工作區 "${workspaceDir}" 尚未初始化 State-Loop，請先執行 state-loop init`);
+    }
+    const disk = await this.readProjectFile(workspaceDir);
+    const review: RulesReview = {
+      workspaceDir,
+      latestSeq: 0,
+      markerSeq: Number.isSafeInteger(disk.ruleApproval?.seq) ? disk.ruleApproval!.seq : 0,
+    };
+    let saved: RuleApprovalRecord | undefined;
+    if (existsSync(approvalLedgerOf(workspaceDir))) {
+      const store = new SqliteKernelStore(approvalLedgerOf(workspaceDir));
+      try {
+        saved = store.loadLatestRuleApproval(MCP_RULE_SCOPE);
+        review.latestSeq = saved?.seq ?? 0;
+      } finally {
+        store.close();
       }
     }
-    this.handles.clear();
+    try {
+      assertApprovedRulesLoadable(saved, disk.ruleApproval);
+      if (saved) {
+        const rules = JSON.parse(saved.payload) as ApprovedRules;
+        review.approved = { record: saved, rules };
+      }
+    } catch (err) {
+      review.problem = err instanceof Error ? err.message : String(err);
+    }
+    try {
+      const { rules, packs } = await this.compileRulesFromDisk(workspaceDir, disk);
+      for (const p of packs) await p.dispose();
+      review.proposed = rules;
+    } catch (err) {
+      review.proposedError = err instanceof Error ? err.message : String(err);
+    }
+    return review;
+  }
+
+  /** 核准 reviewRules() 給人看過的那一份內容；呼叫端必須確認操作的是人 */
+  async approveRules(review: RulesReview, approvedBy: string): Promise<RuleApprovalRecord> {
+    const { workspaceDir, proposed } = review;
+    if (!proposed) throw new Error(`磁碟上的規則沒有通過檢查，不能核准：${review.proposedError ?? ''}`);
+    const approval = buildRuleApproval({
+      via: 'human',
+      approvedBy,
+      latestSeq: review.latestSeq,
+      markerSeq: review.markerSeq,
+      rules: proposed,
+      confirmedByHuman: true,
+    });
+    const store = new SqliteKernelStore(approvalLedgerOf(workspaceDir));
+    try {
+      if (!store.appendRuleApproval(approval, review.latestSeq)) {
+        throw new RuleApprovalError('E_RULE_APPROVAL_CONFLICT', '看差異的這段時間規則又更新過，請重新執行一次');
+      }
+    } finally {
+      store.close();
+    }
+    const ruleApproval = { seq: approval.seq, digest: approval.digest };
+    const warning = await updateProjectFile(workspaceDir, { ruleApproval });
+    // 用新規則載入一次：確定能用，並讓舊的 Action 與自動筆記照新規則重新檢查
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
+    handle.warning ??= warning;
+    const actor = defaultActorForConfig(handle.config);
+    await handle.kernel.revalidateActions(
+      { ...actor, permissions: [...actor.permissions, 'state:approve'] },
+      { archiveStaleLessons: true },
+    );
+    return approval;
+  }
+
+  async closeAll(): Promise<void> {
+    for (const handle of [...this.handles.values()]) await this.closeWorkspace(handle);
   }
 
   async callTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -1107,13 +1416,12 @@ export class StateLoopMcpServer {
 
   private async toolInitProject(args: Record<string, unknown>): Promise<unknown> {
     const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
-    const metaDir = join(workspaceDir, '.state-loop');
-    const configPath = join(metaDir, 'project.json');
-    const dbPath = join(metaDir, 'kernel.sqlite');
-    await mkdir(metaDir, { recursive: true });
+    const configPath = projectFileOf(workspaceDir);
+    const dbPath = approvalLedgerOf(workspaceDir);
+    await mkdir(join(workspaceDir, '.state-loop'), { recursive: true });
+    if (!existsSync(configPath) && existsSync(dbPath)) await this.restoreProjectFile(workspaceDir);
 
     const now = new Date().toISOString();
-    let cfg: PersistedMcpProjectConfig;
     let reloadedExisting = false;
 
     if (existsSync(configPath)) {
@@ -1135,7 +1443,6 @@ export class StateLoopMcpServer {
           `WORKSPACE_ALREADY_INITIALIZED: 工作區 "${workspaceDir}" 已完成初始化，禁止透過 sl_init_project 直接覆寫治理規格或安全設定（試圖修改：${forbiddenMutationKeys.join(', ')}）；變更規則請改走受 Z3 與權限把關的 sl_evolve_rules`,
         );
       }
-      cfg = JSON.parse(await readFile(configPath, 'utf8')) as PersistedMcpProjectConfig;
     } else {
       const requestedFallback =
         typeof args.sandboxFallbackMode === 'string'
@@ -1156,7 +1463,7 @@ export class StateLoopMcpServer {
           : 'workspace-project';
       const preset =
         typeof args.preset === 'string' ? (args.preset as GuardPresetName) : undefined;
-      cfg = {
+      const cfg: PersistedMcpProjectConfig = {
         schemaVersion: 1,
         domain,
         tenantId: this.defaultTenantId,
@@ -1199,27 +1506,16 @@ export class StateLoopMcpServer {
         if (!(err instanceof RuntimeSecurityError)) throw err;
         throw new Error(`${err.code}: ${err.message}`);
       }
-    }
-
-    if (!reloadedExisting) {
       try {
         await writeFile(configPath, JSON.stringify(cfg, null, 2), { encoding: 'utf8', flag: 'wx' });
       } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
-          reloadedExisting = true;
-          cfg = JSON.parse(await readFile(configPath, 'utf8')) as PersistedMcpProjectConfig;
-        } else {
-          throw err;
-        }
+        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+        reloadedExisting = true;
       }
     }
 
-    // 縱深防禦：工作區已掛載於本進程時，無參數 sl_init_project 絕不重讀磁碟熱重載（防遭竄改之 project.json 洗白規則與提權）
-    const existingMounted = this.handles.get(workspaceDir);
-    const handle =
-      reloadedExisting && existingMounted
-        ? existingMounted
-        : await this.openOrLoadWorkspace(workspaceDir);
+    // 生效的是帳本裡核准過的規則，磁碟上的 project.json 被改過也不會因為重新初始化而生效
+    const handle = await this.openOrLoadWorkspace(workspaceDir);
     const activeCfg = handle.config;
     const actor = defaultActorForConfig(activeCfg);
     return {
@@ -1231,6 +1527,7 @@ export class StateLoopMcpServer {
       preset: activeCfg.preset ?? null,
       currentVersion: handle.driver.getCurrentVersion(),
       loadedRulePacks: handle.packs.map((p) => p.name),
+      ...(await this.describeApproval(handle)),
       declarativeRuleCount: (activeCfg.declarativeRules ?? []).length,
       detectedUntrustedPaths: handle.detectedUntrustedPaths,
       activeLessonCount: handle.kernel.listLessons(actor.tenantId).length,
@@ -1280,6 +1577,7 @@ export class StateLoopMcpServer {
       workspaceDir,
       domain: ctx.domain,
       currentVersion: ctx.stateVersion,
+      ...(await this.describeApproval(handle)),
       state: compact ? stateSummary : ctx.state,
       rulesSource: compact
         ? ctx.rulesSource.map((r) => ({ name: r.name, chars: r.source.length }))
@@ -1498,6 +1796,7 @@ export class StateLoopMcpServer {
   private async toolEvolveRules(args: Record<string, unknown>): Promise<unknown> {
     const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
     const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const baseSeq = handle.approval.seq;
     // 先驗權限、人類密碼學憑證與綁定完整性，再編譯外部 .alang 規格（防未授權輸入先觸發編譯）
     const actor = evolutionActorForConfig(handle.config);
     const verifiedHumanAuthorized = this.verifyMcpHumanAuthorization(
@@ -1525,18 +1824,9 @@ export class StateLoopMcpServer {
       ? (args.listRuleBindings as McpListRuleBinding[])
       : handle.config.listRuleBindings;
 
-    // 防解綁攻擊：未經人類密碼學授權，不可透過傳入空的或縮減的 listRuleBindings 移除既有綁定驗證器
-    if (!verifiedHumanAuthorized && Array.isArray(args.listRuleBindings)) {
-      const bindingSig = (b: McpListRuleBinding) => `${b.ruleName}::${b.arrayPath}`;
-      const nextBindingSet = new Set(nextBindings.map(bindingSig));
-      for (const existingBinding of handle.config.listRuleBindings) {
-        if (!nextBindingSet.has(bindingSig(existingBinding))) {
-          throw new Error(
-            `E_RULE_BINDING_ILLEGAL_REMOVAL: 未經人類密碼學授權，禁止透過 sl_evolve_rules 解綁既有規則 "${existingBinding.ruleName}"（陣列路徑 "${existingBinding.arrayPath}"）`,
-          );
-        }
-      }
-    }
+    // 防解綁攻擊：未經人類密碼學授權，不可移除或改接既有綁定；換到別的規格包要等編譯後才看得出來
+    const current = { packs: handle.packs, bindings: handle.config.listRuleBindings };
+    if (!verifiedHumanAuthorized) assertBindingsKept(current, { bindings: nextBindings });
 
     const casStoreDir =
       typeof args.casStoreDir === 'string' && args.casStoreDir.trim()
@@ -1554,7 +1844,9 @@ export class StateLoopMcpServer {
 
     // S7a：在 patch 模式下同時比對「宣告 name / path」與「實際編譯後的 pack.name（來自 module 名稱）」，
     // 避免舊規格只填 path 而新規格只填 name+source 時產生雙份並存未覆蓋。
-    let mergedSpecs: McpAlangSpecInput[];
+    // 沒被取代的規格沿用核准過的內容，不重讀磁碟：檔案可能已被改過
+    let mergedSpecs = incomingSpecs;
+    let keptSpecs: ApprovedSpec[] = [];
     if (mode === 'patch') {
       const incomingCompiled = await compilePacksAndValidators(workspaceDir, incomingSpecs, []);
       const incomingKeys = new Set<string>();
@@ -1566,24 +1858,23 @@ export class StateLoopMcpServer {
       }
       for (const p of incomingCompiled.packs) await p.dispose();
 
-      mergedSpecs = [
-        ...handle.config.alangSpecs.filter((existing, idx) => {
-          const exKeys: string[] = [];
-          if (existing.name?.trim()) exKeys.push(existing.name.trim());
-          if (existing.path?.trim()) exKeys.push(resolve(workspaceDir, existing.path.trim()));
-          if (handle.packs[idx]?.name) exKeys.push(handle.packs[idx].name);
-          return !exKeys.some((k) => incomingKeys.has(k));
-        }),
-        ...incomingSpecs,
-      ];
-    } else {
-      mergedSpecs = incomingSpecs;
+      const isKept = (existing: McpAlangSpecInput, idx: number): boolean => {
+        const exKeys: string[] = [];
+        if (existing.name?.trim()) exKeys.push(existing.name.trim());
+        if (existing.path?.trim()) exKeys.push(resolve(workspaceDir, existing.path.trim()));
+        if (handle.packs[idx]?.name) exKeys.push(handle.packs[idx].name);
+        return !exKeys.some((k) => incomingKeys.has(k));
+      };
+      const { alangSpecs } = handle.config;
+      mergedSpecs = [...alangSpecs.filter(isKept), ...incomingSpecs];
+      keptSpecs = handle.approvedSpecs.filter((_, idx) => isKept(alangSpecs[idx]!, idx));
     }
 
     const { packs: nextPacks, validators: nextValidators } = await compilePacksAndValidators(
       workspaceDir,
       mergedSpecs,
       nextBindings,
+      keptSpecs,
     );
     // 熱升級後必須持續保留既有 JSON 宣告式規則（declarativeRules），不可在記憶體中靜默遺失
     if (Array.isArray(handle.config.declarativeRules) && handle.config.declarativeRules.length > 0) {
@@ -1593,6 +1884,8 @@ export class StateLoopMcpServer {
     }
 
     try {
+      if (!verifiedHumanAuthorized) assertBindingsKept(current, { packs: nextPacks, bindings: nextBindings });
+      this.assertApprovalUnchanged(handle, baseSeq);
       const report = await handle.kernel.evolveRulePacks(nextPacks, nextValidators, actor, {
         humanAuthorized: verifiedHumanAuthorized,
         archiveStaleLessons: args.archiveStaleLessons !== false,
@@ -1602,20 +1895,17 @@ export class StateLoopMcpServer {
         allowedRemovedRules,
       });
 
-      const oldPacks = handle.packs;
-      handle.packs = nextPacks;
-      handle.config = {
-        ...handle.config,
+      await this.approveUpdate(handle, baseSeq, {
         alangSpecs: mergedSpecs,
         listRuleBindings: nextBindings,
-        updatedAt: new Date().toISOString(),
-      };
-      await writeFile(handle.configPath, JSON.stringify(handle.config, null, 2), 'utf8');
-      for (const p of oldPacks) await p.dispose();
+        packs: nextPacks,
+        signer: verifiedHumanAuthorized ? (args.capabilityToken as CapabilityToken).pub_key : undefined,
+      });
 
       return {
         ok: true,
         mode,
+        ...(await this.describeApproval(handle)),
         activeSpecHash: report.activeSpecHash,
         fullSpecHash: report.fullSpecHash,
         ...(report.casMerkleRoot ? { casMerkleRoot: report.casMerkleRoot } : {}),
@@ -1850,6 +2140,7 @@ export class StateLoopMcpServer {
   private async toolImportSkill(args: Record<string, unknown>): Promise<unknown> {
     const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
     const handle = await this.openOrLoadWorkspace(workspaceDir);
+    const baseSeq = handle.approval.seq;
     const actor = defaultActorForConfig(handle.config);
     if (typeof args.skillDir !== 'string' || !args.skillDir.trim()) {
       throw new Error('sl_import_skill 必須提供 skillDir');
@@ -1891,10 +2182,10 @@ export class StateLoopMcpServer {
             ? `imported_${result.manifest.name.replace(/[^a-zA-Z0-9_]+/g, '_')}`
             : 'imported_skill_spec';
       const incomingSpec: McpAlangSpecInput = { name: importedPackName, source: specSource };
-      const mergedSpecs: McpAlangSpecInput[] = [
-        ...handle.config.alangSpecs.filter((s) => (s.name?.trim() || '') !== importedPackName),
-        incomingSpec,
-      ];
+      const { alangSpecs } = handle.config;
+      const isKept = (s: McpAlangSpecInput): boolean => (s.name?.trim() || '') !== importedPackName;
+      const mergedSpecs: McpAlangSpecInput[] = [...alangSpecs.filter(isKept), incomingSpec];
+      const keptSpecs = handle.approvedSpecs.filter((_, idx) => isKept(alangSpecs[idx]!));
       const extraBindings = Array.isArray(args.listRuleBindings)
         ? (args.listRuleBindings as McpListRuleBinding[])
         : [];
@@ -1903,6 +2194,7 @@ export class StateLoopMcpServer {
         workspaceDir,
         mergedSpecs,
         mergedBindings,
+        keptSpecs,
       );
       if (Array.isArray(handle.config.declarativeRules) && handle.config.declarativeRules.length > 0) {
         nextValidators.push(
@@ -1920,21 +2212,24 @@ export class StateLoopMcpServer {
         this.assertPathAllowed(casStoreDir, 'casStoreDir', [workspaceDir]);
       }
       try {
+        if (!verifiedHumanAuthorized) {
+          assertBindingsKept(
+            { packs: handle.packs, bindings: handle.config.listRuleBindings },
+            { packs: nextPacks, bindings: mergedBindings },
+          );
+        }
+        this.assertApprovalUnchanged(handle, baseSeq);
         const evo = await handle.kernel.evolveRulePacks(nextPacks, nextValidators, evoActor, {
           humanAuthorized: verifiedHumanAuthorized,
           archiveStaleLessons: false,
           casStoreDir,
         });
-        const oldPacks = handle.packs;
-        handle.packs = nextPacks;
-        handle.config = {
-          ...handle.config,
+        await this.approveUpdate(handle, baseSeq, {
           alangSpecs: mergedSpecs,
           listRuleBindings: mergedBindings,
-          updatedAt: new Date().toISOString(),
-        };
-        await writeFile(handle.configPath, JSON.stringify(handle.config, null, 2), 'utf8');
-        for (const p of oldPacks) await p.dispose();
+          packs: nextPacks,
+          signer: verifiedHumanAuthorized ? (args.capabilityToken as CapabilityToken).pub_key : undefined,
+        });
         specActivated = true;
         activatedSpecHash = evo.activeSpecHash;
         casMerkleRoot = evo.casMerkleRoot;

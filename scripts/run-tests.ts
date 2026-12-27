@@ -29,6 +29,7 @@ export const NEEDS_ALANG: readonly string[] = [
   'tests/pilot_site_change_order.test.ts',
   'tests/pilot_v4_grounded_pipeline.test.ts',
   'tests/redteam-v1-v11-regression.test.ts',
+  'tests/rule_approval.test.ts',
   'tests/sandbox.test.ts',
   'tests/security_hardening_regression.test.ts',
   'tests/security_redteam_demo.test.ts',

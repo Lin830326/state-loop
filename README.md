@@ -56,9 +56,14 @@ npx state-loop init --agent claude-code
 
 # 4. Inspect live diffs, blocked tool calls, VeteranLessons & click 1-Second Undo locally (127.0.0.1 + CSRF)
 npx state-loop ui --db ./.state-loop/kernel.sqlite   # open the printed URL (carries a launch token); add --approver <id> to allow approve/reject
+
+# 5. See which approved rules are in force and how the files differ; "rules approve" lets a person approve them
+npx state-loop rules
 ```
 
 **Approving a staged transaction.** Start the Inspector with `--approver <your-id>` and open the printed URL. Every transaction waiting for approval is listed first, with its goal and each changed top-level key (`before → after`), and has **Approve** and **Reject** buttons; both ask for confirmation. The approver is the id given on the command line (the person who created a transaction cannot decide on it). Approving only records the approval: the application that staged the change still calls `kernel.commitTransaction(txId, actor)`. `alang_flow` stages are advanced by the application, not by these buttons.
+
+**Changing rules.** The MCP server runs the rules that were approved, not whatever is in the files. The first start records the current files as approved in `.state-loop/kernel.sqlite`; after that, editing a `.alang` file or `project.json` changes nothing and is only reported (`rulesDrift`). An agent can tighten rules with `sl_evolve_rules`. To loosen a rule or change another setting, a person runs `npx state-loop rules approve` in a terminal, reads the differences and confirms; running servers pick it up on their next call.
 
 #### What the PreToolUse hook does (and does not do)
 
@@ -66,7 +71,7 @@ It is a **deny list, not a security boundary**: it recognises known dangerous sh
 
 - **Silent unless it blocks.** When no rule matches, the hook prints nothing and exits 0, so your agent's own permission prompts still apply. It never answers `allow`.
 - **What it looks for:** recursive deletes of root, home, system or out-of-workspace folders; `git push --force`, `git reset --hard`, `git clean -f`, `git checkout/restore -- .`; a download or base64 decode piped into a shell or interpreter; encoded PowerShell, `dd` to a device, `mkfs`; reading, overwriting or uploading `.env`, SSH, cloud and package-manager credential files; file tools that write outside the workspace.
-- **Guard settings** (`.claude/settings*.json`, `.git/hooks`, `.state-loop/project.json`, `.cursor/hooks.json`, `.codex/hooks.json`, `.codex/config.toml`, `.agents/hooks.json`, `.gemini/settings.json`): denied when a file tool writes them, or when a shell command that is not a known read-only one names them or their folder (redirects, copy, move, delete, download, sync, extract into it, `git checkout`/`restore`, `cd` into the folder first, inline `node -e` / `python -c` code). Naming the folder is allowed for `mkdir` and for commands that only read from it (listing, copying or archiving out of it).
+- **Guard settings** (`.claude/settings*.json`, `.git/hooks`, `.state-loop/project.json`, `.state-loop/kernel.sqlite`, `.cursor/hooks.json`, `.codex/hooks.json`, `.codex/config.toml`, `.agents/hooks.json`, `.gemini/settings.json`): denied when a file tool writes them, or when a shell command that is not a known read-only one names them or their folder (redirects, copy, move, delete, download, sync, extract into it, `git checkout`/`restore`, `cd` into the folder first, inline `node -e` / `python -c` code). Naming the folder is allowed for `mkdir` and for commands that only read from it (listing, copying or archiving out of it). `state-loop rules approve` is denied: approving rules is for a person.
 - **Text is not a command:** quoted arguments are treated as text. A quoted-delimiter heredoc, including the `"$(cat <<'EOF' … )"` form, is data only when every command on the line just moves text (`cat`, `tee`, `echo`, `git commit`, `gh pr create`, `ls`, `mkdir` and a few more) and every file it writes is a document or source file. One other command on the line, such as `bash`, `npm` or `sudo`, and the heredoc is scanned too; put it in a separate call.
 - **Not detected:** variables and aliases, scripts written to disk and run later, paths built at run time, `find`/`xargs` pipelines that receive file names, readers it does not know (`sort`, `nl`, shell redirection into a variable), database and cloud CLIs, and many other routes.
 - **Limits:** commands and paths above 512 KiB or 60,000 words, a path above 4096 characters or 256 segments (8192 segments in total), and arguments nested more than 64 deep are denied.

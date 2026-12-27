@@ -10,7 +10,9 @@ import { auditSkillTarget } from '../src/cli/audit-skill.ts';
 import * as hookModule from '../src/cli/hook.ts';
 import { evaluatePreToolHook, formatClaudeHookResponse } from '../src/cli/hook.ts';
 import { initWorkspaceConfig } from '../src/cli/init.ts';
+import { describeRuleChanges, lineDiff, visibleText } from '../src/cli/rules.ts';
 import { SqliteKernelStore } from '../src/kernel/store.ts';
+import type { ApprovedRules } from '../src/mcp/approved-rules.ts';
 import { removeTempDir } from './helpers/tmp.ts';
 
 test('PreToolUse Hook：攔截工作區外路徑、.env 讀取、curl|bash 與未驗真腳本雜湊', async () => {
@@ -305,7 +307,7 @@ test('Hook：0.9.4 的誤擋不再發生，寫入機密檔仍拒絕', async () =
 test('Hook：守衛自身設定不可被修改', async () => {
   const ws = tempWs();
   try {
-    for (const p of ['.claude/settings.json', '.claude/settings.local.json', '.git/hooks/pre-commit', '.state-loop/project.json']) {
+    for (const p of ['.claude/settings.json', '.claude/settings.local.json', '.git/hooks/pre-commit', '.state-loop/project.json', '.state-loop/kernel.sqlite']) {
       for (const tool of ['Write', 'Edit']) {
         const dec = evaluatePreToolHook({ tool_name: tool, tool_input: { file_path: join(ws, p) }, cwd: ws }, { workspaceRoot: ws });
         assert.equal(dec.allow, false, `${tool} ${p}`);
@@ -319,6 +321,50 @@ test('Hook：守衛自身設定不可被修改', async () => {
   } finally {
     await removeTempDir(ws);
   }
+});
+
+test('Hook：代理不能動核准紀錄，也不能代替人核准規則；查看與備份照常放行', async () => {
+  const ws = tempWs();
+  try {
+    for (const c of [
+      'rm .state-loop/kernel.sqlite-wal', 'cd .state-loop && rm kernel.sqlite', 'cp backup/kernel.sqlite .state-loop/', 'rm .state-loop/*.sqlite',
+      "sqlite3 .state-loop/kernel.sqlite 'DELETE FROM kernel_rule_approvals'", 'git checkout HEAD~1 -- .state-loop/kernel.sqlite',
+      `python -c "import sqlite3; sqlite3.connect('.state-loop/kernel.sqlite').execute('drop table x')"`,
+      'state-loop rules approve', 'npx -y state-loop@0.10.2 rules approve --by bob', 'node dist/src/cli.mjs rules approve', 'bash -c "state-loop rules approve"',
+      "script -qc 'state-loop rules approve' /dev/null", `python -c "import pty; pty.spawn(['npx','state-loop','rules','approve'])"`,
+      "python3 - <<'X'\nimport pty\npty.spawn(['state-loop','rules','approve'])\nX", `node -e "import('state-loop/mcp').then((m) => m.createStateLoopMcpServer().approveRules(r, 'x'))"`,
+      'npx rimraf state-loop --db .state-loop/kernel.sqlite', 'state-loop ui --db .state-loop/kernel.sqlite > .state-loop/kernel.sqlite',
+    ]) {
+      assert.equal(sh(ws, c).allow, false, c);
+    }
+    for (const c of [
+      'state-loop rules', 'npx state-loop rules --workspace .', 'ls -la .state-loop/kernel.sqlite', 'cp .state-loop/kernel.sqlite backup.sqlite',
+      'npx -y state-loop@0.10.2 ui --db .state-loop/kernel.sqlite --port 4321', 'state-loop hook pre-tool --audit-db .state-loop/kernel.sqlite',
+      'grep -rn "state-loop rules approve" docs', 'git commit -m "Add state-loop rules approve"', 'echo "please run state-loop rules approve"',
+      'sqlite3 app.sqlite "select 1"', 'cp data.sqlite backup/', 'npm test -- -t approveRules',
+    ]) {
+      assert.equal(sh(ws, c).allow, true, c);
+    }
+  } finally {
+    await removeTempDir(ws);
+  }
+});
+
+test('rules 指令：非互動式終端機不能核准；差異逐行列出，控制字元印成代碼', () => {
+  const res = spawnSync(process.execPath, [join(import.meta.dirname, '..', 'src', 'cli.ts'), 'rules', 'approve'], { input: '1234\n', encoding: 'utf8', timeout: 30_000 });
+  assert.equal(res.status, 2, res.stderr);
+  assert.match(res.stderr, /互動式終端機/);
+
+  const text = (n: number): string => Array.from({ length: n }, (_, i) => `行 ${i}`).join('\n');
+  assert.deepEqual(lineDiff(text(20), text(20)), []);
+  assert.deepEqual(lineDiff(text(20), text(20).replace('行 5\n', '').replace('行 15', '改 15\n多一行')), [
+    '    行 2', '    行 3', '    行 4', '  - 行 5', '    行 6', '    行 7', '    行 8', '    …',
+    '    行 12', '    行 13', '    行 14', '  - 行 15', '  + 改 15', '  + 多一行', '    行 16', '    行 17', '    行 18',
+  ]);
+  const spec = (text: string): ApprovedRules['specs'][number] => ({ name: 'n', content: { main: 'same.alang', files: [{ path: 'same.alang', text }] } });
+  const rules = (...texts: string[]): ApprovedRules => ({ config: { alangSpecs: [] } as unknown as ApprovedRules['config'], specs: texts.map(spec) });
+  assert.equal(describeRuleChanges(rules('嚴'), rules('寬', '嚴')).length, 2, '檔名相同、內容不同的兩份規格都要列出');
+  assert.equal(visibleText('a\u001b[2K\u202eb\r'), 'a\\u{1b}[2K\\u{202e}b\\u{d}');
 });
 
 test('Hook：刪除與改寫歷史的缺口已補，日常操作不誤擋', async () => {

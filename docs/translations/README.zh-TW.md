@@ -104,6 +104,8 @@ npm run mcp
 
 **核准待簽核交易。** 執行 `npx state-loop ui --db ./.state-loop/kernel.sqlite --approver <你的代號>`，開啟印出的網址。待簽核交易排在清單最前面，列出目標與每個變更的頂層欄位（`變更前 → 變更後`），並有 **Approve**／**Reject** 按鈕，按下後會再次確認。簽核人就是指令列給的代號（交易發起人不能簽自己的單）。核准只記錄簽核結果，仍須由建立草稿的應用程式呼叫 `kernel.commitTransaction(txId, actor)` 才會寫入；`alang_flow` 的關卡由應用程式推進，不走這兩個按鈕。
 
+**修改規則。** MCP 伺服器只照核准過的規則執行，不看檔案現在寫什麼。第一次啟動時，會把目前的檔案記進 `.state-loop/kernel.sqlite` 當作核准內容；之後改 `.alang` 或 `project.json` 都不會生效，只會回報差異（`rulesDrift`）。收緊規則由代理呼叫 `sl_evolve_rules` 即可；放寬或改其他設定，要由人在終端機執行 `npx state-loop rules approve`，看過差異後確認，執行中的伺服器下一次呼叫就會改用新規則。`npx state-loop rules` 可查看目前生效的規則和差異
+
 ### MCP 一鍵掛載設定（stdio — 6 行 JSON）
 
 將以下設定加入任一支援 MCP 的桌面端或多 CLI 編排工具（連上後建議先呼叫 `sl_probe_sandbox` 確認外層與內層沙盒是否無衝突共存）：

@@ -434,6 +434,38 @@ interface SpecSnapshot {
   files: Map<string, Buffer>;
 }
 
+/** 可存檔的規格內容：主檔與所有匯入檔，路徑相對於呼叫端指定的目錄，一律用 `/` */
+export interface AlangSpecContent {
+  main: string;
+  /** 不是 UTF-8 的檔案（例如 `.albc`）改存 base64 */
+  files: Array<{ path: string; text: string } | { path: string; base64: string }>;
+}
+
+function toSpecContent(snapshot: SpecSnapshot, baseDir: string): AlangSpecContent {
+  const label = (file: string): string => relative(baseDir, file).split(sep).join('/');
+  return {
+    main: label(snapshot.mainPath),
+    files: [...snapshot.files].map(([file, bytes]) => {
+      const text = bytes.toString('utf8');
+      return Buffer.from(text, 'utf8').equals(bytes)
+        ? { path: label(file), text }
+        : { path: label(file), base64: bytes.toString('base64') };
+    }),
+  };
+}
+
+function fromSpecContent(content: AlangSpecContent, baseDir: string): SpecSnapshot {
+  return {
+    mainPath: resolve(baseDir, content.main),
+    files: new Map(
+      content.files.map((f) => [
+        resolve(baseDir, f.path),
+        'text' in f ? Buffer.from(f.text, 'utf8') : Buffer.from(f.base64, 'base64'),
+      ]),
+    ),
+  };
+}
+
 /** 匯入指向的絕對路徑；A-Lang 禁止的寫法（絕對路徑、磁碟機、UNC）回 undefined */
 function resolveImportPath(fromFile: string, quotedPath: SExprNode): string | undefined {
   const target = unquoteAtom(quotedPath);
@@ -839,6 +871,25 @@ export class AlangRulePack {
     );
   }
 
+  /** 讀出規格檔與所有匯入檔目前的內容，不編譯 */
+  static async readSpecContent(specPath: string, baseDir: string): Promise<AlangSpecContent> {
+    return toSpecContent(await readSpecSnapshot(resolve(specPath)), resolve(baseDir));
+  }
+
+  /** 從存下來的規格內容驗證、編譯並載入；不讀磁碟上的原檔 */
+  static async compileFromContent(
+    name: string,
+    content: AlangSpecContent,
+    options: Omit<CompileAlangOptions, 'name' | 'outDir'> & { baseDir: string },
+  ): Promise<AlangRulePack> {
+    const snapshot = fromSpecContent(content, resolve(options.baseDir));
+    const main = snapshot.files.get(snapshot.mainPath);
+    if (!main) throw new Error(`規格內容缺少主檔 "${content.main}"`);
+    return withSnapshotOnDisk(snapshot, (specPath) =>
+      AlangRulePack.compileInternal(name, specPath, stripUtf8Bom(main.toString('utf8')), options, false, true, snapshot),
+    );
+  }
+
   /**
    * Level-2 零 Z3 信任容災降級載入器（Farkas Proof-Carrying Code Fallback）：
    *   1. 優先嘗試標準 `alang build --z3 --strict`
@@ -986,6 +1037,8 @@ export class AlangRulePack {
     options: CompileAlangOptions | undefined,
     ownsTempDir: boolean,
     useZ3Strict: boolean,
+    /** 內容取自存檔時，保留原本的路徑，而不是編譯用的暫存路徑 */
+    original?: SpecSnapshot,
   ): Promise<AlangRulePack> {
     assertSafeAlangSourceBeforeBuild(name, source);
 
@@ -1055,13 +1108,18 @@ export class AlangRulePack {
       source,
       proofs: parsed.proofs ?? [],
       compiledPath: outPath,
-      snapshot,
+      snapshot: original ?? snapshot,
       alangBinary: alangBin,
       mod,
       verificationMode: useZ3Strict ? 'z3_strict' : 'farkas_zero_z3',
       tempDirToClean: shouldCleanDir ? workDir : undefined,
       resolvedCatalog: parsed.catalog,
     });
+  }
+
+  /** 取出載入當下的規格內容（含匯入檔），供存檔後用 compileFromContent() 重新載入 */
+  getLoadedSpec(baseDir: string): AlangSpecContent {
+    return toSpecContent(this.snapshot, resolve(baseDir));
   }
 
   /** 以載入當下的規格內容（含匯入檔）執行 alang 子指令；不讀磁碟上可能已被改過的原檔 */
