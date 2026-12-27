@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -425,13 +425,83 @@ function assertSafeEmittedTypeScriptBeforeImport(name: string, outPath: string, 
   }
 }
 
-async function isSubPathWithin(baseDir: string, targetPath: string): Promise<boolean> {
-  const realBase = await realpath(baseDir).catch(() => resolve(baseDir));
-  const realTarget = await realpath(targetPath).catch(() => resolve(targetPath));
-  const b = process.platform === 'win32' ? realBase.toLowerCase() : realBase;
-  const t = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
-  const rel = relative(b, t);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+/**
+ * 載入當下的規格內容：主檔加上所有匯入檔（鍵為絕對路徑）。
+ * 之後的比對、提交與子指令一律用這一份，磁碟上的檔案事後被改也不影響。
+ */
+interface SpecSnapshot {
+  mainPath: string;
+  files: Map<string, Buffer>;
+}
+
+/** 匯入指向的絕對路徑；A-Lang 禁止的寫法（絕對路徑、磁碟機、UNC）回 undefined */
+function resolveImportPath(fromFile: string, quotedPath: SExprNode): string | undefined {
+  const target = unquoteAtom(quotedPath);
+  if (!target || isAbsolute(target) || /^[\\/]|^[a-zA-Z]:|\0/.test(target)) return undefined;
+  return resolve(dirname(fromFile), target);
+}
+
+function parseSpecBytes(bytes: Buffer): SExprNode[] {
+  return parseSExpressions(stripUtf8Bom(bytes.toString('utf8')));
+}
+
+/** `.alang` 的 `(import "…")` 與 `.alir` 的 `IMPORT "…"` 都算 */
+function listImportPaths(file: string, bytes: Buffer): string[] {
+  const quoted: SExprNode[] = [...bytes.toString('utf8').matchAll(/^[ \t]*IMPORT[ \t]+("(?:[^"\\\r\n]|\\.)*")/gm)].map(
+    (m) => m[1],
+  );
+  for (const form of parseSpecBytes(bytes)) {
+    if (Array.isArray(form) && form[0] === 'import' && form.length >= 2) quoted.push(form[1]);
+  }
+  return quoted.map((q) => resolveImportPath(file, q)).filter((p) => p !== undefined);
+}
+
+async function readSpecSnapshot(mainPath: string): Promise<SpecSnapshot> {
+  const files = new Map<string, Buffer>([[mainPath, await readFile(mainPath)]]);
+  // Map 走訪時會接著走到新加入的項目，所以匯入檔的匯入也會讀到
+  for (const [file, bytes] of files) {
+    for (const target of listImportPaths(file, bytes)) {
+      if (files.has(target)) continue;
+      // 讀不到就略過：路徑是否合法、檔案是否存在由 alang build 判定
+      const content = await readFile(target).catch(() => undefined);
+      if (content) files.set(target, content);
+    }
+  }
+  return { mainPath, files };
+}
+
+/** 規格內容的指紋：與主檔放在哪個目錄、叫什麼名字無關 */
+function specSnapshotDigest(snapshot: SpecSnapshot): string {
+  const base = dirname(snapshot.mainPath);
+  const hash = createHash('sha256');
+  for (const [file, bytes] of snapshot.files) {
+    const label = file === snapshot.mainPath ? '' : relative(base, file);
+    hash.update(`${label}\0${bytes.length}\0`).update(bytes);
+  }
+  return hash.digest('hex');
+}
+
+/** 把快照寫進暫存目錄（保留相對位置）供 alang 子指令讀取，用完即刪 */
+async function withSnapshotOnDisk<T>(
+  snapshot: SpecSnapshot,
+  fn: (specPath: string) => Promise<T>,
+): Promise<T> {
+  let root = dirname(snapshot.mainPath);
+  const paths = [...snapshot.files.keys()];
+  while (paths.some((file) => /^\.\.([\\/]|$)/.test(relative(root, file)))) root = dirname(root);
+  const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-spec-'));
+  try {
+    // alang 以此標記認定專案根目錄，匯入 "../" 才找得到同一份快照裡的檔案
+    await writeFile(join(tempDir, 'alang.root'), '');
+    for (const [file, bytes] of snapshot.files) {
+      const target = join(tempDir, relative(root, file));
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, bytes);
+    }
+    return await fn(join(tempDir, relative(root, snapshot.mainPath)));
+  } finally {
+    await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+  }
 }
 
 /** 單元名稱在編譯產物裡的寫法：命名空間 `shared.cap_guard` → `shared__cap_guard` */
@@ -463,40 +533,32 @@ function qualifyForms(forms: SExprNode[], namespace: string): SExprNode[] {
   });
 }
 
-async function expandImportsForProjection(source: string, baseDir: string): Promise<string> {
-  const forms = await expandImportForms(source, baseDir, new Set(), []);
-  return forms.map(serializeSExprNode).join('\n');
+function expandImportsForProjection(snapshot: SpecSnapshot): string {
+  return expandImportForms(snapshot, snapshot.mainPath, new Set(), [])
+    .map(serializeSExprNode)
+    .join('\n');
 }
 
-async function expandImportForms(
-  source: string,
-  baseDir: string,
+function expandImportForms(
+  snapshot: SpecSnapshot,
+  file: string,
   visited: Set<string>,
   ancestors: string[],
-): Promise<SExprNode[]> {
+): SExprNode[] {
   const parts: SExprNode[] = [];
   const namespaces = new Set<string>();
-  for (const form of parseSExpressions(source)) {
-    if (Array.isArray(form) && form.length >= 2 && form[0] === 'import') {
-      const relImport = unquoteAtom(form[1]);
-      if (!relImport || isAbsolute(relImport)) continue;
-      const candidate = resolve(baseDir, relImport);
-      if (!(await isSubPathWithin(baseDir, candidate))) continue;
-      const realCand = await realpath(candidate).catch(() => candidate);
-      const visitKey = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
+  for (const form of parseSpecBytes(snapshot.files.get(file) ?? Buffer.alloc(0))) {
+    if (Array.isArray(form) && form[0] === 'import' && form.length >= 2) {
+      const target = resolveImportPath(file, form[1]);
       const namespace = importNamespace(form);
       if (namespace) namespaces.add(namespace);
       // 同一檔可掛在不同命名空間下各展開一次，但不可繞回自己的上層
       const seen = namespace ? new Set(ancestors) : visited;
-      if (seen.has(visitKey)) continue;
+      const visitKey = process.platform === 'win32' ? target?.toLowerCase() : target;
+      if (!target || !visitKey || seen.has(visitKey)) continue;
       seen.add(visitKey);
-      try {
-        const subSrc = stripUtf8Bom(await readFile(realCand, 'utf8'));
-        const sub = await expandImportForms(subSrc, dirname(realCand), seen, [...ancestors, visitKey]);
-        parts.push(...(namespace ? qualifyForms(sub, namespace) : sub));
-      } catch {
-        // ignore unreadable imports here; alang build enforces strict resolution
-      }
+      const sub = expandImportForms(snapshot, target, seen, [...ancestors, visitKey]);
+      parts.push(...(namespace ? qualifyForms(sub, namespace) : sub));
       continue;
     }
     parts.push(
@@ -657,6 +719,16 @@ function extractSpecMetadata(source: string): {
   return { catalog, flowGatePrincipals, flowEdges };
 }
 
+/** 新版規格：規則包用它載入當下的內容，純文字則寫成暫存檔 */
+async function withNextSpec<T>(
+  next: AlangRulePack | string,
+  fn: (specPath: string) => Promise<T>,
+): Promise<T> {
+  if (next instanceof AlangRulePack) return next.withLoadedSpec(fn);
+  const mainPath = resolve('next.alang');
+  return withSnapshotOnDisk({ mainPath, files: new Map([[mainPath, Buffer.from(next, 'utf8')]]) }, fn);
+}
+
 /**
  * A-Lang Ω v2.2.0 一等公民規則與認知記憶掛載器（AlangRulePack）。
  * 完整支援：
@@ -673,6 +745,7 @@ export class AlangRulePack {
   readonly verificationMode: AlangVerificationMode;
   readonly catalog: AlangUnitCatalog;
   private readonly specPath: string;
+  private readonly snapshot: SpecSnapshot;
   private readonly alangBinary: string;
   private readonly mod: Record<string, unknown>;
   private readonly tempDirToClean?: string;
@@ -685,7 +758,7 @@ export class AlangRulePack {
     source: string;
     proofs: unknown[];
     compiledPath: string;
-    specPath: string;
+    snapshot: SpecSnapshot;
     alangBinary: string;
     mod: Record<string, unknown>;
     verificationMode: AlangVerificationMode;
@@ -696,7 +769,8 @@ export class AlangRulePack {
     this.source = stripUtf8Bom(params.source);
     this.proofs = params.proofs;
     this.compiledPath = params.compiledPath;
-    this.specPath = params.specPath;
+    this.specPath = params.snapshot.mainPath;
+    this.snapshot = params.snapshot;
     this.alangBinary = params.alangBinary;
     this.mod = params.mod;
     this.verificationMode = params.verificationMode;
@@ -925,6 +999,7 @@ export class AlangRulePack {
       buildArgs.push('--z3', '--strict');
     }
 
+    const snapshot = await readSpecSnapshot(resolve(specPath));
     const buildRes = await execAlangCli(alangBin, buildArgs);
 
     let parsed: {
@@ -954,15 +1029,33 @@ export class AlangRulePack {
       throw new AlangVerificationError(name, parsed.diagnostics ?? [], buildRes.stderr);
     }
 
+    // 編譯期間檔案若被改過，產物與留下的內容就不是同一份，拒絕載入
+    const digest = specSnapshotDigest(snapshot);
+    const unchanged =
+      stripUtf8Bom(snapshot.files.get(snapshot.mainPath)!.toString('utf8')) === source &&
+      specSnapshotDigest(await readSpecSnapshot(snapshot.mainPath)) === digest;
+    if (!unchanged) {
+      if (shouldCleanDir) {
+        await rm(workDir, { recursive: true, force: true });
+      }
+      throw new AlangVerificationError(name, [
+        {
+          code: 'E_SPEC_CHANGED_WHILE_LOADING',
+          message: '規格檔在載入期間被修改，請確認內容後重新載入',
+        },
+      ]);
+    }
+
     const emittedTs = await readFile(outPath, 'utf8');
     assertSafeEmittedTypeScriptBeforeImport(name, outPath, workDir, emittedTs);
-    const mod = (await import(pathToFileURL(outPath).href)) as Record<string, unknown>;
+    // Node 以網址快取模組：同一個 outDir 重新載入時要帶指紋，否則拿到的是舊規則
+    const mod = (await import(`${pathToFileURL(outPath).href}?spec=${digest}`)) as Record<string, unknown>;
     return new AlangRulePack({
       name,
       source,
       proofs: parsed.proofs ?? [],
       compiledPath: outPath,
-      specPath,
+      snapshot,
       alangBinary: alangBin,
       mod,
       verificationMode: useZ3Strict ? 'z3_strict' : 'farkas_zero_z3',
@@ -971,25 +1064,9 @@ export class AlangRulePack {
     });
   }
 
-  /** 確保本規格在磁碟上有可讀路徑（供子指令呼叫），並在使用完畢後自動清理暫存檔 */
-  private async withReadableSpecPath<T>(fn: (resolvedSpecPath: string) => Promise<T>): Promise<T> {
-    const readable = await readFile(this.specPath, 'utf8').then(
-      () => true,
-      () => false,
-    );
-    if (readable) {
-      return fn(this.specPath);
-    }
-    {
-      const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-spec-'));
-      try {
-        const tmpSpec = join(tempDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec'}.alang`);
-        await writeFile(tmpSpec, this.source, 'utf8');
-        return await fn(tmpSpec);
-      } finally {
-        await rm(tempDir, { recursive: true, force: true });
-      }
-    }
+  /** 以載入當下的規格內容（含匯入檔）執行 alang 子指令；不讀磁碟上可能已被改過的原檔 */
+  withLoadedSpec<T>(fn: (specPath: string) => Promise<T>): Promise<T> {
+    return withSnapshotOnDisk(this.snapshot, fn);
   }
 
   /** 取得指定 flow 宣告的閘門主體綁定表（human / verifier / agent / any） */
@@ -1004,7 +1081,7 @@ export class AlangRulePack {
     return matched ? [...matched.passes] : [];
   }
 
-  /** 取得底層規格檔案路徑（若原本由檔案載入） */
+  /** 取得載入時的規格檔案路徑；檔案內容可能已被改過，要讀規格請用 `source` 或 `withLoadedSpec()` */
   getSpecPath(): string {
     return this.specPath;
   }
@@ -1024,7 +1101,7 @@ export class AlangRulePack {
     albcBytes: Uint8Array;
     stats: Record<string, unknown>;
   }> {
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const res = await execAlangCli(this.alangBinary, ['ir', specPath, '--to', 'albc', '--stats']);
       if (res.exitCode !== 0) {
         throw new AlangVerificationError(this.name, [], res.stderr || res.stdout);
@@ -1048,7 +1125,7 @@ export class AlangRulePack {
 
   /** 編譯純數值／定點單元為零依賴 W3C WebAssembly MVP（.wasm）二進位 */
   async compileWasm(): Promise<Uint8Array> {
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-wasm-'));
       try {
         const outWasm = join(tmpDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec'}.wasm`);
@@ -1092,7 +1169,7 @@ export class AlangRulePack {
 
   /** 簽發攜帶 Farkas 引理代數 UNSAT 對偶證明與 Ed25519 簽章之零 Z3 信任憑證 */
   async issueCertificates(privKeyHex?: string): Promise<AlangProofCertificate[]> {
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const args = ['cert', 'issue', specPath];
       if (privKeyHex) {
         args.push('--priv', privKeyHex);
@@ -1114,7 +1191,7 @@ export class AlangRulePack {
 
   /** 零 Z3 獨立重驗 ProofCertificate（含 Farkas 對偶乘子與 Ed25519 簽章） */
   async verifyCertificates(certs: AlangProofCertificate[]): Promise<AlangCertVerifyResult> {
-    return this.withReadableSpecPath(async (specPath) =>
+    return this.withLoadedSpec(async (specPath) =>
       AlangRulePack.verifyCertificatesForFile(specPath, certs, this.alangBinary),
     );
   }
@@ -1129,38 +1206,14 @@ export class AlangRulePack {
       trustPubKeyHex?: string;
     },
   ): Promise<AlangMemoryEvolutionReport> {
-    return this.withReadableSpecPath(async (oldSpecPath) => {
-      let tempDir: string | undefined;
-      try {
-        const ensureTempDir = async (): Promise<string> => {
-          if (!tempDir) {
-            tempDir = await mkdtemp(join(tmpdir(), 'state-loop-evolve-'));
-          }
-          return tempDir;
-        };
-        let newSpecPath: string;
-        if (nextPackOrSource instanceof AlangRulePack) {
-          try {
-            await readFile(nextPackOrSource.specPath, 'utf8');
-            newSpecPath = nextPackOrSource.specPath;
-          } catch {
-            const dir = await ensureTempDir();
-            newSpecPath = join(dir, 'next.alang');
-            await writeFile(newSpecPath, nextPackOrSource.source, 'utf8');
-          }
-        } else {
-          const dir = await ensureTempDir();
-          newSpecPath = join(dir, 'next.alang');
-          await writeFile(newSpecPath, nextPackOrSource, 'utf8');
-        }
-
+    return this.withLoadedSpec((oldSpecPath) =>
+      withNextSpec(nextPackOrSource, async (newSpecPath) => {
         const args = ['memory', 'evolve', '--old', oldSpecPath, '--new', newSpecPath];
         if (options?.unit) args.push('--unit', options.unit);
         if (options?.humanAuthorized) args.push('--human-authorized');
         if (options?.trustPubKeyHex) args.push('--trust-pub', options.trustPubKeyHex);
         if (options?.capabilityToken) {
-          const dir = await ensureTempDir();
-          const capPath = join(dir, 'cap_token.json');
+          const capPath = join(dirname(newSpecPath), 'cap_token.json');
           await writeFile(capPath, JSON.stringify(options.capabilityToken), 'utf8');
           args.push('--cap-token', `@${capPath}`);
         }
@@ -1175,12 +1228,8 @@ export class AlangRulePack {
             message: res.stderr || res.stdout,
           };
         }
-      } finally {
-        if (tempDir) {
-          await rm(tempDir, { recursive: true, force: true });
-        }
-      }
-    });
+      }),
+    );
   }
 
   /** 取得精簡的 A-Lang 語法說明與最小可通過範例（供內嵌 Planner 與盲測風洞即時查閱） */
@@ -1254,7 +1303,7 @@ export class AlangRulePack {
     actor?: string;
     compact?: boolean;
   }): Promise<string> {
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const args = ['lens', specPath];
       if (options?.world) args.push('--world', options.world);
       if (options?.actor) args.push('--actor', options.actor);
@@ -1275,7 +1324,7 @@ export class AlangRulePack {
     docContent: string,
     options?: { world?: string },
   ): Promise<AlangWorldDocAuditReport> {
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-doc-audit-'));
       try {
         const draftPath = join(tempDir, 'draft.md');
@@ -1300,13 +1349,25 @@ export class AlangRulePack {
     options: { unit: string; humanAuthorized?: boolean },
   ): Promise<AlangMemoryEvolutionReport> {
     const evolution = options.humanAuthorized ? 'relax' : 'tighten';
-    const expandedOld = await expandImportsForProjection(this.source, dirname(this.specPath));
-    const expandedNext = await expandImportsForProjection(nextPack.source, dirname(nextPack.specPath));
+    const expandedOld = expandImportsForProjection(this.snapshot);
+    const expandedNext = expandImportsForProjection(nextPack.snapshot);
     const unit = toEmittedUnitName(options.unit);
     const oldProj = projectRuleAsMemorySource(expandedOld, unit, 1, 'genesis', 'tighten');
     const nextProj = projectRuleAsMemorySource(expandedNext, unit, 2, 'e1', evolution);
     if (!oldProj || !nextProj) {
-      return { ok: true, unit: options.unit, classification: 'SKIPPED_NON_RULE' };
+      if (!this.catalog.rules.includes(options.unit)) {
+        return { ok: true, unit: options.unit, classification: 'SKIPPED_NON_RULE' };
+      }
+      // 是規則卻展不開（例如 .alir 檔）：內容完全相同才放行，否則無從證明沒有放寬
+      if (specSnapshotDigest(this.snapshot) === specSnapshotDigest(nextPack.snapshot)) {
+        return { ok: true, unit: options.unit, classification: 'EQUIVALENT' };
+      }
+      return {
+        ok: false,
+        unit: options.unit,
+        error_code: 'E_RULE_EVOLUTION_DENIED',
+        message: '無法比對新舊規則，只支援 .alang 原文',
+      };
     }
     const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-rule-evo-'));
     try {
@@ -1341,36 +1402,16 @@ export class AlangRulePack {
     nextPackOrSource: AlangRulePack | string,
     options?: { world?: string; humanAuthorized?: boolean },
   ): Promise<AlangWorldEvolutionReport> {
-    return this.withReadableSpecPath(async (oldSpecPath) => {
-      let tempDir: string | undefined;
-      try {
-        let newSpecPath: string;
-        if (nextPackOrSource instanceof AlangRulePack) {
-          try {
-            await readFile(nextPackOrSource.specPath, 'utf8');
-            newSpecPath = nextPackOrSource.specPath;
-          } catch {
-            tempDir = await mkdtemp(join(tmpdir(), 'state-loop-world-evo-'));
-            newSpecPath = join(tempDir, 'next.alang');
-            await writeFile(newSpecPath, nextPackOrSource.source, 'utf8');
-          }
-        } else {
-          tempDir = await mkdtemp(join(tmpdir(), 'state-loop-world-evo-'));
-          newSpecPath = join(tempDir, 'next.alang');
-          await writeFile(newSpecPath, nextPackOrSource, 'utf8');
-        }
+    return this.withLoadedSpec((oldSpecPath) =>
+      withNextSpec(nextPackOrSource, async (newSpecPath) => {
         const args = ['lens', newSpecPath];
         if (options?.world) args.push('--world', options.world);
         args.push('--evolve-from', oldSpecPath);
         if (options?.humanAuthorized) args.push('--human-authorized');
         const res = await execAlangCli(this.alangBinary, args);
         return JSON.parse(res.stdout) as AlangWorldEvolutionReport;
-      } finally {
-        if (tempDir) {
-          await rm(tempDir, { recursive: true, force: true });
-        }
-      }
-    });
+      }),
+    );
   }
 
   /**
@@ -1508,7 +1549,7 @@ export class AlangRulePack {
     otherPackOrSource: AlangRulePack | string,
     options?: { unit?: string },
   ): Promise<Record<string, unknown>> {
-    return this.withReadableSpecPath(async (specPathA) => {
+    return this.withLoadedSpec(async (specPathA) => {
       const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-merge-'));
       try {
         const specPathB = join(tempDir, 'other.alang');
@@ -1527,7 +1568,7 @@ export class AlangRulePack {
 
   /** 依觀測條件 O(1) 查詢適用之結晶記憶單元 */
   async queryMemory(observation: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-mquery-'));
       try {
         const obsPath = join(tempDir, 'obs.json');
@@ -1548,7 +1589,7 @@ export class AlangRulePack {
 
   /** 執行有界 E-Graph 同餘閉包壓縮與 MDL 跨單元原語合成 */
   async synthesizeMemory(): Promise<Record<string, unknown>> {
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const res = await execAlangCli(this.alangBinary, ['memory', 'synthesize', specPath]);
       return JSON.parse(res.stdout) as Record<string, unknown>;
     });
@@ -1558,7 +1599,7 @@ export class AlangRulePack {
   async exportConstrainedGrammar(
     format: 'gbnf' | 'lark' | 'json_schema' = 'gbnf',
   ): Promise<string> {
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const res = await execAlangCli(this.alangBinary, [
         'grammar',
         '--format',
@@ -1599,7 +1640,7 @@ export class AlangRulePack {
     capabilityToken?: CapabilityToken;
     exitZero?: boolean;
   }): Promise<Record<string, unknown>> {
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-vm-'));
       try {
         const args = ['run', specPath, '--unit', options.unit];
@@ -1641,7 +1682,7 @@ export class AlangRulePack {
   async explain(options?: { z3?: boolean; strict?: boolean }): Promise<string> {
     const useZ3 = options?.z3 ?? true;
     const useStrict = options?.strict ?? true;
-    return this.withReadableSpecPath(async (specPath) => {
+    return this.withLoadedSpec(async (specPath) => {
       const args = ['explain', specPath];
       if (useZ3) args.push('--z3');
       if (useStrict) args.push('--strict');
@@ -1975,36 +2016,30 @@ export class AlangCASClient {
       capabilityToken?: CapabilityToken;
     },
   ): Promise<CASCommitReceipt> {
+    if (specPathOrPack instanceof AlangRulePack) {
+      return specPathOrPack.withLoadedSpec((specPath) => this.commitFile(specPath, options));
+    }
+    return this.commitFile(resolve(specPathOrPack), options);
+  }
+
+  private async commitFile(
+    specPath: string,
+    options?: {
+      author?: string;
+      humanAuthorized?: boolean;
+      privKeyHex?: string;
+      capabilityToken?: CapabilityToken;
+    },
+  ): Promise<CASCommitReceipt> {
     let tempDir: string | undefined;
     try {
-      const ensureTempDir = async (): Promise<string> => {
-        if (!tempDir) {
-          tempDir = await mkdtemp(join(tmpdir(), 'state-loop-cas-commit-'));
-        }
-        return tempDir;
-      };
-      let specPath: string;
-      if (specPathOrPack instanceof AlangRulePack) {
-        try {
-          await readFile(specPathOrPack.getSpecPath(), 'utf8');
-          specPath = specPathOrPack.getSpecPath();
-        } catch {
-          const dir = await ensureTempDir();
-          const safePackName = specPathOrPack.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'spec';
-          specPath = join(dir, `${safePackName}.alang`);
-          await writeFile(specPath, specPathOrPack.source, 'utf8');
-        }
-      } else {
-        specPath = resolve(specPathOrPack);
-      }
-
       const args = ['cas', 'commit', '--store', this.storeDir, '--file', specPath];
       if (options?.author) args.push('--author', options.author);
       if (options?.humanAuthorized) args.push('--human-authorized');
       if (options?.privKeyHex) args.push('--priv', options.privKeyHex);
       if (options?.capabilityToken) {
-        const dir = await ensureTempDir();
-        const capPath = join(dir, 'cap_token.json');
+        tempDir = await mkdtemp(join(tmpdir(), 'state-loop-cas-commit-'));
+        const capPath = join(tempDir, 'cap_token.json');
         await writeFile(capPath, JSON.stringify(options.capabilityToken), 'utf8');
         args.push('--cap-token', `@${capPath}`);
       }
