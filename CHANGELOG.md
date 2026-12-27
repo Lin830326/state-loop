@@ -4,7 +4,9 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
-## [Unreleased]
+## [0.10.1] - 2026-12-27
+
+Fixes two defects in 0.10.0 and earlier: undoing one entity could change others, and a transform could end the host process by using up memory. The database file format is unchanged.
 
 ### Security
 
