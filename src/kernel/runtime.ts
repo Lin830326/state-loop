@@ -3,7 +3,8 @@ import { existsSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import vm from 'node:vm';
 import { types as utilTypes } from 'node:util';
-import { Worker } from 'node:worker_threads';
+import { hasOwnProcess, startSandboxWorker, takeSandboxSlot } from './sandbox-process.ts';
+import type { SandboxWorker } from './sandbox-process.ts';
 import type { RuntimeLimits } from './types.ts';
 
 /** 雙 Sandbox 共存降級策略：預設 fail_closed，僅於外層已具容器/OS 沙盒且封鎖 Worker 時由呼叫端顯式開啟降級 */
@@ -1195,13 +1196,13 @@ const PERMISSION_PROBE_SCRIPT = `
 'use strict';
 const { parentPort } = require('node:worker_threads');
 const perm = process.permission;
-parentPort.postMessage({
+parentPort.once('message', () => parentPort.postMessage({
   enforced: Boolean(perm),
   fsRead: perm ? perm.has('fs.read') : true,
   fsWrite: perm ? perm.has('fs.write') : true,
   child: perm ? perm.has('child') : true,
   worker: perm ? perm.has('worker') : true,
-});
+}));
 `;
 
 /** 解析生效之雙 Sandbox 降級策略（預設嚴格 fail_closed，僅顯式設定或環境變數明示時啟用降級） */
@@ -1575,12 +1576,13 @@ function executeInLockedVmFallback<TState = unknown>(input: {
  * 探測隔離 Worker 是否確實啟用 Node Permission Model（--permission）且零權限。
  */
 export async function probeRuntimePermissionModel(): Promise<RuntimePermissionProbe> {
-  const worker = new Worker(PERMISSION_PROBE_SCRIPT, {
-    eval: true,
-    execArgv: getNodePermissionExecArgv(),
-  });
+  return (await probeSandboxWorker()).permission;
+}
+
+async function probeSandboxWorker(): Promise<{ permission: RuntimePermissionProbe; ownProcess: boolean }> {
+  const worker = await startSandboxWorker(PERMISSION_PROBE_SCRIPT, { execArgv: getNodePermissionExecArgv() });
   try {
-    return await new Promise<RuntimePermissionProbe>((resolvePromise, rejectPromise) => {
+    const permission = await new Promise<RuntimePermissionProbe>((resolvePromise, rejectPromise) => {
       worker.once('message', (msg: RuntimePermissionProbe) => resolvePromise(msg));
       worker.once('error', (err: Error) => rejectPromise(err));
       worker.once('exit', (code: number) => {
@@ -1588,7 +1590,9 @@ export async function probeRuntimePermissionModel(): Promise<RuntimePermissionPr
           rejectPromise(new Error(`權限探測執行緒異常結束（exitCode=${code}）`));
         }
       });
+      worker.postMessage({});
     });
+    return { permission, ownProcess: hasOwnProcess(worker) };
   } finally {
     await worker.terminate();
   }
@@ -1654,14 +1658,20 @@ export async function probeSandboxCoexistence(
       throw simErr;
     }
 
-    const probe = await Promise.race<RuntimePermissionProbe>([
-      probeRuntimePermissionModel(),
+    const { permission: probe, ownProcess } = await Promise.race([
+      probeSandboxWorker(),
       new Promise<never>((_, rejectPromise) => {
         timer = setTimeout(() => {
           rejectPromise(new Error(`雙 Sandbox 探測逾時（超過 ${timeoutMs}ms）`));
         }, timeoutMs);
       }),
     ]);
+
+    if (!ownProcess) {
+      diagnostics.push(
+        '目前環境無法為沙盒開子行程（外層 --permission 未給 --allow-child-process、系統禁止，或執行檔不是 node），沙盒 Worker 與宿主同行程：能力隔離不變，但轉換用光記憶體時可能中止宿主行程。',
+      );
+    }
 
     const zeroPriv = Boolean(
       probe.enforced && !probe.fsRead && !probe.fsWrite && !probe.child && !probe.worker,
@@ -1742,14 +1752,14 @@ interface WorkerResponsePayload {
 }
 
 interface PooledWorkerEntry {
-  worker: Worker;
+  worker: SandboxWorker;
   maxMemoryMb: number;
   busy: boolean;
   dead: boolean;
 }
 
 /**
- * 預熱常駐零能力執行緒池（ZeroCapabilityWorkerPool）：
+ * 預熱常駐零能力執行緒池（ZeroCapabilityWorkerPool），每個 Worker 各在自己的子行程（見 sandbox-process.ts）：
  *   - 依 maxMemoryMb 分桶隔離，閒置 Worker 一律 `unref()` 確保測試與 CLI 結束時進程自然乾淨退出
  *   - 超時（DoS 無窮迴圈）或觸發 V8 OOM 時立刻終止該 Worker 並剔除，不影響主程序與其他任務
  */
@@ -1777,10 +1787,9 @@ export class ZeroCapabilityWorkerPool {
     if (lruIdx !== -1) this.idleLru.splice(lruIdx, 1);
   }
 
-  private spawnWorker(heapMb: number): PooledWorkerEntry {
+  private async spawnWorker(heapMb: number): Promise<PooledWorkerEntry> {
     const bucketMb = workerHeapBucket(heapMb);
-    const worker = new Worker(POOLED_ISOLATED_WORKER_SCRIPT, {
-      eval: true,
+    const worker = await startSandboxWorker(POOLED_ISOLATED_WORKER_SCRIPT, {
       execArgv: getNodePermissionExecArgv(),
       resourceLimits: {
         maxOldGenerationSizeMb: bucketMb,
@@ -1801,7 +1810,7 @@ export class ZeroCapabilityWorkerPool {
     return entry;
   }
 
-  private acquire(heapMb: number): PooledWorkerEntry {
+  private async acquire(heapMb: number): Promise<PooledWorkerEntry> {
     const bucketMb = workerHeapBucket(heapMb);
     const bucket = this.idleBuckets.get(bucketMb);
     while (bucket && bucket.length > 0) {
@@ -1869,6 +1878,7 @@ export class ZeroCapabilityWorkerPool {
     const reqId = ++this.reqSeq;
     const fallbackMode = resolveSandboxFallbackMode(request.limits?.fallbackMode);
 
+    const releaseSlot = await takeSandboxSlot();
     let entry: PooledWorkerEntry;
     try {
       if (request.simulateOuterBlocksWorker) {
@@ -1878,8 +1888,9 @@ export class ZeroCapabilityWorkerPool {
         simErr.code = 'ERR_ACCESS_DENIED';
         throw simErr;
       }
-      entry = this.acquire(heapMb);
+      entry = await this.acquire(heapMb);
     } catch (spawnErr) {
+      releaseSlot();
       if (isOuterSandboxWorkerBlockError(spawnErr)) {
         if (fallbackMode === 'vm_isolated_fallback') {
           return executeInLockedVmFallback<TState>({
@@ -2029,6 +2040,7 @@ export class ZeroCapabilityWorkerPool {
       } else {
         this.release(entry);
       }
+      releaseSlot();
     }
   }
 
@@ -2044,7 +2056,8 @@ export class ZeroCapabilityWorkerPool {
   }
 }
 
-const DEFAULT_WORKER_POOL = new ZeroCapabilityWorkerPool(4);
+// 每個閒置 Worker 占一個行程，總數也壓在 4
+const DEFAULT_WORKER_POOL = new ZeroCapabilityWorkerPool(4, 4);
 
 /** 主動關閉全域預熱零能力 Worker 池（一般情況閒置 Worker 已 unref，無須手動呼叫） */
 export async function shutdownZeroCapabilityPool(): Promise<void> {

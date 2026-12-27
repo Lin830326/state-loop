@@ -6,12 +6,24 @@ All notable changes to **State-Loop** are documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- A transform can no longer abort the host process by using up memory. In 0.10.0 and earlier, code such as `new Array(2**27).fill(0)`, or a plain loop of `push` or `Map.set`, ended the whole Node process with `JavaScript heap out of memory` (exit code 134). A worker's `resourceLimits` only ask it to stop, and built-in operations do not check for that while they allocate. Each sandbox worker now runs in its own child process, so only that process ends: the call fails with `RUNTIME_MEMORY_LIMIT_EXCEEDED` and the kernel keeps working. This covers `evolveState`, `fulfill`, regression runs, read-only tools, SSI transforms and the runner.
+- **Not covered:** where the host cannot start child processes (an outer `--permission` without `--allow-child-process`, an operating system rule, or an executable that is not `node`, such as Electron), the worker stays in the host process as before, and `probeSandboxCoexistence` / `sl_probe_sandbox` says so in `diagnostics`. `vm_isolated_fallback` also still runs in the host process.
+
 ### Fixed
+
 - With a remote state driver that serves several entities (each with its own version numbers), undoing one entity affected the others. `undo()` could restore the wrong version, because it followed rollback records of another entity or tenant. `undo()` and `rollbackTo()` marked transactions of other entities of the same tenant as rolled back, cancelled their pending outside actions and compensated the delivered ones, for example with a refund. When a rollback could not be recorded, the next undo of another entity could complete that one instead of its own. Each commit and rollback now records which entity it wrote (`entityKey`), and a rollback touches only that entity. The database schema is unchanged.
 
 ### Changed
+
 - State drivers can declare `entityId` (also an option of `HttpStateDriver`): a function of the actor when the driver serves several entities, or a fixed string when the whole domain is one entity. Without it, drivers that keep their own history are one entity, and other drivers are told apart by `actor.rlsScope`. Set it if your host selects the data by anything else, such as `userId`.
 - `undo()` and `rollbackTo()` throw `E_ROLLBACK_ENTITY_AMBIGUOUS`, before anything changes, when the range contains a transaction that may belong to another entity. With a remote driver this includes every change committed before this version, and changes that users with a different `rlsScope` made to the same entity. If the domain is one entity, set `entityId` to a fixed string: undo then works as before, also for old records.
+- The first transform, and the first one after a timeout or memory failure, takes longer because a process has to start: about 190 ms instead of 35 ms on the Windows test machine. Reused sandboxes are as fast as before (about 3 ms). Start-up does not count toward `timeoutMs`.
+- Each sandbox process uses about 70 MB. At most 4 stay idle per pool, and at most as many as there are CPU cores (minimum 4) run at once; further calls wait, and the wait does not count toward `timeoutMs`. Sandbox processes end together with the host.
+- With an outer `--permission` that allows child processes but not workers, transforms now run instead of failing with `RUNTIME_OUTER_SANDBOX_CONFLICT`.
+
+---
 
 ## [0.10.0] - 2026-12-25
 
