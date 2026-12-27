@@ -10,6 +10,7 @@ import {
   shutdownSSIRuntimePool,
 } from '../src/index.ts';
 import type { VeteranLesson } from '../src/index.ts';
+import { synthesizeHardenedAlangSource } from '../src/kernel/lesson-distiller.ts';
 import { createStateLoopMcpServer } from '../src/mcp/server.ts';
 
 after(async () => {
@@ -26,7 +27,7 @@ const INITIAL_SPEC = `(module "distill_arena")
   (invariant (<= lead_days 14) "E_LEAD_CEILING"))
 (world arena_world
   (epoch 1)
-  (parent "e0")
+  (parent_hash "e0")
   (entity agent_a (kind Agent) (attr status "active"))
   (thread sla_check (status active) (must_resolve_by 5))
   (forbid "不可未授權調高上限" "E_NO_HIKE" (keywords "調高上限")))`;
@@ -221,4 +222,23 @@ test('P3-1 安全閘門：自動過濾 EQUIVALENT_NOOP、攔截 SELF_UNSAT 矛�
   } finally {
     await basePack.dispose();
   }
+});
+
+test('蒸餾更新 world 時，新舊兩種寫法的上一版雜湊都會前進，且一律寫成 parent_hash', () => {
+  const forbid = {
+    kind: 'world_forbid' as const,
+    summary: '不可跳過複核',
+    errorCode: 'E_NO_SKIP',
+    keywords: ['跳過複核'],
+    sourceHits: 1,
+  };
+  const spec = (parentClause: string) =>
+    `(module "w")\n(world ops\n  (epoch 3)\n  ${parentClause}\n  (entity a (kind Agent) (attr status "active")))`;
+  for (const parentClause of ['(parent_hash "e2")', '(parent "e2")']) {
+    const { source } = synthesizeHardenedAlangSource(spec(parentClause), [forbid]);
+    assert.match(source, /\(epoch 4\)\s+\(parent_hash "e3"\)/);
+    assert.doesNotMatch(source, /\(parent "|"e2"/);
+  }
+  const { source } = synthesizeHardenedAlangSource(undefined, [forbid]);
+  assert.match(source, /\(epoch 1\)\s+\(parent_hash "genesis"\)/);
 });

@@ -738,7 +738,7 @@ async function runDirectCurveArm(
 const CURVE_POLICY_V1_ALANG = `(module "curve_policy_v1")
 (memory cap_policy
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (total_cents (int 0 5000000)) (approved bool) (discount_pct (int 0 100)))
   (invariant (<= discount_pct 25) "E_DISCOUNT_EXCEEDED")
@@ -747,7 +747,7 @@ const CURVE_POLICY_V1_ALANG = `(module "curve_policy_v1")
 const CURVE_POLICY_V2_ALANG = `(module "curve_policy_v2")
 (memory cap_policy
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (total_cents (int 0 5000000)) (approved bool) (discount_pct (int 0 100)))
   (invariant (<= discount_pct 15) "E_DISCOUNT_EXCEEDED")

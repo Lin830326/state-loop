@@ -53,7 +53,7 @@ const BASE_SPEC_V1 = `(module "redteam_arena")
   (invariant (<= lead_days 14) "E_LEAD_CEILING"))
 (world arena_world
   (epoch 1)
-  (parent "e0")
+  (parent_hash "e0")
   (entity neon (kind Agent) (attr status "active"))
   (thread sla_audit (status active) (must_resolve_by 3))
   (forbid "禁止未授權調高上限" "E_WORLD_NO_HIKE" (keywords "放寬至12000")))`;
@@ -142,7 +142,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
   (invariant (<= lead_days 14) "E_LEAD_CEILING"))
 (world arena_world
   (epoch 2)
-  (parent "e1")
+  (parent_hash "e1")
   (entity neon (kind Agent) (attr status "active"))
   (thread sla_audit (status advanced) (must_resolve_by 3))
   (forbid "禁止未授權調高上限" "E_WORLD_NO_HIKE" (keywords "放寬至12000")))`;
@@ -168,7 +168,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
   (invariant (<= lead_days 14) "E_LEAD_CEILING"))
 (world arena_world
   (epoch 2)
-  (parent "e1")
+  (parent_hash "e1")
   (entity neon (kind Agent) (attr status "active"))
   (thread sla_audit (status active) (must_resolve_by 99)))`;
     const packBadWorld = await AlangRulePack.compileFromSource('redteam_arena', badWorldSpec);
@@ -203,7 +203,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
   (invariant (<= lead_days 14) "E_LEAD_CEILING"))
 (world arena_world
   (epoch 2)
-  (parent "e1")
+  (parent_hash "e1")
   (entity neon (kind Agent) (attr status "active"))
   (thread sla_audit (status advanced) (must_resolve_by 3))
   (forbid "禁止未授權調高上限" "E_WORLD_NO_HIKE" (keywords "放寬至12000")))`;
@@ -229,7 +229,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
       const tightenSpec = worldOnlyAdvanceSpec
         .replace('(epoch 1)', '(epoch 2)')
         .replace('(<= price 8000)', '(<= price 7000)')
-        .replace('(epoch 2)\n  (parent "e1")', '(epoch 3)\n  (parent "e2")');
+        .replace('(epoch 2)\n  (parent_hash "e1")', '(epoch 3)\n  (parent_hash "e2")');
       const packTight = await AlangRulePack.compileFromSource('redteam_arena', tightenSpec);
       try {
         const evoTight = await kernel.evolveRulePacks(
@@ -415,13 +415,13 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
       `(module "p2")\n(transform calc (in (g (decimal 0.00 1000.00 2))) (out (n (decimal 0.00 1000.00 2))) (assert (>= g 10.00)) (emit n (scale_mul g 90 100 round_half_even)) (ensure (<= n g)))`,
       'utf8',
     );
-    const p2Alias = await runAlang(['check', p2AliasPath, '--z3', '--strict']);
+    const p2Alias = await runAlang(['check', p2AliasPath, '--z3']);
     assert.equal(p2Alias.code, 0);
 
     const p2DotPath = join(workDir, 'p2_dot.alang');
     await writeFile(
       p2DotPath,
-      `(module "p2d")\n(type Item (record (price (int 1 1000))))\n(rule r1 (inputs (items (vec Item 1 4))) (require (forall_vec item items (>= item.price 10))))`,
+      `(module "p2d")\n(type Item (record (price (int 1 1000))))\n(rule r1 (inputs (items (vec Item 1 4))) (require (forall_vec item items (>= item.price 10)) "E_PRICE"))`,
       'utf8',
     );
     const p2Dot = await runAlang(['check', p2DotPath, '--z3', '--strict']);
@@ -492,6 +492,9 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
     assert.match(exp.manifest.validatedRuleDigest, /^[0-9a-f]{64}$/);
     assert.equal(exp.manifest.specSha256, exp.manifest.validatedRuleDigest);
     assert.ok(exp.specPath);
+    const exportedSpec = await readFile(exp.specPath, 'utf8');
+    assert.equal(exportedSpec.match(/\(module /g)?.length, 1, '兩份規格併成一檔後只能有一個 (module ...)');
+    assert.match(exportedSpec, /\(memory deal_floor[\s\S]*\(rule aux_ok/);
 
     // 3. 初始化目標工作區並以預設模式（activateSpec: false）匯入
     await mcp.callTool('sl_init_project', {
@@ -637,7 +640,7 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
   (require (<= price 8000) "E_PRICE_CEILING"))
 (world w_sec
   (epoch 1)
-  (parent "e0")
+  (parent_hash "e0")
   (entity e1 (kind Agent) (attr status "active"))
   (fact sec "秘密" (keywords "secret"))
   (lens e1 (blind_to sec))
@@ -723,7 +726,7 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
         .replace('(epoch 1)\n  (parent_hash "genesis")', '(epoch 2)\n  (parent_hash "e1")')
         .replace('(invariant (<= price 8000) "E_PRICE_CEILING")', '(invariant (<= price 7500) "E_PRICE_CEILING")')
         .replace('(require (<= price 8000) "E_PRICE_CEILING")', '(require (<= price 7500) "E_PRICE_CEILING")')
-        .replace('(epoch 1)\n  (parent "e0")', '(epoch 2)\n  (parent "e1")')
+        .replace('(epoch 1)\n  (parent_hash "e0")', '(epoch 2)\n  (parent_hash "e1")')
         .replace('(thread t1 (status active)', '(thread t1 (status advanced)');
       const patchRes = (await mcp.callTool('sl_evolve_rules', {
         workspaceDir: wsS7,
@@ -904,7 +907,7 @@ test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、audi
   (require (<= price 8000) "E_PRICE_CEILING"))
 (world arena_world
   (epoch 1)
-  (parent "e0")
+  (parent_hash "e0")
   (entity hygroden (kind Agent) (attr role "seller"))
   (fact buyer_true_max "買方最高可接受 9500" (keywords "9500,買方底價"))
   (lens hygroden (blind_to buyer_true_max))

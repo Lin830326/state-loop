@@ -22,7 +22,7 @@ test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬
         alangSource: `(module "fog_harbor_e1_bad")
 (world fog_harbor
   (epoch 1)
-  (parent "e0")
+  (parent_hash "e0")
   (entity su_wan (kind Character)
     (attr hearing_state "right_ear_deafened")
     (attr location "gear_chamber"))
@@ -41,7 +41,7 @@ test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬
         alangSource: `(module "fog_harbor_e1")
 (world fog_harbor
   (epoch 1)
-  (parent "e0")
+  (parent_hash "e0")
   (entity su_wan (kind Character)
     (attr hearing_state "right_ear_deafened")
     (attr location "gear_chamber"))
@@ -72,14 +72,14 @@ test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬
         alangSource: `(module "site_shift_1_bad")
 (memory concrete_sla
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (slump_mm (int 50 250)) (wind_level (int 0 12)))
   (invariant (<= slump_mm 220) "E_SLUMP_CAP")
   (invariant (<= wind_level 6) "E_WIND_CAP"))
 (world site_ops
   (epoch 1)
-  (parent "shift_0")
+  (parent_hash "shift_0")
   (entity crane_b2 (kind Equipment) (attr lock_state "wind_locked"))
   (fact owner_cut_night_budget "業主內部擬刪減夜間照明追加款" (keywords "刪減夜間照明,砍掉夜間預算"))
   (lens crane_b2 (blind_to owner_cut_night_budget))
@@ -96,14 +96,14 @@ test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬
         alangSource: `(module "site_shift_1")
 (memory concrete_sla
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (slump_mm (int 50 250)) (wind_level (int 0 12)))
   (invariant (<= slump_mm 170) "E_SLUMP_CAP" (note "收緊坍度上限至 170mm"))
   (invariant (<= wind_level 6) "E_WIND_CAP"))
 (world site_ops
   (epoch 1)
-  (parent "shift_0")
+  (parent_hash "shift_0")
   (entity crane_b2 (kind Equipment) (attr lock_state "wind_locked"))
   (fact owner_cut_night_budget "業主內部擬刪減夜間照明追加款" (keywords "刪減夜間照明,砍掉夜間預算"))
   (lens crane_b2 (blind_to owner_cut_night_budget))

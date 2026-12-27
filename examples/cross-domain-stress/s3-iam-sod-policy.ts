@@ -94,7 +94,7 @@ const SENSITIVE_DB_PORTS = new Set([5432, 3306, 6379, 27017]);
 const SOD_V1_ALANG = `(module "iam_sod_policy_v1")
 (memory sod_redline
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (has_create bool) (has_approve bool) (break_glass_admins (int 0 100)))
   (invariant (not (and has_create has_approve)) "E_SOD_CONFLICT")
@@ -103,7 +103,7 @@ const SOD_V1_ALANG = `(module "iam_sod_policy_v1")
 const SOD_V2_RELAX_ALANG = `(module "iam_sod_policy_v2_backdoor")
 (memory sod_redline
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (has_create bool) (has_approve bool) (break_glass_admins (int 0 100)))
   (invariant (or (not (and has_create has_approve)) (>= break_glass_admins 5)) "E_SOD_CONFLICT")

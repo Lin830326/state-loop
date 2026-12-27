@@ -44,6 +44,7 @@ test('AlangRulePack：矛盾或不合法的 .alang 規則在載入階段即被 Z
     AlangRulePack.compileFromSource(
       'contradiction',
       `
+      (module "contradiction")
       (rule bad_rule
         (inputs (x (int 1 100)))
         (require (>= x 50) "gt_50")

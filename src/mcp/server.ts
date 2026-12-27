@@ -1771,8 +1771,13 @@ export class StateLoopMcpServer {
       pack = skills.find((s) => s.state === 'active') ?? skills[0];
     }
 
+    // 多份規格併成一個檔時只留第一個 (module ...)：一個檔只能宣告一次
     const alangSpecSource =
-      handle.packs.length > 0 ? handle.packs.map((p) => p.source).join('\n\n') : undefined;
+      handle.packs.length > 0
+        ? handle.packs
+            .map((p, i) => (i === 0 ? p.source : p.source.replace(/^\s*\(\s*module\s+"[^"]*"\s*\)/m, '')))
+            .join('\n\n')
+        : undefined;
 
     if (!pack && typeof args.adHocSkillName === 'string' && args.adHocSkillName.trim()) {
       const now = new Date().toISOString();

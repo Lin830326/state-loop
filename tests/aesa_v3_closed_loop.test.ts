@@ -30,7 +30,7 @@ interface InvoiceLedgerState {
 const POLICY_V1 = `(module "closed_loop_policy_v1")
 (memory invoice_cap
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (amount (int 0 1000000)))
   (invariant (<= amount 100000) "E_AMOUNT_CAP"))
@@ -41,7 +41,7 @@ const POLICY_V1 = `(module "closed_loop_policy_v1")
 const POLICY_V2_TIGHT = `(module "closed_loop_policy_v2")
 (memory invoice_cap
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (amount (int 0 1000000)))
   (invariant (<= amount 50000) "E_AMOUNT_CAP"))
@@ -848,7 +848,7 @@ test('防呆改進：compileFromFile 自動取 (module "...") 觸發跨檔 Z3 �
   const v1Src = `(module "shared_invoice_policy")
 (memory invoice_cap
   (epoch 1)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (amount (int 0 1000000)))
   (invariant (<= amount 100000) "E_AMOUNT_CAP"))`;
@@ -856,7 +856,7 @@ test('防呆改進：compileFromFile 自動取 (module "...") 觸發跨檔 Z3 �
   const v2RelaxSrc = `(module "shared_invoice_policy")
 (memory invoice_cap
   (epoch 2)
-  (parent "genesis")
+  (parent_hash "genesis")
   (evolution tighten)
   (inputs (amount (int 0 1000000)))
   (invariant (<= amount 300000) "E_AMOUNT_CAP"))`;

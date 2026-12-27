@@ -314,7 +314,7 @@ function serializeSExprNode(node: SExprNode): string {
 
 /**
  * 萃取 `(world ...)` 內的安全紅線契約子句：
- * 剝除純敘事進度（`epoch`、`parent`、`thread`，以及 `handoff` 內的 `target`/`goal`/`must_advance`），
+ * 剝除純敘事進度（`epoch`、`parent_hash`（舊寫法 `parent`）、`thread`，以及 `handoff` 內的 `target`/`goal`/`must_advance`），
  * 完整保留 `entity`、`fact`、`lens`、`forbid`、`forbid_leak`、`must_keep` 等安全紅線，
  * 讓正常推進章節/伏筆不誤觸 probation，同時刪改視角盲區或禁令仍會改變契約雜湊。
  */
@@ -324,7 +324,7 @@ function sanitizeWorldFormForContractDigest(worldForm: SExprNode[]): SExprNode[]
     const clause = worldForm[i];
     if (!Array.isArray(clause) || clause.length === 0 || typeof clause[0] !== 'string') continue;
     const head = clause[0];
-    if (head === 'epoch' || head === 'parent' || head === 'thread') continue;
+    if (head === 'epoch' || head === 'parent_hash' || head === 'parent' || head === 'thread') continue;
     if (head === 'handoff') {
       const keptHandoff: SExprNode[] = [clause[0]];
       for (let j = 2; j < clause.length; j += 1) {
@@ -434,15 +434,49 @@ async function isSubPathWithin(baseDir: string, targetPath: string): Promise<boo
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-async function expandImportsForProjection(
+/** 單元名稱在編譯產物裡的寫法：命名空間 `shared.cap_guard` → `shared__cap_guard` */
+function toEmittedUnitName(unitName: string): string {
+  return unitName.replaceAll('.', '__');
+}
+
+/** 取出 `(import "./x.alang" ... (as shared))` 的命名空間；沒有就回 undefined */
+function importNamespace(form: SExprNode[]): string | undefined {
+  const clause = form.find((c): c is SExprNode[] => Array.isArray(c) && c[0] === 'as');
+  return typeof clause?.[1] === 'string' ? clause[1] : undefined;
+}
+
+function mapAtoms(node: SExprNode, fn: (atom: string) => string): SExprNode {
+  return typeof node === 'string' ? fn(node) : node.map((child) => mapAtoms(child, fn));
+}
+
+/** 被匯入檔的型別與單元改掛到命名空間底下：`Quota` → `shared__Quota` */
+function qualifyForms(forms: SExprNode[], namespace: string): SExprNode[] {
+  const typeNames = new Set(
+    forms.filter((f) => Array.isArray(f) && f[0] === 'type').map((f) => f[1] as string),
+  );
+  return forms.map((form) => {
+    const mapped = mapAtoms(form, (a) => (typeNames.has(a) ? `${namespace}__${a}` : a));
+    if (Array.isArray(mapped) && mapped[0] !== 'type' && typeof mapped[1] === 'string') {
+      mapped[1] = `${namespace}__${mapped[1]}`;
+    }
+    return mapped;
+  });
+}
+
+async function expandImportsForProjection(source: string, baseDir: string): Promise<string> {
+  const forms = await expandImportForms(source, baseDir, new Set(), []);
+  return forms.map(serializeSExprNode).join('\n');
+}
+
+async function expandImportForms(
   source: string,
-  baseDir?: string,
-  visited = new Set<string>(),
-): Promise<string> {
-  const forms = parseSExpressions(source);
-  if (!baseDir) return source;
-  const parts: string[] = [];
-  for (const form of forms) {
+  baseDir: string,
+  visited: Set<string>,
+  ancestors: string[],
+): Promise<SExprNode[]> {
+  const parts: SExprNode[] = [];
+  const namespaces = new Set<string>();
+  for (const form of parseSExpressions(source)) {
     if (Array.isArray(form) && form.length >= 2 && form[0] === 'import') {
       const relImport = unquoteAtom(form[1]);
       if (!relImport || isAbsolute(relImport)) continue;
@@ -450,19 +484,29 @@ async function expandImportsForProjection(
       if (!(await isSubPathWithin(baseDir, candidate))) continue;
       const realCand = await realpath(candidate).catch(() => candidate);
       const visitKey = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
-      if (visited.has(visitKey)) continue;
-      visited.add(visitKey);
+      const namespace = importNamespace(form);
+      if (namespace) namespaces.add(namespace);
+      // 同一檔可掛在不同命名空間下各展開一次，但不可繞回自己的上層
+      const seen = namespace ? new Set(ancestors) : visited;
+      if (seen.has(visitKey)) continue;
+      seen.add(visitKey);
       try {
         const subSrc = stripUtf8Bom(await readFile(realCand, 'utf8'));
-        parts.push(await expandImportsForProjection(subSrc, dirname(realCand), visited));
+        const sub = await expandImportForms(subSrc, dirname(realCand), seen, [...ancestors, visitKey]);
+        parts.push(...(namespace ? qualifyForms(sub, namespace) : sub));
       } catch {
         // ignore unreadable imports here; alang build enforces strict resolution
       }
       continue;
     }
-    parts.push(serializeSExprNode(form));
+    parts.push(
+      mapAtoms(form, (a) => {
+        const dot = a.indexOf('.');
+        return dot > 0 && namespaces.has(a.slice(0, dot)) ? toEmittedUnitName(a) : a;
+      }),
+    );
   }
-  return parts.join('\n');
+  return parts;
 }
 
 function mergeCatalogs(base: AlangUnitCatalog, extra?: Partial<AlangUnitCatalog>): AlangUnitCatalog {
@@ -1258,8 +1302,9 @@ export class AlangRulePack {
     const evolution = options.humanAuthorized ? 'relax' : 'tighten';
     const expandedOld = await expandImportsForProjection(this.source, dirname(this.specPath));
     const expandedNext = await expandImportsForProjection(nextPack.source, dirname(nextPack.specPath));
-    const oldProj = projectRuleAsMemorySource(expandedOld, options.unit, 1, 'genesis', 'tighten');
-    const nextProj = projectRuleAsMemorySource(expandedNext, options.unit, 2, 'e1', evolution);
+    const unit = toEmittedUnitName(options.unit);
+    const oldProj = projectRuleAsMemorySource(expandedOld, unit, 1, 'genesis', 'tighten');
+    const nextProj = projectRuleAsMemorySource(expandedNext, unit, 2, 'e1', evolution);
     if (!oldProj || !nextProj) {
       return { ok: true, unit: options.unit, classification: 'SKIPPED_NON_RULE' };
     }
@@ -1269,7 +1314,7 @@ export class AlangRulePack {
       const newPath = join(tempDir, 'new.alang');
       await writeFile(oldPath, oldProj, 'utf8');
       await writeFile(newPath, nextProj, 'utf8');
-      const args = ['memory', 'evolve', oldPath, newPath, '--unit', options.unit];
+      const args = ['memory', 'evolve', oldPath, newPath, '--unit', unit];
       if (options.humanAuthorized) args.push('--human-authorized');
       const res = await execAlangCli(this.alangBinary, args);
       if (res.stdout.trim()) {
@@ -1617,7 +1662,7 @@ export class AlangRulePack {
 
   /** 呼叫指定 `(rule ...)` 的驗證函式 */
   checkRule(ruleName: string, input: Record<string, unknown>): { ok: boolean; errors: string[] } {
-    const fn = this.mod[`check_${ruleName}`] as AlangRuleChecker | undefined;
+    const fn = this.mod[`check_${toEmittedUnitName(ruleName)}`] as AlangRuleChecker | undefined;
     if (typeof fn !== 'function') {
       throw new Error(`A-Lang 規格 "${this.name}" 中找不到 rule "${ruleName}"`);
     }
@@ -1627,7 +1672,7 @@ export class AlangRulePack {
 
   /** 呼叫指定 `(memory ...)` 的結晶不變量驗證函式 */
   checkMemory(memoryName: string, input: Record<string, unknown>): { ok: boolean; errors: string[] } {
-    const fn = this.mod[`check_${memoryName}`] as AlangRuleChecker | undefined;
+    const fn = this.mod[`check_${toEmittedUnitName(memoryName)}`] as AlangRuleChecker | undefined;
     if (typeof fn !== 'function') {
       throw new Error(`A-Lang 規格 "${this.name}" 中找不到 memory "${memoryName}"`);
     }
@@ -1640,7 +1685,7 @@ export class AlangRulePack {
     transformName: string,
     input: Record<string, unknown>,
   ): { ok: true; value: Record<string, unknown> } | { ok: false; errors: string[] } {
-    const fn = this.mod[`transform_${transformName}`] as AlangTransformRunner | undefined;
+    const fn = this.mod[`transform_${toEmittedUnitName(transformName)}`] as AlangTransformRunner | undefined;
     if (typeof fn !== 'function') {
       throw new Error(`A-Lang 規格 "${this.name}" 中找不到 transform "${transformName}"`);
     }
@@ -1649,7 +1694,7 @@ export class AlangRulePack {
 
   /** 建立指定 `(flow ...)` 的狀態機初始上下文 */
   createFlow<TCtx = unknown>(flowName: string): TCtx {
-    const fn = this.mod[`create_${flowName}`] as (() => TCtx) | undefined;
+    const fn = this.mod[`create_${toEmittedUnitName(flowName)}`] as (() => TCtx) | undefined;
     if (typeof fn !== 'function') {
       throw new Error(`A-Lang 規格 "${this.name}" 中找不到 flow "${flowName}"`);
     }
@@ -1664,7 +1709,7 @@ export class AlangRulePack {
     ruleInputs?: Record<string, unknown>,
     options?: AlangFlowStepOptions,
   ): { ok: true; ctx: TCtx; effects: string[] } | { ok: false; error: string; ruleErrors?: string[] } {
-    const fn = this.mod[`step_${flowName}`] as
+    const fn = this.mod[`step_${toEmittedUnitName(flowName)}`] as
       | ((c: TCtx, a: string, r?: Record<string, unknown>, o?: AlangFlowStepOptions) =>
           | { ok: true; ctx: TCtx; effects: string[] }
           | { ok: false; error: string; ruleErrors?: string[] })
