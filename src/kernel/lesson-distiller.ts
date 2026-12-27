@@ -579,9 +579,10 @@ function patchWorldForm(
     currentEpoch = Number.parseInt(numStr, 10);
     return `(epoch ${currentEpoch + 1})`;
   });
-  if (/\(\s*parent\s+"[^"]*"\s*\)/.test(updated)) {
-    updated = updated.replace(/\(\s*parent\s+"[^"]*"\s*\)/, `(parent "e${currentEpoch}")`);
-  }
+  updated = updated.replace(
+    /\(\s*(?:parent_hash|parent)\s+"[^"]*"\s*\)/,
+    `(parent_hash "e${currentEpoch}")`,
+  );
   const newForbids = forbidCandidates
     .map(
       (c) =>
@@ -629,7 +630,7 @@ function buildStandaloneWorldForm(
         `  (forbid ${JSON.stringify(c.summary)} ${JSON.stringify(c.errorCode)} (keywords ${JSON.stringify(c.keywords.join(','))}))`,
     )
     .join('\n');
-  return `(world ${worldName}\n  (epoch 1)\n  (entity guard (kind Policy) (attr status "active"))\n${forbids})`;
+  return `(world ${worldName}\n  (epoch 1)\n  (parent_hash "genesis")\n  (entity guard (kind Policy) (attr status "active"))\n${forbids})`;
 }
 
 /** 根據候選規則與（選配）既有規格，合成完整、格式合法的 `.alang` 提案原始碼 */

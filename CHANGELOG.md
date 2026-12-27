@@ -4,6 +4,25 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Security
+
+- Rules imported under a namespace, `(import "./shared.alang" (sha256 "...") (as shared))`, are now compared when rule packs evolve. In 0.10.1 and earlier, loosening such a rule passed without authorization, because `shared.cap_guard` was not found and the comparison was skipped.
+
+### Fixed
+
+- `checkRule`, `checkMemory`, `runTransform`, `createFlow` and `stepFlow` find units imported under a namespace. They threw "not found" before.
+- A rule that uses a type from a namespace can be evolved. Every change to it was refused before, also a tighter one.
+- With `(parent_hash ...)` in a `world`, distilling lessons updates it, and a change that only advances the story no longer puts tools and skills on probation. Both only recognised the older `(parent ...)`.
+- `sl_export_skill` with several rule packs writes one `(module ...)` line. It wrote one per pack, and a file may declare it only once.
+
+### Changed
+
+- The specifications in this repository, and those that State-Loop generates, use the standard A-Lang spelling: `parent_hash`, a written `evolution`, and pinned imports with a namespace. A-Lang 2.4.1 and later accept it; a coming A-Lang version refuses the older spellings with `--strict`. Your own specifications keep working with A-Lang 2.4.x as they are.
+
+---
+
 ## [0.10.1] - 2026-12-27
 
 Fixes two defects in 0.10.0 and earlier: undoing one entity could change others, and a transform could end the host process by using up memory. The database file format is unchanged.

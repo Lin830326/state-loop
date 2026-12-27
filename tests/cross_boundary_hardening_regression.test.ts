@@ -30,6 +30,8 @@ const ADMIN_ACTOR: ActorContext = {
   rlsScope: {},
 };
 
+const sha256Hex = (text: string): string => createHash('sha256').update(text).digest('hex');
+
 const DEFAULT_LABEL: DualSecurityLabel = {
   integrityLevel: 'grounded',
   confidentialityClearance: {
@@ -89,7 +91,7 @@ test('CB-2：封鎖 (import ...) 越界路徑讀取，並讓合法匯入規則�
     const entryV1Path = join(subDir, 'entry_v1.alang');
     await writeFile(
       entryV1Path,
-      `(module "entry_v1")\n(import "./shared.alang")\n(rule main_guard (inputs (q Quota)) (require (>= q 1) "E_MIN"))\n`,
+      `(module "entry_v1")\n(import "./shared.alang" (sha256 "${sha256Hex(sharedV1)}") (as shared))\n(rule main_guard (inputs (q shared.Quota)) (require (>= q 1) "E_MIN"))\n`,
       'utf8',
     );
     const entryV2Path = join(subDir, 'entry_v2.alang');
@@ -102,7 +104,7 @@ test('CB-2：封鎖 (import ...) 越界路徑讀取，並讓合法匯入規則�
     const packV1 = await AlangRulePack.compileFromFile(entryV1Path);
     const packV2 = await AlangRulePack.compileFromFile(entryV2Path);
     try {
-      assert.ok(packV1.catalog.rules.includes('hidden_imported_guard'));
+      assert.ok(packV1.catalog.rules.includes('shared.hidden_imported_guard'));
       assert.ok(packV1.catalog.rules.includes('main_guard'));
 
       const kernel = new StateKernel({
@@ -112,12 +114,67 @@ test('CB-2：封鎖 (import ...) 越界路徑讀取，並讓合法匯入規則�
       });
       await assert.rejects(
         () => kernel.evolveRulePacks([packV2], [], ADMIN_ACTOR),
-        /E_RULE_ILLEGAL_DELETION|hidden_imported_guard/,
+        /E_RULE_ILLEGAL_DELETION.*shared\.hidden_imported_guard/,
       );
       kernel.close();
     } finally {
       await packV1.dispose();
       await packV2.dispose();
+    }
+  } finally {
+    await removeTempDir(rootDir);
+  }
+});
+
+test('CB-2b：掛命名空間的匯入規則可執行，未授權放寬照樣被 Z3 擋下', async () => {
+  const rootDir = await mkdtemp(join(tmpdir(), 'sl-cb-namespace-'));
+  try {
+    // entry → shared → base 兩層匯入；每一版放在各自的目錄
+    const compile = async (dirName: string, limits: { cap: number; min: number; unit: number }) => {
+      const dir = join(rootDir, dirName);
+      await mkdir(dir, { recursive: true });
+      const base = `(module "base")\n(type Unit (int 0 9))\n(rule unit_guard (inputs (u Unit)) (require (<= u ${limits.unit}) "E_UNIT"))\n`;
+      const shared = `(module "shared")\n(import "./base.alang" (sha256 "${sha256Hex(base)}") (as base))\n(type Quota (int 0 1000))\n(type Line (record (q Quota) (u base.Unit)))\n(rule cap_guard (inputs (q Quota)) (require (<= q ${limits.cap}) "E_CAP"))\n`;
+      const entry = `(module "entry")\n(import "./shared.alang" (sha256 "${sha256Hex(shared)}") (as shared))\n(rule main_guard (inputs (line shared.Line)) (require (>= (get line q) ${limits.min}) "E_MIN"))\n`;
+      await writeFile(join(dir, 'base.alang'), base, 'utf8');
+      await writeFile(join(dir, 'shared.alang'), shared, 'utf8');
+      await writeFile(join(dir, 'entry.alang'), entry, 'utf8');
+      return AlangRulePack.compileFromFile(join(dir, 'entry.alang'));
+    };
+    const v1 = await compile('v1', { cap: 500, min: 5, unit: 5 });
+    const variants: Array<[string, { cap: number; min: number; unit: number }, RegExp | null]> = [
+      ['tight', { cap: 400, min: 6, unit: 4 }, null],
+      ['loose_cap', { cap: 900, min: 5, unit: 5 }, /E_RULE_ILLEGAL_RELAXATION.*shared\.cap_guard/],
+      ['loose_unit', { cap: 500, min: 5, unit: 8 }, /E_RULE_ILLEGAL_RELAXATION.*shared\.base\.unit_guard/],
+      ['loose_min', { cap: 500, min: 1, unit: 5 }, /E_RULE_ILLEGAL_RELAXATION.*main_guard/],
+    ];
+    try {
+      assert.deepEqual([...v1.catalog.rules].sort(), [
+        'main_guard',
+        'shared.base.unit_guard',
+        'shared.cap_guard',
+      ]);
+      assert.deepEqual(v1.checkRule('shared.cap_guard', { q: 700 }), { ok: false, errors: ['E_CAP'] });
+      assert.equal(v1.checkRule('shared.base.unit_guard', { u: 5 }).ok, true);
+
+      for (const [dirName, limits, rejected] of variants) {
+        const next = await compile(dirName, limits);
+        const kernel = new StateKernel({
+          driver: new InMemoryStateDriver({ domain: 'cb-namespace', initialState: { q: 10 } }),
+          governanceMode: 'direct_tx',
+          rulePacks: [v1],
+        });
+        try {
+          const evolve = () => kernel.evolveRulePacks([next], [], ADMIN_ACTOR);
+          if (rejected) await assert.rejects(evolve, rejected);
+          else await evolve();
+        } finally {
+          kernel.close();
+          await next.dispose();
+        }
+      }
+    } finally {
+      await v1.dispose();
     }
   } finally {
     await removeTempDir(rootDir);
