@@ -32,6 +32,7 @@ export const NEEDS_ALANG: readonly string[] = [
   'tests/sandbox.test.ts',
   'tests/security_hardening_regression.test.ts',
   'tests/security_redteam_demo.test.ts',
+  'tests/spec_snapshot_compare.test.ts',
   'tests/veteran_lessons.test.ts',
 ];
 

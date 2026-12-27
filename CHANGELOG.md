@@ -9,9 +9,14 @@ All notable changes to **State-Loop** are documented in this file.
 ### Security
 
 - Rules imported under a namespace, `(import "./shared.alang" (sha256 "...") (as shared))`, are now compared when rule packs evolve. In 0.10.1 and earlier, loosening such a rule passed without authorization, because `shared.cap_guard` was not found and the comparison was skipped.
+- Rule packs are compared with the content that was loaded, including imported files. In 0.10.1 and earlier, the old version was read from disk again, so after a specification was edited in place, both sides were the new content: a looser `memory`, `world` or imported rule passed `evolveRulePacks()` and `sl_evolve_rules` without authorization. Module hashes, certificates, CAS commits and the other A-Lang commands of a loaded pack use the loaded content too.
+- Rules imported from a parent directory (`../`) are compared. A rule that cannot be compared, such as one in an `.alir` file, is refused with `E_RULE_EVOLUTION_DENIED` unless the content is identical. Both passed before.
+- Loading fails with `E_SPEC_CHANGED_WHILE_LOADING` when a specification changes while it is compiled.
+- **Not covered:** the comparison needs the running kernel. After a restart, the specification on disk is loaded as it is, so keep specification files under review or out of reach of the agent.
 
 ### Fixed
 
+- Loading an edited specification again with the same `outDir` runs the new rules. It kept running the rules of the first load, because Node caches modules by path.
 - `checkRule`, `checkMemory`, `runTransform`, `createFlow` and `stepFlow` find units imported under a namespace. They threw "not found" before.
 - A rule that uses a type from a namespace can be evolved. Every change to it was refused before, also a tighter one.
 - With `(parent_hash ...)` in a `world`, distilling lessons updates it, and a change that only advances the story no longer puts tools and skills on probation. Both only recognised the older `(parent ...)`.
