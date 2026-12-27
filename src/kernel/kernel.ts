@@ -102,6 +102,8 @@ import {
   commitOutcomeUnknown,
   compensationsOf,
   decisionRefusal,
+  entityKeyFor,
+  findUnclearRollbackTx,
   isAbandonedDispatch,
   keepRenewing,
   persistCommittedTransactionAtomically,
@@ -418,14 +420,11 @@ export class StateKernel<TState = unknown> {
   private lastCasMerkleRoot = '';
   private readonly outboxLeaseMs: number;
   private readonly leaseHolderId = `kernel-${process.pid}-${randomBytes(6).toString('hex')}`;
-  /** 驅動器已回滾但紀錄寫入失敗（無法撤回的驅動器）：下次 undo/rollback 先補寫 */
-  private pendingRollback?: {
-    tenantId: string;
-    targetVersion: number;
-    version: number;
-    restored: TState;
-    write: () => void;
-  };
+  /** 驅動器已回滾但紀錄寫入失敗（無法撤回的驅動器）：同一份資料下次 undo/rollback 先補寫 */
+  private readonly pendingRollbacks = new Map<
+    string,
+    { targetVersion: number; version: number; restored: TState; write: () => void }
+  >();
 
   constructor(options: StateKernelOptions<TState>) {
     if (options.governanceMode === 'alang_flow' && !options.flowPolicy) {
@@ -2977,10 +2976,12 @@ export class StateKernel<TState = unknown> {
   }
 
   /** 依據 SQLite/記憶體之 rollback 交易鏈推算實體版本的邏輯源版本，徹底消除 Append-Only Undo 無限乒乓 */
-  private resolveLogicalSourceVersion(physicalVersion: number): number {
+  private resolveLogicalSourceVersion(physicalVersion: number, actor: ActorContext): number {
     const rollbackTargetByVersion = new Map<number, number>();
-    const allTxs = this.store.loadTransactions<TState>(this.driver.domain);
-    for (const tx of allTxs) {
+    const entityKey = entityKeyFor(this.driver, actor);
+    for (const tx of this.store.loadTransactions<TState>(this.driver.domain)) {
+      // 每份資料各有自己的版本號：別份資料的回滾紀錄不可用來推算這一份
+      if (entityKey !== undefined && (tx.tenantId !== actor.tenantId || tx.entityKey !== entityKey)) continue;
       if (tx.mode === 'rollback' && tx.status === 'committed') {
         const target =
           typeof tx.params?.targetVersion === 'number' ? tx.params.targetVersion : undefined;
@@ -3013,7 +3014,7 @@ export class StateKernel<TState = unknown> {
     if (current <= 0) {
       throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
     }
-    const logicalCurrent = this.resolveLogicalSourceVersion(current);
+    const logicalCurrent = this.resolveLogicalSourceVersion(current, actor);
     if (logicalCurrent <= 0) {
       throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
     }
@@ -3048,6 +3049,8 @@ export class StateKernel<TState = unknown> {
     if (expectedCurrentVersion !== undefined && prevVersion !== expectedCurrentVersion) {
       throw new StaleTransactionError('rollback', expectedCurrentVersion, prevVersion);
     }
+    const entityKey = entityKeyFor(this.driver, actor);
+    if (entityKey !== undefined) this.assertRollbackEntityClear(actor, entityKey, targetVersion, prevVersion);
 
     const shared =
       this.driver instanceof SqliteStateDriver && this.driver.store === this.store
@@ -3063,6 +3066,7 @@ export class StateKernel<TState = unknown> {
         afterVersion,
         restored,
         incomingFencingToken,
+        entityKey,
       });
     };
     const cacheWritten = (): void => {
@@ -3113,7 +3117,7 @@ export class StateKernel<TState = unknown> {
         this.driver.revertUncommitted(afterVersion);
         throw err;
       }
-      this.pendingRollback = { tenantId: actor.tenantId, targetVersion, version: afterVersion, restored, write };
+      this.pendingRollbacks.set(this.pendingRollbackKey(actor), { targetVersion, version: afterVersion, restored, write });
       throw new TransactionDecisionError(
         'E_ROLLBACK_UNRECORDED',
         `狀態已回滾至 v${targetVersion} 的內容（現為 v${afterVersion}），但回滾紀錄寫入失敗。` +
@@ -3124,18 +3128,47 @@ export class StateKernel<TState = unknown> {
     return restored;
   }
 
+  /** 還原會取消或補償外部動作：分不清楚是不是同一份資料的交易時，在動到狀態之前就拒絕 */
+  private assertRollbackEntityClear(
+    actor: ActorContext,
+    entityKey: string,
+    target: number,
+    current: number,
+  ): void {
+    const unclear = findUnclearRollbackTx(
+      this.store.loadTransactions<TState>(this.driver.domain),
+      { tenantId: actor.tenantId, entityKey },
+      { target, current },
+    );
+    if (!unclear) return;
+    throw new TransactionDecisionError(
+      'E_ROLLBACK_ENTITY_AMBIGUOUS',
+      `無法從 v${current} 還原到 v${target}：v${unclear.nextVersion} 的交易 ${unclear.txId} ` +
+        (unclear.entityKey === undefined
+          ? '是舊版寫入的，沒有記下屬於哪一份資料'
+          : '以不同的 rlsScope 或 entityId 設定寫入，無法判斷是不是同一份資料') +
+        '，還原可能取消或補償到別份資料的外部動作，因此沒有執行。整個領域只有一份資料時，請把驅動器的 entityId ' +
+        '設為固定字串；有多份資料時，請設為依 actor 回傳代號的函式，之後的交易就能分辨，這筆則請在外部系統還原',
+    );
+  }
+
+  private pendingRollbackKey(actor: ActorContext): string {
+    return `${actor.tenantId}\n${entityKeyFor(this.driver, actor) ?? ''}`;
+  }
+
   /** 補寫上次未寫入的回滾紀錄；版本仍停在那次回滾時，回傳它（視為同一次操作完成） */
   private async completePendingRollback(
     actor: ActorContext,
   ): Promise<{ targetVersion: number; restored: TState } | undefined> {
-    const pending = this.pendingRollback;
-    if (!pending || pending.tenantId !== actor.tenantId) return undefined;
+    const key = this.pendingRollbackKey(actor);
+    const pending = this.pendingRollbacks.get(key);
+    if (!pending) return undefined;
     assertPermission(actor, 'state:rollback');
     // 先讀版本：讀取失敗時保留這筆，下次才不會多退一版
     const { version } = await this.resolveDriverVersion(actor);
-    if (this.pendingRollback !== pending) return undefined;
+    if (this.pendingRollbacks.get(key) !== pending) return undefined;
     pending.write();
-    this.pendingRollback = undefined;
+    this.pendingRollbacks.delete(key);
     return version === pending.version ? pending : undefined;
   }
 
@@ -3148,8 +3181,9 @@ export class StateKernel<TState = unknown> {
     afterVersion: number;
     restored: TState;
     incomingFencingToken?: number;
+    entityKey?: string;
   }): KernelTransaction<TState>[] {
-    const { actor, reason, targetVersion, prevVersion, afterVersion, restored } = input;
+    const { actor, reason, targetVersion, prevVersion, afterVersion, restored, entityKey } = input;
     const scope = `${this.driver.domain}::${actor.tenantId}`;
     const specHash = computeRulePacksDigest(this.rulePacksData);
     const rollbackFencing = this.allocateFencingTokenForCommit(
@@ -3196,11 +3230,15 @@ export class StateKernel<TState = unknown> {
       fencingToken: rollbackFencing,
       createdAt: nowRollback,
       updatedAt: nowRollback,
+      ...(entityKey === undefined ? {} : { entityKey }),
     };
     const written = [rollbackTx];
     this.store.saveTransaction(rollbackTx);
 
+    const sameEntityTxIds = new Set<string>();
     for (const tx of this.store.loadTransactions<TState>(this.driver.domain)) {
+      if (entityKey !== undefined && tx.entityKey !== entityKey) continue;
+      sameEntityTxIds.add(tx.txId);
       if (
         tx.tenantId === actor.tenantId &&
         tx.status === 'committed' &&
@@ -3220,6 +3258,7 @@ export class StateKernel<TState = unknown> {
     const compensated = new Set(effects.filter((e) => e.isCompensation).map(effectKey));
     for (const eff of effects) {
       if (eff.isCompensation || eff.version <= targetVersion || eff.version > prevVersion) continue;
+      if (entityKey !== undefined && !sameEntityTxIds.has(eff.txId)) continue;
       if (eff.status === 'pending' || eff.status === 'failed_retryable' || eff.status === 'dispatching') {
         eff.status = 'dead_letter';
         eff.lastError = 'CANCELLED_BY_FENCED_ROLLBACK';
@@ -3765,6 +3804,7 @@ export class StateKernel<TState = unknown> {
     }
 
     const targetVersion = currentVersion + 1;
+    const entityKey = entityKeyFor(this.driver, actor);
     const specHash = computeRulePacksDigest(this.rulePacksData);
     const now = new Date().toISOString();
     // 提交途中任一步失敗時，事務物件須回到提交前的樣子，才能安全重試
@@ -3868,6 +3908,7 @@ export class StateKernel<TState = unknown> {
           if (this.lastCasMerkleRoot) {
             tx.casMerkleRoot = this.lastCasMerkleRoot;
           }
+          if (entityKey !== undefined) tx.entityKey = entityKey;
           tx.status = 'committed';
           tx.updatedAt = now;
 

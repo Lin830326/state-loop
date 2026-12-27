@@ -4,6 +4,15 @@ All notable changes to **State-Loop** are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- With a remote state driver that serves several entities (each with its own version numbers), undoing one entity affected the others. `undo()` could restore the wrong version, because it followed rollback records of another entity or tenant. `undo()` and `rollbackTo()` marked transactions of other entities of the same tenant as rolled back, cancelled their pending outside actions and compensated the delivered ones, for example with a refund. When a rollback could not be recorded, the next undo of another entity could complete that one instead of its own. Each commit and rollback now records which entity it wrote (`entityKey`), and a rollback touches only that entity. The database schema is unchanged.
+
+### Changed
+- State drivers can declare `entityId` (also an option of `HttpStateDriver`): a function of the actor when the driver serves several entities, or a fixed string when the whole domain is one entity. Without it, drivers that keep their own history are one entity, and other drivers are told apart by `actor.rlsScope`. Set it if your host selects the data by anything else, such as `userId`.
+- `undo()` and `rollbackTo()` throw `E_ROLLBACK_ENTITY_AMBIGUOUS`, before anything changes, when the range contains a transaction that may belong to another entity. With a remote driver this includes every change committed before this version, and changes that users with a different `rlsScope` made to the same entity. If the domain is one entity, set `entityId` to a fixed string: undo then works as before, also for old records.
+
 ## [0.10.0] - 2026-12-25
 
 Fixes defects that could run an outside action twice, lose a committed change, or skip a permission prompt. Several fixes change an API. Each change fails with an error code instead of silently behaving differently.

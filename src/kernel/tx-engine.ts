@@ -1,9 +1,11 @@
+import { computeCanonicalDigest } from './ssi-runtime.ts';
 import type { KernelStore } from './store.ts';
-import type {
-  FencingWatermarkRecord,
-  KernelTransaction,
-  OutboxEffectRecord,
-  StateDriver,
+import {
+  InMemoryStateDriver,
+  type FencingWatermarkRecord,
+  type KernelTransaction,
+  type OutboxEffectRecord,
+  type StateDriver,
 } from './types.ts';
 import type { ActorContext } from '../core/types.ts';
 
@@ -87,6 +89,54 @@ export const commitOutcomeUnknown = (tx: KernelTransaction<unknown>, headVersion
   (headVersion === tx.baseVersion
     ? `狀態目前仍是 v${headVersion}，但那次提交可能稍後才生效。請先向外部系統確認，再決定要不要重新提出`
     : `狀態已由 v${tx.baseVersion} 前進到 v${headVersion}，可能已包含這筆變更。請核對目前狀態；若沒有包含，請重新提出一筆`);
+
+const DECLARED_ENTITY = 'id:';
+
+/** 這位操作者讀寫的是哪一份資料；undefined 代表整個領域共用同一串版本號 */
+export function entityKeyFor(driver: StateDriver<unknown>, actor: ActorContext): string | undefined {
+  const { entityId } = driver;
+  if (typeof entityId === 'string') return undefined;
+  if (typeof entityId === 'function') {
+    const declared = entityId.call(driver, actor);
+    if (typeof declared === 'string' && declared.trim()) return DECLARED_ENTITY + declared.trim();
+  } else if (
+    (driver as { storeBackedVersions?: boolean }).storeBackedVersions === true ||
+    driver instanceof InMemoryStateDriver ||
+    // getVersionState 只認版本號：查得到就代表整個領域只有一串版本
+    driver.getVersionState(driver.getCurrentVersion()) !== undefined
+  ) {
+    return undefined;
+  }
+  // 先轉成 JSON：遠端收到的 actor 也是這個樣子
+  return `scope:${computeCanonicalDigest(JSON.parse(JSON.stringify(actor.rlsScope ?? {})))}`;
+}
+
+/**
+ * 要還原的版本範圍（target, current] 內，找出無法判斷是否屬於這份資料的交易：
+ * 0.10.0 以前的紀錄，或以不同 rlsScope 寫入而宿主沒有設定 entityId。
+ * 該版本已有自己的紀錄時不算；雙方都有宿主給的代號且不同時，確定是別份資料。
+ */
+export function findUnclearRollbackTx(
+  txs: readonly KernelTransaction<unknown>[],
+  scope: { tenantId: string; entityKey: string },
+  range: { target: number; current: number },
+): KernelTransaction<unknown> | undefined {
+  const inRange = txs.filter(
+    (tx) =>
+      tx.tenantId === scope.tenantId &&
+      (tx.status === 'committed' || tx.status === 'rolled_back') &&
+      tx.nextVersion > range.target &&
+      tx.nextVersion <= range.current,
+  );
+  const known = new Set(inRange.filter((tx) => tx.entityKey === scope.entityKey).map((tx) => tx.nextVersion));
+  const declared = scope.entityKey.startsWith(DECLARED_ENTITY);
+  return inRange.find(
+    (tx) =>
+      tx.status === 'committed' &&
+      !known.has(tx.nextVersion) &&
+      !(declared && tx.entityKey?.startsWith(DECLARED_ENTITY)),
+  );
+}
 
 /** 讀取當下的決策相關欄位指紋；寫回前比對，避免蓋掉併發的決策 */
 export function txRevision(tx: KernelTransaction<unknown>): string {
