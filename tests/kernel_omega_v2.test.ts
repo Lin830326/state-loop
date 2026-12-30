@@ -47,7 +47,7 @@ const ADMIN_ACTOR: ActorContext = {
   ],
 };
 
-test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-6962 Merkle 透明稽核與喚醒', async () => {
+test('Omega 1: 4-brain (memory ...) 4-state Z3 evolution gate + .alang-cas RFC-6962 Merkle audit and wake-up', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'state-loop-omega-cas-'));
   const casDir = join(workDir, '.alang-cas');
   try {
@@ -59,7 +59,7 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
   (evolution tighten)
   (inputs (discount_bps (int 0 5000)))
   (invariant (<= discount_bps 2500) "cap_25pct"
-    (note "初始折讓紅線 25%")
+    (note "Initial discount ceiling 25%")
     (author "principal:human:cfo")))
 `;
     const v2TightenSpec = `
@@ -70,7 +70,7 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
   (evolution tighten)
   (inputs (discount_bps (int 0 5000)))
   (invariant (<= discount_bps 2000) "cap_20pct"
-    (note "收緊折讓紅線至 20%")
+    (note "Tighten discount ceiling to 20%")
     (author "principal:human:cfo")))
 `;
     const v3RelaxSpec = `
@@ -81,7 +81,7 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
   (evolution relax)
   (inputs (discount_bps (int 0 5000)))
   (invariant (<= discount_bps 3500) "cap_35pct"
-    (note "促銷季經 CFO 授權放寬至 35%")
+    (note "Promo season relaxation to 35% authorized by CFO")
     (author "principal:human:cfo")))
 `;
 
@@ -110,7 +110,7 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
         casStoreDir: casDir,
       });
 
-      // 1. 合法單調收緊（25% -> 20%）：應通過演化並落盤 CAS
+      // 1. Valid monotonic tightening (25% -> 20%): should pass evolution and persist to CAS
       const tightenRep = await kernel.evolveRulePacks(
         [packV2],
         [
@@ -125,16 +125,16 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
       assert.equal(tightenRep.evolutionReports[0].ok, true);
       assert.ok(tightenRep.casMerkleRoot && tightenRep.casMerkleRoot.length === 64);
 
-      // 收緊後 2200 bps 必須被 memory validator 攔截
+      // After tightening, 2200 bps must be blocked by the memory validator
       const blockedTx = await kernel.evolveState({
         actor: ADMIN_ACTOR,
-        goal: '嘗試寫入 22% 折讓',
+        goal: 'Attempt to write 22% discount',
         transformCode: '(state) => ({ ...state, discountBps: 2200 })',
       });
       assert.equal(blockedTx.status, 'failed');
       assert.ok(blockedTx.validation.issues[0]?.code.includes('ALANG_MEMORY:discount_bounds'));
 
-      // 2. 未授權放寬（20% -> 35%）：必須被 E_MEMORY_ILLEGAL_RELAXATION 阻斷
+      // 2. Unauthorized relaxation (20% -> 35%): must be blocked by E_MEMORY_ILLEGAL_RELAXATION
       await assert.rejects(
         () =>
           kernel.evolveRulePacks(
@@ -153,7 +153,7 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
             err.message.includes('CONTROLLED_RELAXATION')),
       );
 
-      // 3. 攜帶人類授權放寬：允許演化並錨定至 CAS
+      // 3. Relaxation with human authorization: allowed to evolve and anchor into CAS
       const relaxRep = await kernel.evolveRulePacks(
         [packV3],
         [
@@ -167,7 +167,7 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
       assert.equal(relaxRep.evolutionReports[0].ok, true);
       assert.ok(relaxRep.casMerkleRoot);
 
-      // 4. 驗證 .alang-cas 毫秒喚醒摘要與 RFC-6962 Inclusion Proof
+      // 4. Verify .alang-cas millisecond wake-up summary and RFC-6962 Inclusion Proof
       const status = await cas.status();
       assert.equal(status.integrity_ok, true);
       assert.ok(status.tree_size >= 3);
@@ -187,7 +187,7 @@ test('Omega 1：四腦區 (memory ...) 4 態 Z3 演化把關 + .alang-cas RFC-69
   }
 });
 
-test('Omega 2：SHA-256 釘選跨檔 (import ...) + 有界向量量詞 + 128-bit scale_mul 尾差守恆', async () => {
+test('Omega 2: SHA-256 pinned cross-file (import ...) + bounded vector quantifiers + 128-bit scale_mul remainder conservation', async () => {
   const omegaSpecPath = join(
     ROOT_DIR,
     'examples',
@@ -197,7 +197,7 @@ test('Omega 2：SHA-256 釘選跨檔 (import ...) + 有界向量量詞 + 128-bit
   );
   const pack = await AlangRulePack.compileFromFile(omegaSpecPath);
   try {
-    // 1. 有界向量全域規則：合規批次通過
+    // 1. Bounded vector global rule: compliant batch passes
     const okBatch = pack.checkRule('batch_claims_vector_guard', {
       lines: [
         { amount: 2500.5, approved: 2500.5, retention_bps: 1000 },
@@ -208,7 +208,7 @@ test('Omega 2：SHA-256 釘選跨檔 (import ...) + 有界向量量詞 + 128-bit
     });
     assert.equal(okBatch.ok, true);
 
-    // 2. 跨列加總超過合約上限與索引越界皆被攔截
+    // 2. Cross-row sum exceeding contract cap and out-of-bounds index are both blocked
     const overCap = pack.checkRule('batch_claims_vector_guard', {
       lines: [
         { amount: 3000.0, approved: 3000.0, retention_bps: 1000 },
@@ -228,7 +228,7 @@ test('Omega 2：SHA-256 釘選跨檔 (import ...) + 有界向量量詞 + 128-bit
     assert.equal(outOfBounds.ok, false);
     assert.ok(outOfBounds.errors.includes('focus_idx_out_of_bounds'));
 
-    // 3. 128-bit 銀行家捨入與尾差零漂移守恆
+    // 3. 128-bit banker rounding and zero-drift remainder conservation
     for (const amount of [333.35, 100.05, 1234.55, 99999.95]) {
       const tr = pack.runTransform('settle_claim_decimal', { approved_amount: amount });
       assert.equal(tr.ok, true);
@@ -239,7 +239,7 @@ test('Omega 2：SHA-256 釘選跨檔 (import ...) + 有界向量量詞 + 128-bit
       }
     }
 
-    // 4. 竄改被 import 的共用型別檔 1 字元 -> 必須觸發 E_IMPORT_HASH_MISMATCH
+    // 4. Tampering 1 character in the imported shared types file -> must trigger E_IMPORT_HASH_MISMATCH
     const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-import-tamper-'));
     try {
       const sharedSrc = join(
@@ -270,7 +270,7 @@ test('Omega 2：SHA-256 釘選跨檔 (import ...) + 有界向量量詞 + 128-bit
   }
 });
 
-test('Omega 3：主體強綁定乘積自動機 + Ed25519 CapabilityToken 不可自簽 + 毫秒級動態撤銷', async () => {
+test('Omega 3: principal-bound product automaton + non-self-signable Ed25519 CapabilityToken + millisecond dynamic revocation', async () => {
   const flowSpecPath = join(
     ROOT_DIR,
     'examples',
@@ -316,14 +316,14 @@ test('Omega 3：主體強綁定乘積自動機 + Ed25519 CapabilityToken 不可�
 
     const staged = await kernel.evolveState({
       actor: ADMIN_ACTOR,
-      goal: '提交變更待三關卡密碼學簽核',
+      goal: 'Submit change pending 3-gate cryptographic approval',
       transformCode: '(s) => ({ total: s.total + 50 })',
     });
     assert.equal(staged.status, 'staged');
 
     await kernel.advanceTransaction(staged.txId, 'submit', ADMIN_ACTOR);
 
-    // 1. 攻擊：agent 私鑰試圖自簽 human 閘門 site_ok -> E_PRINCIPAL_UNAUTHORIZED
+    // 1. Attack: agent private key attempts to self-sign human gate site_ok -> E_PRINCIPAL_UNAUTHORIZED
     const forgedAgentToken = signCapabilityToken(
       {
         principal_kind: 'agent',
@@ -348,7 +348,7 @@ test('Omega 3：主體強綁定乘積自動機 + Ed25519 CapabilityToken 不可�
         err instanceof CapabilitySecurityError && err.code === 'E_PRINCIPAL_UNAUTHORIZED',
     );
 
-    // 2. 合法 human 憑證推進 site_approve，並同時實證與 Go 原生 VM (`alang run --token`) 100% 互通
+    // 2. Valid human token advances site_approve, and proves 100% interop with Go native VM (`alang run --token`)
     const siteToken = signCapabilityToken(
       {
         principal_kind: 'human',
@@ -376,7 +376,7 @@ test('Omega 3：主體強綁定乘積自動機 + Ed25519 CapabilityToken 不可�
 
     await kernel.advanceTransaction(staged.txId, 'site_approve', ADMIN_ACTOR, undefined, siteToken);
 
-    // 3. 攻擊：PM 關卡重放舊 fencing_token=1 -> 必須拋出 E_STALE_FENCING_TOKEN
+    // 3. Attack: PM gate replays stale fencing_token=1 -> must throw E_STALE_FENCING_TOKEN
     const stalePmToken = signCapabilityToken(
       {
         principal_kind: 'human',
@@ -413,7 +413,7 @@ test('Omega 3：主體強綁定乘積自動機 + Ed25519 CapabilityToken 不可�
     );
     await kernel.advanceTransaction(staged.txId, 'pm_approve', ADMIN_ACTOR, undefined, freshPmToken);
 
-    // 4. 毫秒級動態撤銷：簽發一個未過期的 verifier 憑證，立即撤銷該公鑰 -> E_REVOKED_CAPABILITY
+    // 4. Millisecond dynamic revocation: issue an unexpired verifier token, immediately revoke its pubkey -> E_REVOKED_CAPABILITY
     const leakedFinToken = signCapabilityToken(
       {
         principal_kind: 'verifier',
@@ -439,7 +439,7 @@ test('Omega 3：主體強綁定乘積自動機 + Ed25519 CapabilityToken 不可�
         err instanceof CapabilitySecurityError && err.code === 'E_REVOKED_CAPABILITY',
     );
 
-    // 5. 換用受信任備援 verifier 金鑰放行 Commit 成功
+    // 5. Switch to trusted backup verifier key -> Commit succeeds
     const cleanFinToken = signCapabilityToken(
       {
         principal_kind: 'verifier',
@@ -467,7 +467,7 @@ test('Omega 3：主體強綁定乘積自動機 + Ed25519 CapabilityToken 不可�
   }
 });
 
-test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite 1-Bit 二進位翻轉竄改偵測', async () => {
+test('Omega 4 (Chaos scenario 1): Tier-0 WASM/ALBC crystallized reflex execution + SQLite 1-bit binary flip tamper detection', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-omega-wasm-'));
   const dbPath = join(tmpDir, 'wasm-reflex.sqlite');
   const omegaSpecPath = join(
@@ -494,7 +494,7 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
 
     const action = await kernel.registerWasmReflexAction({
       name: 'settle_decimal_wasm',
-      description: 'Tier-0 WASM 128-bit 精準保留款計算反射',
+      description: 'Tier-0 WASM 128-bit exact retention calculation reflex',
       actor: ADMIN_ACTOR,
       pack,
       transformName: 'settle_claim_decimal',
@@ -511,10 +511,10 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
     assert.equal(action.tier, 'tier0_wasm');
     assert.ok(action.wasmBase64 && action.albcBase64 && action.ed25519SigHex);
 
-    // 1. 0-Token 微秒級 Tier-0 WASM 反射執行
+    // 1. 0-Token microsecond Tier-0 WASM reflex execution
     const res = await kernel.fulfill({
       actor: ADMIN_ACTOR,
-      goal: '結算 1234.55 核定款',
+      goal: 'Settle 1234.55 approved amount',
       preferredAction: 'settle_decimal_wasm',
       params: { approved_amount: 1234.55 },
     });
@@ -525,7 +525,7 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
     assert.equal(st.retentionAmount, 123.46);
     assert.equal(st.netPayable, 1111.09);
 
-    // 2. 執行期記憶體 WASM 1-bit 翻轉注入 -> E_WASM_INTEGRITY_MISMATCH
+    // 2. Runtime in-memory WASM 1-bit flip injection -> E_WASM_INTEGRITY_MISMATCH
     const tamperedWasm = new Uint8Array(Buffer.from(action.wasmBase64!, 'base64'));
     tamperedWasm[tamperedWasm.length - 1] ^= 0x01;
     const pool = new WasmReflexPool();
@@ -544,7 +544,7 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
 
     kernel.close();
 
-    // 3. 持久化層 SQLite 1-bit 翻轉注入 -> 重啟載入立刻拋出 ActionIntegrityError
+    // 3. Persistence-layer SQLite 1-bit flip injection -> reload immediately throws ActionIntegrityError
     const db = new DatabaseSync(dbPath);
     try {
       const row = db
@@ -580,7 +580,7 @@ test('Omega 4（混沌劇本 1）：Tier-0 WASM/ALBC 結晶反射執行 + SQLite
   }
 });
 
-test('Omega 5（混沌劇本 2 & 4）：Z3 全滅降級 Farkas Zero-Z3 驗簽 + 偽造對偶乘子攻擊攔截', async () => {
+test('Omega 5 (Chaos scenarios 2 & 4): Z3 outage fallback to Farkas Zero-Z3 verification + forged dual-multiplier attack blocked', async () => {
   const lifecycleSpecPath = join(ROOT_DIR, 'specs', 'run_lifecycle.alang');
   const fullPack = await AlangRulePack.compileFromFile(lifecycleSpecPath);
   try {
@@ -588,7 +588,7 @@ test('Omega 5（混沌劇本 2 & 4）：Z3 全滅降級 Farkas Zero-Z3 驗簽 + 
     const certs = await fullPack.issueCertificates(signer.privKeyHex);
     assert.ok(certs.length >= 3);
 
-    // 1. 模擬 Z3 進程池全滅 -> Level-2 零停機切換至 Farkas Zero-Z3 載入並正常運作
+    // 1. Simulate Z3 process pool outage -> Level-2 zero-downtime fallback to Farkas Zero-Z3 loads and works normally
     const fallbackPack = await AlangRulePack.loadWithFarkasFallback(lifecycleSpecPath, certs, {
       simulateZ3Unavailable: true,
       trustedPublicKeys: [signer.pubKeyHex],
@@ -609,7 +609,7 @@ test('Omega 5（混沌劇本 2 & 4）：Z3 全滅降級 Farkas Zero-Z3 驗簽 + 
       await fallbackPack.dispose();
     }
 
-    // 2. 混沌攻擊：竄改憑證中之 Farkas 對偶證明或 witness -> 必須 100% 拒絕載入
+    // 2. Chaos attack: tamper with Farkas dual proof or witness in certificate -> 100% rejected on load
     const forgedCerts = structuredClone(certs);
     const certWithFarkas = forgedCerts.find(
       (c) => Array.isArray(c.farkas_proofs) && c.farkas_proofs.length > 0,
@@ -634,7 +634,7 @@ test('Omega 5（混沌劇本 2 & 4）：Z3 全滅降級 Farkas Zero-Z3 驗簽 + 
   }
 });
 
-test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔截 + Fenced Saga Outbox 屏障', async () => {
+test('Omega 6 (Chaos scenario 3): zombie thread ABA stale FencingToken blocked + Fenced Saga Outbox barrier', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-omega-fence-'));
   const dbPath = join(tmpDir, 'fenced.sqlite');
   try {
@@ -653,7 +653,7 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
       ],
     });
 
-    // 只先註冊 fast_webhook（使 slow_erp_sync 保持 pending，驗證回滾取消未送出正向事件）
+    // Register only fast_webhook first (leaving slow_erp_sync pending to verify rollback cancels unsent forward events)
     kernel.registerEffectHandler('fast_webhook', {
       execute: (eff) => {
         deliveredLog.push(`exec:${eff.version}:${eff.fencingToken}`);
@@ -668,7 +668,7 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
 
     const tx1 = await kernel.evolveState({
       actor: ADMIN_ACTOR,
-      goal: '推進 v1 (fencing=10)',
+      goal: 'Advance v1 (fencing=10)',
       transformCode: '(s) => ({ value: s.value + 10 })',
       fencingToken: 10,
     });
@@ -681,30 +681,30 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
 
     const tx2 = await kernel.evolveState({
       actor: ADMIN_ACTOR,
-      goal: '推進 v2 (fencing=12)',
+      goal: 'Advance v2 (fencing=12)',
       transformCode: '(s) => ({ value: s.value + 20 })',
       fencingToken: 12,
     });
     assert.equal(tx2.status, 'committed');
 
-    // 回滾還原 v0 狀態（單調遞增至 v3 絕不重用舊版本號，同時推進單調圍欄至 15）
-    const rolled = await kernel.rollbackTo(0, ADMIN_ACTOR, 'ABA 測試回滾', 15);
+    // Roll back to v0 state (monotonically advances to v3 without reusing old version, and raises monotonic fence to 15)
+    const rolled = await kernel.rollbackTo(0, ADMIN_ACTOR, 'ABA test rollback', 15);
     assert.equal(rolled.value, 0);
     assert.equal(kernel.driver.getCurrentVersion(), 3);
 
-    // 1. 殭屍執行緒持過期 fencingToken=11 在相同版本 v0 嘗試提交 -> E_STALE_FENCING_TOKEN
+    // 1. Zombie thread holds stale fencingToken=11 and tries to commit at same version v0 -> E_STALE_FENCING_TOKEN
     await assert.rejects(
       () =>
         kernel.evolveState({
           actor: ADMIN_ACTOR,
-          goal: '殭屍延遲覆寫',
+          goal: 'Zombie delayed overwrite',
           transformCode: '(s) => ({ value: 999 })',
           fencingToken: 11,
         }),
       (err: unknown) => err instanceof StaleFencingTokenError && err.code === 'E_STALE_FENCING_TOKEN',
     );
 
-    // 2. 驗證 Fenced Saga Barrier：未送出的 slow_erp_sync 已被取消，此時補註冊 handler 亦絕不誤射出
+    // 2. Verify Fenced Saga Barrier: unsent slow_erp_sync is cancelled; registering handler afterward never fires it
     let slowFired = false;
     kernel.registerEffectHandler('slow_erp_sync', {
       execute: () => {
@@ -717,7 +717,7 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
     assert.equal(compensatedLog[0].rollbackFencingToken, 15);
     assert.equal(dispatchAfterRollback.delivered.length, 1);
 
-    // 3. 跨重啟恢復水位：重開 Kernel 後舊 fencingToken=15 依然被拒，16 才放行
+    // 3. Watermark survives restart: after reopening Kernel, stale fencingToken=15 is still rejected and 16 is allowed
     kernel.close();
     const restarted = new StateKernel<{ value: number }>({
       ...durableState({
@@ -730,7 +730,7 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
       () =>
         restarted.evolveState({
           actor: ADMIN_ACTOR,
-          goal: '重啟後重放舊圍欄',
+          goal: 'Replay stale fence after restart',
           transformCode: '(s) => ({ value: 777 })',
           fencingToken: 15,
         }),
@@ -738,7 +738,7 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
     );
     const freshAfterRestart = await restarted.evolveState({
       actor: ADMIN_ACTOR,
-      goal: '重啟後新圍欄寫入',
+      goal: 'Write with new fence after restart',
       transformCode: '(s) => ({ value: 42 })',
       fencingToken: 16,
     });
@@ -749,7 +749,7 @@ test('Omega 6（混沌劇本 3）：殭屍執行緒 ABA 過期 FencingToken 攔�
   }
 });
 
-test('Omega 7（混沌劇本 5）：五階認知安全格 + 多模型共識晉升 + 女巫回音室阻斷 + GBNF/前綴自動機', async () => {
+test('Omega 7 (Chaos scenario 5): 5-level epistemic lattice + multi-model consensus promotion + Sybil echo-chamber block + GBNF/prefix automaton', async () => {
   const lifecycleSpecPath = join(ROOT_DIR, 'specs', 'run_lifecycle.alang');
   const pack = await AlangRulePack.compileFromFile(lifecycleSpecPath);
   try {
@@ -767,12 +767,12 @@ test('Omega 7（混沌劇本 5）：五階認知安全格 + 多模型共識晉�
       },
     });
 
-    // 1. untrusted 污點輸入直接寫入核心 -> E_EPISTEMIC_TAINT_VIOLATION
+    // 1. Untrusted tainted input writing directly to core -> E_EPISTEMIC_TAINT_VIOLATION
     await assert.rejects(
       () =>
         kernel.evolveState({
           actor: ADMIN_ACTOR,
-          goal: '未驗證外部資料直接寫入',
+          goal: 'Write unverified external data directly',
           transformCode: '(s) => ({ score: 88 })',
           epistemicInput: { level: 'untrusted' },
         }),
@@ -780,7 +780,7 @@ test('Omega 7（混沌劇本 5）：五階認知安全格 + 多模型共識晉�
         err instanceof EpistemicSecurityError && err.code === 'E_EPISTEMIC_TAINT_VIOLATION',
     );
 
-    // 2. 3 個獨立互斥 ancestryBit 模型共識融合達標 -> 自動晉升 verified 並提交
+    // 2. 3 independent disjoint ancestryBit models reach consensus -> auto-promoted to verified and committed
     const grammar = await pack.exportConstrainedGrammar('gbnf');
     assert.ok(grammar.includes('root'));
 
@@ -812,14 +812,14 @@ test('Omega 7（混沌劇本 5）：五階認知安全格 + 多模型共識晉�
 
     const fulfilled = await kernel.fulfill({
       actor: ADMIN_ACTOR,
-      goal: '多模型共識更新評分',
+      goal: 'Update score via multi-model consensus',
       planner: consensusPlanner,
     });
     assert.equal(fulfilled.tx.status, 'committed');
     assert.equal(fulfilled.tx.epistemicLevel, 'verified');
     assert.equal((await kernel.driver.readState(ADMIN_ACTOR)).score, 95);
 
-    // 3. 女巫回音室投毒攻擊：共享祖先位元 (0b001 與 0b011) -> E_EPISTEMIC_ECHO_CHAMBER
+    // 3. Sybil echo-chamber poisoning attack: shared ancestry bits (0b001 and 0b011) -> E_EPISTEMIC_ECHO_CHAMBER
     const sybilPlanner = createMultiModelConsensusPlanner<{ score: number }>({
       models: [
         {
@@ -840,7 +840,7 @@ test('Omega 7（混沌劇本 5）：五階認知安全格 + 多模型共識晉�
       () =>
         kernel.fulfill({
           actor: ADMIN_ACTOR,
-          goal: '同源回音室嘗試灌水',
+          goal: 'Same-ancestry echo chamber attempt to inflate score',
           planner: sybilPlanner,
           maxAttempts: 1,
         }),
@@ -848,7 +848,7 @@ test('Omega 7（混沌劇本 5）：五階認知安全格 + 多模型共識晉�
         err instanceof EpistemicSecurityError && err.code === 'E_EPISTEMIC_ECHO_CHAMBER',
     );
 
-    // 4. ALIR 型別堆疊前綴自動機補全
+    // 4. ALIR type-stack prefix automaton completion
     const completion = await AlangRulePack.completeAlirPrefix('module "demo"\n');
     assert.equal(typeof completion, 'object');
     assert.ok('allowed_tokens' in completion || 'valid' in completion || 'ok' in completion);
@@ -859,7 +859,7 @@ test('Omega 7（混沌劇本 5）：五階認知安全格 + 多模型共識晉�
   }
 });
 
-test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯流排 + 0-Token 符號殘差求解 + 崩潰復原', async () => {
+test('Omega 8 (Chaos scenario 6): cross-Kernel serverless local AL2A MPST bus + 0-Token symbolic residual solving + crash recovery', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-omega-bus-'));
   const busStoreDir = join(tmpDir, '.alang-cas');
   const omegaSpecPath = join(
@@ -871,7 +871,7 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
   );
 
   try {
-    // 1. 0-Token 符號殘差求解（買方上限 <= 9500 與賣方底線 >= 8200，雙方互不揭露底線由 Z3 求解最優 8200）
+    // 1. 0-Token symbolic residual solving (buyer cap <= 9500 and seller floor >= 8200; Z3 solves optimal 8200 without revealing bounds)
     const buyerRulePath = join(tmpDir, 'buyer_constraint.alang');
     const sellerRulePath = join(tmpDir, 'seller_constraint.alang');
     await writeFile(
@@ -911,7 +911,7 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
     const settledPrice = Number(solved.solution?.price ?? 8200);
     assert.equal(settledPrice, 8200);
 
-    // 2. 開啟免 Server 強制 AL2A Ed25519 簽章之三方 MPST 會話
+    // 2. Open serverless 3-party MPST session with mandatory AL2A Ed25519 signatures
     const buyerKey = await bus.keygen();
     const supplierKey = await bus.keygen();
     const auditKey = await bus.keygen();
@@ -929,7 +929,7 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
     await bus.joinSession({ sessionId, role: 'supplier_kernel', privKeyHex: supplierKey.priv_key });
     await bus.joinSession({ sessionId, role: 'audit_verifier', privKeyHex: auditKey.priv_key });
 
-    // 3. 跨角色冒充攻擊：supplier 拿自己私鑰冒充 buyer_kernel 送出 PROPOSE -> 必須被拒
+    // 3. Cross-role impersonation attack: supplier uses its own private key to impersonate buyer_kernel sending PROPOSE -> must be rejected
     await assert.rejects(
       () =>
         bus.sendStep({
@@ -944,7 +944,7 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
       (err: unknown) => err instanceof AlangBusError,
     );
 
-    // 4. 合法三方依 MPST 協定推進：PROPOSE -> ACCEPT_WITNESS (帶 memory 驗證) -> COMMIT_RECEIPT
+    // 4. Valid 3-party progression per MPST protocol: PROPOSE -> ACCEPT_WITNESS (with memory verification) -> COMMIT_RECEIPT
     const step1 = await bus.sendStep({
       sessionId,
       role: 'buyer_kernel',
@@ -985,7 +985,7 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
     });
     assert.equal(step3.ok, true);
 
-    // 5. 模擬崩潰重啟：丟棄原 bus 實例、重新建構新 AlangBusBridge 讀取持久化收件匣與 Merkle Root
+    // 5. Simulate crash & restart: discard old bus instance, construct new AlangBusBridge reading persisted inbox and Merkle Root
     const recoveredBus = new AlangBusBridge({ storeDir: busStoreDir });
     const buyerInbox = await recoveredBus.pollInbox({
       sessionId,
@@ -997,7 +997,7 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
     assert.equal(transcript.ok, true);
     assert.equal(transcript.transcript_merkle_root.length, 64);
 
-    // 6. 將跨系統協商結果與 Merkle 根雙向錨定寫入本地 StateKernel Outbox
+    // 6. Anchor cross-system negotiation result and Merkle root bidirectionally into local StateKernel Outbox
     const buyerKernel = new StateKernel<{ settledTotal: number; merkleRoot: string }>({
       driver: new InMemoryStateDriver({
         domain: 'federated-buyer-kernel',
@@ -1017,7 +1017,7 @@ test('Omega 8（混沌劇本 6）：跨 Kernel 免 Server 本地 AL2A MPST 匯�
     });
     const commitTx = await buyerKernel.evolveState({
       actor: ADMIN_ACTOR,
-      goal: '入帳跨系統 AL2A 零信任結算結果',
+      goal: 'Book cross-system AL2A zero-trust settlement result',
       transformCode: '(s, p) => ({ settledTotal: p.total, merkleRoot: p.root })',
       params: { total: settledPrice, root: transcript.transcript_merkle_root },
     });

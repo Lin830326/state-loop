@@ -10,7 +10,7 @@ export interface InitWorkspaceOptions {
   workspaceDir: string;
   domain?: string;
   agent?: SupportedAgentClient;
-  /** 除 workspaceDir 外也允許 hook 寫入的目錄 */
+  /** Additional directories (besides workspaceDir) allowed for hook writes. */
   addDirs?: string[];
 }
 
@@ -22,38 +22,38 @@ export interface InitWorkspaceResult {
   created: boolean;
   mcpConfigSnippet: Record<string, unknown>;
   hookConfigSnippet: Record<string, unknown>;
-  /** hookConfigSnippet 要放進哪個檔案（相對於工作區） */
+  /** Target file path (relative to workspace) for hookConfigSnippet. */
   hookConfigFile: string;
-  /** 這個產品的已知限制，安裝前要知道 */
+  /** Known limitations of this client integration to review before installing. */
   notes: string[];
 }
 
-/** bash、PowerShell、cmd 對這些字元各有解讀，沒有一種跳脫三者都通用 */
+/** bash, PowerShell, and cmd each interpret these characters differently with no universal escape. */
 function assertShellSafe(path: string): void {
   const unsafe = /[$`"%\r\n\u201c-\u201e]/.test(path) || (process.platform !== 'win32' && path.includes('\\'));
   if (unsafe) {
     throw new Error(
-      `E_INIT_UNSAFE_PATH: 路徑含 $、反引號、引號、% 或換行，寫進 hook 指令後會被 shell 改寫：${path}（請改用不含這些字元的目錄）`,
+      `E_INIT_UNSAFE_PATH: Path contains $, backticks, quotes, %, or newlines that shells will reinterpret in hook commands: ${path} (use a directory without these characters)`,
     );
   }
 }
 
-/** 雙引號內的路徑；結尾反斜線會吃掉引號（C:\） */
+/** Double-quoted path; a trailing backslash (e.g. C:\) would escape the closing quote. */
 const quoted = (path: string): string => `"${path.endsWith('\\') ? `${path}.` : path}"`;
 
-/** 已安裝的 CLI 用絕對路徑；否則釘死版本，避免每次 hook 執行到不同的最新版 */
+/** Use absolute path to installed CLI; otherwise pin exact version so hooks do not drift on latest. */
 function hookRunner(): string {
   for (const rel of ['../cli.mjs', '../../dist/src/cli.mjs']) {
     const file = fileURLToPath(new URL(rel, import.meta.url));
     if (!existsSync(file)) continue;
-    // 安裝位置本身不安全時改用釘版本的 npx
+    // Fall back to version-pinned npx if the install path itself contains shell-unsafe characters.
     if (/[$`"%]/.test(file)) break;
     return `node "${file.replace(/\\/g, '/')}"`;
   }
   return `npx -y state-loop@${STATE_LOOP_MCP_SERVER_VERSION}`;
 }
 
-/** 冪等初始化工作區的 .state-loop/project.json 與 kernel.sqlite，並產出對應 Agent 設定片段 */
+/** Idempotently initialize .state-loop/project.json and kernel.sqlite, and emit agent config snippets. */
 export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspaceResult {
   const workspaceDir = resolve(options.workspaceDir);
   const stateDir = join(workspaceDir, '.state-loop');
@@ -68,7 +68,7 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
     'workspace-state';
 
   const extraDirs = (options.addDirs ?? []).map((d) => resolve(d));
-  // 在建立任何檔案之前檢查
+  // Validate all directories before creating any files.
   for (const dir of [workspaceDir, ...extraDirs]) assertShellSafe(dir);
 
   mkdirSync(stateDir, { recursive: true });
@@ -134,8 +134,8 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
           },
         };
 
-  // 各產品的格式依其公開文件撰寫；除 Claude Code 外沒有在實機上跑過
-  const unverified = '依該產品公開文件撰寫，尚未在實機驗證；安裝後請先用一個應被拒絕的指令（例如 git reset --hard，在空目錄）確認有擋下';
+  // Client formats are derived from public docs; only Claude Code has been verified on a live client.
+  const unverified = 'Written from public client documentation and not yet verified on a live client; after installing, test with a command that should be blocked (e.g. git reset --hard in an empty directory)';
   const hooks: Record<SupportedAgentClient, { file: string; snippet: Record<string, unknown>; notes: string[] }> = {
     'claude-code': {
       file: '.claude/settings.json',
@@ -149,7 +149,7 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
                   type: 'command',
                   command: hookCommand,
                   timeout: 10,
-                  // Claude Code 2.1.295+：hook 當掉或逾時也擋下（預設是放行）
+                  // Claude Code 2.1.295+: block even when the hook crashes or times out (default is allow).
                   onFailure: 'block',
                 },
               ],
@@ -157,7 +157,7 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
           ],
         },
       },
-      notes: ['Claude Code 2.1.295 以前的版本忽略 onFailure，hook 當掉或逾時時會放行'],
+      notes: ['Claude Code versions before 2.1.295 ignore onFailure and allow tool calls if the hook crashes or times out'],
     },
     cursor: {
       file: '.cursor/hooks.json',
@@ -170,8 +170,8 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
       },
       notes: [
         unverified,
-        '沒有設 failClosed：沒有問題時本 hook 不輸出任何內容，Cursor 會把它當成失敗而全部擋下；代價是 hook 當掉或逾時時會放行',
-        '只涵蓋 shell 與 MCP 呼叫，不涵蓋 Cursor 內建的讀寫檔案工具',
+        'failClosed is not enabled: this hook emits no output on allow, which Cursor would treat as failure and block everything; trade-off is fail-open on crash or timeout',
+        'Covers shell and MCP calls only, not Cursor built-in file read/write tools',
       ],
     },
     antigravity: {
@@ -183,7 +183,7 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
           ],
         },
       },
-      notes: [unverified, 'Antigravity 在 hook 當掉或逾時時會放行'],
+      notes: [unverified, 'Antigravity fails open if the hook crashes or times out'],
     },
     gemini: {
       file: '.gemini/settings.json',
@@ -194,7 +194,7 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
           ],
         },
       },
-      notes: [unverified, 'Gemini CLI 在 hook 當掉或逾時時會放行'],
+      notes: [unverified, 'Gemini CLI fails open if the hook crashes or times out'],
     },
     codex: {
       file: '.codex/hooks.json',
@@ -205,8 +205,8 @@ export function initWorkspaceConfig(options: InitWorkspaceOptions): InitWorkspac
       },
       notes: [
         unverified,
-        '要先在 Codex 用 /hooks 審核並信任這個 hook，否則不會執行；專案層級的設定另需信任該專案',
-        'Codex 在 hook 當掉或逾時時會放行',
+        'Review and trust this hook in Codex via /hooks before it will run; project-level configs also require trusting the project',
+        'Codex fails open if the hook crashes or times out',
       ],
     },
   };

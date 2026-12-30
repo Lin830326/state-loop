@@ -19,8 +19,8 @@ import {
 } from './z3-ablation-and-scale.ts';
 
 // ============================================================================
-// State-Loop 消融實驗室統一入口（E1+E5 / E2 / E3）
-// 用法：
+// State-Loop Ablation Lab Unified Entrypoint (E1+E5 / E2 / E3)
+// Usage:
 //   npm run bench:ablation:all
 //   npm run bench:ablation:all -- --only e1
 //   npm run bench:ablation:all -- --only e3 --live --model qwen3:30b-a3b --out e3.json
@@ -102,7 +102,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   main().catch((err) => {
-    console.error('[bench:ablation:all] 失敗：', err);
+    console.error('[bench:ablation:all] failed:', err);
     process.exitCode = 1;
   });
 }

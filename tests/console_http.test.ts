@@ -39,21 +39,21 @@ const payload = {
   anomalies: [
     {
       entryId: feeEntry.entryId,
-      reason: '手續費未入帳',
+      reason: 'Bank fee not posted',
       expectedCents: 0,
       actualCents: netVarianceCents,
       deltaCents: netVarianceCents,
     },
   ],
   adjustments: [
-    { accountCode: '6120', memo: '手續費', debitCents: absVariance, creditCents: 0 },
-    { accountCode: '1102', memo: '銀行存款', debitCents: 0, creditCents: absVariance },
+    { accountCode: '6120', memo: 'Bank fee', debitCents: absVariance, creditCents: 0 },
+    { accountCode: '1102', memo: 'Bank deposit', debitCents: 0, creditCents: absVariance },
   ],
 };
 writeFileSync(join(process.env.STATE_LOOP_OUTPUT_DIR, 'reconciliation.json'), JSON.stringify(payload, null, 2), 'utf8');
 `;
 
-test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙盒 / CSP 預覽 / RBAC / 核准 / Rollback / 0-Token Replay）', async () => {
+test('ReviewConsoleServer: local HTTP review console full flow (open sandbox / CSP preview / RBAC / approval / Rollback / 0-token Replay)', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-console-http-'));
   const engine = new StateLoopEngine({
     workspaceDir: join(tmpRoot, 'sandboxes'),
@@ -106,24 +106,24 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
     await consoleServer.start();
     const base = consoleServer.url;
 
-    // 1. 取得首頁 HTML 與 Overview
+    // 1. Fetch homepage HTML and Overview
     const htmlRes = await fetch(`${base}/`);
     assert.equal(htmlRes.status, 200);
     const htmlBody = await htmlRes.text();
-    assert.ok(htmlBody.includes('State-Loop 通用治理審核控制台'));
+    assert.ok(htmlBody.includes('State-Loop'));
 
     const ovRes = await fetch(`${base}/api/overview`, { headers: { 'x-actor-id': 'editor' } });
     assert.equal(ovRes.status, 200);
     const ovJson = (await ovRes.json()) as { domains: Array<{ domain: string }> };
     assert.equal(ovJson.domains.length, 2);
 
-    // 2. 開啟外部沙盒（對帳領域），寫入可重跑腳本並執行，驗證後收卷進 Draft
+    // 2. Open external sandbox (reconciliation domain), write repeatable script, verify, and finalize into Draft
     const openRes = await fetch(`${base}/api/runs/open-sandbox`, {
       method: 'POST',
       headers: { 'x-actor-id': 'editor', 'Content-Type': 'application/json' },
       body: JSON.stringify({
         domain: 'reconciliation-json',
-        goal: 'HTTP 控制台對帳測試',
+        goal: 'HTTP console reconciliation test',
         params: { period: '2026-12', entityId: 'TW-HQ' },
       }),
     });
@@ -132,7 +132,7 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
     const { runId, workDir, outputDir } = openData.sandbox;
 
     await writeFile(join(workDir, 'generate.mjs'), VALID_RECON_SCRIPT, 'utf8');
-    // 模擬外部執行寫出 reconciliation.json
+    // Simulate external execution writing reconciliation.json
     const tmpPayload = {
       period: '2026-12',
       entityId: 'TW-HQ',
@@ -147,15 +147,15 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
       anomalies: [
         {
           entryId: 'BNK-202612-02',
-          reason: '手續費未入帳',
+          reason: 'Bank fee not posted',
           expectedCents: 0,
           actualCents: -500,
           deltaCents: -500,
         },
       ],
       adjustments: [
-        { accountCode: '6120', memo: '手續費', debitCents: 500, creditCents: 0 },
-        { accountCode: '1102', memo: '銀行存款', debitCents: 0, creditCents: 500 },
+        { accountCode: '6120', memo: 'Bank fee', debitCents: 500, creditCents: 0 },
+        { accountCode: '1102', memo: 'Bank deposit', debitCents: 0, creditCents: 500 },
       ],
     };
     await writeFile(join(outputDir, 'reconciliation.json'), JSON.stringify(tmpPayload, null, 2), 'utf8');
@@ -174,7 +174,7 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
     const finalizedJson = (await finalizeRes.json()) as { run: { lifecycle: { state: string } } };
     assert.equal(finalizedJson.run.lifecycle.state, 'staged_draft');
 
-    // 3. 檢查通用預覽端點的嚴格 CSP 安全標頭
+    // 3. Verify strict CSP security headers on generic preview endpoint
     const previewRes = await fetch(`${base}/api/runs/${runId}/preview`, {
       headers: { 'x-actor-id': 'editor' },
     });
@@ -182,13 +182,13 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
     assert.ok(previewRes.headers.get('content-security-policy')?.includes("default-src 'none'"));
     assert.equal(previewRes.headers.get('x-content-type-options'), 'nosniff');
 
-    // 4. 跨租戶查詢必須回傳 404
+    // 4. Cross-tenant query must return 404
     const crossTenantRes = await fetch(`${base}/api/runs/${runId}`, {
       headers: { 'x-actor-id': 'beta' },
     });
     assert.equal(crossTenantRes.status, 404);
 
-    // 5. 未經核准直接 Commit，應回傳 409 與 human_approval_required
+    // 5. Direct commit without approval must return 409 and human_approval_required
     const unapprovedCommitRes = await fetch(`${base}/api/runs/${runId}/commit`, {
       method: 'POST',
       headers: { 'x-actor-id': 'editor' },
@@ -197,19 +197,19 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
     const unapprovedErr = (await unapprovedCommitRes.json()) as { ruleErrors: string[] };
     assert.ok(unapprovedErr.ruleErrors.includes('human_approval_required'));
 
-    // 6. viewer 嘗試核准必須回傳 403
+    // 6. viewer attempting to approve must return 403
     const viewerApproveRes = await fetch(`${base}/api/runs/${runId}/approve`, {
       method: 'POST',
       headers: { 'x-actor-id': 'viewer', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ note: '越權核准' }),
+      body: JSON.stringify({ note: 'Unauthorized approval' }),
     });
     assert.equal(viewerApproveRes.status, 403);
 
-    // 7. approver 核准並 Commit 成功
+    // 7. approver approves and commits successfully
     const approveRes = await fetch(`${base}/api/runs/${runId}/approve`, {
       method: 'POST',
       headers: { 'x-actor-id': 'approver', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ note: '核准過帳' }),
+      body: JSON.stringify({ note: 'Approved for posting' }),
     });
     assert.equal(approveRes.status, 200);
 
@@ -219,11 +219,11 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
     });
     assert.equal(commitRes.status, 200);
 
-    // 8. 升格 0-Token 配方，再對 2027-01 進行 0-Token Replay 與一鍵 Rollback
+    // 8. Promote to 0-token recipe, then run 0-token replay for 2027-01 and 1-click rollback
     const promoteRecipeRes = await fetch(`${base}/api/runs/${runId}/promote-recipe`, {
       method: 'POST',
       headers: { 'x-actor-id': 'editor', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'http_recon_recipe', description: '對帳配方' }),
+      body: JSON.stringify({ name: 'http_recon_recipe', description: 'Reconciliation recipe' }),
     });
     assert.equal(promoteRecipeRes.status, 200);
     const { recipe } = (await promoteRecipeRes.json()) as { recipe: { recipeId: string } };
@@ -231,7 +231,7 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
     const rbRes = await fetch(`${base}/api/runs/${runId}/rollback`, {
       method: 'POST',
       headers: { 'x-actor-id': 'approver', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetVersion: 0, reason: 'HTTP 一鍵回滾' }),
+      body: JSON.stringify({ targetVersion: 0, reason: 'HTTP 1-click rollback' }),
     });
     assert.equal(rbRes.status, 200);
 
@@ -247,7 +247,7 @@ test('ReviewConsoleServer：本機 HTTP 審核控制台完整流程（開放沙�
     assert.equal(replayData.run.tokensUsed, 0);
     assert.equal(replayData.run.lifecycle.state, 'staged_draft');
 
-    // 9. 查詢 Audit Trail
+    // 9. Query Audit Trail
     const auditRes = await fetch(`${base}/api/audit?runId=${encodeURIComponent(runId)}`, {
       headers: { 'x-actor-id': 'viewer' },
     });

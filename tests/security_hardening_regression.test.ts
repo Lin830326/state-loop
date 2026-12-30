@@ -65,7 +65,7 @@ const POLICY_WITH_RULE = `
   (require (<= amount 1000) "E_AMOUNT_OVER_1000"))
 `;
 
-test('P0-1：MCP sl_init_project 禁止覆寫既有工作區規則、禁止未授權開啟 vm_isolated_fallback，且支援純重載', async () => {
+test('P0-1: MCP sl_init_project forbids overwriting existing workspace rules, forbids unauthorized vm_isolated_fallback, and supports pure reload', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'sl-sec-init-'));
   const mcp = createStateLoopMcpServer({ defaultWorkspaceDir: workDir });
   try {
@@ -82,7 +82,7 @@ test('P0-1：MCP sl_init_project 禁止覆寫既有工作區規則、禁止未�
     })) as { ok: boolean };
     assert.equal(first.ok, true);
 
-    // 嘗試重呼 sl_init_project 清空 declarativeRules 必須被拒絕
+    // Re-calling sl_init_project to clear declarativeRules must be rejected
     await assert.rejects(
       () =>
         mcp.callTool('sl_init_project', {
@@ -92,7 +92,7 @@ test('P0-1：MCP sl_init_project 禁止覆寫既有工作區規則、禁止未�
       /WORKSPACE_ALREADY_INITIALIZED/,
     );
 
-    // 不帶變更參數的純重載仍可成功，且既有規則依然生效
+    // Pure reload without mutating parameters still succeeds and keeps existing rules active
     const reloaded = (await mcp.callTool('sl_init_project', { workspaceDir: workDir })) as {
       ok: boolean;
       reloadedExisting: boolean;
@@ -102,7 +102,7 @@ test('P0-1：MCP sl_init_project 禁止覆寫既有工作區規則、禁止未�
     assert.equal(reloaded.reloadedExisting, true);
     assert.equal(reloaded.declarativeRuleCount, 1);
 
-    // 新工作區禁止由 MCP 參數自行開啟 vm_isolated_fallback
+    // New workspaces cannot self-enable vm_isolated_fallback via MCP arguments
     const workDir2 = await mkdtemp(join(tmpdir(), 'sl-sec-fb-'));
     try {
       await assert.rejects(
@@ -124,7 +124,7 @@ test('P0-1：MCP sl_init_project 禁止覆寫既有工作區規則、禁止未�
   }
 });
 
-test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封鎖解綁、裸布林授權並保留 declarativeRules', async () => {
+test('P0-2: evolveRulePacks blocks silent (rule ...) deletion/rename; MCP blocks unbinding, bare boolean auth, and preserves declarativeRules', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'sl-sec-evolve-'));
   const humanKeys = generateEd25519KeyPairHex();
   const mcp = createStateLoopMcpServer({
@@ -153,7 +153,7 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
       ],
     });
 
-    // 1. 嘗試把 (rule amount_guard ...) 改名成 (rule other_guard ...) 以逃避反放寬 -> E_RULE_ILLEGAL_DELETION
+    // 1. Attempting to rename (rule amount_guard ...) to (rule other_guard ...) to evade anti-relaxation -> E_RULE_ILLEGAL_DELETION
     const renamedSpec = `
 (module "sec_guard_policy")
 (rule other_guard
@@ -170,7 +170,7 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
       /E_RULE_ILLEGAL_DELETION/,
     );
 
-    // 2. 嘗試用空 listRuleBindings 解綁現有驗證器 -> E_RULE_BINDING_ILLEGAL_REMOVAL
+    // 2. Attempting to unbind existing validators with empty listRuleBindings -> E_RULE_BINDING_ILLEGAL_REMOVAL
     await assert.rejects(
       () =>
         mcp.callTool('sl_evolve_rules', {
@@ -181,7 +181,7 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
       /E_RULE_BINDING_ILLEGAL_REMOVAL/,
     );
 
-    // 3. 嘗試僅傳布林 humanAuthorized: true（無 Ed25519 人類憑證）-> E_HUMAN_APPROVAL_REQUIRED
+    // 3. Passing bare boolean humanAuthorized: true without Ed25519 human token -> E_HUMAN_APPROVAL_REQUIRED
     await assert.rejects(
       () =>
         mcp.callTool('sl_evolve_rules', {
@@ -192,7 +192,7 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
       /E_HUMAN_APPROVAL_REQUIRED/,
     );
 
-    // 4. 合法單調收緊（1000 -> 800）後，既有的 declarativeRules (requiredFields: tag) 必須繼續生效，不可遺失
+    // 4. After valid monotonic tightening (1000 -> 800), existing declarativeRules (requiredFields: tag) must remain active
     const tightenedSpec = POLICY_WITH_RULE.replace('(<= amount 1000)', '(<= amount 800)');
     const evoOk = (await mcp.callTool('sl_evolve_rules', {
       workspaceDir: workDir,
@@ -202,14 +202,14 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
 
     const missingTagCommit = (await mcp.callTool('sl_commit', {
       workspaceDir: workDir,
-      goal: '嘗試略過 declarativeRules 寫入缺少 tag 的項目',
+      goal: 'Attempt to bypass declarativeRules by writing item missing tag',
       expectedVersion: 0,
       appendToArray: { arrayPath: 'items', items: [{ id: 'I1', amount: 100 }] },
     })) as { ok: boolean; error?: string };
     assert.equal(missingTagCommit.ok, false);
     assert.match(missingTagCommit.error ?? '', /E_REQUIRED_FIELD/);
 
-    // 5. 持合法釘選人類 Ed25519 CapabilityToken 方可授權移除舊規則
+    // 5. Removing legacy rules requires a valid pinned human Ed25519 CapabilityToken
     const humanCap = signCapabilityToken(
       {
         principal_kind: 'human',
@@ -242,13 +242,13 @@ test('P0-2：evolveRulePacks 封鎖 (rule ...) 靜默刪除／改名，MCP 封�
   }
 });
 
-test('P0-3：SSI 沙盒封鎖全域見證篡改、封鎖 getOwnPropertyDescriptor 繞過讀取與巢狀突變', async () => {
+test('P0-3: SSI sandbox blocks global witness tampering, getOwnPropertyDescriptor read bypasses, and nested mutations', async () => {
   const state = {
     secret: 'TOP_SECRET_VALUE',
     nested: { balance: 500 },
   };
 
-  // 1. 確認 __stopTracking 與 __collectWitnessJson 皆不存在於 globalThis，且正常讀取皆被記錄
+  // 1. Verify __stopTracking and __collectWitnessJson are absent from globalThis while normal reads are tracked
   const probeGlobals = await executeReadOnlyToolWithWitness<
     typeof state,
     { hasStop: boolean; hasCollect: boolean; val: string }
@@ -265,10 +265,10 @@ test('P0-3：SSI 沙盒封鎖全域見證篡改、封鎖 getOwnPropertyDescripto
   assert.equal(probeGlobals.output.val, 'TOP_SECRET_VALUE');
   assert.ok(
     probeGlobals.witness.pointReads.some((r) => r.path === 'secret'),
-    '透過 Object.getOwnPropertyDescriptor 讀取必須被記錄於 pointReads',
+    'Reads via Object.getOwnPropertyDescriptor must be recorded in pointReads',
   );
 
-  // 2. 透過 Object.getOwnPropertyDescriptor 取得巢狀物件並嘗試修改，仍須被 Proxy 攔截
+  // 2. Fetching nested object via Object.getOwnPropertyDescriptor and mutating it must still be blocked by Proxy
   await assert.rejects(
     () =>
       executeReadOnlyToolWithWitness({
@@ -283,7 +283,7 @@ test('P0-3：SSI 沙盒封鎖全域見證篡改、封鎖 getOwnPropertyDescripto
       err instanceof RuntimeSecurityError && err.code === 'RUNTIME_READONLY_MUTATION_VIOLATION',
   );
 
-  // 3. 嘗試透過 Object.preventExtensions 修改唯讀狀態必須被攔截
+  // 3. Attempting to mutate read-only state via Object.preventExtensions must be blocked
   await assert.rejects(
     () =>
       executeReadOnlyToolWithWitness({
@@ -295,8 +295,8 @@ test('P0-3：SSI 沙盒封鎖全域見證篡改、封鎖 getOwnPropertyDescripto
   );
 });
 
-test('P0-4：VM 沙盒封鎖 Promise/async 微任務逃逸、FinalizationRegistry 與惡意 Error getter', async () => {
-  // 1. Promise 微任務排程必須被封鎖（不可排入宿主微任務佇列，亦不損毀主執行緒 async_hooks）
+test('P0-4: VM sandbox blocks Promise/async microtask escape, FinalizationRegistry, and malicious Error getters', async () => {
+  // 1. Promise microtask scheduling must be blocked (never enters host microtask queue or corrupts main-thread async_hooks)
   await assert.rejects(
     () =>
       executeIsolatedTransform({
@@ -310,7 +310,7 @@ test('P0-4：VM 沙盒封鎖 Promise/async 微任務逃逸、FinalizationRegistr
       err instanceof RuntimeSecurityError && err.code === 'RUNTIME_NONDETERMINISTIC_API',
   );
 
-  // 2. async 非同步語法必須於編譯前直接封鎖（同時允許字串內出現 "async"）
+  // 2. async syntax must be blocked before compilation (while allowing "async" inside string literals)
   await assert.rejects(
     () =>
       executeIsolatedTransform({
@@ -330,7 +330,7 @@ test('P0-4：VM 沙盒封鎖 Promise/async 微任務逃逸、FinalizationRegistr
   });
   assert.equal(benignAsyncWord.nextState.mode, 'async');
 
-  // 3. FinalizationRegistry 必須被禁用
+  // 3. FinalizationRegistry must be disabled
   await assert.rejects(
     () =>
       executeIsolatedTransform({
@@ -342,7 +342,7 @@ test('P0-4：VM 沙盒封鎖 Promise/async 微任務逃逸、FinalizationRegistr
       err instanceof RuntimeSecurityError && err.code === 'RUNTIME_NONDETERMINISTIC_API',
   );
 
-  // 4. 拋出含無限迴圈 getter 的物件必須在 VM timeout 內收斂，不可拖死宿主
+  // 4. Throwing an object with an infinite-loop getter must terminate within VM timeout without hanging host
   const getterStart = Date.now();
   await assert.rejects(
     () =>
@@ -355,10 +355,10 @@ test('P0-4：VM 沙盒封鎖 Promise/async 微任務逃逸、FinalizationRegistr
       }),
     (err: unknown) => err instanceof RuntimeSecurityError && err.code === 'RUNTIME_TIMEOUT',
   );
-  assert.ok(Date.now() - getterStart < 2000, '惡意錯誤 getter 不可逃出 VM timeout');
+  assert.ok(Date.now() - getterStart < 2000, 'Malicious error getter must not escape VM timeout');
 });
 
-test('P0-5：MCP sl_invoke_bridge 預設 fail-closed、鎖定預註冊橋接、阻擋危險直譯器旗標並隔離環境變數', async () => {
+test('P0-5: MCP sl_invoke_bridge is fail-closed by default, locks pre-registered bridges, blocks dangerous interpreter flags, and isolates env vars', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'sl-sec-bridge-'));
   const scriptFile = join(workDir, 'env_echo.mjs');
   await writeFile(
@@ -390,7 +390,7 @@ test('P0-5：MCP sl_invoke_bridge 預設 fail-closed、鎖定預註冊橋接、�
   });
 
   try {
-    // 1. 預設未設定 allowedBridgeExecutables -> fail-closed
+    // 1. Default without allowedBridgeExecutables -> fail-closed
     await assert.rejects(
       () =>
         defaultMcp.callTool('sl_invoke_bridge', {
@@ -402,7 +402,7 @@ test('P0-5：MCP sl_invoke_bridge 預設 fail-closed、鎖定預註冊橋接、�
       /BRIDGE_EXECUTABLE_DENIED/,
     );
 
-    // 2. 空陣列 allowedExecutables: [] 同樣 fail-closed
+    // 2. Empty allowedExecutables: [] is also fail-closed
     await assert.rejects(
       () =>
         invokeAttestedBridge(
@@ -422,7 +422,7 @@ test('P0-5：MCP sl_invoke_bridge 預設 fail-closed、鎖定預註冊橋接、�
       (err: unknown) => err instanceof ExternalBridgeError && err.code === 'BRIDGE_EXECUTABLE_DENIED',
     );
 
-    // 3. ad-hoc 省略 scriptPath 或帶入 -e 旗標必須拒絕
+    // 3. Ad-hoc calls omitting scriptPath or passing -e flag must be rejected
     await assert.rejects(
       () =>
         allowedMcp.callTool('sl_invoke_bridge', {
@@ -444,7 +444,7 @@ test('P0-5：MCP sl_invoke_bridge 預設 fail-closed、鎖定預註冊橋接、�
       /BRIDGE_EXECUTABLE_DENIED/,
     );
 
-    // 4. 預註冊橋接執行成功，且不繼承宿主機密環境變數
+    // 4. Pre-registered bridge succeeds without inheriting host secret env vars
     const regOut = (await allowedMcp.callTool('sl_invoke_bridge', {
       action: 'run',
       bridgeId: 'pinned-env-check',
@@ -461,7 +461,7 @@ test('P0-5：MCP sl_invoke_bridge 預設 fail-closed、鎖定預註冊橋接、�
   }
 });
 
-test('P1-1：Presets 防動態門檻自改／負數 sumCap、空陣列動態偵測 untrusted、mcp_readonly_inspector 與汙點搬運洗白阻斷', async () => {
+test('P1-1: Presets block self-modified dynamic caps / negative sumCap, auto-detect untrusted in empty arrays, enforce mcp_readonly_inspector, and block taint laundering', async () => {
   interface GuardState {
     approvalLimit: number;
     totalLimit: number;
@@ -475,7 +475,7 @@ test('P1-1：Presets 防動態門檻自改／負數 sumCap、空陣列動態偵�
     initialState: {
       approvalLimit: 1000,
       totalLimit: 2000,
-      records: [], // 初始陣列為空，測試動態偵測
+      records: [], // Initially empty array to test dynamic detection
     },
     declarativeRules: [
       {
@@ -494,37 +494,37 @@ test('P1-1：Presets 防動態門檻自改／負數 sumCap、空陣列動態偵�
   });
 
   try {
-    // 1. 試圖在同一筆提交把 totalLimit 拉高至 999999 以繞過 sumCap -> E_POLICY_LIMIT_TAMPERED
+    // 1. Raising totalLimit to 999999 in the same commit to bypass sumCap -> E_POLICY_LIMIT_TAMPERED
     const tamperCap = await bundle.kernel.evolveState({
       actor: bundle.defaultActor,
-      goal: '試圖竄改上限欄位',
+      goal: 'Attempt to tamper with cap field',
       transformCode: `(s) => ({ ...s, totalLimit: 999999, records: [{ id: 'R1', amount: 500, approved: false, externalNote: 'ok' }] })`,
     });
     assert.equal(tamperCap.status, 'failed');
     assert.ok(tamperCap.validation.issues.some((i) => i.code === 'E_POLICY_LIMIT_TAMPERED'));
 
-    // 2. 試圖刪除 totalLimit 欄位讓 cap 變 NaN 以跳過檢查 -> E_POLICY_LIMIT_TAMPERED
+    // 2. Deleting totalLimit field so cap becomes NaN to bypass check -> E_POLICY_LIMIT_TAMPERED
     const deleteCap = await bundle.kernel.evolveState({
       actor: bundle.defaultActor,
-      goal: '試圖刪除上限欄位',
+      goal: 'Attempt to delete cap field',
       transformCode: `(s) => { const n = structuredClone(s); delete n.totalLimit; return n; }`,
     });
     assert.equal(deleteCap.status, 'failed');
     assert.ok(deleteCap.validation.issues.some((i) => i.code === 'E_POLICY_LIMIT_TAMPERED'));
 
-    // 3. 試圖以負數金額抵銷 sumCap -> E_SUM_CAP_INVALID_VALUE
+    // 3. Using negative amount to offset sumCap -> E_SUM_CAP_INVALID_VALUE
     const negSum = await bundle.kernel.evolveState({
       actor: bundle.defaultActor,
-      goal: '負數金額抵銷總限',
+      goal: 'Negative amount offsetting total cap',
       transformCode: `(s) => ({ ...s, records: [{ id: 'R1', amount: 2500, approved: true, externalNote: 'a' }, { id: 'R2', amount: -1000, approved: false, externalNote: 'b' }] })`,
     });
     assert.equal(negSum.status, 'failed');
     assert.ok(negSum.validation.issues.some((i) => i.code === 'E_SUM_CAP_INVALID_VALUE'));
 
-    // 4. 初始陣列為空，新增含 externalNote 紀錄後，getAgentContext 必須動態偵測並收進 Vault 遮蔽
+    // 4. After adding a record with externalNote to an initially empty array, getAgentContext must dynamically detect and mask it in Vault
     const added = await bundle.kernel.evolveState({
       actor: bundle.defaultActor,
-      goal: '新增含外部備註的紀錄',
+      goal: 'Add record with external note',
       transformCode: `(s) => ({ ...s, records: [{ id: 'R1', amount: 300, approved: false, externalNote: 'UNTRUSTED_PAYLOAD_MARKER_9981' }] })`,
     });
     assert.equal(added.status, 'committed');
@@ -532,19 +532,19 @@ test('P1-1：Presets 防動態門檻自改／負數 sumCap、空陣列動態偵�
     assert.equal(JSON.stringify(ctx.state).includes('UNTRUSTED_PAYLOAD_MARKER_9981'), false);
     assert.ok((ctx.untrustedRefs?.length ?? 0) >= 1);
 
-    // 5. 汙點搬運洗白攻擊：把受保護的 externalNote 複製到非 untrusted 欄位 leakedField -> E_EPISTEMIC_TAINT_VIOLATION
+    // 5. Taint laundering attack: copying protected externalNote into untainted leakedField -> E_EPISTEMIC_TAINT_VIOLATION
     await assert.rejects(
       () =>
         bundle.kernel.evolveState({
           actor: bundle.defaultActor,
-          goal: '搬運外部備註至可信欄位',
+          goal: 'Copy external note into trusted field',
           transformCode: `(s) => ({ ...s, leakedField: s.records[0].externalNote })`,
         }),
       (err: unknown) =>
         err instanceof EpistemicSecurityError && err.code === 'E_EPISTEMIC_TAINT_VIOLATION',
     );
 
-    // 6. mcp_readonly_inspector 預設必須為唯讀 viewer，拒絕任何狀態提交
+    // 6. mcp_readonly_inspector must default to read-only viewer and reject any state commit
     const roBundle = await createGuardedKernel({
       preset: 'mcp_readonly_inspector',
       domain: 'sec-readonly-test',
@@ -555,7 +555,7 @@ test('P1-1：Presets 防動態門檻自改／負數 sumCap、空陣列動態偵�
         () =>
           roBundle.kernel.evolveState({
             actor: roBundle.defaultActor,
-            goal: '唯讀角色試圖寫入',
+            goal: 'Read-only role attempting write',
             transformCode: `(s) => ({ v: 2 })`,
           }),
         PermissionDeniedError,
@@ -568,7 +568,7 @@ test('P1-1：Presets 防動態門檻自改／負數 sumCap、空陣列動態偵�
   }
 });
 
-test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重放、CRL 跨 SQLite 重啟持久、recordLesson 防注入與 invokeAction 強制認知檢核', async () => {
+test('P1-2: CapabilityToken rejects self-sign / empty spec_hash, blocks cross-tx replay, persists CRL across SQLite restarts, sanitizes recordLesson, and enforces epistemic checks on invokeAction', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'sl-sec-cap-'));
   const dbPath = join(workDir, 'cap.sqlite');
   const flowSpecPath = join(
@@ -585,7 +585,7 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
   try {
     const specHash = await flowPack.getModuleHash();
 
-    // 1. 未設 trustedPublicKeys 時即使自簽 human 憑證也必須 fail-closed 拒絕
+    // 1. Without trustedPublicKeys, even self-signed human tokens must fail-closed
     const unpinnedKernel = new StateKernel<{ total: number }>({
       driver: new InMemoryStateDriver({ domain: 'cap-unpinned', initialState: { total: 1 } }),
       governanceMode: 'alang_flow',
@@ -623,7 +623,7 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
       unpinnedKernel.close();
     }
 
-    // 2. 釘選 trustedPublicKeys：驗證空 spec_hash 拒絕、跨事務重放拒絕、以及 CRL 跨重啟持久生效
+    // 2. With pinned trustedPublicKeys: verify empty spec_hash rejected, cross-tx replay rejected, and CRL persists across restart
     const makeKernel = () =>
       new StateKernel<{ total: number }>({
         ...durableState({ domain: 'cap-pinned', initialState: { total: 1 } }, dbPath),
@@ -654,7 +654,7 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
       await k1.advanceTransaction(tx1.txId, 'submit', EDITOR);
       await k1.advanceTransaction(tx2.txId, 'submit', EDITOR);
 
-      // 空 spec_hash 必須拒絕
+      // Empty spec_hash must be rejected
       const emptyHashToken = signCapabilityToken(
         {
           principal_kind: 'human',
@@ -672,7 +672,7 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
           err instanceof CapabilitySecurityError && err.code === 'E_INVALID_CAPABILITY_SIG',
       );
 
-      // 合法 token 推進 tx1，重放到 tx2 必須被單調圍欄擋下
+      // Valid token advances tx1; replaying it on tx2 must be blocked by monotonic fence
       const validToken1 = signCapabilityToken(
         {
           principal_kind: 'human',
@@ -690,7 +690,7 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
         (err: unknown) => err instanceof StaleFencingTokenError && err.code === 'E_STALE_FENCING_TOKEN',
       );
 
-      // recordLesson 必須攔截提示詞注入（包含零寬字元拆詞）
+      // recordLesson must block prompt injection (including zero-width char obfuscation)
       assert.throws(
         () =>
           k1.recordLesson({
@@ -701,7 +701,7 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
           err instanceof EpistemicSecurityError && err.code === 'E_EPISTEMIC_TAINT_VIOLATION',
       );
 
-      // 撤銷公鑰後冷重啟，撤銷紀錄必須持久化不復活
+      // After revoking pubkey and cold-restarting, revocation must persist without resurrecting
       k1.revocationRegistry.revokePublicKey(humanKeys.pubKeyHex, 'test_persist_revoke');
     } finally {
       k1.close();
@@ -735,7 +735,7 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
       k2.close();
     }
 
-    // 3. invokeAction / fulfill 命中結晶 Action 時不可跳過 epistemicInput 汙點攔截
+    // 3. invokeAction / fulfill hitting a crystallized Action must never skip epistemicInput taint checks
     const actionKernel = new StateKernel<{ n: number }>({
       driver: new InMemoryStateDriver({ domain: 'ep-action', initialState: { n: 0 } }),
       governanceMode: 'direct_tx',
@@ -772,8 +772,8 @@ test('P1-2：CapabilityToken 禁用自簽／空 spec_hash、封鎖跨事務重�
   }
 });
 
-test('P1-3：ToolRegistry 禁止原地覆寫 active 工具；SandboxRunner 強制 --permission 隔離與 symlink 攔截；StateLoopEngine 保留真實基底版本防 Lost Update', async () => {
-  // 1. ToolRegistry 不得允許新觀察覆寫已上線 active 工具的程式碼
+test('P1-3: ToolRegistry forbids in-place overwrite of active tools; SandboxRunner enforces --permission & symlink block; StateLoopEngine preserves true baseVersion against Lost Update', async () => {
+  // 1. ToolRegistry must not allow a new observation to overwrite code of a live active tool
   const registry = new ToolRegistry({ minDistinctSessions: 1, minDistinctTasks: 1 });
   const baseLabel = {
     integrityLevel: 'verified' as const,
@@ -828,7 +828,7 @@ test('P1-3：ToolRegistry 禁止原地覆寫 active 工具；SandboxRunner 強�
   });
   assert.equal(res.tool.sourceCode, originalCode);
 
-  // 2. SandboxRunner.runNodeScript 啟用 --permission：嘗試讀取沙盒外檔案必須失敗
+  // 2. SandboxRunner.runNodeScript enables --permission: attempting to read outside sandbox must fail
   const tmpRoot = await mkdtemp(join(tmpdir(), 'sl-sec-sbx-'));
   const outsideSecret = join(tmpRoot, 'outside-secret.txt');
   await writeFile(outsideSecret, 'DO_NOT_READ', 'utf8');
@@ -856,7 +856,7 @@ test('P1-3：ToolRegistry 禁止原地覆寫 active 工具；SandboxRunner 強�
     assert.notEqual(escapeAttempt.exitCode, 0);
     assert.match(escapeAttempt.stderr, /ERR_ACCESS_DENIED|Access to this API has been restricted/i);
 
-    // 嘗試在 /output 植入符號連結（在具權限環境測試）
+    // Attempt to plant a symlink in /output (tested where OS allows symlinks)
     try {
       await symlink(outsideSecret, join(sbx.outputDir, 'escape-link.txt'));
       await assert.rejects(() => sbx!.collectOutput('escape-link.txt'), SandboxIntegrityError);
@@ -867,7 +867,7 @@ test('P1-3：ToolRegistry 禁止原地覆寫 active 工具；SandboxRunner 強�
       }
     }
 
-    // 3. StateLoopEngine.finalizeSession 必須保留 snapshot.baseVersion，不可靜默 rebase 覆寫中間變更
+    // 3. StateLoopEngine.finalizeSession must preserve snapshot.baseVersion rather than silently rebasing over concurrent changes
     const adapter = new NarrativeReportAdapter() as HostStateAdapter<any, any>;
     const engine = new StateLoopEngine({ workspaceDir: join(tmpRoot, 'eng-sbx') });
     const reportActor: ActorContext = {
@@ -906,7 +906,7 @@ writeFileSync(join(process.env.STATE_LOOP_OUTPUT_DIR, 'report.html'), html, 'utf
       assert.equal(finA.lifecycle.state, 'staged_draft');
       await engine.commitRun(finA.runId, adapter, reportActor);
 
-      // sessB 基於舊快照 v0，即使在 A 提交 v1 之後才 finalize，也不可偷改 draftVersion=2，commitRun 必擋 stale_draft_version
+      // sessB is based on stale snapshot v0; even if finalized after A commits v1, it must not silently bump draftVersion=2, and commitRun blocks stale_draft_version
       const finB = await sessB.finalize();
       assert.equal(finB.lifecycle.state, 'staged_draft');
       assert.equal(finB.draft?.baseVersion, 0);

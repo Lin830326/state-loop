@@ -1,10 +1,10 @@
 /**
- * 實習生變老員工的四階段「臨摹師承循環」（Apprenticeship Loop）：
- * 直接呼叫 StateKernel 內建的 `kernel.learnFromExemplars()`：
- *   1. Replicate（複刻觀察）：外部設計網站案例一律先鎖進 CaMeL UntrustedPayloadVault
- *   2. Deconstruct（拆解理解）：透過無寫入權限的隔離拆解器萃取結構骨架、鉤子機制與封閉枚舉原形
- *   3. Distill（沉澱學習）：通過確定性去汙點閘口與零記憶外洩掃描後，寫入 VeteranLesson (kind='apprenticeship') 並合成候選 ConsolidatedSkillPack
- *   4. Apply（應用與淘汰閉環）：進 Holdout → Canary → Active，若實戰無效由 CUSUM + 消融自動淘汰並歸檔舊臨摹筆記
+ * Four-stage "Apprenticeship Loop" turning an intern agent into a seasoned craftsman,
+ * backed directly by StateKernel's built-in `kernel.learnFromExemplars()`:
+ *   1. Replicate: external design showcase exemplars are locked into the CaMeL UntrustedPayloadVault
+ *   2. Deconstruct: a write-free isolated deconstructor extracts structural skeletons, hook mechanics, and closed-enum archetypes
+ *   3. Distill: after deterministic declassification and zero-leak scanning, writes VeteranLesson (kind='apprenticeship') and synthesizes a candidate ConsolidatedSkillPack
+ *   4. Apply: enters Holdout -> Canary -> Active; ineffective skills are automatically retired via CUSUM + ablation with bound lessons archived
  */
 
 import type {
@@ -25,45 +25,45 @@ export interface ReferenceSiteStudy {
   triggerCode: string;
 }
 
-/** 鎖定台灣知名企業行銷官網（Newscan）＋日式精簡 2.5D 設計系統的實證拆解樣本 */
+/** Empirical deconstruction samples targeting brand marketing sites (Newscan) + Japanese minimal 2.5D design systems */
 export const APPRENTICESHIP_STUDY_SET: ReferenceSiteStudy[] = [
   {
     id: 'study-newscan-food-brands',
-    sourceLabel: '新視野知名企業案例（南僑讚岐／肉多多／中華食品／ABC Cooking）',
+    sourceLabel: 'Newscan Brand Cases (Namchow Sanuki / Rododo / Chunghwa Food / ABC Cooking)',
     sourceUrl: 'https://www.newscan.com.tw/web-design-cases/famous.htm',
     category: 'tw_brand_marketing',
     replicatedStructure:
-      '首屏以高食慾真實食材／料理攝影佔據 55%+ 視覺重心，搭配一句直擊生活痛點的大標與立即可互動的鉤子按鈕，3 秒內說服訪客往下滑。',
+      'Above the fold, appetizing real ingredient/dish photography occupies 55%+ of visual weight, paired with a pain-point headline and an immediate interactive hook button that convinces visitors to scroll within 3 seconds.',
     deconstructedHook:
-      '一般消費者對抽象 3D 幾何方塊無感；真實可口且帶自然水珠與油花的食材特寫，加上「一秒省多少錢」的具象數字反差，才是行銷網站真正的成癮鉤子。',
+      'Everyday shoppers feel nothing for abstract 3D geometric blocks; tactile close-up food photography with natural droplets and marbling, paired with concrete "how much you save per second" contrast, is the real marketing hook.',
     distilledPrinciple:
-      '行銷首屏必須以真實感攝影作為視覺主體，禁用冰冷抽象 3D 幾何柱替代產品世界；在 3 秒內用具體省錢反差句勾住買菜痛點。',
+      'Marketing hero sections must use realistic photography as the visual centerpiece rather than cold abstract 3D pillars, hooking shopping pain points with concrete savings contrast within 3 seconds.',
     triggerCode: 'CRAFT_APP_HOOK_PHOTOGRAPHY',
   },
   {
     id: 'study-jp-minimal-25d',
-    sourceLabel: '日式精簡 2.5D 雜誌行銷設計（S5-Style / I/O 3000 / 編輯部景深）',
+    sourceLabel: 'Japanese Minimal 2.5D Editorial Marketing (S5-Style / I/O 3000 / Editorial Depth)',
     sourceUrl: 'https://www.s5-style.com/',
     category: 'jp_minimal_25d',
     replicatedStructure:
-      '和紙暖白大面積「間（Ma）」留白 ＋ 縱排漢字視覺錨點 ＋ 2.5D 多圖層景深（底層真實食材攝影、中層細線標註引線、頂層懸浮價格字卡隨滑鼠與捲動錯層位移）。',
+      'Generous warm washi negative space (Ma) + vertical typographic anchor + 2.5D multi-layer depth (base real ingredient photo, middle hairline callout leaders, top floating price cards shifting in parallax with cursor and scroll).',
     deconstructedHook:
-      '不靠厚重 WebGL，而是用輕量 2.5D 景深層次與立體書般的翻頁揭露，讓靜謐的高級感與互動玩味同時成立。',
+      'Instead of heavy WebGL, lightweight 2.5D depth layering and pop-up-book reveal choreography deliver both quiet luxury and interactive delight.',
     distilledPrinciple:
-      '採日式 2.5D 三層景深（底圖攝影 × 細線準星引線 × 懸浮價格字卡）取代重型 WebGL，搭配縱排標題與大量和紙留白營造精品感。',
+      'Use Japanese 2.5D three-layer depth (base photography x hairline callout leaders x floating price cards) instead of heavy WebGL, paired with vertical display anchors and generous washi whitespace.',
     triggerCode: 'CRAFT_JP_25D_LAYERING',
   },
   {
     id: 'study-scroll-addiction-loop',
-    sourceLabel: '微互動與捲動敘事（GSAP ScrollTrigger + View Transitions + 打字機）',
+    sourceLabel: 'Micro-Interactions & Scroll Narrative (GSAP ScrollTrigger + View Transitions + Typewriter)',
     sourceUrl: 'https://emilkowal.ski/',
     category: 'ui_craft_motion',
     replicatedStructure:
-      '點擊食材立刻觸發取景焦點鎖定、View Transitions 字卡翻出、數字滾輪跳動與可中斷打字機白話建議；捲動進入下章時多層 2.5D 卡片視差展開並銜接 30 秒防盤子小遊戲與下載轉換區。',
+      'Clicking an ingredient immediately triggers a viewfinder focus lock, View Transitions card flip, rolling number counter, and interruptible typewriter plain-language advice; scrolling into the next chapter unfolds layered 2.5D cards into a 30-second smart-shopper mini-game and download CTA.',
     deconstructedHook:
-      '每次點擊都有即時正向回饋（視覺＋省錢計分＋知識揭曉），形成「掃一樣 → 看省多少 → 想再掃下一樣 → 測自己會不會當盤子 → 想下載 App」的成癮迴圈。',
+      'Every click delivers immediate positive feedback (visual + savings score + insight reveal), creating a compelling loop: scan one item -> see savings -> scan the next -> test your price intuition -> download the app.',
     distilledPrinciple:
-      '互動行銷頁必須建立「掃描回饋 → 數字跳動 → 打字機揭曉 → 遊戲測驗 → 下載轉換」的連續鉤子節奏，且所有動畫皆可即時中斷。',
+      'Interactive marketing pages should establish a continuous hook cadence (scan feedback -> rolling numbers -> typewriter reveal -> mini-game -> download conversion) with every animation immediately interruptible.',
     triggerCode: 'CRAFT_ADDICTIVE_MICRO_LOOP',
   },
 ];
@@ -82,10 +82,10 @@ export type ApprenticeshipRunReport = LearnFromExemplarsReport & {
 };
 
 /**
- * 透過 StateKernel 原生 `learnFromExemplars()` 執行「複刻 → 理解 → 學習 → 應用」臨摹師承循環：
- *   - 來源網域白名單把關（僅接受授權參考設計站）
- *   - CaMeL 物理隔離 + 封閉枚舉去汙點 + 提示詞注入與敏感字面量掃描
- *   - 沉澱 `kind = 'apprenticeship'` 老員工經驗並合成候選 `ConsolidatedSkillPack`
+ * Execute the "Replicate -> Deconstruct -> Distill -> Apply" apprenticeship cycle via StateKernel's native `learnFromExemplars()`:
+ *   - Source domain allowlist enforcement (only authorized design references accepted)
+ *   - CaMeL physical isolation + closed-enum declassification + prompt-injection and sensitive-literal scanning
+ *   - Distills `kind = 'apprenticeship'` veteran lessons and synthesizes a candidate `ConsolidatedSkillPack`
  */
 export async function runApprenticeshipCycle<TState>(
   kernel: StateKernel<TState>,

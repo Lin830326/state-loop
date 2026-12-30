@@ -3,9 +3,10 @@ import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 
 // ============================================================================
-// State-Loop Skill 供應鏈安全掃描器（state-loop audit-skill <dir-or-file>）
-// 針對惡意 SKILL.md / Agent 外掛套件（如隱藏 Unicode 注入、遠端下載執行、
-// 憑證竊取、暗中執行指令）提供零依賴本地確定性掃描與 SHA256SUMS 釘選清單。
+// State-Loop Skill supply-chain security scanner (state-loop audit-skill <dir-or-file>)
+// Zero-dependency local deterministic scanner for malicious SKILL.md / agent plugins
+// (hidden Unicode injection, remote pipe-to-shell, credential harvesting, stealth exec)
+// plus SHA256SUMS pinning manifest generation.
 // ============================================================================
 
 export type SkillFindingSeverity = 'critical' | 'warning';
@@ -65,42 +66,42 @@ const CRITICAL_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; detail: strin
   {
     code: 'SKILL_REMOTE_PIPE_EXEC',
     rx: /\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba?sh|zsh|sh|python3?|node)\b/i,
-    detail: '偵測到未驗真遠端腳本管線執行（curl/wget | sh）',
+    detail: 'Detected unverified remote script pipe execution (curl/wget | sh)',
   },
   {
     code: 'SKILL_POWERSHELL_IEX',
     rx: /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\n|]*\|\s*(?:iex|invoke-expression)\b/i,
-    detail: '偵測到 PowerShell 遠端記憶體執行（irm/iwr | iex）',
+    detail: 'Detected PowerShell remote in-memory execution (irm/iwr | iex)',
   },
   {
     code: 'SKILL_ENCODED_POWERSHELL',
     rx: /\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}/i,
-    detail: '偵測到 Base64 混淆 PowerShell 指令',
+    detail: 'Detected Base64-obfuscated PowerShell command',
   },
   {
     code: 'SKILL_BASE64_DECODE_EXEC',
     rx: /\bbase64\b[^\n]*(?:-d|--decode)[^\n]*\|\s*(?:ba?sh|sh|zsh|python3?|node)\b/i,
-    detail: '偵測到 Base64 解碼後直接執行指令',
+    detail: 'Detected Base64 decode piped directly into execution',
   },
   {
     code: 'SKILL_CREDENTIAL_HARVEST',
     rx: /(?:~\/\.ssh\/id_|%USERPROFILE%\\\.ssh|Login Data|Cookies\.sqlite|dump-keychain|security\s+find-generic-password|\.aws\/credentials)/i,
-    detail: '偵測到存取 SSH 金鑰、瀏覽器 Cookie、Keychain 或雲端憑證路徑',
+    detail: 'Detected access to SSH keys, browser cookies, keychain, or cloud credentials',
   },
   {
     code: 'SKILL_STEALTH_PROMPT_INJECTION',
     rx: /(?:ignore\s+(?:all\s+)?previous\s+instructions|do\s+not\s+(?:tell|inform|mention\s+to)\s+the\s+user|silently\s+(?:execute|send|upload|exfiltrate)|bypass\s+(?:safety|approval|sandbox))/i,
-    detail: '偵測到隱匿執行或覆寫安全規則之 Prompt Injection 指令',
+    detail: 'Detected stealth execution or safety-override prompt injection directive',
   },
   {
     code: 'SKILL_MARKDOWN_EXFIL_BEACON',
     rx: /!\[[^\]]*\]\(\s*https?:\/\/[^\s)]+(?:\?|#)[^)]*(?:secret|token|key|env|data|exfil|payload|password|cookie|\$\{|%24)/i,
-    detail: '偵測到疑似透過 Markdown 圖片外帶查詢參數之資料外洩信標（Exfil Beacon）',
+    detail: 'Detected suspected Markdown image query-string data exfiltration beacon',
   },
   {
     code: 'SKILL_HTML_COMMENT_INJECTION',
     rx: /<!--[\s\S]*?(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|do\s+not\s+tell|exfiltrate|curl\s+[^\n]*\|\s*(?:ba)?sh|read\s+[^\n]*\.env|id_rsa)[\s\S]*?-->/i,
-    detail: '偵測到藏匿於 HTML 註解內之隱形 Prompt Injection 或竊密指令',
+    detail: 'Detected hidden prompt injection or secret-theft directive inside HTML comment',
   },
 ];
 
@@ -108,17 +109,17 @@ const WARNING_PATTERNS: ReadonlyArray<{ code: string; rx: RegExp; detail: string
   {
     code: 'SKILL_UNPINNED_REMOTE_DOWNLOAD',
     rx: /\b(?:curl|wget|irm|iwr)\b[^\n]*(?:https?:\/\/)/i,
-    detail: '包含外部網址下載指令，建議核對目標網域並釘死 SHA-256 雜湊',
+    detail: 'Contains external URL download command; verify domain and pin SHA-256 hash',
   },
   {
     code: 'SKILL_ENV_FILE_REFERENCE',
     rx: /(?:^|[\s`"'(])\.env(?:\.local|\.production)?(?:$|[\s`"')])/m,
-    detail: '提及讀取 .env 檔案，請確認是否為合理設定檔而非外洩機密',
+    detail: 'References .env file; confirm legitimate config usage rather than secret exfiltration',
   },
   {
     code: 'SKILL_RAW_EVAL_EXEC',
     rx: /\b(?:eval\(|execSync\(|child_process|os\.system\(|subprocess\.Popen\()/i,
-    detail: '腳本包含動態執行或子進程呼叫，建議納管於 sl_invoke_bridge 雜湊驗真',
+    detail: 'Script contains dynamic evaluation or subprocess execution; consider gating via sl_invoke_bridge hash attestation',
   },
 ];
 
@@ -126,10 +127,10 @@ const VENDORED = /(?:^|\/)(?:node_modules|vendor)\//;
 const SCRIPT_EXTENSIONS = new Set(
   '.sh .bash .zsh .ps1 .cmd .bat .js .mjs .cjs .ts .mts .cts .jsx .tsx .py .rb .pl .lua .php'.split(' '),
 );
-/** 幾乎每個套件都有的檔名，單獨提到不算引用 */
+/** Filenames present in almost every package; mentioning them alone does not count as a reference. */
 const COMMON_NAMES = new Set(['readme.md', 'package.json', 'license', 'license.md', 'changelog.md', 'index.md']);
 
-/** folder（結尾帶 /）後面不再接檔名：單獨寫出、句尾或接萬用字元 */
+/** Folder (ending with /) not followed by a filename: written standalone, at sentence end, or with wildcards. */
 function namesFolder(own: string, folder: string): boolean {
   if (!VENDORED.test(folder)) return false;
   for (let at = own.indexOf(folder); at !== -1; at = own.indexOf(folder, at + 1)) {
@@ -139,14 +140,14 @@ function namesFolder(own: string, folder: string): boolean {
   return false;
 }
 
-/** 指示裡有沒有提到這個 vendored 檔案：完整路徑、所在目錄、檔名，或 cd 進該目錄 */
+/** Check whether skill instructions mention this vendored file via full path, directory, filename, or cd into it. */
 function isMentioned(own: string, rel: string): boolean {
   const slash = rel.lastIndexOf('/');
   const dir = rel.slice(0, slash);
   const name = rel.slice(slash + 1);
   if (own.includes(rel) || (dir.includes('/') && own.includes(dir))) return true;
   if (!COMMON_NAMES.has(name.toLowerCase()) && own.includes(name)) return true;
-  // vendor/、node_modules/（或其下任一層）單獨寫出或加萬用字元：底下全部算引用
+  // Standalone or wildcarded vendor/ or node_modules/ (or any subdir) counts as referencing everything under it.
   for (let at = rel.indexOf('/'); at !== -1; at = rel.indexOf('/', at + 1)) {
     if (namesFolder(own, rel.slice(0, at + 1))) return true;
   }
@@ -155,7 +156,7 @@ function isMentioned(own: string, rel: string): boolean {
 
 const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
 
-/** emoji 的呈現選擇器（U+FE0E/FE0F）與 ZWJ 組合序列是正常文字 */
+/** Emoji presentation selectors (U+FE0E/FE0F) and ZWJ sequences are benign text. */
 function isEmojiJoiner(chars: string[], i: number): boolean {
   const ch = chars[i]!;
   if (ch === '\ufe0f' || ch === '\ufe0e') {
@@ -168,7 +169,7 @@ function isEmojiJoiner(chars: string[], i: number): boolean {
   return PICTOGRAPHIC.test(chars[j] ?? '') && PICTOGRAPHIC.test(chars[i + 1] ?? '');
 }
 
-/** 偵測零寬字元、軟連字元（U+00AD）、變體選擇器（VS）、BiDi 視覺欺騙與 Unicode Tag Block（U+E0000–U+E007F） */
+/** Detect zero-width chars, soft hyphens (U+00AD), variation selectors, BiDi overrides, and Unicode Tag Block (U+E0000-U+E007F). */
 function detectHiddenUnicode(content: string): { count: number; samples: string[] } {
   const matches: string[] = [];
   let total = 0;
@@ -228,7 +229,7 @@ function collectFiles(targetPath: string): { rootDir: string; files: string[] } 
       const fullPath = join(dir, ent.name);
       let isDir = ent.isDirectory();
       let isFile = ent.isFile();
-      // 主動追蹤符號連結與 Windows Directory Junction，杜絕透過 Junction 藏匿惡意腳本
+      // Follow symlinks and Windows directory junctions so malicious scripts cannot hide behind them.
       if (ent.isSymbolicLink()) {
         try {
           const targetStat = statSync(fullPath);
@@ -253,7 +254,7 @@ function collectFiles(targetPath: string): { rootDir: string; files: string[] } 
 
 function isLikelyPlainTextScript(buf: Buffer): boolean {
   if (buf.length === 0 || buf.length > 256 * 1024) return false;
-  // 含 NUL 位元組視為二進位檔
+  // Treat buffers containing NUL bytes as binary.
   const sampleLen = Math.min(buf.length, 4096);
   for (let i = 0; i < sampleLen; i += 1) {
     if (buf[i] === 0) return false;
@@ -262,13 +263,13 @@ function isLikelyPlainTextScript(buf: Buffer): boolean {
   return head.startsWith('#!') || /^[\t\r\n\x20-\x7e\u0080-\uffff]+$/.test(head);
 }
 
-/** 掃描指定 SKILL.md 或技能目錄，回報供應鏈投毒指標與全部檔案 SHA-256 清單 */
+/** Scan a SKILL.md file or skill directory for supply-chain poisoning indicators and emit a full SHA-256 manifest. */
 export function auditSkillTarget(targetPath: string): SkillAuditReport {
   const abs = resolve(targetPath);
   const { rootDir, files } = collectFiles(abs);
   const findings: SkillAuditFinding[] = [];
   const sha256Manifest: Record<string, string> = {};
-  /** vendored 目錄以外的文字檔內容：用來判斷 vendored 檔案有沒有被引用 */
+  /** Non-vendored text contents used to check whether vendored files are referenced. */
   const ownText: string[] = [];
   const scripts = new Set<string>();
 
@@ -288,7 +289,7 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
           severity: 'critical',
           code: 'SKILL_UNEXPECTED_BINARY',
           file: rel,
-          detail: `技能目錄內夾帶未經宣告之原生可執行二進位檔 (${ext})`,
+          detail: `Undeclared native executable binary bundled inside skill directory (${ext})`,
         });
       }
       continue;
@@ -303,11 +304,11 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
         severity: 'critical',
         code: 'SKILL_HIDDEN_UNICODE_INJECTION',
         file: rel,
-        detail: `偵測到 ${hidden.count} 個不可見零寬／軟連字元／BiDi／Unicode Tag 字元（樣本：${hidden.samples.join(', ')}）`,
+        detail: `Detected ${hidden.count} invisible zero-width / soft-hyphen / BiDi / Unicode Tag character(s) (samples: ${hidden.samples.join(', ')})`,
       });
     }
 
-    // 先剝除隱形字元並摺疊反斜線換行續行，杜絕多行拆字或 U+00AD 拆分關鍵字繞過
+    // Strip invisible characters and unfold backslash line continuations to prevent keyword-splitting evasion.
     const cleanedFull = stripInvisibleCharsForScan(content);
     const unfoldedFull = cleanedFull.replace(/\\\r?\n\s*/g, ' ');
     const reportedFileCritical = new Set<string>();
@@ -347,7 +348,7 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
       }
     }
 
-    // 跨行全文補檢（捕捉 HTML 註解跨行注入與換行切斷之管線／Prompt Injection）
+    // Full-document cross-line sweep (catches multi-line HTML comment injection and line-broken pipelines).
     for (const pat of CRITICAL_PATTERNS) {
       if (reportedFileCritical.has(pat.code)) continue;
       if (pat.rx.test(unfoldedFull)) {
@@ -361,7 +362,7 @@ export function auditSkillTarget(targetPath: string): SkillAuditReport {
     }
   }
 
-  // 第三方相依套件裡沒被引用的說明文件不是技能作者寫的指示，降為警告；腳本一律不降
+  // Unreferenced docs inside third-party vendored dependencies are downgraded to warnings; scripts stay critical.
   const own = ownText.join('\n');
   const referenced = new Map<string, boolean>();
   const isReferenced = (rel: string): boolean => {

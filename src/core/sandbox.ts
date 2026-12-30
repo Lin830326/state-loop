@@ -25,13 +25,13 @@ import type {
   ValidationReport,
 } from './types.ts';
 
-/** 沙盒唯讀保護遭破壞時拋出的錯誤 */
+/** Error thrown when sandbox read-only integrity is violated. */
 export class SandboxIntegrityError extends Error {
   readonly code = 'SANDBOX_READONLY_VIOLATION';
   readonly details: string[];
 
   constructor(details: string[]) {
-    super(`沙盒唯讀區域完整性驗證失敗：${details.join('; ')}`);
+    super(`Sandbox read-only integrity verification failed: ${details.join('; ')}`);
     this.name = 'SandboxIntegrityError';
     this.details = details;
   }
@@ -58,13 +58,13 @@ function normalizeRelPath(baseDir: string, filePath: string): string {
 function assertSafeSubpath(baseDir: string, relPath: string, label: string): string {
   const cleaned = relPath.trim();
   if (!cleaned || isAbsolute(cleaned) || /^[a-zA-Z]:/.test(cleaned)) {
-    throw new SandboxIntegrityError([`${label} 禁止使用空路徑或絕對路徑：${relPath}`]);
+    throw new SandboxIntegrityError([`${label} forbids empty or absolute paths: ${relPath}`]);
   }
   const absBase = resolve(baseDir);
   const target = resolve(absBase, cleaned);
   const rel = relative(absBase, target);
   if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
-    throw new SandboxIntegrityError([`${label} 路徑嘗試跳出沙盒邊界：${relPath}`]);
+    throw new SandboxIntegrityError([`${label} path attempts to escape sandbox boundary: ${relPath}`]);
   }
   return target;
 }
@@ -76,7 +76,7 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
   for (const entry of entries) {
     const full = join(dir, entry.name);
     if (entry.isSymbolicLink()) {
-      throw new SandboxIntegrityError([`沙盒目錄內禁止存在符號連結：${normalizeRelPath(dir, full)}`]);
+      throw new SandboxIntegrityError([`Symlinks are forbidden inside sandbox directory: ${normalizeRelPath(dir, full)}`]);
     }
     if (entry.isDirectory()) {
       results.push(...(await listFilesRecursive(full)));
@@ -122,7 +122,7 @@ if (!url || !token) {
     ok: false,
     issues: [{
       code: 'VERIFY_ENV_MISSING',
-      message: '缺少 STATE_LOOP_VERIFY_URL 或 STATE_LOOP_VERIFY_TOKEN 環境變數',
+      message: 'Missing STATE_LOOP_VERIFY_URL or STATE_LOOP_VERIFY_TOKEN environment variable',
       severity: 'error',
     }],
   }, null, 2));
@@ -147,7 +147,7 @@ try {
       ok: false,
       issues: [{
         code: 'VERIFY_INVALID_RESPONSE',
-        message: '驗證服務回傳非 JSON 內容: ' + text,
+        message: 'Verification server returned non-JSON response: ' + text,
         severity: 'error',
       }],
     };
@@ -168,13 +168,13 @@ try {
 `;
 
 /**
- * 統一的受控沙盒（SandboxRunner）。
- * 為每次任務建立隔離目錄：
- *   - `/input`（唯讀快照 + SHA-256 完整性清單）
- *   - `/context`（唯讀 SKILL.md、活範本 samples/ 與配方工具 tools/）
- *   - `/work`（可讀寫工作區）
- *   - `/output`（可讀寫交卷區）
- *   - `/bin/verify-output`（本機回呼閉環驗證 CLI）
+ * Unified controlled sandbox (SandboxRunner).
+ * Creates an isolated workspace per run:
+ *   - `/input` (read-only snapshot + SHA-256 integrity manifest)
+ *   - `/context` (read-only SKILL.md, live samples/, and recipe tools/)
+ *   - `/work` (read-write scratch workspace)
+ *   - `/output` (read-write submission area)
+ *   - `/bin/verify-output` (local loopback verification CLI)
  */
 export class SandboxRunner implements SandboxHandle {
   readonly runId: string;
@@ -223,10 +223,10 @@ export class SandboxRunner implements SandboxHandle {
     this.onVerify = params.onVerify;
   }
 
-  /** 建立並初始化受控沙盒 */
+  /** Create and initialize a controlled sandbox. */
   static async create(options: CreateSandboxOptions): Promise<SandboxRunner> {
-    // Windows 暫存路徑可能是 8.3 縮寫（RUNNER~1）：Node 權限模型以字串比對路徑，
-    // 腳本拿到的目錄必須和允許清單寫法一致
+    // Windows temp paths may use 8.3 short names (RUNNER~1); Node's permission model matches paths
+    // by string, so the directory handed to scripts must match the canonical realpath allowlist.
     const requestedRoot = resolve(options.baseDir, options.runId);
     await mkdir(requestedRoot, { recursive: true });
     const rootDir = await realpath(requestedRoot);
@@ -242,7 +242,7 @@ export class SandboxRunner implements SandboxHandle {
     await mkdir(outputDir, { recursive: true });
     await mkdir(binDir, { recursive: true });
 
-    // 1. 寫入 /input 唯讀快照
+    // 1. Write read-only /input snapshot
     await writeFile(
       join(inputDir, 'snapshot.json'),
       JSON.stringify(options.snapshot, null, 2),
@@ -255,7 +255,7 @@ export class SandboxRunner implements SandboxHandle {
     }
     const inputManifest = await lockFilesReadOnly(inputDir);
 
-    // 2. 寫入 /context 唯讀護欄、活範本與工具箱
+    // 2. Write read-only /context constitution, live samples, and tools
     await writeFile(join(contextDir, 'SKILL.md'), options.skillMarkdown, 'utf8');
     if (options.snapshot.hostNotes) {
       await writeFile(join(contextDir, 'host_notes.md'), options.snapshot.hostNotes, 'utf8');
@@ -276,7 +276,7 @@ export class SandboxRunner implements SandboxHandle {
     }
     const contextManifest = await lockFilesReadOnly(contextDir);
 
-    // 3. 寫入 bin/verify-output（支援 Windows .cmd 與 POSIX shell）
+    // 3. Write bin/verify-output (supports Windows .cmd and POSIX shell)
     await writeFile(join(binDir, 'verify-output.mjs'), VERIFY_CLI_SCRIPT, 'utf8');
     await writeFile(
       join(binDir, 'verify-output.cmd'),
@@ -293,7 +293,7 @@ export class SandboxRunner implements SandboxHandle {
       await chmod(join(binDir, 'verify-output.mjs'), 0o755);
     }
 
-    // 4. 啟動僅限本機迴路的閉環驗證 HTTP IPC
+    // 4. Start loopback-only closed-loop verification HTTP IPC
     const verifyToken = randomBytes(24).toString('hex');
     const server = createServer((req, res) => {
       if (req.method !== 'POST' || req.url !== '/verify') {
@@ -306,7 +306,7 @@ export class SandboxRunner implements SandboxHandle {
         res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
         return;
       }
-      // 讀完請求 body 避免連線殘留
+      // Drain request body to avoid hanging sockets
       req.resume();
       req.on('end', () => {
         void options
@@ -362,12 +362,12 @@ export class SandboxRunner implements SandboxHandle {
     });
   }
 
-  /** 觸發一次閉環驗證 */
+  /** Trigger one closed-loop verification pass. */
   async verifyOutput(): Promise<ValidationReport> {
     return this.onVerify();
   }
 
-  /** 檢查 `/input` 與 `/context` 的檔案未被修改、刪除或新增 */
+  /** Verify that `/input` and `/context` files were not modified, deleted, or added. */
   async assertReadOnlyIntegrity(): Promise<void> {
     const violations: string[] = [];
 
@@ -387,15 +387,15 @@ export class SandboxRunner implements SandboxHandle {
       for (const [rel, expectedHash] of Object.entries(expectedManifest)) {
         const actualHash = actualMap.get(rel);
         if (!actualHash) {
-          violations.push(`${label}/${rel} 遭刪除`);
+          violations.push(`${label}/${rel} was deleted`);
         } else if (actualHash !== expectedHash) {
-          violations.push(`${label}/${rel} 內容遭竄改`);
+          violations.push(`${label}/${rel} was tampered with`);
         }
       }
 
       for (const rel of actualMap.keys()) {
         if (!(rel in expectedManifest)) {
-          violations.push(`${label}/${rel} 出現未授權新增檔案`);
+          violations.push(`${label}/${rel} contains unauthorized added file`);
         }
       }
     };
@@ -408,7 +408,7 @@ export class SandboxRunner implements SandboxHandle {
     }
   }
 
-  /** 收集 `/output` 所有檔案與可重跑腳本 */
+  /** Collect all files under `/output` and any replayable script. */
   async collectOutput(
     primaryFile: string,
     explicitScriptRelPath?: string,
@@ -420,7 +420,7 @@ export class SandboxRunner implements SandboxHandle {
       files[rel] = await readFile(file, 'utf8');
     }
 
-    // 偵測可重跑腳本（優先使用明確路徑，其次檢查 output/generate.mjs、work/generate.mjs 或 work/recipe_replay.mjs）
+    // Detect replayable script (prefer explicit path, then output/generate.mjs, work/generate.mjs, work/recipe_replay.mjs)
     let scriptPath: string | undefined;
     let scriptContent: string | undefined;
     const candidates: Array<{ abs: string; label: string }> = [];
@@ -461,7 +461,7 @@ export class SandboxRunner implements SandboxHandle {
     };
   }
 
-  /** 建構給子行程使用的最小化受控環境變數 */
+  /** Build a minimal controlled environment for child processes. */
   private buildCommandEnv(): Record<string, string> {
     const env: Record<string, string> = {};
     const passKeys = [
@@ -500,7 +500,7 @@ export class SandboxRunner implements SandboxHandle {
     return env;
   }
 
-  /** 在受控沙盒的 `/work` 下執行外部指令或 `verify-output` */
+  /** Execute an external command or `verify-output` under the sandbox `/work` directory. */
   async runCommand(
     command: string,
     args: string[] = [],
@@ -534,7 +534,7 @@ export class SandboxRunner implements SandboxHandle {
         },
         (error, stdout, stderr) => {
           if (error && typeof (error as NodeJS.ErrnoException).code === 'string') {
-            // 若是指令找不到等系統錯誤才 reject；非零 exitCode 則正常回傳
+            // Reject only on OS-level spawn errors such as ENOENT; non-zero exit codes resolve normally.
             const errCode = (error as NodeJS.ErrnoException).code;
             if (errCode === 'ENOENT') {
               rejectPromise(error);
@@ -553,7 +553,7 @@ export class SandboxRunner implements SandboxHandle {
     });
   }
 
-  /** 將腳本寫入 `/work` 並以 Node 24 `--permission` 檔案邊界隔離執行（供 Agent 或 0-Token Replay 使用） */
+  /** Write script to `/work` and run under Node 24 `--permission` filesystem boundary isolation. */
   async runNodeScript(
     scriptContent: string,
     filename = 'generate.mjs',
@@ -584,7 +584,7 @@ export class SandboxRunner implements SandboxHandle {
     );
   }
 
-  /** 關閉本機閉環驗證伺服器 */
+  /** Shut down the local loopback verification server. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -593,7 +593,7 @@ export class SandboxRunner implements SandboxHandle {
     });
   }
 
-  /** 關閉伺服器並清理沙盒目錄（Windows 上會先解除唯讀權限再刪除） */
+  /** Shut down the server and remove the sandbox directory (restores write permissions on Windows first). */
   async cleanup(): Promise<void> {
     await this.close();
     if (!existsSync(this.rootDir)) return;

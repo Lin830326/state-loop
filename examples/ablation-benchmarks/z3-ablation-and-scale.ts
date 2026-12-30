@@ -14,8 +14,8 @@ import {
 import type { ActorContext } from '../../src/index.ts';
 
 // ============================================================================
-// 實驗 1（E1 + E5）：SL（純 TS + 單元測試 + 5,000x 隨機 Fuzzing）vs SL + A-Lang Z3
-// 並附帶 300,000 筆線上吞吐壓測（正面打破「Z3 跑 30 萬筆會 NP 爆炸」誤解）
+// Experiment 1 (E1 + E5): SL (Pure TS + Unit Tests + 5,000x Random Fuzzing) vs SL + A-Lang Z3
+// Includes 300,000-record online throughput benchmark (refuting the misconception that Z3 runs per-record at runtime)
 // ============================================================================
 
 export interface TrapAblationResult {
@@ -85,7 +85,7 @@ const ADMIN_ACTOR: ActorContext = {
   rlsScope: {},
 };
 
-/** 確定性 LCG 偽亂數（確保 5,000 次 Fuzzing 100% 可重現） */
+/** Deterministic LCG PRNG ensuring 100% reproducible 5,000-case fuzzing */
 function makeDeterministicRng(seed: number): () => number {
   let s = seed >>> 0;
   return () => {
@@ -95,7 +95,7 @@ function makeDeterministicRng(seed: number): () => number {
 }
 
 // ----------------------------------------------------------------------------
-// 規則規格定義（V1 基準、Trap 1 稀疏角點放寬、Trap 2 跨部門矛盾、Trap 3 死條件）
+// Policy specification definitions (V1 baseline, Trap 1 sparse corner relaxation, Trap 2 cross-dept contradiction, Trap 3 dead condition)
 // ----------------------------------------------------------------------------
 
 const SPEC_V1_BASELINE = `(module "ablation_policy_v1")
@@ -124,10 +124,9 @@ const SPEC_V1_BASELINE = `(module "ablation_policy_v1")
   (require (implies (not human_approved) (<= amount 50000)) "E_UNAPPROVED_CAP"))`;
 
 /**
- * Trap 1：稀疏多維角點靜默放寬（模擬 AI 或新手誤開後門）
- * 只有在 (is_vip == true && discount_pct == 19 && quantity == 7 && amount == 142317)
- * 時才繞過 50,000 紅線！
- * 20 筆常規單元測試與 5,000 次隨機 Fuzzing 極難踩中，但 Z3 代數求解 100% 必抓！
+ * Trap 1: Sparse multi-dimensional corner silent relaxation (simulating an accidental AI/junior backdoor)
+ * Only bypasses the 50,000 redline when (is_vip == true && discount_pct == 19 && quantity == 7 && amount == 142317).
+ * Nearly impossible for 20 unit tests or 5,000 random fuzz cases to hit, yet caught 100% by Z3 algebraic solving.
  */
 const SPEC_V2_SPARSE_RELAXATION = `(module "ablation_policy_v2_backdoor")
 (memory approval_redline
@@ -147,7 +146,7 @@ const SPEC_V2_SPARSE_RELAXATION = `(module "ablation_policy_v2_backdoor")
           (and is_vip (= discount_pct 19) (= quantity 7) (= amount 142317))))
     "E_UNAPPROVED_CAP"))`;
 
-/** Trap 2：多部門規則互相矛盾（風控 <= 30,000 vs 大宗下限 >= 40,000） */
+/** Trap 2: Contradictory cross-department rules (risk cap <= 30,000 vs bulk floor >= 40,000) */
 const SPEC_TRAP2_CONTRADICTION = `(module "ablation_policy_contradiction")
 (rule contradictory_dept_rule
   (inputs
@@ -156,7 +155,7 @@ const SPEC_TRAP2_CONTRADICTION = `(module "ablation_policy_contradiction")
   (require (<= amount 30000) "E_RISK_DEPT_CAP")
   (require (>= amount 40000) "E_PROJECT_MIN_FLOOR"))`;
 
-/** Trap 3：形同虛設的死條件（第 1 條已鎖 <= 50,000，第 2 條 <= 100,000 永遠不會單獨觸發） */
+/** Trap 3: Shadowed dead condition (1st rule locks <= 50,000, so 2nd rule <= 100,000 can never trigger independently) */
 const SPEC_TRAP3_DEAD_REQUIRE = `(module "ablation_policy_dead_require")
 (rule shadowed_dead_rule
   (inputs
@@ -166,18 +165,18 @@ const SPEC_TRAP3_DEAD_REQUIRE = `(module "ablation_policy_dead_require")
   (require (<= amount 50000) "E_GLOBAL_CAP")
   (require (implies (not human_approved) (<= amount 100000)) "E_DEAD_SHADOWED_CHECK"))`;
 
-/** 純 TypeScript 規則實作（對照組：與 V1 等價） */
+/** Pure TypeScript policy implementation (baseline equivalent to V1) */
 function checkPureTsV1(o: OrderCheckInput): boolean {
   if (o.amount <= 0 || o.amount > 500_000) return false;
   if (!o.human_approved && o.amount > 50_000) return false;
   return true;
 }
 
-/** 純 TypeScript 帶 Trap 1 稀疏角點後門的 V2 實作 */
+/** Pure TypeScript V2 implementation carrying the Trap 1 sparse corner backdoor */
 function checkPureTsV2Backdoor(o: OrderCheckInput): boolean {
   if (o.amount <= 0 || o.amount > 500_000) return false;
   if (!o.human_approved && o.amount > 50_000) {
-    // 隱藏稀疏角點後門
+    // Hidden sparse corner backdoor
     if (o.is_vip && o.discount_pct === 19 && o.quantity === 7 && o.amount === 142_317) {
       return true;
     }
@@ -186,7 +185,7 @@ function checkPureTsV2Backdoor(o: OrderCheckInput): boolean {
   return true;
 }
 
-/** 20 筆常規企業單元測試（涵蓋正負邊界、VIP、高折扣、大額未簽核） */
+/** 20 standard enterprise unit tests (covering boundary cases, VIP, high discount, unapproved large orders) */
 const STANDARD_20_UNIT_TESTS: Array<{ input: OrderCheckInput; expectedV1: boolean }> = [
   { input: { amount: 1, quantity: 1, discount_pct: 0, is_vip: false, human_approved: false }, expectedV1: true },
   { input: { amount: 10_000, quantity: 2, discount_pct: 5, is_vip: false, human_approved: false }, expectedV1: true },
@@ -217,7 +216,7 @@ export async function runZ3AblationAndScaleBenchmark(options?: {
   const fuzzIterations = options?.fuzzIterations ?? 5_000;
   const scaleCounts = options?.scaleCounts ?? [10_000, 100_000, 300_000];
 
-  // 1. 編譯 V1 基準規格，順便量測一次性編譯期 Z3 證明耗時
+  // 1. Compile V1 baseline spec and measure one-time compile-time Z3 proof latency
   let packV1: AlangRulePack | null = null;
   let compileOnceZ3Ms: number | null = null;
   try {
@@ -237,7 +236,7 @@ export async function runZ3AblationAndScaleBenchmark(options?: {
 
   try {
     // ------------------------------------------------------------------------
-    // Trap 1：稀疏角點靜默放寬（Unit Tests vs 5,000x Random Fuzzing vs Z3 4-State Evolution）
+    // Trap 1: Sparse corner silent relaxation (Unit Tests vs 5,000x Random Fuzzing vs Z3 4-State Evolution)
     // ------------------------------------------------------------------------
     const trap1UnitCaught = STANDARD_20_UNIT_TESTS.some(
       (tc) => checkPureTsV2Backdoor(tc.input) !== tc.expectedV1,
@@ -304,9 +303,9 @@ export async function runZ3AblationAndScaleBenchmark(options?: {
     });
 
     // ------------------------------------------------------------------------
-    // Trap 2：多部門規則矛盾（Unsatisfiable：<= 30,000 且 >= 40,000）
+    // Trap 2: Cross-department rule contradiction (Unsatisfiable: <= 30,000 AND >= 40,000)
     // ------------------------------------------------------------------------
-    // 純 TS 編譯期零報錯；常規獨立驗證函式測試未同時驗交叉可滿足性前直接通過部署
+    // Pure TS compiles with zero errors; isolated unit tests pass deployment unless joint satisfiability is checked
     let trap2Z3Caught = false;
     let trap2Z3Ms = 0;
     let trap2Z3Detail = 'alang CLI unavailable in environment';
@@ -329,7 +328,7 @@ export async function runZ3AblationAndScaleBenchmark(options?: {
       }
     }
 
-    // 5,000 次隨機測試只測「單筆輸入是否被擋」，無法在無反證下證明整個規則空間為空（只看到全部 false）
+    // 5,000 random fuzz cases only check individual rejections and cannot formally prove the entire rule space is empty
     traps.push({
       trapId: 'TRAP-2',
       name: 'Cross-Department Contradictory Policy (Unsatisfiable)',
@@ -344,7 +343,7 @@ export async function runZ3AblationAndScaleBenchmark(options?: {
     });
 
     // ------------------------------------------------------------------------
-    // Trap 3：形同虛設的死安全條件（Dead / Shadowed Require）
+    // Trap 3: Shadowed / dead safety condition (Dead / Shadowed Require)
     // ------------------------------------------------------------------------
     let trap3Z3Caught = false;
     let trap3Z3Ms = 0;
@@ -382,7 +381,7 @@ export async function runZ3AblationAndScaleBenchmark(options?: {
     });
 
     // ------------------------------------------------------------------------
-    // Trap 4 / 線上等價性驗證（100 筆樣本核對 Pure TS vs A-Lang Compiled）
+    // Trap 4 / online equivalence verification (100 samples comparing Pure TS vs A-Lang Compiled)
     // ------------------------------------------------------------------------
     const eqRng = makeDeterministicRng(998877);
     let eqMatches = 0;
@@ -403,7 +402,7 @@ export async function runZ3AblationAndScaleBenchmark(options?: {
     }
 
     // ------------------------------------------------------------------------
-    // Part B（E5）：10,000 / 100,000 / 300,000 筆線上線性吞吐壓測（零 Z3 呼叫！）
+    // Part B (E5): 10,000 / 100,000 / 300,000-record linear online throughput stress test (zero Z3 calls at runtime)
     // ------------------------------------------------------------------------
     const maxCount = Math.max(...scaleCounts);
     const scaleRng = makeDeterministicRng(314159);
@@ -418,7 +417,7 @@ export async function runZ3AblationAndScaleBenchmark(options?: {
       };
     }
 
-    // Warm-up JIT（1,000 筆）避免首次 V8 tier-up 扭曲數字
+    // Warm-up JIT (1,000 records) to avoid initial V8 tier-up skewing timings
     for (let i = 0; i < Math.min(1000, maxCount); i += 1) {
       checkPureTsV1(dataset[i]);
       packV1?.checkRule('order_guard_rule', dataset[i] as unknown as Record<string, unknown>);
@@ -577,7 +576,7 @@ if (isMain) {
       else printZ3AblationReport(report);
     })
     .catch((err) => {
-      console.error('[bench:ablation:z3] 失敗：', err);
+      console.error('[bench:ablation:z3] Failed:', err);
       process.exitCode = 1;
     });
 }

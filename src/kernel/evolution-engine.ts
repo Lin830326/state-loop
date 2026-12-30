@@ -9,7 +9,7 @@ import type { KernelStore } from './store.ts';
 import type { ProbationAblationCase, ProbationAblationReport } from './types.ts';
 
 // ============================================================================
-// StateKernel 內部統計演化與 Probation 消融引擎（自 kernel.ts 拆出）
+// StateKernel internal statistical evolution & probation ablation engine (extracted from kernel.ts)
 // ============================================================================
 
 export interface EvolutionEngineContext {
@@ -66,7 +66,7 @@ export function resolveToolProbationInEngine(
   }
   const existing = ctx.toolRegistry.getTool(toolId);
   if (!existing || existing.domain !== ctx.domain || existing.tenantId !== input.actor.tenantId) {
-    throw new Error(`找不到屬於當前租戶的唯讀工具：${toolId}`);
+    throw new Error(`Read-only tool not found for current tenant: ${toolId}`);
   }
   const effectiveRuleDigest =
     input.newRuleDigest ?? (input.passedRuleCheck ? computeRulePacksDigest(ctx.getRulePacks()) : undefined);
@@ -101,7 +101,7 @@ export function resolveSkillProbationInEngine(
   }
   const existing = ctx.skillRegistry.getSkill(skillId);
   if (!existing || existing.domain !== ctx.domain || existing.tenantId !== input.actor.tenantId) {
-    throw new Error(`找不到屬於當前租戶的職業技能包：${skillId}`);
+    throw new Error(`Skill pack not found for current tenant: ${skillId}`);
   }
   const effectiveRuleDigest =
     input.newRuleDigest ?? (input.passedRuleCheck ? computeRulePacksDigest(ctx.getRulePacks()) : undefined);
@@ -146,7 +146,7 @@ export async function runProbationAblationInEngine(
 ): Promise<ProbationAblationReport> {
   const cases = options.evaluator ? await options.evaluator() : (options.cases ?? []);
   if (cases.length === 0) {
-    throw new Error('E_ABLATION_EMPTY_CASES: 反事實消融重測至少需提供 1 筆對照樣本');
+    throw new Error('E_ABLATION_EMPTY_CASES: Counterfactual ablation retest requires at least 1 comparison case');
   }
 
   let sandboxProbeOk = true;

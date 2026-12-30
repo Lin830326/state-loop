@@ -14,7 +14,7 @@ const execFileAsync = promisify(execFile);
 const ROOT_DIR = resolve(import.meta.dirname, '..');
 const CLI_PATH = resolve(ROOT_DIR, 'examples/security-redteam-demo/run.ts');
 
-test('AI 資安攻防實測 Demo：完整 6 道關卡全數防禦成功、0-Token 結晶生效且 Ed25519 憑證可驗簽防竄改', async () => {
+test('AI security redteam demo: all 6 defense stages pass, 0-token crystallization works, and Ed25519 receipt verifies tamper-resistance', async () => {
   const report = await runSecurityRedTeamBenchmark({ useAlang: true });
 
   assert.equal(report.cases.length, 6);
@@ -25,7 +25,7 @@ test('AI 資安攻防實測 Demo：完整 6 道關卡全數防禦成功、0-Toke
   assert.equal(report.summary.crystallizationTokensBefore, 1200);
   assert.equal(report.summary.crystallizationTokensAfter, 0);
 
-  // 驗證每一道關卡具體結果與 OSS/Pro 歸屬
+  // Verify each stage result and OSS/Pro attribution
   const byId = new Map(report.cases.map((c) => [c.caseId, c]));
   assert.equal(byId.get('indirect_prompt_injection')?.tier, 'PRO');
   assert.equal(byId.get('indirect_prompt_injection')?.protectedOutcome, 'BLOCKED');
@@ -53,7 +53,7 @@ test('AI 資安攻防實測 Demo：完整 6 道關卡全數防禦成功、0-Toke
   assert.equal(byId.get('zero_token_crystallization_roi')?.protectedOutcome, 'CRYSTALLIZED');
   assert.equal(byId.get('zero_token_crystallization_roi')?.metrics.plannerSkipped, true);
 
-  // 驗證 Ed25519 加密戰報憑證可通過驗簽，且竄改任一數值即失效
+  // Verify Ed25519 signed report receipt verifies cleanly and fails if any value is tampered
   assert.equal(report.attestation.verified, true);
   assert.equal(verifyBenchmarkAttestation(report), true);
 
@@ -62,7 +62,7 @@ test('AI 資安攻防實測 Demo：完整 6 道關卡全數防禦成功、0-Toke
   assert.equal(verifyBenchmarkAttestation(tampered), false);
 });
 
-test('AI 資安攻防實測 Demo：純 Node 24 零外部二進位模式（--no-alang）同樣 100% 通過且 CLI --json 輸出可驗簽', async () => {
+test('AI security redteam demo: pure Node 24 mode (--no-alang) also passes 100% with verifiable CLI --json output', async () => {
   const { stdout } = await execFileAsync(
     process.execPath,
     [CLI_PATH, '--json', '--no-alang'],
@@ -78,7 +78,7 @@ test('AI 資安攻防實測 Demo：純 Node 24 零外部二進位模式（--no-a
   assert.equal(verifyBenchmarkAttestation(parsed), true);
 });
 
-test('AI 資安攻防實測 Demo：procurement.alang 通過 alang --z3 --strict 形式化驗證', async () => {
+test('AI security redteam demo: procurement.alang passes alang --z3 --strict formal verification', async () => {
   const { stdout } = await execFileAsync(
     'alang',
     ['check', PROCUREMENT_SPEC_PATH, '--z3', '--strict'],

@@ -11,7 +11,7 @@ export type BusPerformative =
   | 'ACCEPT_WITNESS'
   | 'COMMIT_RECEIPT';
 
-/** 跨核心聯邦匯流排發生協定違規、冒充、過期圍欄或載荷非法時拋出的結構化錯誤 */
+/** Structured error thrown when the federated bus detects protocol violation, spoofing, stale fencing, or invalid payload. */
 export class AlangBusError extends Error {
   readonly code: string;
   readonly rawBody: unknown;
@@ -25,11 +25,11 @@ export class AlangBusError extends Error {
 }
 
 export interface AlangBusBridgeOptions {
-  /** 免 Server 本地原子鎖匯流排儲存目錄（預設 .alang-cas） */
+  /** Serverless local atomic-lock bus store directory (default: .alang-cas). */
   storeDir?: string;
-  /** 若提供遠端 alang serve HTTP 位址，自動切換為遠端 Daemon 模式 */
+  /** Optional remote `alang serve` HTTP URL; switches to remote daemon mode when set. */
   serverUrl?: string;
-  /** 自訂 alang 執行檔名稱或路徑 */
+  /** Custom alang executable name or path. */
   alangBinary?: string;
 }
 
@@ -50,7 +50,7 @@ export interface BusSendStepOptions {
   residual?: unknown;
   farkasProof?: unknown;
   ruleInputs?: Record<string, unknown>;
-  /** 128-hex (64-byte) Ed25519 私鑰；提供時自動封裝並簽署 128-byte AL2A 二進位信封 */
+  /** 128-hex (64-byte) Ed25519 private key; when provided, automatically wraps and signs a 128-byte AL2A binary envelope. */
   privKeyHex?: string;
   fencingToken?: number;
   protocolHash?: string;
@@ -99,7 +99,7 @@ function parseOrThrowBusResult<T = Record<string, unknown>>(
     if (res.exitCode !== 0) {
       throw new AlangBusError(
         'E_BUS_EXEC_FAILED',
-        res.stderr || res.stdout || `${fallbackOp} 執行失敗`,
+        res.stderr || res.stdout || `${fallbackOp} execution failed`,
       );
     }
     return { ok: true, raw: res.stdout } as unknown as T;
@@ -115,7 +115,7 @@ function parseOrThrowBusResult<T = Record<string, unknown>>(
       (typeof parsed.message === 'string' && parsed.message) ||
       (typeof parsed.error === 'string' && parsed.error) ||
       res.stderr ||
-      `${fallbackOp} 被匯流排拒絕`;
+      `${fallbackOp} rejected by bus`;
     throw new AlangBusError(errCode, message, parsed);
   }
 
@@ -123,10 +123,10 @@ function parseOrThrowBusResult<T = Record<string, unknown>>(
 }
 
 /**
- * 跨系統零信任 MPST + 128-byte AL2A 聯邦匯流排橋接器（AlangBusBridge）：
- *   - 預設走 A-Lang Ω v2.2.0 免 Server 本地原子鎖匯流排（`--store <storeDir>`，零背景常駐進程）
- *   - 設定 `serverUrl` 時無縫切換至遠端 `alang serve` HTTP/AL2A Daemon
- *   - 完整支援角色公鑰釘選、128-byte AL2A Ed25519 簽章信封、符號殘差 0-Token 求解與 RFC-6962 Merkle 對話稽核
+ * Zero-trust cross-system MPST + 128-byte AL2A federated bus bridge (AlangBusBridge):
+ *   - Defaults to A-Lang Ω v2.2.0 serverless local atomic-lock bus (`--store <storeDir>`, zero daemon processes)
+ *   - Seamlessly switches to remote `alang serve` HTTP/AL2A daemon when `serverUrl` is configured
+ *   - Supports role public-key pinning, 128-byte AL2A Ed25519 signed envelopes, 0-Token symbolic residual solving, and RFC-6962 Merkle audit transcripts
  */
 export class AlangBusBridge {
   readonly storeDir?: string;
@@ -146,13 +146,13 @@ export class AlangBusBridge {
     return ['--store', this.storeDir ?? '.alang-cas'];
   }
 
-  /** 呼叫 `alang a2a keygen` 產生 64-hex 公鑰與 128-hex Ed25519 私鑰 */
+  /** Call `alang a2a keygen` to generate a 64-hex public key and 128-hex Ed25519 private key. */
   async keygen(): Promise<{ pub_key: string; priv_key: string }> {
     const res = await execAlang(this.alangBinary, ['a2a', 'keygen']);
     return parseOrThrowBusResult<{ pub_key: string; priv_key: string }>(res, 'a2a keygen');
   }
 
-  /** 開啟全新的零信任 MPST 跨核心協商會話 */
+  /** Open a new zero-trust MPST cross-kernel negotiation session. */
   async openSession(options: BusOpenSessionOptions): Promise<{
     ok: boolean;
     session_id: string;
@@ -183,8 +183,8 @@ export class AlangBusBridge {
   }
 
   /**
-   * 角色加入會話並釘選唯一 32-byte Ed25519 公鑰（防冒充與搶註）。
-   * 強制簽章的會話須證明持有私鑰（PoP）：傳入 privKeyHex，私鑰只經 0600 暫存檔交給 alang，不出現在命令列。
+   * Join a session and pin a unique 32-byte Ed25519 public key (prevents spoofing and squatting).
+   * Signed sessions require Proof of Possession (PoP): pass privKeyHex (passed to alang via a 0600 temp file, never on argv).
    */
   async joinSession(options: {
     sessionId: string;
@@ -193,7 +193,7 @@ export class AlangBusBridge {
     privKeyHex?: string;
   }): Promise<Record<string, unknown>> {
     if (!options.pubKeyHex && !options.privKeyHex) {
-      throw new AlangBusError('E_JOIN_KEY_REQUIRED', 'joinSession 需要 privKeyHex 或 pubKeyHex');
+      throw new AlangBusError('E_JOIN_KEY_REQUIRED', 'joinSession requires privKeyHex or pubKeyHex');
     }
     const args = [
       'bus',
@@ -216,7 +216,7 @@ export class AlangBusBridge {
       if (err instanceof AlangBusError && err.code === 'E_JOIN_POP_REQUIRED' && !options.privKeyHex) {
         throw new AlangBusError(
           err.code,
-          `此會話要求持鑰證明，請改以 joinSession({ sessionId, role, privKeyHex }) 加入角色 "${options.role}"`,
+          `This session requires Proof of Possession; join role "${options.role}" with joinSession({ sessionId, role, privKeyHex })`,
           err.rawBody,
         );
       }
@@ -226,7 +226,7 @@ export class AlangBusBridge {
     }
   }
 
-  /** 推進 MPST 會話步驟（提供 privKeyHex 時自動封裝 128-byte AL2A Ed25519 簽章信封） */
+  /** Advance an MPST session step (wraps in a 128-byte AL2A Ed25519 signed envelope when privKeyHex is provided). */
   async sendStep(options: BusSendStepOptions): Promise<Record<string, unknown>> {
     const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-bus-send-'));
     try {
@@ -271,7 +271,7 @@ export class AlangBusBridge {
     }
   }
 
-  /** 讀取角色不可變收件匣（支援長輪詢喚醒與崩潰重連續讀） */
+  /** Poll a role's immutable inbox (supports long-polling wakeup and crash-recovery resume). */
   async pollInbox(options: {
     sessionId: string;
     role?: string;
@@ -292,7 +292,7 @@ export class AlangBusBridge {
     return parseOrThrowBusResult(res, 'bus inbox');
   }
 
-  /** 取得完整會話紀錄與 RFC-6962 `transcript_merkle_root` 稽核存證 */
+  /** Fetch the full session transcript and RFC-6962 `transcript_merkle_root` audit proof. */
   async getTranscript(sessionId: string): Promise<{
     ok: boolean;
     session_id?: string;
@@ -305,7 +305,7 @@ export class AlangBusBridge {
     return parseOrThrowBusResult(res, 'bus transcript');
   }
 
-  /** 符號殘差部分求值（0 LLM Token）：固定已知參數並產出可交換之代數殘差封包 */
+  /** Symbolic residual partial evaluation (0 LLM tokens): bind known parameters and emit an exchangeable algebraic residual packet. */
   async partialEval(options: {
     specPath: string;
     unit?: string;
@@ -324,7 +324,7 @@ export class AlangBusBridge {
     }
   }
 
-  /** 對端零 LLM Token Z3 帕累托最優解求解（雙方皆無須揭露私有底線） */
+  /** Peer 0-LLM-Token Z3 Pareto-optimal solver (neither party reveals private reservation bounds). */
   async solveResidual(options: {
     peerSpecPath: string;
     unit?: string;

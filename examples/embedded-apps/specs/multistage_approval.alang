@@ -1,7 +1,7 @@
-; 軟體 B 進階版：三關卡聯合審批狀態機（工地主任 -> 專案經理 -> 財務放行）
-; Z3 靜態保證：
-;   1. 任何情況下都無法繞過 site_ok / pm_ok / finance_ok 三道閘門觸發 commit_state 或 notify_erp
-;   2. PM 退回時強制清除舊 site_ok 憑證 (clears_gates)，且與工地退回共用 3 次重工總預算 (rework_budget)
+; App B Advanced: Three-stage joint approval state machine (Site Director -> Project Manager -> Finance Release)
+; Z3 static guarantees:
+;   1. Under no circumstances can commit_state or notify_erp fire without passing site_ok / pm_ok / finance_ok gates
+;   2. PM send-back clears the prior site_ok gate (clears_gates) and shares a 3-rework budget with site send-backs (rework_budget)
 (module "multistage_approval")
 
 (flow three_stage_approval

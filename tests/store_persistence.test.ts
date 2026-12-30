@@ -37,21 +37,21 @@ const payload = {
   anomalies: [
     {
       entryId: feeEntry.entryId,
-      reason: '銀行手續費尚未過帳',
+      reason: 'Bank fee not yet posted',
       expectedCents: 0,
       actualCents: netVarianceCents,
       deltaCents: netVarianceCents,
     },
   ],
   adjustments: [
-    { accountCode: '6120', memo: '補認手續費', debitCents: absVariance, creditCents: 0 },
-    { accountCode: '1102', memo: '調減存款', debitCents: 0, creditCents: absVariance },
+    { accountCode: '6120', memo: 'Recognize bank fee', debitCents: absVariance, creditCents: 0 },
+    { accountCode: '1102', memo: 'Reduce bank deposit', debitCents: 0, creditCents: absVariance },
   ],
 };
 writeFileSync(join(process.env.STATE_LOOP_OUTPUT_DIR, 'reconciliation.json'), JSON.stringify(payload, null, 2), 'utf8');
 `;
 
-test('SqliteRunStore 跨重啟持久化：重啟引擎後可續辦 Approve -> Commit -> Rollback 與查詢 Audit', async () => {
+test('SqliteRunStore persistence across restart: resume Approve -> Commit -> Rollback and query Audit after engine restart', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-sqlite-'));
   const dbPath = join(tmpRoot, 'state-loop.sqlite');
   let engine1: StateLoopEngine | undefined;
@@ -78,7 +78,7 @@ test('SqliteRunStore 跨重啟持久化：重啟引擎後可續辦 Approve -> Co
     const run1 = await engine1.runTask({
       adapter,
       actor: approver,
-      goal: 'SQLite 持久化對帳測試',
+      goal: 'SQLite persistence reconciliation test',
       params: { period: '2026-12', entityId: 'TW-HQ' },
       tokensUsed: 640,
       executor: async ({ sandbox }) => {
@@ -90,11 +90,11 @@ test('SqliteRunStore 跨重啟持久化：重啟引擎後可續辦 Approve -> Co
     });
     assert.equal(run1.lifecycle.state, 'staged_draft');
 
-    // 關閉第一個引擎模擬程式重啟
+    // Close first engine to simulate process restart
     await engine1.close();
     engine1 = undefined;
 
-    // 以相同 dbPath 啟動第二個引擎實例（記憶體 Map 為空）
+    // Start second engine instance with same dbPath (in-memory Map is empty)
     engine2 = new StateLoopEngine({
       workspaceDir: join(tmpRoot, 'sandboxes'),
       dbPath,
@@ -107,16 +107,16 @@ test('SqliteRunStore 跨重啟持久化：重啟引擎後可續辦 Approve -> Co
     assert.equal(restored.lifecycle.state, 'staged_draft');
     assert.equal(restored.tokensUsed, 640);
 
-    // 跨租戶查詢必須回傳空陣列
+    // Cross-tenant query must return empty array
     assert.equal(engine2.listRuns({ tenantId: 'tenant-beta' }).length, 0);
     assert.equal(engine2.listRuns({ tenantId: 'tenant-alpha' }).length, 1);
 
-    // 在重啟後的引擎續辦核准、Commit 與 Rollback
-    await engine2.approveDraft(run1.runId, approver, '重啟後核准');
+    // Resume approve, commit, and rollback on restarted engine
+    await engine2.approveDraft(run1.runId, approver, 'Approved after restart');
     const commit = await engine2.commitRun(run1.runId, adapter, approver);
     assert.equal(commit.version, 1);
 
-    const rb = await engine2.rollbackRun(run1.runId, adapter, approver, 0, '重啟後一鍵回滾');
+    const rb = await engine2.rollbackRun(run1.runId, adapter, approver, 0, 'One-click rollback after restart');
     assert.equal(rb.toVersion, 0);
     assert.equal(engine2.getRun(run1.runId)?.lifecycle.state, 'rolled_back');
 

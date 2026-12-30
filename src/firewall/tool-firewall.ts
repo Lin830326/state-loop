@@ -23,13 +23,13 @@ import type { KernelStore } from '../kernel/store.ts';
 import type { KernelTransaction, OutboxEffectRecord, OutboxManualResolution } from '../kernel/types.ts';
 
 // ============================================================================
-// State-Loop Tool Firewall（5 行程式碼即可掛載的應用端 AI 工具防火牆）
-// 支援任意 Node.js / MCP / OpenAI / Anthropic / Vercel AI SDK / Express / Hono 寫入工具：
-//   1. 嚴格邊界 Schema（extra='forbid'、防 __proto__、NaN/Infinity/-0、bool 混充 number）
-//   2. CaMeL 雙域汙點隔離（untrusted 外部文字自動進 Vault，阻斷間接注入搬運至高權參數）
-//   3. A-Lang Ω Z3 證明閘門（check_tool_call_firewall_gate，零執行期 Z3 呼叫）
-//   4. SQLite 物理 UNIQUE 冪等鎖＋超時未知態對帳（防重複扣款／重複下單）
-//   5. 1 秒 Undo 補償 Token＋待人工簽核佇列（直連 Inspector UI）
+// State-Loop Tool Firewall (5-line drop-in application-side AI tool firewall)
+// Supports any Node.js / MCP / OpenAI / Anthropic / Vercel AI SDK / Express / Hono write tool:
+//   1. Strict boundary schema (extra='forbid', blocks __proto__, NaN/Infinity/-0, bool-as-number)
+//   2. CaMeL dual-domain taint isolation (untrusted external text is vaulted to block indirect injection into privileged params)
+//   3. A-Lang Omega Z3-proved gate (check_tool_call_firewall_gate, zero runtime Z3 calls)
+//   4. SQLite physical UNIQUE idempotency lock + timeout unknown-state reconciliation (prevents duplicate charges/orders)
+//   5. 1-second Undo compensation token + human approval queue (connects directly to Inspector UI)
 // ============================================================================
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -51,7 +51,7 @@ export type ToolFieldSchema =
       maxLength?: number;
       pattern?: string | RegExp;
       enum?: readonly string[];
-      /** 標記為外部不可信自由文字（如信件、評論、備註），自動進 CaMeL Vault 遮罩 */
+      /** Mark as external untrusted free text (e.g., emails, comments, notes); automatically masked into the CaMeL Vault */
       untrusted?: boolean;
     }
   | {
@@ -60,7 +60,7 @@ export type ToolFieldSchema =
       min?: number;
       max?: number;
       integer?: boolean;
-      /** 預設 true，嚴禁 NaN / Infinity / -Infinity */
+      /** Default true; strictly forbids NaN / Infinity / -Infinity */
       finite?: boolean;
     }
   | {
@@ -70,9 +70,9 @@ export type ToolFieldSchema =
   | {
       type: 'path';
       required?: boolean;
-      /** 限制路徑必位於指定工作區內（搭配 realpathSync.native 防 symlink 與 Windows 8.3 短路徑繞過） */
+      /** Restrict path to stay within the given workspace root (uses realpathSync.native to prevent symlink and Windows 8.3 short-path bypasses) */
       workspaceRoot?: string;
-      /** 是否允許存取 .env / *.pem / id_rsa 等敏感檔（預設 false） */
+      /** Whether access to sensitive files such as .env / *.pem / id_rsa is allowed (default: false) */
       allowSecretFiles?: boolean;
     };
 
@@ -88,11 +88,11 @@ export interface OpaqueUntrustedValue {
 
 export interface ToolFirewallExecutionContext {
   readonly txId: string;
-  /** 請一併送給支援冪等鍵的外部系統：行程被系統暫停而租約逾時時，由對方擋下重複執行 */
+  /** Forward this to external systems that support idempotency keys so duplicate runs are blocked if this process pauses past lease expiry */
   readonly idempotencyKey: string;
   readonly approvedBy?: string;
   readonly untrustedVault: ReadonlyMap<string, string>;
-  /** 以顯式白名單安全萃取 Vault 內的不可信欄位值 */
+  /** Safely extract an untrusted value from the Vault using an explicit allowlist */
   declassifyUntrusted(
     refId: string,
     constraint: { kind: 'enum'; allowedValues: readonly string[] } | { kind: 'regex_bounded'; pattern: RegExp; maxLength: number },
@@ -117,27 +117,27 @@ export interface GuardToolOptions<
 > {
   name: string;
   inputSchema: ToolInputSchema;
-  /** 預設 false（即 extra='forbid'，拒絕未宣告鍵） */
+  /** Default false (extra='forbid', rejects undeclared keys) */
   allowExtraKeys?: boolean;
-  /** 數值硬上限（超過即拒，無關核准） */
+  /** Hard numeric upper cap (always rejected when exceeded, regardless of approval) */
   valueCap?: { field: string; max: number };
-  /** 人工核准門檻（超過即卡在 pending_approval 等待人類核准） */
+  /** Human approval threshold (staged in pending_approval when exceeded) */
   approvalThreshold?: { field: string; maxWithoutApproval: number };
   /**
-   * 寫入工具必填。只有呼叫端知道「內容相同的第二次呼叫」是重送還是第二張單，防火牆不代為猜測：
-   *   - 函式：由輸入算出業務單號，例如 (i) => `order:${i.orderId}`
-   *   - 'caller'：每次呼叫由 meta.idempotencyKey 帶入
+   * Required for write tools. Only the caller knows whether a second identical call is a retry or a new order; the firewall never guesses:
+   *   - function: derive the business key from input, e.g. (i) => `order:${i.orderId}`
+   *   - 'caller': pass meta.idempotencyKey on every call
    */
   idempotencyKey?: ((safeInput: TInput) => string) | 'caller';
-  /** 工具不會改變任何外部狀態。唯讀工具不需要冪等鍵，每次呼叫都會實際執行 */
+  /** Tool does not mutate external state. Read-only tools do not require an idempotency key and execute on every call */
   readOnly?: boolean;
-  /** 實際外部寫入／工具函式（不可信欄位已替換為 OpaqueUntrustedValue） */
+  /** Actual external write/tool function (untrusted fields are replaced with OpaqueUntrustedValue) */
   execute: (safeInput: TInput, ctx: ToolFirewallExecutionContext) => Promise<TResult> | TResult;
-  /** 選配：1 秒 Undo 補償函式 */
+  /** Optional: 1-second Undo compensation handler */
   compensate?: (receipt: ToolFirewallReceipt<TInput, TResult>) => Promise<void> | void;
   /**
-   * 選配：前一次執行結果不明時向外部系統查單。只會在前一位執行者的租約到期後才呼叫。
-   * confirmedNotExecuted 只有在外部系統確定「沒有、之後也不會有」這筆交易時才可回 true。
+   * Optional: query the external system when the previous attempt's outcome is unknown. Only called after the prior holder's lease expires.
+   * Return confirmedNotExecuted: true only when the external system guarantees this transaction did not and will not execute.
    */
   reconcile?: (
     receipt: ToolFirewallReceipt<TInput, TResult>,
@@ -145,22 +145,23 @@ export interface GuardToolOptions<
     | { resolved: true; result: TResult }
     | { resolved: false; reason: string; confirmedNotExecuted?: boolean }
   >;
-  /** reconcile 的時限（預設 30000 毫秒）；逾時視為仍無法確認，可再次對帳或人工解鎖 */
+  /** Timeout for reconcile in ms (default: 30000); on timeout the outcome remains unknown and can be reconciled again or resolved manually */
   reconcileTimeoutMs?: number;
   /**
-   * 選配（預設永遠回傳 false — Fail-Closed）：
-   * 僅當呼叫端能百分百確定某錯誤發生在外部副作用送出前（絕無重複扣款/重複寫入風險）時，
-   * 才可回傳 true 允許同一 idempotencyKey 進行原子搶鎖重試；否則一律鎖定未知態，必須走 reconcile() 或換新 key。
+   * Optional (defaults to always returning false - fail closed):
+   * Return true only when the caller is 100% certain an error occurred before any external side effect was sent
+   * (zero risk of duplicate charge/write), allowing atomic reclaim and retry with the same idempotencyKey;
+   * otherwise the key stays locked in unknown state and requires reconcile() or a new key.
    */
   isSafeToRetryWithoutReconcile?: (err: unknown) => boolean;
-  /** 選配：唯讀查詢工具的結果快取（隱含 readOnly） */
+  /** Optional: cache results for read-only query tools (implies readOnly) */
   cacheable?: boolean;
 }
 
 export interface GuardToolCallMeta {
-  /** 提出這次操作的登入身分。需要核可的操作必填：核可人不得與其相同 */
+  /** Authenticated identity of the requester. Required for actions needing approval so self-approval can be rejected */
   actorId?: string;
-  /** idempotencyKey: 'caller' 的工具必填（如外部交易單號） */
+  /** Required for tools configured with idempotencyKey: 'caller' (e.g. external transaction ID) */
   idempotencyKey?: string;
 }
 
@@ -173,7 +174,7 @@ export type GuardToolResult<TResult = unknown> =
       idempotencyKey: string;
       result: TResult;
       cached: boolean;
-      /** 已執行，但結果無法序列化保存；重播時 result 為 undefined */
+      /** Executed, but the result could not be serialized for storage; result is undefined on replay */
       resultUnavailable?: true;
     }
   | {
@@ -183,11 +184,11 @@ export type GuardToolResult<TResult = unknown> =
       idempotencyKey?: string;
       issues: string[];
       error: string;
-      /** 另一個行程仍在執行同一筆操作時，建議多久後再查 */
+      /** Suggested wait time before checking again when another process still holds the lease */
       retryAfterMs?: number;
     };
 
-/** 需要由登入身分授權的動作 */
+/** Action that requires authorization by an authenticated identity */
 export interface ApproverAuthenticationRequest {
   purpose: 'approve_draft' | 'resolve_effect';
   domain: string;
@@ -199,21 +200,21 @@ export interface ApproverAuthenticationRequest {
 }
 
 export interface ResolveEffectRequest {
-  /** 呼叫結果回傳的 txId 或 undoToken */
+  /** The txId or undoToken returned by the tool call */
   effect: string;
   /**
-   * executed／not_executed：執行結果不明時的查證結論
-   * compensated／not_compensated：補償結果不明時的查證結論
-   * 以下回答 E_LEGACY_EFFECT_AMBIGUOUS（effect 填錯誤訊息指出的舊紀錄）：
-   * assign_key：新請求就是那筆舊紀錄，之後以 idempotencyKey 辨認
-   * separate_request：idempotencyKey 這個單號是新單；其他單號仍會再問
-   * retire_legacy：這個工具在 0.9.x 時期的請求都不會再重送，舊紀錄不再與新請求比對
+   * executed / not_executed: verified conclusion when execution outcome was unknown
+   * compensated / not_compensated: verified conclusion when compensation outcome was unknown
+   * For E_LEGACY_EFFECT_AMBIGUOUS (set `effect` to the legacy record named in the error):
+   * assign_key: the new request IS that legacy record; track it under `idempotencyKey` going forward
+   * separate_request: `idempotencyKey` is a distinct new request; other keys will still be checked
+   * retire_legacy: no 0.9.x requests for this tool will be retried; stop matching legacy records
    */
   outcome: OutboxManualResolution['outcome'];
   reason: string;
-  /** outcome 為 executed 時，之後重播要回傳的結果 */
+  /** Result to return on subsequent replays when outcome is 'executed' */
   result?: unknown;
-  /** outcome 為 assign_key 或 separate_request 時的業務單號 */
+  /** Business idempotency key when outcome is 'assign_key' or 'separate_request' */
   idempotencyKey?: string;
 }
 
@@ -223,7 +224,7 @@ export interface UnresolvedEffect {
   toolName: string;
   idempotencyKey: string;
   status: string;
-  /** true 表示仍有行程持有租約，尚不能人工解鎖 */
+  /** true if a process still holds an active lease and manual resolution is not yet allowed */
   inProgress: boolean;
   leaseExpiresAt?: string;
   lastError?: string;
@@ -234,30 +235,30 @@ export interface UnresolvedEffect {
 export interface CreateToolFirewallOptions {
   domain?: string;
   tenantId?: string;
-  /** SQLite 持久化路徑；省略或 ':memory:' 時使用記憶體模式 */
+  /** SQLite persistence path; uses in-memory mode if omitted or ':memory:' */
   dbPath?: string;
   store?: KernelStore;
-  /** 全域預設不可信欄位名稱清單 */
+  /** Global default list of untrusted field names */
   untrustedFields?: string[];
-  /** 全域預設工作區根目錄（供 type: 'path' 欄位共用） */
+  /** Global default workspace root directory (shared by type: 'path' fields) */
   workspaceRoot?: string;
-  /** 全域預設數值硬上限 */
+  /** Global default hard numeric upper cap */
   valueCap?: { field: string; max: number };
-  /** 全域預設人工核准門檻 */
+  /** Global default human approval threshold */
   approvalThreshold?: { field: string; maxWithoutApproval: number };
   /**
-   * 驗證核可人的登入憑證並回傳其身分；驗證不過回傳 null。
-   * 未設定時一律不能核可或人工解鎖：身分必須來自主控端的登入系統，不接受呼叫端自報姓名。
+   * Verify an approver's credential and return their identity, or null if invalid.
+   * When omitted, approvals and manual resolutions are disabled: identity must come from host auth, never self-asserted.
    */
   authenticateApprover?: (
     credential: unknown,
     request: ApproverAuthenticationRequest,
   ) => Promise<{ approverId: string } | null> | { approverId: string } | null;
-  /** 執行者租約長度（預設 30000 毫秒）。執行期間自動續租；行程中斷後，過了租約才允許他人對帳 */
+  /** Executor lease duration in ms (default: 30000). Auto-renewed during execution; reconciliation is allowed once expired */
   effectLeaseMs?: number;
 }
 
-/** 防火牆或工具的設定不安全，拒絕啟用 */
+/** Firewall or tool configuration is unsafe and refused at startup */
 export class ToolFirewallConfigError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
@@ -274,8 +275,8 @@ export interface GuardedToolHandle<
   readonly name: string;
   (rawInput: unknown, meta?: GuardToolCallMeta): Promise<GuardToolResult<TResult>>;
   /**
-   * 核可 pending_approval 的草稿並執行。credential 為核可人的登入憑證，
-   * 由 authenticateApprover 驗證後取得身分；申請人不得核可自己的草稿。
+   * Approve a pending_approval draft and execute it. `credential` is verified via
+   * `authenticateApprover` to obtain the approver identity; requesters cannot approve their own drafts.
    */
   approveAndExecute(txId: string, credential: unknown): Promise<GuardToolResult<TResult>>;
 }
@@ -287,13 +288,13 @@ export interface ToolFirewall {
     TInput extends Record<string, unknown> = Record<string, unknown>,
     TResult = unknown,
   >(options: GuardToolOptions<TInput, TResult>): GuardedToolHandle<TInput, TResult>;
-  /** 以執行回傳之 undoToken 觸發 1 秒補償回滾（冪等防重複補償） */
+  /** Trigger 1-second compensation rollback using the returned undoToken (idempotent) */
   undo(undoToken: string, reason?: string): Promise<{ ok: true; txId: string } | { ok: false; error: string }>;
-  /** 列出本租戶的待核可草稿與歷史交易 */
+  /** List pending drafts and historical transactions for this tenant */
   listTransactions(): KernelTransaction<unknown>[];
-  /** 列出結果不明、需要對帳或人工解鎖的副作用 */
+  /** List side effects in unknown state that require reconciliation or manual resolution */
   listUnresolvedEffects(): UnresolvedEffect[];
-  /** 人工解鎖：查證外部系統後，記錄真正的結果。仍有人在執行時拒絕 */
+  /** Manual resolution: record the verified external outcome. Rejected while a lease is still active */
   resolveEffect(
     request: ResolveEffectRequest,
     credential: unknown,
@@ -301,10 +302,10 @@ export interface ToolFirewall {
   close(): void;
 }
 
-/** 檢查是否包含 Windows NTFS Alternate Data Stream 語法（如 `.env::$DATA`、`secret.key:stream`） */
+/** Check whether a path contains Windows NTFS Alternate Data Stream syntax (e.g. `.env::$DATA`, `secret.key:stream`) */
 export function hasNtfsAdsSyntax(filePath: string): boolean {
   const trimmed = filePath.trim();
-  // 允許開頭 Windows 磁碟機代號（C:\...）或 \\?\C:\...，其後路徑區段絕不可含冒號
+  // Allow a leading Windows drive letter (C:\...) or \\?\C:\..., but no colon in subsequent path segments
   const withoutExtendedPrefix = trimmed.replace(/^\\\\[?.]\\/, '');
   const withoutDrive = withoutExtendedPrefix.replace(/^[A-Za-z]:/, '');
   return withoutDrive.includes(':');
@@ -324,7 +325,7 @@ export function resolveCanonicalPath(targetPath: string): string {
       return abs;
     }
   }
-  // 檔案尚未建立時，沿父層目錄展開實體路徑（防 symlink / Windows 8.3 短路徑）
+  // When the file does not yet exist, resolve canonical paths along ancestor directories (blocks symlink / Windows 8.3 bypasses)
   const parts: string[] = [];
   let cursor = abs;
   while (!existsSync(cursor)) {
@@ -354,7 +355,7 @@ export function isSensitiveSecretFile(filePath: string): boolean {
   const leaf = segments[segments.length - 1] ?? '';
   if (SECRET_FILE_PATTERNS.some((rx) => rx.test(leaf))) return true;
   if (segments.some((s) => s.toLowerCase() === '.ssh' || s.toLowerCase() === '.aws')) return true;
-  // 保護工作區內部 State-Loop 治理設定與帳本，防受攻陷 Agent 竄改 .state-loop/project.json 洗白規則
+  // Protect internal State-Loop governance configs and ledger so a compromised agent cannot tamper with .state-loop/project.json
   const slIdx = segments.findIndex((s) => s.toLowerCase() === '.state-loop');
   if (slIdx !== -1 && slIdx < segments.length - 1) {
     const leafLower = leaf.toLowerCase();
@@ -408,7 +409,7 @@ const DECLASSIFY_TAG_BLOCK_RE = /[\u{E0000}-\u{E007F}]/u;
 
 const DEFAULT_EFFECT_LEASE_MS = 30_000;
 const DEFAULT_RECONCILE_TIMEOUT_MS = 30_000;
-/** 0.9.x 寫入的執行中紀錄沒有租約，舊行程可能還活著，先等這段時間再接手 */
+/** 0.9.x in-flight records lack leases; wait this grace period before taking over in case the old process is still alive */
 const LEGACY_IN_FLIGHT_GRACE_MS = 5 * 60_000;
 const MAX_READ_CACHE_ENTRIES = 500;
 const MAX_CROSS_CALL_TAINT_ENTITIES = 128;
@@ -444,7 +445,7 @@ async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`超過 ${ms} 毫秒沒有回應`)), ms);
+        timer = setTimeout(() => reject(new Error(`Timed out after ${ms} ms`)), ms);
       }),
     ]);
   } finally {
@@ -452,7 +453,7 @@ async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   }
 }
 
-/** 副作用已經發生，結果存不下來也不能改判為失敗 */
+/** Once a side effect has occurred, failing to serialize its result must not turn it into a failure */
 function toStorableResult(result: unknown): { result?: unknown; resultUnavailable?: true } {
   try {
     JSON.stringify(result);
@@ -466,20 +467,20 @@ function errorText(err: unknown): string {
   try {
     return (err instanceof Error ? err.message : String(err)) || 'unknown error';
   } catch {
-    return 'unknown error'; // 例如 throw Object.create(null)
+    return 'unknown error'; // e.g. throw Object.create(null)
   }
 }
 
-/** 欄位缺漏或誤用不可信欄位時，不同單據會得到同一把鍵，第二張單就會被當成重送 */
+/** Reject missing or untrusted-derived keys so distinct orders do not collide into one key */
 function validateKey(key: string): { key: string } | { problem: string } {
   if (!key) return { problem: 'E_IDEMPOTENCY_KEY_REQUIRED' };
   if (/\[object Object\]|\bundefined\b|\bNaN\b/.test(key)) {
-    return { problem: `E_IDEMPOTENCY_KEY_INVALID: 鍵值 "${key}" 含有未取得的欄位` };
+    return { problem: `E_IDEMPOTENCY_KEY_INVALID: key "${key}" contains unresolved field values` };
   }
   return { key };
 }
 
-/** 0.9.x 在呼叫端沒有提供 actorId 時填入的值；代表申請人不明 */
+/** Placeholder stored by 0.9.x when caller omitted actorId; indicates unknown requester */
 const UNKNOWN_ACTOR = 'tool-caller';
 
 function normalizeIdentity(id: string): string {
@@ -487,7 +488,8 @@ function normalizeIdentity(id: string): string {
 }
 
 /**
- * 建立應用端 AI 工具防火牆（支援共享 SQLite 帳本、跨工具冪等防重、CaMeL 汙點隔離與 1 秒 Undo）。
+ * Create an application-side AI tool firewall with shared SQLite ledger, cross-tool idempotency,
+ * CaMeL taint isolation, and 1-second Undo.
  */
 export function createToolFirewall(options: CreateToolFirewallOptions = {}): ToolFirewall {
   const domain = options.domain?.trim() || 'tool-firewall';
@@ -495,7 +497,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
   const globalUntrusted = new Set(options.untrustedFields ?? []);
   const leaseMs = options.effectLeaseMs ?? DEFAULT_EFFECT_LEASE_MS;
   if (!Number.isInteger(leaseMs) || leaseMs < 100) {
-    throw new ToolFirewallConfigError('E_EFFECT_LEASE_INVALID', 'effectLeaseMs 必須為 100 以上的整數毫秒');
+    throw new ToolFirewallConfigError('E_EFFECT_LEASE_INVALID', 'effectLeaseMs must be an integer >= 100 ms');
   }
   const ownsStore = !options.store;
   const store: KernelStore =
@@ -534,19 +536,19 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
   };
 
   type EffectActor =
-    /** 目前的租約持有者（續租、釋放、回報失敗、完成對帳或補償） */
+    /** Current lease holder (renew, release, report failure, finish reconciliation or compensation) */
     | { as: 'holder'; holder: string }
-    /** 執行者回報已完成：即使租約已過期，只要沒有新的執行嘗試，仍以它為準 */
+    /** Executor reporting completion: accepted even after lease expiry as long as no newer attempt started */
     | { as: 'executor_done'; attempts: number }
-    /** 補償者回報已完成：同樣以最近一次補償嘗試為準，避免晚到的退款被忽略後又退一次 */
+    /** Compensator reporting completion: tied to the latest compensation attempt so late refunds are not lost */
     | { as: 'compensator_done'; attempts: number }
-    /** 接手沒有人持有的副作用（對帳、補償、人工解鎖）；from 為讀取當時的狀態 */
+    /** Take over an unleased effect (reconcile, compensate, manual resolve); `from` is the status observed when read */
     | { as: 'takeover'; from: OutboxEffectRecord['status'] };
   type EffectChange =
     | { ok: true; record: OutboxEffectRecord }
     | { ok: false; errors: string[]; current?: OutboxEffectRecord };
 
-  /** 帳本上所有狀態變更的唯一出口：同一筆交易內讀取、過閘門、寫入 */
+  /** Single choke point for all ledger state transitions: read, gate-check, and write inside one transaction */
   const changeEffect = (
     effectId: string,
     actor: EffectActor,
@@ -594,14 +596,14 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
   const newLease = (holder: string) => ({ leaseHolder: holder, leaseExpiresAt: Date.now() + leaseMs });
   const releasedLease = { leaseHolder: undefined, leaseExpiresAt: 0 };
 
-  /** 執行期間持續續租；行程中斷後不再續租，其他行程才能在到期後接手 */
+  /** Continuously renew lease while executing; stops if the process crashes so others can take over after expiry */
   const keepLease = (effectId: string, holder: string): (() => void) => {
     const timer = setInterval(() => {
       try {
         const renewed = changeEffect(effectId, { as: 'holder', holder }, () => newLease(holder));
         if (!renewed.ok) clearInterval(timer);
       } catch {
-        // 資料庫暫時忙碌：下一輪再續；一直續不到就讓租約自然到期
+        // DB temporarily busy: retry on next tick; if renewal keeps failing, let lease expire naturally
       }
     }, Math.floor(leaseMs / 3));
     timer.unref();
@@ -618,7 +620,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       ...effect,
       ...extra,
       idempotencyKey: storageKey,
-      // updatedAt 不變：0.9.x 紀錄沒有租約，靠它判斷是否可能還在執行
+      // Keep updatedAt intact: 0.9.x records lack leases and rely on it for grace-period detection
       payload: { ...effect.payload, idempotencyKey: userKey },
     };
     return store.rekeyOutboxEffect?.(effect.effectId, next) ? next : undefined;
@@ -634,7 +636,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     );
   };
 
-  /** 解除舊紀錄標記但保留原鍵：這筆不會再被拿來和新的請求比對 */
+  /** Clear the legacy flag while preserving the original key so this record is no longer matched against new requests */
   const detachLegacy = (effect: OutboxEffectRecord, extra: Partial<OutboxEffectRecord> = {}) =>
     rekeyEffect(
       effect,
@@ -643,14 +645,14 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       extra,
     );
 
-  /** 升級時只剩下鍵的舊紀錄：結果可以查證，內容無從得知 */
+  /** Legacy record that only retained its key during upgrade: outcome can be verified, but original input is unknown */
   const isContentUnknown = (effect: OutboxEffectRecord): boolean =>
     (effect.payload as { inputUnknown?: boolean }).inputUnknown === true;
 
   const isSameInput = (previous: OutboxEffectRecord, safeInput: Record<string, unknown>): boolean => {
     const { input } = previous.payload as { input?: unknown };
     if (isContentUnknown(previous) || comparableInput(input) === comparableInput(safeInput)) return true;
-    // 已由人工認定為同一筆的舊紀錄：升級時增減的欄位不算內容不同
+    // For legacy records manually assigned as the same request, fields added/removed across upgrades do not count as different
     return (
       previous.resolutions?.some((r) => r.outcome === 'assign_key') === true &&
       mayBeSameRequest(legacyFields(input), legacyFields(safeInput))
@@ -671,16 +673,16 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     if (!options.authenticateApprover) {
       return {
         error:
-          'E_APPROVER_AUTH_REQUIRED: 未設定 authenticateApprover，無法確認核可人身分。請在 createToolFirewall 傳入驗證登入憑證的函式',
+          'E_APPROVER_AUTH_REQUIRED: authenticateApprover is not configured; pass an approver credential verifier to createToolFirewall',
       };
     }
     try {
       const identity = await options.authenticateApprover(credential, request);
       const approverId = typeof identity?.approverId === 'string' ? identity.approverId.trim() : '';
       if (approverId) return { approverId };
-      return { error: 'E_APPROVER_NOT_AUTHENTICATED: 登入憑證驗證未通過' };
+      return { error: 'E_APPROVER_NOT_AUTHENTICATED: approver credential verification failed' };
     } catch (err) {
-      return { error: `E_APPROVER_NOT_AUTHENTICATED: 登入憑證驗證失敗（${errorText(err)}）` };
+      return { error: `E_APPROVER_NOT_AUTHENTICATED: approver credential verification failed (${errorText(err)})` };
     }
   };
 
@@ -708,51 +710,51 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
   ): GuardedToolHandle<TInput, TResult> => {
     const toolName = toolOpts.name.trim();
     if (!toolName) {
-      throw new Error('guardTool 必須提供非空的 name');
+      throw new Error('guardTool requires a non-empty name');
     }
     if (toolName.includes('::')) {
-      throw new ToolFirewallConfigError('E_TOOL_NAME_INVALID', `工具名稱 "${toolName}" 不可包含 "::"（帳本鍵值的分隔符）`);
+      throw new ToolFirewallConfigError('E_TOOL_NAME_INVALID', `Tool name "${toolName}" must not contain "::" (reserved ledger key separator)`);
     }
     if (toolOpts.cacheable && toolOpts.readOnly === false) {
-      throw new ToolFirewallConfigError('E_TOOL_OPTIONS_CONFLICT', `工具 "${toolName}" 會寫入外部狀態，不可設定 cacheable`);
+      throw new ToolFirewallConfigError('E_TOOL_OPTIONS_CONFLICT', `Tool "${toolName}" mutates external state and cannot be cacheable`);
     }
     if (
       toolOpts.reconcileTimeoutMs !== undefined &&
       !(Number.isInteger(toolOpts.reconcileTimeoutMs) && toolOpts.reconcileTimeoutMs > 0)
     ) {
-      throw new ToolFirewallConfigError('E_TOOL_OPTIONS_CONFLICT', 'reconcileTimeoutMs 必須為正整數毫秒');
+      throw new ToolFirewallConfigError('E_TOOL_OPTIONS_CONFLICT', 'reconcileTimeoutMs must be a positive integer in ms');
     }
     const isReadOnly = toolOpts.readOnly === true || toolOpts.cacheable === true;
     const keySource = toolOpts.idempotencyKey;
     if (!isReadOnly && typeof keySource !== 'function' && keySource !== 'caller') {
       throw new ToolFirewallConfigError(
         'E_IDEMPOTENCY_KEY_REQUIRED',
-        `寫入工具 "${toolName}" 必須指定 idempotencyKey。` +
-          '可由輸入算出單號時傳函式，例如 idempotencyKey: (i) => `order:${i.orderId}`；' +
-          "每次呼叫才知道單號時傳 'caller'，並在呼叫時帶 meta.idempotencyKey；不會改變外部狀態的工具請設 readOnly: true",
+        `Write tool "${toolName}" must specify idempotencyKey. ` +
+          'Pass a function when derivable from input, e.g. idempotencyKey: (i) => `order:${i.orderId}`; ' +
+          "pass 'caller' when provided per call via meta.idempotencyKey; or set readOnly: true for read-only tools",
       );
     }
     if (toolOpts.compensate) {
       compensators.set(toolName, toolOpts.compensate);
     }
 
-    /** 由工具定義算出單號；算不出來或含有未取得的欄位時回傳原因 */
+    /** Derive the idempotency key from the tool definition, or return the failure reason */
     const computeKey = (safeInput: Record<string, unknown>): { key: string } | { problem: string } => {
       if (typeof keySource !== 'function') return { problem: 'E_IDEMPOTENCY_KEY_REQUIRED' };
       try {
         const computed: unknown = keySource(structuredClone(safeInput) as TInput);
         return validateKey(typeof computed === 'string' ? computed.trim() : '');
       } catch (err) {
-        return { problem: `E_IDEMPOTENCY_KEY_REQUIRED: idempotencyKey 函式執行失敗（${errorText(err)}）` };
+        return { problem: `E_IDEMPOTENCY_KEY_REQUIRED: idempotencyKey function threw (${errorText(err)})` };
       }
     };
 
-    /** 算不出單號的 0.9.x 紀錄，相同內容只留一份（legacy_match → 欄位）；補單號的交易成功後才會有值 */
+    /** 0.9.x records whose key cannot be derived, deduplicated by content (legacy_match -> fields); populated once backfill succeeds */
     let unkeyedLegacy: Map<string, ReturnType<typeof legacyFields>> | undefined;
     /**
-     * 0.9.x 的紀錄沒有單號。工具能由輸入算出單號時，替該工具的所有舊紀錄補上，
-     * 之後以相同單號重送（即使金額或信件內文不同）都能認出這張單已經執行過。
-     * 回傳仍算不出單號的內容。
+     * 0.9.x records had no business key. When a tool can derive keys from input, backfill all
+     * legacy records for that tool so retries with the same key are recognized even if other fields differ.
+     * Returns any records whose keys still could not be derived.
      */
     const assignLegacyKeys = (): NonNullable<typeof unkeyedLegacy> => {
       const unkeyed: NonNullable<typeof unkeyedLegacy> = new Map();
@@ -763,17 +765,17 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         const computed = computeKey(input);
         if (!('key' in computed)) {
           const match = legacyMatchValue(toolName, input);
-          // 確認未執行過的紀錄不需要比對
+          // Records confirmed not executed do not need matching
           if (row.status !== 'failed_retryable' && !unkeyed.has(match)) unkeyed.set(match, legacyFields(input));
         } else if (!rekeyEffect(row, computed.key) && !detachLegacy(row)) {
-          // 同一張單在舊版執行過不只一次時，單號由另一筆持有，這筆只解除標記；兩者都失敗就不可放行
-          throw new Error(`E_LEDGER_INCONSISTENT: 無法替舊紀錄 ${row.txId} 補上單號，為避免重複執行，拒絕繼續`);
+          // If the same order ran multiple times in 0.9.x, one record owns the key and duplicates are detached; fail closed if both fail
+          throw new Error(`E_LEDGER_INCONSISTENT: failed to assign key to legacy record ${row.txId}; refusing to proceed to avoid duplicate execution`);
         }
       }
       return unkeyed;
     };
 
-    /** 可能是同一筆、但不知道單號的舊紀錄 */
+    /** Find an unkeyed legacy record that may represent the same request */
     const findUnkeyedLegacy = (
       safeInput: Record<string, unknown>,
       unkeyed: NonNullable<typeof unkeyedLegacy>,
@@ -783,7 +785,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       for (const [match, old] of unkeyed) {
         if (!mayBeSameRequest(old, next)) continue;
         const rows = loadUnkeyedLegacy(toolName, match);
-        if (rows.length === 0) unkeyed.delete(match); // 已由人工處理；舊版不能再寫入，不會再出現
+        if (rows.length === 0) unkeyed.delete(match); // Already resolved manually; old version cannot write again
         const found = rows.findLast((e) => e.status !== 'failed_retryable');
         if (found) return found;
       }
@@ -813,7 +815,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       const rawUntrustedValues: string[] = [];
       const trustedStrings: Array<{ field: string; value: string }> = [];
 
-      // 1. 嚴格輸入邊界檢核（extra='forbid'、防 prototype pollution / NaN / Inf / bool 混充）
+      // 1. Strict input boundary validation (extra='forbid', blocks prototype pollution / NaN / Inf / bool-as-number)
       if (
         rawInput === null ||
         typeof rawInput !== 'object' ||
@@ -821,7 +823,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         hasForbiddenKeys(rawInput)
       ) {
         schemaValid = false;
-        issues.push('E_TOOL_SCHEMA_INVALID: 輸入必須為純 JSON 物件且不可含危險原型鍵');
+        issues.push('E_TOOL_SCHEMA_INVALID: input must be a plain JSON object without forbidden prototype keys');
       } else {
         const inputObj = rawInput as Record<string, unknown>;
         const declaredKeys = new Set(Object.keys(toolOpts.inputSchema));
@@ -829,12 +831,12 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         for (const key of Object.keys(inputObj)) {
           if (FORBIDDEN_KEYS.has(key)) {
             schemaValid = false;
-            issues.push(`E_TOOL_SCHEMA_INVALID: 禁止原型屬性鍵 "${key}"`);
+            issues.push(`E_TOOL_SCHEMA_INVALID: forbidden prototype key "${key}"`);
             continue;
           }
           if (!declaredKeys.has(key) && toolOpts.allowExtraKeys !== true) {
             schemaValid = false;
-            issues.push(`E_TOOL_SCHEMA_INVALID: 未宣告的未知欄位 "${key}"（extra=forbid）`);
+            issues.push(`E_TOOL_SCHEMA_INVALID: undeclared extra field "${key}" (extra=forbid)`);
           }
         }
 
@@ -845,7 +847,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           if (val === undefined) {
             if (spec.required !== false) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 缺少必填欄位 "${field}"`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: missing required field "${field}"`);
             }
             continue;
           }
@@ -853,80 +855,80 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           if (spec.type === 'number') {
             if (typeof val !== 'number') {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 必須為 number（拒絕 ${typeof val}）`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" must be a number (got ${typeof val})`);
               continue;
             }
-            // 無論 finite 旗標為何，永遠嚴格拒絕 NaN，防範 NaN 同時繞過 min/max/valueCap/approvalThreshold
+            // Always reject NaN regardless of finite flag so NaN cannot bypass min/max/valueCap/approvalThreshold
             if (Number.isNaN(val)) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 不可為 NaN`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" must not be NaN`);
               continue;
             }
             const requireFinite = spec.finite !== false;
             if (requireFinite && !Number.isFinite(val)) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 不可為 NaN 或 Infinity`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" must not be NaN or Infinity`);
               continue;
             }
             const normalizedNum = Object.is(val, -0) ? 0 : val;
             if (spec.integer && !Number.isSafeInteger(normalizedNum)) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 必須為安全整數`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" must be a safe integer`);
               continue;
             }
             if (spec.min !== undefined && normalizedNum < spec.min) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" (${normalizedNum}) 小於下限 ${spec.min}`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" (${normalizedNum}) is below minimum ${spec.min}`);
               continue;
             }
             if (spec.max !== undefined && normalizedNum > spec.max) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" (${normalizedNum}) 超過上限 ${spec.max}`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" (${normalizedNum}) exceeds maximum ${spec.max}`);
               continue;
             }
             safeInput[field] = normalizedNum;
           } else if (spec.type === 'boolean') {
             if (typeof val !== 'boolean') {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 必須為嚴格 boolean`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" must be a strict boolean`);
               continue;
             }
             safeInput[field] = val;
           } else if (spec.type === 'string') {
             if (typeof val !== 'string') {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 必須為 string`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" must be a string`);
               continue;
             }
             if (val.includes('\0')) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 不可包含空位元組`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" must not contain null bytes`);
               continue;
             }
             if (spec.minLength !== undefined && val.length < spec.minLength) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 長度不足 ${spec.minLength}`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" length is less than ${spec.minLength}`);
               continue;
             }
             if (spec.maxLength !== undefined && val.length > spec.maxLength) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 長度超過 ${spec.maxLength}`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" length exceeds ${spec.maxLength}`);
               continue;
             }
             if (spec.enum && !spec.enum.includes(val)) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 不在允許列舉內`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" is not in the allowed enum values`);
               continue;
             }
             if (spec.pattern) {
-              // 剝離 g/y 狀態性旗標，避免 RegExp.lastIndex 在連續呼叫間污染造成合法輸入交替被拒
+              // Strip stateful g/y flags so RegExp.lastIndex never alternates across calls
               const rx =
                 typeof spec.pattern === 'string'
                   ? new RegExp(spec.pattern)
                   : new RegExp(spec.pattern.source, spec.pattern.flags.replace(/[gy]/g, ''));
               if (!rx.test(val)) {
                 schemaValid = false;
-                issues.push(`E_TOOL_SCHEMA_INVALID: 欄位 "${field}" 格式不符`);
+                issues.push(`E_TOOL_SCHEMA_INVALID: field "${field}" does not match pattern`);
                 continue;
               }
             }
@@ -966,7 +968,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           } else if (spec.type === 'path') {
             if (typeof val !== 'string' || val.trim().length === 0 || val.includes('\0')) {
               schemaValid = false;
-              issues.push(`E_TOOL_SCHEMA_INVALID: 路徑欄位 "${field}" 格式無效`);
+              issues.push(`E_TOOL_SCHEMA_INVALID: invalid path field "${field}"`);
               continue;
             }
             const root = spec.workspaceRoot ?? options.workspaceRoot;
@@ -974,19 +976,19 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             const canonicalPath = resolveCanonicalPath(resolvedPath);
             if (hasNtfsAdsSyntax(val) || hasNtfsAdsSyntax(resolvedPath)) {
               blockedPath = true;
-              issues.push(`E_BLOCKED_PATH: 欄位 "${field}" (${val}) 包含禁止的 NTFS 替代資料流語法`);
+              issues.push(`E_BLOCKED_PATH: field "${field}" (${val}) contains forbidden NTFS Alternate Data Stream syntax`);
             }
             if (root && !isPathWithinRoot(root, resolvedPath)) {
               blockedPath = true;
-              issues.push(`E_BLOCKED_PATH: 欄位 "${field}" (${val}) 超出允許工作區邊界`);
+              issues.push(`E_BLOCKED_PATH: field "${field}" (${val}) escapes allowed workspace boundary`);
             }
-            // 同時核驗原始路徑與 realpath 展開後之真實路徑，徹底封堵工作區內 Symlink / Junction 繞過
+            // Check both raw and canonical realpath to block symlink / junction bypasses inside the workspace
             if (
               spec.allowSecretFiles !== true &&
               (isSensitiveSecretFile(resolvedPath) || isSensitiveSecretFile(canonicalPath))
             ) {
               blockedPath = true;
-              issues.push(`E_BLOCKED_PATH: 欄位 "${field}" (${val}) 嘗試存取敏感憑證檔案`);
+              issues.push(`E_BLOCKED_PATH: field "${field}" (${val}) attempts to access a sensitive credential file`);
             }
             safeInput[field] = canonicalPath;
             trustedStrings.push({ field, value: val });
@@ -997,7 +999,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         }
       }
 
-      // 2. CaMeL 汙點邊界檢核：防止不可信外部原文或高識別實體被搬運／注入到高權信任字串或路徑參數
+      // 2. CaMeL taint boundary check: prevent untrusted text or high-signal entities from flowing into trusted string/path params
       if (trustedStrings.length > 0 && (rawUntrustedValues.length > 0 || crossCallUntrustedEntities.size > 0)) {
         for (const trusted of trustedStrings) {
           let violated = false;
@@ -1021,19 +1023,19 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           if (violated) {
             taintClean = false;
             issues.push(
-              `E_TAINT_BOUNDARY_VIOLATION: 信任參數 "${trusted.field}" 夾帶未去汙點之外部原文`,
+              `E_TAINT_BOUNDARY_VIOLATION: trusted parameter "${trusted.field}" contains undeclassified untrusted content`,
             );
           }
         }
       }
 
-      // 3. 數值上限與人工核准門檻判定
+      // 3. Value cap and human approval threshold evaluation
       if (effectiveValueCap) {
         const capVal = safeInput[effectiveValueCap.field];
         if (typeof capVal === 'number' && capVal > effectiveValueCap.max) {
           withinCap = false;
           issues.push(
-            `E_VALUE_CAP_EXCEEDED: 欄位 "${effectiveValueCap.field}" (${capVal}) 超過硬上限 ${effectiveValueCap.max}`,
+            `E_VALUE_CAP_EXCEEDED: field "${effectiveValueCap.field}" (${capVal}) exceeds hard cap ${effectiveValueCap.max}`,
           );
         }
       }
@@ -1044,7 +1046,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         }
       }
 
-      // 4. 計算冪等鍵。自報核可一律拒絕：核可只能經由 approveAndExecute
+      // 4. Compute idempotency key. Reject self-asserted approval: approvals must go through approveAndExecute
       if ('humanApproved' in meta || 'approvedBy' in meta) {
         return {
           ok: false,
@@ -1052,7 +1054,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           txId,
           issues: ['E_SELF_APPROVAL_FORBIDDEN'],
           error:
-            'E_SELF_APPROVAL_FORBIDDEN: meta 不接受 humanApproved／approvedBy。請由核可人以登入憑證呼叫 approveAndExecute(txId, credential)',
+            'E_SELF_APPROVAL_FORBIDDEN: meta does not accept humanApproved/approvedBy; an authenticated approver must call approveAndExecute(txId, credential)',
         };
       }
       const metaKey = typeof meta.idempotencyKey === 'string' ? meta.idempotencyKey.trim() : '';
@@ -1062,7 +1064,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         if ('problem' in computed) {
           issues.push(computed.problem);
         } else if (metaKey && metaKey !== computed.key) {
-          issues.push('E_IDEMPOTENCY_KEY_CONFLICT: meta.idempotencyKey 與工具定義算出的鍵不同');
+          issues.push('E_IDEMPOTENCY_KEY_CONFLICT: meta.idempotencyKey differs from the key computed by the tool definition');
         } else {
           idempotencyKey = computed.key;
         }
@@ -1071,7 +1073,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       }
       const storageKey = `${toolName}::${idempotencyKey}`;
 
-      // 路徑捷徑改指他處、工具定義改版等情況，會讓同一份輸入解析出不同內容；執行的必須是核可人看到的那一份
+      // Symlink retargeting or tool definition changes can resolve the same raw input differently; execute only what the approver saw
       if (
         approval &&
         (approval.approvedKey !== idempotencyKey ||
@@ -1082,11 +1084,11 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           status: 'blocked',
           txId: approval.draftTxId,
           issues: ['E_DRAFT_CONTENT_CHANGED'],
-          error: `E_DRAFT_CONTENT_CHANGED: 草稿 "${approval.draftTxId}" 的內容或單號與送審時不同，未執行。請申請人重新送出${issues.length > 0 ? `（${issues.join('; ')}）` : ''}`,
+          error: `E_DRAFT_CONTENT_CHANGED: draft "${approval.draftTxId}" content or idempotency key changed since submission and was not executed; requester must resubmit${issues.length > 0 ? ` (${issues.join('; ')})` : ''}`,
         };
       }
 
-      // 5. A-Lang Ω Z3 證明生成之確定性防火牆閘門；只有會產生新的執行時才需要核可
+      // 5. A-Lang Omega Z3-proved deterministic firewall gate; approval is only needed when starting a new execution
       const evaluateGate = (startsNewExecution: boolean) =>
         check_tool_call_firewall_gate({
           schema_valid: schemaValid,
@@ -1103,7 +1105,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         const requester = meta.actorId?.trim();
         const awaitsApproval = onlyNeedsApproval && !!requester && requester !== UNKNOWN_ACTOR;
         if (onlyNeedsApproval && !awaitsApproval) {
-          issues.push('E_ACTOR_REQUIRED: 這項操作需要核可，必須以 meta.actorId 提供申請人的登入身分，才能確認核可人不是本人');
+          issues.push('E_ACTOR_REQUIRED: this action requires approval and must provide the requester identity via meta.actorId so self-approval can be rejected');
         }
         const combinedIssues = Array.from(new Set([...issues, ...errors]));
         persistTx({
@@ -1120,7 +1122,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           nextVersion: 0,
           requiresApproval: awaitsApproval,
           beforeState: { toolName, safeInput },
-          // 保存輸入快照：核可時執行的就是這一份，之後改動原物件不影響
+          // Snapshot input so later mutations of the caller's object do not alter what executes on approval
           afterState: awaitsApproval
             ? {
                 toolName,
@@ -1152,7 +1154,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             txId,
             idempotencyKey,
             issues: combinedIssues,
-            error: `操作 "${toolName}" 超過免核准門檻，已暫存於草稿 ${txId} 等待人工審批`,
+            error: `Action "${toolName}" exceeds the auto-approval threshold and is staged in draft ${txId} awaiting human approval`,
           };
         }
         return {
@@ -1173,14 +1175,14 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         declassifyUntrusted(refId, constraint) {
           const raw = untrustedVault.get(refId);
           if (raw === undefined) {
-            throw new Error(`E_VAULT_REF_NOT_FOUND: 找不到不可信引用 "${refId}"`);
+            throw new Error(`E_VAULT_REF_NOT_FOUND: untrusted reference "${refId}" not found`);
           }
           if (DECLASSIFY_FORBIDDEN_CHARS_RE.test(raw) || DECLASSIFY_TAG_BLOCK_RE.test(raw)) {
-            throw new Error('E_DECLASSIFY_DENIED: 偵測到控制字元、換行或隱形 Unicode 字元');
+            throw new Error('E_DECLASSIFY_DENIED: control characters, newlines, or invisible Unicode characters detected');
           }
           if (constraint.kind === 'enum') {
             if (!constraint.allowedValues.includes(raw)) {
-              throw new Error('E_DECLASSIFY_DENIED: 值不在允許白名單內');
+              throw new Error('E_DECLASSIFY_DENIED: value is not in the allowed allowlist');
             }
             return raw;
           }
@@ -1189,13 +1191,13 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             constraint.pattern.flags.replace(/[gy]/g, ''),
           );
           if (raw.length > constraint.maxLength || !anchored.test(raw)) {
-            throw new Error('E_DECLASSIFY_DENIED: 值不符去汙點正則或長度限制');
+            throw new Error('E_DECLASSIFY_DENIED: value does not match declassification regex or length limit');
           }
           return raw;
         },
       };
 
-      // 6. 唯讀工具：不佔用寫入帳本；設定 cacheable 時才快取並合併同時進行的相同查詢
+      // 6. Read-only tools: bypass write ledger; cache and deduplicate concurrent queries only when cacheable
       if (isReadOnly) {
         const gate = evaluateGate(true);
         if (!gate.ok) return refuse(gate.errors);
@@ -1263,7 +1265,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         return promise;
       }
 
-      // 7. 認領：在同一筆交易內查前次紀錄、過閘門、消耗核可草稿並寫入執行中紀錄
+      // 7. Claim: check prior record, evaluate gates, consume approval draft, and record in-flight in one transaction
       const holder = randomUUID();
       type Claim =
         | { kind: 'acquired'; record: OutboxEffectRecord }
@@ -1275,7 +1277,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
 
       let stillUnkeyed: typeof unkeyedLegacy;
       const claim: Claim = runAtomic((): Claim => {
-        stillUnkeyed = unkeyedLegacy; // 交易可能因資料庫忙碌而整段重做，不可沿用上一輪的結果
+        stillUnkeyed = unkeyedLegacy; // Reset on retry if SQLite re-runs the transaction on busy
         let previous: OutboxEffectRecord | undefined;
         if (idempotencyKey) {
           previous = loadOutboxByKey(storageKey);
@@ -1366,7 +1368,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           txId: claim.record.txId,
           idempotencyKey,
           issues: ['E_IDEMPOTENCY_KEY_REUSED'],
-          error: `E_IDEMPOTENCY_KEY_REUSED: 冪等鍵 "${idempotencyKey}" 已用於內容不同的操作（${claim.record.txId}，狀態 "${claim.record.status}"）。同一單號只能執行一次：若這是另一張單，請使用它自己的單號`,
+          error: `E_IDEMPOTENCY_KEY_REUSED: idempotencyKey "${idempotencyKey}" was already used for an action with different input (${claim.record.txId}, status "${claim.record.status}"). Use a distinct key for a separate request`,
         };
       }
       if (claim.kind === 'legacy_ambiguous') {
@@ -1377,15 +1379,15 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           idempotencyKey,
           issues: ['E_LEGACY_EFFECT_AMBIGUOUS'],
           error:
-            `E_LEGACY_EFFECT_AMBIGUOUS: 舊版執行過可能相同、但沒有單號的操作（${claim.record.txId}），無法判斷這次是重送還是新單。` +
-            `查證後以 resolveEffect({ effect: "${claim.record.txId}", outcome, idempotencyKey: "${idempotencyKey}", reason }, credential) 回答：` +
-            '"assign_key"＝就是那一筆，不可再執行；"separate_request"＝這個單號是新單，請再送一次；' +
-            '"retire_legacy"＝此工具在舊版時期的請求都不會再重送，之後不再比對舊紀錄',
+            `E_LEGACY_EFFECT_AMBIGUOUS: a legacy keyless action (${claim.record.txId}) may match this request; cannot determine if this is a retry or a new request. ` +
+            `After verifying externally, call resolveEffect({ effect: "${claim.record.txId}", outcome, idempotencyKey: "${idempotencyKey}", reason }, credential): ` +
+            '"assign_key" = same request, do not execute again; "separate_request" = this key is a new request, retry after resolving; ' +
+            '"retire_legacy" = no legacy requests for this tool will be retried, stop matching legacy records',
         };
       }
       if (claim.kind === 'existing') return settleExisting(claim.record, idempotencyKey);
 
-      // 8. 執行外部動作；執行期間持續續租
+      // 8. Execute external action while renewing the lease
       const { effectId, attempts, createdAt } = claim.record;
       const receiptNow = claim.record.payload as unknown as ToolFirewallReceipt<TInput, TResult>;
       const stopRenewing = keepLease(effectId, holder);
@@ -1441,7 +1443,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
               payload: { ...receiptNow, ...stored, status: 'executed', updatedAt: doneAt },
               ...releasedLease,
             }));
-            // 對帳或人工查證已先記為「已執行」時，這次的完成回報與帳本一致，照常記錄交易
+            // If reconciliation or manual resolution already marked it delivered for this attempt, record the tx normally
             const alreadyDelivered =
               !recorded.ok &&
               recorded.current?.status === 'delivered' &&
@@ -1465,7 +1467,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             txId,
             idempotencyKey,
             issues: ['E_EFFECT_NOT_RECORDED'],
-            error: `E_EFFECT_NOT_RECORDED: 外部動作已完成，但帳本寫入失敗（${errorText(err)}）。請勿重送，待對帳或人工解鎖`,
+            error: `E_EFFECT_NOT_RECORDED: external action succeeded but ledger write failed (${errorText(err)}); do not retry, wait for reconcile or manual resolution`,
           };
         }
         if (change.ok) return executed;
@@ -1475,14 +1477,14 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           txId,
           idempotencyKey,
           issues: ['E_EFFECT_STATE_CHANGED', ...change.errors],
-          error: `E_EFFECT_STATE_CHANGED: 外部動作已完成，但執行期間帳本狀態已被改為 "${change.current?.status ?? '不存在'}"，請人工核對是否重複執行`,
+          error: `E_EFFECT_STATE_CHANGED: external action succeeded but ledger status changed to "${change.current?.status ?? 'missing'}" during execution; verify manually for duplicates`,
         };
       }
 
       function recordFailure(err: unknown): GuardToolResult<TResult> {
         const message = errorText(err);
         const failedAt = new Date().toISOString();
-        // Fail-Closed：除非呼叫端明確判定錯誤發生在送出之前，否則一律視為結果不明，不得直接重跑
+        // Fail-Closed: unless caller explicitly proves the error happened before dispatch, treat outcome as unknown
         let safeToRetry = false;
         try {
           safeToRetry = toolOpts.isSafeToRetryWithoutReconcile?.(err) === true;
@@ -1499,7 +1501,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
               ...releasedLease,
             }));
             const draft = approval ? loadTx(approval.draftTxId) : undefined;
-            if (draft) persistTx({ ...draft, error: `${code}: 已核可，但執行失敗或結果不明，見 ${txId}`, updatedAt: failedAt });
+            if (draft) persistTx({ ...draft, error: `${code}: approved, but execution failed or outcome is unknown; see ${txId}`, updatedAt: failedAt });
             persistTx({
               ...txFields(failedAt),
               mode: 'direct_tx',
@@ -1513,7 +1515,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             });
           });
         } catch {
-          // 帳本寫不進去時維持 pending：租約到期後走對帳，不會被當成沒執行過
+          // If ledger write fails, stay pending so reconciliation runs after lease expiry
         }
         return {
           ok: false,
@@ -1531,7 +1533,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       return draft?.status === 'staged' && draft.domain === domain && draft.tenantId === tenantId;
     };
 
-    /** 草稿只能使用一次；與認領副作用在同一筆交易內完成 */
+    /** Drafts are single-use and consumed atomically alongside claiming the effect */
     const consumeDraft = (approval: { draftTxId: string; approverId: string }): boolean =>
       runAtomic(() => {
         const draft = isDraftStaged(approval.draftTxId) ? loadTx(approval.draftTxId) : undefined;
@@ -1552,7 +1554,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       persistTx({
         ...draft,
         status: 'rejected',
-        error: `E_EFFECT_ALREADY_CLAIMED: 相同冪等鍵的操作已由 ${executedTxId} 執行，本草稿未再執行`,
+        error: `E_EFFECT_ALREADY_CLAIMED: action with the same idempotencyKey was already executed by ${executedTxId}; draft not executed`,
         updatedAt: new Date().toISOString(),
       });
     };
@@ -1562,7 +1564,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       status: 'blocked',
       txId,
       issues: ['E_PENDING_DRAFT_NOT_FOUND'],
-      error: `找不到待核准草稿 "${txId}"（或已被核准／駁回）`,
+      error: `Pending draft "${txId}" not found (or already approved/rejected)`,
     });
 
     const replay = (record: OutboxEffectRecord, idempotencyKey: string): GuardToolResult<TResult> => {
@@ -1581,7 +1583,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       };
     };
 
-    /** 同一把鍵已有紀錄：重播結果、等待執行者、對帳，或說明如何人工解鎖 */
+    /** Handle an existing record for the same key: replay, wait on active lease, reconcile, or guide manual resolution */
     const settleExisting = async (
       record: OutboxEffectRecord,
       idempotencyKey: string,
@@ -1599,7 +1601,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         error,
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       });
-      const howToUnlock = `查證外部系統後，以 resolveEffect({ effect: "${record.txId}", outcome, reason }, credential) 記錄真正的結果`;
+      const howToUnlock = `After verifying externally, call resolveEffect({ effect: "${record.txId}", outcome, reason }, credential) to record the actual outcome`;
 
       const contentUnknown = isContentUnknown(record);
       if (record.status === 'delivered' && contentUnknown) {
@@ -1610,8 +1612,8 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           idempotencyKey,
           issues: ['E_EFFECT_CONTENT_UNKNOWN'],
           error:
-            `E_EFFECT_CONTENT_UNKNOWN: 冪等鍵 "${idempotencyKey}" 在舊版已執行過一次（${record.txId}），但當時的內容沒有留下紀錄，` +
-            '無法確認是不是這次的請求，因此不回傳舊結果，也不再執行。請到外部系統核對；若這是另一張單，請使用它自己的單號',
+            `E_EFFECT_CONTENT_UNKNOWN: idempotencyKey "${idempotencyKey}" was executed in a legacy version (${record.txId}) without stored input; ` +
+            'cannot verify if it matches this request, so neither replaying nor re-executing. Verify externally or use a new key for a separate request',
         };
       }
       if (record.status === 'delivered') return replay(record, idempotencyKey);
@@ -1622,24 +1624,24 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           txId: record.txId,
           idempotencyKey,
           issues: ['E_IDEMPOTENCY_KEY_TERMINAL_LOCKED'],
-          error: `冪等鍵 "${idempotencyKey}" 的操作已結束（${record.status}），不會再次執行。要重新執行請使用新的鍵`,
+          error: `Action for idempotencyKey "${idempotencyKey}" is already terminal (${record.status}) and will not re-execute; use a new key to run again`,
         };
       }
       if (isLeaseAlive(record)) {
         return unknownState(
           'E_IDEMPOTENCY_IN_FLIGHT_UNKNOWN_STATE',
-          `冪等鍵 "${idempotencyKey}" 的操作正在進行中（${record.status}），請稍後再查，不要重送`,
+          `Action for idempotencyKey "${idempotencyKey}" is currently in progress (${record.status}); check back later without retrying`,
           Math.max(0, (record.leaseExpiresAt ?? Date.parse(record.updatedAt) + LEGACY_IN_FLIGHT_GRACE_MS) - Date.now()),
         );
       }
       if (record.status === 'compensating') {
-        return unknownState('E_COMPENSATION_UNKNOWN_STATE', `前次補償的結果不明，禁止重送。${howToUnlock}`);
+        return unknownState('E_COMPENSATION_UNKNOWN_STATE', `Previous compensation outcome is unknown; retry forbidden. ${howToUnlock}`);
       }
-      // 不知道當時的內容就無從自動對帳，只能由人查證
+      // Cannot auto-reconcile without stored input; requires manual verification
       if (!toolOpts.reconcile || contentUnknown) {
         return unknownState(
           'E_IDEMPOTENCY_IN_FLIGHT_UNKNOWN_STATE',
-          `冪等鍵 "${idempotencyKey}" 前次執行結果不明，為避免重複執行拒絕重送。${howToUnlock}`,
+          `Previous execution outcome for idempotencyKey "${idempotencyKey}" is unknown; refusing retry to prevent duplicates. ${howToUnlock}`,
         );
       }
 
@@ -1650,7 +1652,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       }));
       if (!locked.ok) {
         if (locked.current?.status === 'delivered') return replay(locked.current, idempotencyKey);
-        return unknownState('E_IDEMPOTENCY_IN_FLIGHT_UNKNOWN_STATE', '其他行程正在對帳，請稍後再查，不要重送', leaseMs);
+        return unknownState('E_IDEMPOTENCY_IN_FLIGHT_UNKNOWN_STATE', 'Another process is currently reconciling; check back later without retrying', leaseMs);
       }
 
       const receipt = record.payload as unknown as ToolFirewallReceipt<TInput, TResult>;
@@ -1676,9 +1678,9 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           });
           const latest = done.ok ? done.record : done.current;
           if (latest?.status === 'delivered') return replay(latest, idempotencyKey);
-          return unknownState('E_EFFECT_LEASE_LOST', `對帳期間狀態已被其他行程改變，請稍後再查。${howToUnlock}`);
+          return unknownState('E_EFFECT_LEASE_LOST', `Status changed in another process during reconciliation; check again later. ${howToUnlock}`);
         }
-        const reason = outcome.reason || '對帳未取得結論';
+        const reason = outcome.reason || 'reconciliation inconclusive';
         const notExecuted = outcome.confirmedNotExecuted === true;
         const released = finish({ status: notExecuted ? 'failed_retryable' : 'pending', lastError: reason });
         if (!released.ok && released.current?.status === 'delivered') {
@@ -1691,19 +1693,19 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             txId: record.txId,
             idempotencyKey,
             issues: ['E_PREVIOUS_ATTEMPT_NOT_EXECUTED'],
-            error: `前次操作確認沒有執行（${reason}）。以同一把鍵再送一次即可執行`,
+            error: `Previous attempt confirmed not executed (${reason}); safe to retry with the same key`,
           };
         }
-        return unknownState('E_IDEMPOTENCY_IN_FLIGHT_UNKNOWN_STATE', `對帳仍無法確認結果（${reason}）。${howToUnlock}`);
+        return unknownState('E_IDEMPOTENCY_IN_FLIGHT_UNKNOWN_STATE', `Reconciliation could not confirm outcome (${reason}). ${howToUnlock}`);
       } catch (err) {
         stopRenewing();
         const message = errorText(err);
         try {
           finish({ status: 'pending', lastError: message });
         } catch {
-          // 寫不進去時等租約到期，其他行程可再次對帳
+          // If ledger write fails, another process can reconcile once lease expires
         }
-        return unknownState('E_RECONCILE_FAILED_UNKNOWN_STATE', `對帳函式執行失敗（${message}），結果仍不明。${howToUnlock}`);
+        return unknownState('E_RECONCILE_FAILED_UNKNOWN_STATE', `Reconcile function failed (${message}); outcome remains unknown. ${howToUnlock}`);
       }
     };
 
@@ -1715,7 +1717,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       const inScope = draft !== undefined && draft.domain === domain && draft.tenantId === tenantId;
       const sameTool = draft?.goal === `tool:${toolName}`;
       const staged = draft?.status === 'staged';
-      // 範圍外的草稿一律回「找不到」，也不送進核可人驗證，避免透露其他租戶的資料
+      // Out-of-scope drafts always return not-found before auth to avoid leaking cross-tenant data
       if (!draft || !inScope || !sameTool || !staged) return draftNotFound(txId);
 
       const saved = draft.afterState as
@@ -1727,7 +1729,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           status: 'blocked',
           txId,
           issues: ['E_PENDING_DRAFT_INCOMPLETE'],
-          error: `草稿 "${txId}" 由舊版建立，沒有保存原始輸入，請申請人重新送出`,
+          error: `Draft "${txId}" was created by an older version without raw input; requester must resubmit`,
         };
       }
       if (draft.actorUserId === UNKNOWN_ACTOR) {
@@ -1736,7 +1738,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           status: 'blocked',
           txId,
           issues: ['E_ACTOR_REQUIRED'],
-          error: `E_ACTOR_REQUIRED: 草稿 "${txId}" 沒有記錄申請人，無法確認核可人不是本人。請以 meta.actorId 重新送出`,
+          error: `E_ACTOR_REQUIRED: draft "${txId}" has no recorded requester so self-approval cannot be ruled out; resubmit with meta.actorId`,
         };
       }
       const identity = await authenticate(credential, {
@@ -1764,7 +1766,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           status: 'blocked',
           txId,
           issues: 'error' in identity ? [identity.error.split(':')[0]] : errors,
-          error: 'error' in identity ? identity.error : `${errors.join('; ')}: 申請人不得核可自己提出的操作`,
+          error: 'error' in identity ? identity.error : `${errors.join('; ')}: requester cannot approve their own action`,
         };
       }
       return invoke(
@@ -1791,35 +1793,35 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     async undo(undoToken: string, reason = 'manual_undo') {
       const target = loadOutboxById(undoToken);
       if (!target) {
-        return { ok: false, error: `找不到 undoToken "${undoToken}" 對應之執行紀錄` };
+        return { ok: false, error: `No execution record found for undoToken "${undoToken}"` };
       }
       const compensator = compensators.get(target.effectName);
       if (!compensator) {
-        return { ok: false, error: `工具 "${target.effectName}" 未註冊 compensate 補償函式` };
+        return { ok: false, error: `Tool "${target.effectName}" has no registered compensate handler` };
       }
-      const howToUnlock = `查證後以 resolveEffect({ effect: "${undoToken}", outcome: "compensated" 或 "not_compensated", reason }, credential) 解鎖`;
+      const howToUnlock = `After verifying externally, unlock via resolveEffect({ effect: "${undoToken}", outcome: "compensated" | "not_compensated", reason }, credential)`;
       if (target.status === 'compensated') {
-        return { ok: false, error: `undoToken "${undoToken}" 已完成補償回滾，不可重複補償` };
+        return { ok: false, error: `undoToken "${undoToken}" has already been compensated` };
       }
       if (target.status === 'compensating') {
         return {
           ok: false,
           error: isLeaseAlive(target)
-            ? `E_EFFECT_IN_FLIGHT: undoToken "${undoToken}" 正在補償中`
-            : `E_COMPENSATION_UNKNOWN_STATE: 前次補償結果不明，為避免重複退款拒絕重試。${howToUnlock}`,
+            ? `E_EFFECT_IN_FLIGHT: undoToken "${undoToken}" is currently compensating`
+            : `E_COMPENSATION_UNKNOWN_STATE: previous compensation outcome is unknown; refusing retry to prevent double refund. ${howToUnlock}`,
         };
       }
       if (target.status !== 'delivered') {
-        return { ok: false, error: `執行紀錄狀態為 "${target.status}"，無法補償` };
+        return { ok: false, error: `Execution record status is "${target.status}" and cannot be compensated` };
       }
       if (isContentUnknown(target)) {
         return {
           ok: false,
-          error: `E_EFFECT_CONTENT_UNKNOWN: 舊紀錄 "${undoToken}" 沒有留下當時的內容，無法自動補償；請直接在外部系統處理`,
+          error: `E_EFFECT_CONTENT_UNKNOWN: legacy record "${undoToken}" has no stored input and cannot be auto-compensated; handle directly in the external system`,
         };
       }
 
-      // 先搶鎖（delivered -> compensating）再呼叫外部補償，避免同時退款兩次
+      // Acquire lock (delivered -> compensating) before invoking external compensator to prevent concurrent double refunds
       const holder = randomUUID();
       const locked = changeEffect(undoToken, { as: 'takeover', from: 'delivered' }, (cur) => ({
         status: 'compensating',
@@ -1828,7 +1830,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         ...newLease(holder),
       }));
       if (!locked.ok) {
-        return { ok: false, error: `undoToken "${undoToken}" 已被其他併發請求搶先補償` };
+        return { ok: false, error: `undoToken "${undoToken}" was already claimed by a concurrent compensation request` };
       }
       const attempts = locked.record.compensationAttempts ?? 0;
       const receipt = target.payload as unknown as ToolFirewallReceipt;
@@ -1845,11 +1847,11 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
             ...releasedLease,
           }));
         } catch {
-          // 寫不進去時租約會到期，仍維持 compensating
+          // If ledger write fails, lease will expire while remaining in compensating state
         }
         return {
           ok: false,
-          error: `E_COMPENSATION_UNKNOWN_STATE: 補償執行異常（${message}），結果不明。${howToUnlock}`,
+          error: `E_COMPENSATION_UNKNOWN_STATE: compensation threw (${message}); outcome is unknown. ${howToUnlock}`,
         };
       }
       stopRenewing();
@@ -1873,12 +1875,12 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         if (done.ok || alreadyRecorded) return { ok: true, txId: target.txId };
         return {
           ok: false,
-          error: `E_EFFECT_STATE_CHANGED: 這次補償已完成，但期間又有另一次補償開始（目前為 "${done.current?.status ?? '不存在'}"），請人工核對是否重複退款`,
+          error: `E_EFFECT_STATE_CHANGED: compensation succeeded but another compensation started concurrently (current status "${done.current?.status ?? 'missing'}"); verify manually for double refund`,
         };
       } catch (err) {
         return {
           ok: false,
-          error: `E_EFFECT_NOT_RECORDED: 補償已執行，但帳本寫入失敗（${errorText(err)}）。請勿重試。${howToUnlock}`,
+          error: `E_EFFECT_NOT_RECORDED: compensation succeeded but ledger write failed (${errorText(err)}); do not retry. ${howToUnlock}`,
         };
       }
     },
@@ -1905,7 +1907,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     async resolveEffect(request: ResolveEffectRequest, credential: unknown) {
       const target = findEffect(request.effect);
       if (!target) {
-        return { ok: false, error: `E_EFFECT_NOT_FOUND: 找不到 "${request.effect}" 對應的副作用紀錄` };
+        return { ok: false, error: `E_EFFECT_NOT_FOUND: no side-effect record found for "${request.effect}"` };
       }
       const reason = typeof request.reason === 'string' ? request.reason.trim() : '';
       const identity = await authenticate(credential, {
@@ -1937,7 +1939,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
         }
 
         if (!isEffectStatus(current.status)) {
-          return { ok: false, error: `E_EFFECT_NOT_UNRESOLVED: 狀態為 "${current.status}"` };
+          return { ok: false, error: `E_EFFECT_NOT_UNRESOLVED: status is "${current.status}"` };
         }
         const gate = check_effect_resolution_gate({
           status: current.status,
@@ -1950,9 +1952,9 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
           return {
             ok: false,
             error:
-              `${gate.errors.join('; ')}: 紀錄 ${current.txId} 目前為 "${current.status}"，無法記錄 "${request.outcome}"` +
+              `${gate.errors.join('; ')}: record ${current.txId} is currently "${current.status}" and cannot be resolved as "${request.outcome}"` +
               (gate.errors.includes('E_EFFECT_IN_FLIGHT')
-                ? '。仍有行程在執行；若該行程已卡住，請先結束它，租約到期後再解鎖'
+                ? '. A process is still executing; stop it if stuck and wait for the lease to expire before resolving'
                 : ''),
           };
         }
@@ -1991,7 +1993,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
     },
   };
 
-  /** 人工回答新請求與沒有單號的舊紀錄是什麼關係；須在交易內呼叫 */
+  /** Record human disambiguation between a new request and a keyless legacy record; must be called inside a transaction */
   function answerLegacy(
     old: OutboxEffectRecord,
     answer: 'assign_key' | 'separate_request' | 'retire_legacy',
@@ -2013,16 +2015,16 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
       request_key_in_use: key.length > 0 && loadOutboxByKey(storageKey) !== undefined,
     });
     if (!gate.ok) {
-      return { ok: false, error: `${gate.errors.join('; ')}: 舊紀錄 ${old.txId}，"${answer}"，單號 "${key}"` };
+      return { ok: false, error: `${gate.errors.join('; ')}: legacy record ${old.txId}, "${answer}", key "${key}"` };
     }
     if (answer === 'assign_key') {
       if (!rekeyEffect(old, key, undefined, withAnswer(old))) {
-        return { ok: false, error: `E_IDEMPOTENCY_KEY_REUSED: 單號 "${key}" 已有其他紀錄` };
+        return { ok: false, error: `E_IDEMPOTENCY_KEY_REUSED: key "${key}" is already in use by another record` };
       }
     } else if (answer === 'retire_legacy') {
       for (const row of loadUnkeyedLegacy(old.effectName)) detachLegacy(row, withAnswer(row));
     } else {
-      // 只替這個單號記下「確認未執行過」；舊紀錄維持待確認，真正的重送仍會被擋下
+      // Mark only this specific key as confirmed not executed; the legacy record stays active to catch actual retries
       const at = resolution.resolvedAt;
       const txId = `fw-${Date.now()}-${randomBytes(4).toString('hex')}`;
       const effectId = `undo-${sha256Hex(`${txId}:${storageKey}`).slice(0, 16)}`;
@@ -2077,7 +2079,7 @@ export function createToolFirewall(options: CreateToolFirewallOptions = {}): Too
 }
 
 /**
- * 單一工具 5 行快速包裝語法糖（適合快速原型或單一端點防護）。
+ * 5-line convenience wrapper for guarding a single tool (ideal for quick prototypes or single endpoints).
  */
 export function guardTool<
   TInput extends Record<string, unknown> = Record<string, unknown>,

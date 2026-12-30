@@ -13,11 +13,12 @@ import type { StateKernel } from './kernel.ts';
 import type { VeteranLesson } from './types.ts';
 
 // ============================================================================
-// ConsolidatedSkillPack ⇄ 外部 SKILL.md 雙向遷移橋（Skill Portability Bridge）
-// 純 Node 零外部依賴：
-//   - 匯出閘門：預設僅允許 active（已通過 e-Process 實證）技能包匯出
-//   - 匯入降格：強制走 kernel.learnFromExemplars()（CaMeL 隔離＋零常數外洩掃描），
-//              產出 apprenticeship 經驗與 candidate 技能包（絕不直接寫成 active）
+// ConsolidatedSkillPack <-> External SKILL.md Bidirectional Portability Bridge
+// Zero external dependencies:
+//   - Export gate: defaults to allowing only `active` (e-Process verified) skill packs
+//   - Import demotion: routes through `kernel.learnFromExemplars()` (CaMeL isolation +
+//     zero-memorization scan), emitting `apprenticeship` lessons and a `candidate` skill pack
+//     (never directly written as `active`)
 // ============================================================================
 
 export type SkillPortabilityErrorCode =
@@ -40,13 +41,13 @@ export class SkillPortabilityError extends Error {
 }
 
 export interface ExportSkillPackOptions {
-  /** 預設僅允許匯出已轉正之 active 技能包（防未驗證草稿外流） */
+  /** Default allows exporting only promoted `active` skill packs (prevents leaking unverified drafts). */
   allowNonActive?: boolean;
-  /** 選配：同時匯出的 A-Lang 規格文字（寫入 resources/spec.alang） */
+  /** Optional A-Lang spec text to export alongside (written to resources/spec.alang). */
   alangSpecSource?: string;
-  /** 選配：一併匯出關聯的老員工踩坑經驗清單（寫入 references/lessons.md） */
+  /** Optional attached veteran lessons (written to references/lessons.md). */
   lessons?: VeteranLesson[];
-  /** 選配：一併匯出關聯的 tier2_attested_cli 外部工具腳本（寫入 scripts/ 並記錄 SHA-256） */
+  /** Optional attached tier2_attested_cli external tool scripts (copied to scripts/ with SHA-256 manifest). */
   tools?: CanonicalReadOnlyTool[];
 }
 
@@ -59,7 +60,7 @@ export interface PortableSkillManifest {
   eProcessWealth: number;
   validatedRuleDigest: string;
   boundLessonCount: number;
-  /** 若附帶匯出 `.alang` 規格檔，記錄相對路徑與真實 SHA-256 摘要 */
+  /** Relative path and SHA-256 digest when an `.alang` spec file is bundled. */
   specRelativePath?: string;
   specSha256?: string;
   scripts: Array<{
@@ -80,7 +81,7 @@ export interface ExportSkillPackResult {
 export interface ImportSkillDirOptions {
   allowedSourceMatcher?: (sourceId: string) => boolean;
   sensitiveLiterals?: string[];
-  /** 選配：覆寫匯入後產出之候選技能包名稱 */
+  /** Optional override for the imported candidate skill pack name. */
   skillPackName?: string;
 }
 
@@ -89,10 +90,10 @@ export interface ImportSkillDirResult {
   candidateSkillId?: string;
   manifest?: PortableSkillManifest;
   rejectedExemplars: RejectedExemplarRecord[];
-  /** 若技能包附帶經 SHA-256 驗真之 `.alang` 規格檔，回傳待核准掛載路徑（絕不未經核准自動啟用） */
+  /** Pending `.alang` spec path verified by SHA-256 if bundled (never auto-activated without approval). */
   pendingSpecPath?: string;
   pendingSpecSha256?: string;
-  /** pendingSpecPath 是否已經過 manifest.specSha256 釘選驗真（false 代表 manifest 未釘選雜湊） */
+  /** Whether pendingSpecPath was pinned and verified against manifest.specSha256. */
   pendingSpecPinned?: boolean;
 }
 
@@ -137,7 +138,7 @@ async function assertRealPathInsideDir(
   if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
     throw new SkillPortabilityError(
       'SKILL_SCRIPT_PATH_TRAVERSAL',
-      `實體路徑 "${label}" 透過符號連結或相對路徑跳出技能目錄邊界`,
+      `Real path "${label}" escapes skill directory boundary via symlink or relative traversal`,
     );
   }
   return realTarget;
@@ -166,12 +167,12 @@ function formatLessonsMarkdown(packName: string, lessons: VeteranLesson[]): stri
 }
 
 /**
- * 將已轉正之 `ConsolidatedSkillPack` 匯出為標準 `SKILL.md` 套件目錄結構：
- *   - `SKILL.md`（合法 YAML frontmatter ＋ Trigger Specification ＋ Canonical SOP ＋ Bound Assets）
- *   - `manifest.json`（含 `eProcessWealth`、`validatedRuleDigest` 與附帶腳本 SHA-256 清單）
- *   - `references/lessons.md`（若提供 `options.lessons`）
- *   - `resources/spec.alang`（若提供 `options.alangSpecSource`）
- *   - `scripts/*`（若提供 `options.tools` 且含 `tier2_attested_cli` 外部腳本，匯出前強制驗真）
+ * Export a promoted `ConsolidatedSkillPack` to a standard `SKILL.md` directory bundle:
+ *   - `SKILL.md` (valid YAML frontmatter + Trigger Specification + Canonical SOP + Bound Assets)
+ *   - `manifest.json` (`eProcessWealth`, `validatedRuleDigest`, and bundled script SHA-256 list)
+ *   - `references/lessons.md` (when `options.lessons` is provided)
+ *   - `resources/spec.alang` (when `options.alangSpecSource` is provided)
+ *   - `scripts/*` (when `options.tools` includes `tier2_attested_cli` scripts; attested before export)
  */
 export async function exportActiveSkillPackToDir(
   pack: ConsolidatedSkillPack,
@@ -181,7 +182,7 @@ export async function exportActiveSkillPackToDir(
   if (pack.state !== 'active' && !options?.allowNonActive) {
     throw new SkillPortabilityError(
       'SKILL_EXPORT_NOT_ACTIVE',
-      `僅允許匯出已轉正（active）之技能包 "${pack.name}" (${pack.skillId})，目前狀態為 "${pack.state}"`,
+      `Only promoted (active) skill packs may be exported; "${pack.name}" (${pack.skillId}) is currently "${pack.state}"`,
     );
   }
 
@@ -418,7 +419,7 @@ function parseSkillMarkdown(content: string): ParsedSkillMarkdown {
     }
   }
 
-  // 若為外部手寫 SKILL.md（沒有 Canonical SOP 標題），將正文項目視為待拆解 SOP 步驟
+  // For hand-written external SKILL.md without a Canonical SOP heading, treat body items as SOP steps.
   if (sopSteps.length === 0 && extraBodyNotes.length > 0) {
     sopSteps.push(...extraBodyNotes.splice(0, extraBodyNotes.length));
   }
@@ -441,12 +442,12 @@ function parseLessonsMarkdown(content: string): string[] {
 }
 
 /**
- * 將外部 `SKILL.md` 目錄安全匯入新 `StateKernel`：
- *   1. 若存在 `manifest.json`，強制驗證所有附帶腳本之路徑安全與 SHA-256 防竄改
- *   2. 絕不直接寫成 `active`，而是透過 `kernel.learnFromExemplars()` 執行 CaMeL 汙點隔離、
- *      提示詞注入偵測與零常數外洩掃描（`sensitiveLiterals`）
- *   3. 通過安全防線的步驟沉澱為 `kind: 'apprenticeship'` 經驗教訓，並打包為初始狀態為 `candidate`
- *      之候選 `ConsolidatedSkillPack`，必須於新領域經 Holdout → Canary → e-Process 實證方可轉正
+ * Safely import an external `SKILL.md` directory into a `StateKernel`:
+ *   1. If `manifest.json` exists, enforces path-boundary and SHA-256 tamper verification on all bundled scripts
+ *   2. Never writes directly as `active`; routes through `kernel.learnFromExemplars()` for CaMeL taint isolation,
+ *      prompt-injection detection, and zero-memorization scanning (`sensitiveLiterals`)
+ *   3. Distills passing steps as `kind: 'apprenticeship'` lessons and packages a `candidate` `ConsolidatedSkillPack`
+ *      that must earn promotion via Holdout -> Canary -> e-Process in the target domain
  */
 export async function importSkillDirAsApprenticeship<TState>(
   kernel: StateKernel<TState>,
@@ -460,7 +461,7 @@ export async function importSkillDirAsApprenticeship<TState>(
   if (!existsSync(skillMdPath)) {
     throw new SkillPortabilityError(
       'SKILL_MD_NOT_FOUND',
-      `找不到技能說明檔：${skillMdPath}`,
+      `Skill definition file not found: ${skillMdPath}`,
     );
   }
   const realSkillMdPath = await assertRealPathInsideDir(realBaseDir, skillMdPath, 'SKILL.md');
@@ -477,29 +478,29 @@ export async function importSkillDirAsApprenticeship<TState>(
       const rawManifest = await readFile(realManifestPath, 'utf8');
       const parsed = JSON.parse(rawManifest) as PortableSkillManifest;
       if (parsed.schemaVersion !== 1 || typeof parsed.name !== 'string') {
-        throw new Error('schemaVersion 或 name 欄位不合法');
+        throw new Error('Invalid schemaVersion or name field');
       }
       manifest = parsed;
     } catch (err) {
       throw new SkillPortabilityError(
         'SKILL_MANIFEST_INVALID',
-        `manifest.json 解析失敗：${err instanceof Error ? err.message : String(err)}`,
+        `Failed to parse manifest.json: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
 
-    // 零信任防竄改：匯入前驗證 manifest 宣告之所有附帶腳本路徑（含實體 symlink 邊界）與 SHA-256
+    // Zero-trust tamper check: verify path boundaries (including symlinks) and SHA-256 for all declared scripts.
     for (const script of manifest.scripts ?? []) {
       if (!isPathInsideDir(resolvedDir, script.relativePath)) {
         throw new SkillPortabilityError(
           'SKILL_SCRIPT_PATH_TRAVERSAL',
-          `腳本路徑 "${script.relativePath}" 嘗試跳出技能目錄邊界`,
+          `Script path "${script.relativePath}" attempts to escape skill directory boundary`,
         );
       }
       const absScriptPath = resolve(resolvedDir, script.relativePath);
       if (!existsSync(absScriptPath)) {
         throw new SkillPortabilityError(
           'SKILL_SCRIPT_DIGEST_MISMATCH',
-          `manifest 宣告的腳本不存在：${script.relativePath}`,
+          `Script declared in manifest does not exist: ${script.relativePath}`,
         );
       }
       const realScriptPath = await assertRealPathInsideDir(
@@ -511,7 +512,7 @@ export async function importSkillDirAsApprenticeship<TState>(
       if (actualSha !== script.sha256.trim().toLowerCase()) {
         throw new SkillPortabilityError(
           'SKILL_SCRIPT_DIGEST_MISMATCH',
-          `腳本 "${script.relativePath}" SHA-256 驗真失敗（預期 ${script.sha256}，實際 ${actualSha}）`,
+          `Script "${script.relativePath}" SHA-256 verification failed (expected ${script.sha256}, got ${actualSha})`,
         );
       }
     }
@@ -537,7 +538,7 @@ export async function importSkillDirAsApprenticeship<TState>(
   const rawSteps = [...parsedMd.sopSteps, ...parsedMd.extraBodyNotes];
 
   if (parsedMd.frontmatter.description) {
-    // 確保 frontmatter 描述同樣接受 CaMeL 與敏感常數檢查
+    // Ensure frontmatter description also undergoes CaMeL and sensitive-literal checks.
     if (rawSteps.length === 0) {
       rawSteps.push(parsedMd.frontmatter.description);
     }
@@ -646,7 +647,7 @@ export async function importSkillDirAsApprenticeship<TState>(
     goalPattern: defaultKeywords.join(' ') || skillName,
   });
 
-  // 檢查附帶之 resources/spec.alang（驗證 SHA-256，但不未經核准自動寫入現役核心規則）
+  // Check bundled resources/spec.alang (verify SHA-256 without auto-activating into live kernel rules).
   let pendingSpecPath: string | undefined;
   let pendingSpecSha256: string | undefined;
   let pendingSpecPinned: boolean | undefined;
@@ -654,7 +655,7 @@ export async function importSkillDirAsApprenticeship<TState>(
   if (manifest?.specRelativePath && !isPathInsideDir(resolvedDir, declaredSpecRel)) {
     throw new SkillPortabilityError(
       'SKILL_SCRIPT_PATH_TRAVERSAL',
-      `規格路徑 "${declaredSpecRel}" 嘗試跳出技能目錄邊界`,
+      `Spec path "${declaredSpecRel}" attempts to escape skill directory boundary`,
     );
   }
   const candidateSpecPath = resolve(resolvedDir, declaredSpecRel);
@@ -669,7 +670,7 @@ export async function importSkillDirAsApprenticeship<TState>(
       if (actualSpecSha !== manifest.specSha256.trim().toLowerCase()) {
         throw new SkillPortabilityError(
           'SKILL_SPEC_DIGEST_MISMATCH',
-          `規格檔 "${declaredSpecRel}" SHA-256 驗真失敗（預期 ${manifest.specSha256}，實際 ${actualSpecSha}）`,
+          `Spec file "${declaredSpecRel}" SHA-256 verification failed (expected ${manifest.specSha256}, got ${actualSpecSha})`,
         );
       }
       pendingSpecPinned = true;
@@ -681,7 +682,7 @@ export async function importSkillDirAsApprenticeship<TState>(
   } else if (manifest?.specSha256) {
     throw new SkillPortabilityError(
       'SKILL_SPEC_DIGEST_MISMATCH',
-      `manifest 宣告的規格檔不存在：${declaredSpecRel}`,
+      `Spec file declared in manifest does not exist: ${declaredSpecRel}`,
     );
   }
 

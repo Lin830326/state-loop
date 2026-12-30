@@ -1,11 +1,11 @@
-; State-Loop 規則核准紀錄：帳本裡核准過的那份才是規則，磁碟上的檔案只是提案
-; 由 A-Lang Ω Z3 編譯期證明後，編譯為零依賴 TypeScript，供 MCP 載入與核准時執行。
+; State-Loop rule approval ledger: the approved snapshot in the ledger is authoritative; files on disk are only proposals.
+; Formally verified at compile time by A-Lang Omega Z3 and compiled to zero-dependency TypeScript for MCP load and approval checks.
 (module "state_loop_rule_approval")
 
-; 0 代表沒有：帳本沒有核准紀錄，或 project.json 沒有記號
+; 0 means absent: either the ledger has no approval record or project.json has no marker.
 (type ApprovalSeq (int 0 1000000000))
 
-; 1. 載入閘門：project.json 的記號說核准過，帳本就必須拿得出那一份，而且不能比記號舊
+; 1. Load gate: if project.json indicates an approved record, the ledger must provide it and cannot be older than the marker.
 (rule approved_rules_load_gate
   (inputs
     (record_seq ApprovalSeq)
@@ -17,7 +17,7 @@
   (require (implies (> record_seq 0) (>= record_seq marker_seq)) "E_RULE_APPROVAL_OUTDATED")
   (require (implies (and (> record_seq 0) (= record_seq marker_seq)) same_digest) "E_RULE_APPROVAL_MISMATCH"))
 
-; 2. 新增閘門：只能往後加；第一次載入只限還沒有紀錄時，更新要先和核准過的規則比對，人工核准要有人確認
+; 2. Append gate: strictly monotonic; first_load is only allowed with no prior record, update requires comparison with approved rules, and human approval requires human confirmation.
 (rule rule_approval_append_gate
   (inputs
     (via (enum "first_load" "update" "human"))

@@ -18,8 +18,8 @@ import { runS2MessyDataStress, type MessyDataStressReport } from './s2-messy-dat
 import { runS3IamSodStress, type IamSodStressReport } from './s3-iam-sod-policy.ts';
 
 // ============================================================================
-// State-Loop 跨領域非算術異質壓力測試組（S1 DAG 排程 ＋ S2 髒資料守恆 ＋ S3 IAM/SoD）
-// 用法：
+// State-Loop Cross-Domain Non-Arithmetic Stress Suite (S1 DAG Schedule + S2 Messy Data Conservation + S3 IAM/SoD)
+// Usage:
 //   npm run bench:cross-domain
 //   npm run bench:cross-domain:live -- --model qwen3:30b-a3b --out cross-domain.json
 // ============================================================================
@@ -243,7 +243,7 @@ if (isMain) {
     if (jsonMode) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     else printCrossDomainReport(report);
   })().catch((err) => {
-    console.error('[bench:cross-domain] 失敗：', err);
+    console.error('[bench:cross-domain] failed:', err);
     process.exitCode = 1;
   });
 }

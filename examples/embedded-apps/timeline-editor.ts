@@ -38,16 +38,16 @@ export const DEFAULT_TIMELINE_STATE: TimelineState = {
       trackId: 'track-v1',
       kind: 'video',
       clips: [
-        { clipId: 'clip-1', label: '工地縮時開場', startSec: 0, durationSec: 10, volumePct: 100 },
-        { clipId: 'clip-2', label: '鋼構吊裝特寫', startSec: 15, durationSec: 12, volumePct: 140 },
-        { clipId: 'clip-3', label: '結尾字幕', startSec: 32, durationSec: 8, volumePct: 90 },
+        { clipId: 'clip-1', label: 'Site timelapse opener', startSec: 0, durationSec: 10, volumePct: 100 },
+        { clipId: 'clip-2', label: 'Steel hoisting close-up', startSec: 15, durationSec: 12, volumePct: 140 },
+        { clipId: 'clip-3', label: 'Closing credits', startSec: 32, durationSec: 8, volumePct: 90 },
       ],
     },
     {
       trackId: 'track-a1',
       kind: 'audio',
       clips: [
-        { clipId: 'bgm-1', label: '背景配樂', startSec: 0, durationSec: 40, volumePct: 85 },
+        { clipId: 'bgm-1', label: 'Background music', startSec: 0, durationSec: 40, volumePct: 85 },
       ],
     },
   ],
@@ -60,10 +60,10 @@ export interface TimelineEditorOptions {
 }
 
 /**
- * 軟體 A：非線性時間軸剪輯器（內嵌 StateKernel）。
- * - 治理模式：`direct_tx`（即時剪輯直接提交新版本，支援一鍵 Undo）
- * - 規則層：由 `timeline_rules.al`（經 Z3 驗證）把關單一片段邊界與總時長上限
- * - 結晶模式：`auto`（偵測重複轉換並通過回歸驗證後，自動固化成 0-Token Action）
+ * App A: Non-linear timeline editor (embedded StateKernel).
+ * - Governance mode: `direct_tx` (live edits commit immediately with one-click Undo)
+ * - Rules layer: `timeline_rules.alang` (Z3-verified) enforces per-clip bounds and total duration ceiling
+ * - Crystallization mode: `auto` (detects repeated transforms and crystallizes into 0-Token Actions after regression checks)
  */
 export async function createTimelineEditorKernel(
   initialState: TimelineState = DEFAULT_TIMELINE_STATE,
@@ -84,7 +84,7 @@ export async function createTimelineEditorKernel(
     initialState,
   }, opts.dbPath);
 
-  // 1. 以 A-Lang 編譯出的 clip_bounds_rule 檢查時間軸上的每個片段
+  // 1. Validate every clip on the timeline with A-Lang compiled clip_bounds_rule
   const clipValidator = rulePack.createListRuleValidator<
     TimelineState,
     { trackId: string; clip: TimelineClip; maxDurationSec: number }
@@ -114,7 +114,7 @@ export async function createTimelineEditorKernel(
     }),
   );
 
-  // 2. 以 A-Lang 編譯出的 timeline_budget_rule 檢查整體軌道總時長
+  // 2. Validate overall track duration with A-Lang compiled timeline_budget_rule
   const budgetValidator = rulePack.createRuleValidator<TimelineState>(
     'timeline_budget_rule',
     ({ after }) => {
@@ -134,7 +134,7 @@ export async function createTimelineEditorKernel(
     },
   );
 
-  // 3. 補充同軌道片段重疊檢查
+  // 3. Check for overlapping clips on the same track
   const noOverlapValidator = ({ after }: { after: TimelineState }): ValidationReport => {
     const issues: ValidationIssue[] = [];
     for (const track of after.tracks) {
@@ -145,7 +145,7 @@ export async function createTimelineEditorKernel(
         if (prev.startSec + prev.durationSec > curr.startSec) {
           issues.push({
             code: 'TIMELINE_CLIP_OVERLAP',
-            message: `軌道 ${track.trackId} 上的 ${prev.clipId} 與 ${curr.clipId} 發生時間重疊`,
+            message: `Clips ${prev.clipId} and ${curr.clipId} overlap on track ${track.trackId}`,
             severity: 'error',
             path: `${track.trackId}/${curr.clipId}`,
           });

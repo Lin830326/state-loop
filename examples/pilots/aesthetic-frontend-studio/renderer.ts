@@ -61,9 +61,9 @@ export interface FrontendDesignState {
     bodyPx: number;
   };
   metrics: CraftMetrics;
-  /** 外部設計社群搜集回來的原始筆記（標記為 untrusted，由 CaMeL 保護） */
+  /** Raw notes collected from external design communities (marked untrusted, protected by CaMeL) */
   scoutNotes: DesignScoutNote[];
-  /** 已透過 CaMeL 確定性去汙點閘口萃取的設計基因 */
+  /** Design direction extracted through the deterministic CaMeL declassification gate */
   declassifiedDirection?: 'warm_architectural' | 'editorial_swiss' | 'tactile_monochrome';
   projects: StudioProjectItem[];
   inquirySlotsOpen: number;
@@ -122,7 +122,7 @@ function renderBlueprintThumbSvg(variant: StudioProjectItem['blueprintVariant'],
   </svg>`;
 }
 
-/** 渲染「改造前：典型 AI Slop 頁面」，作為肉眼對照組 */
+/** Render the "Before: typical AI Slop page" as a visual baseline */
 export function renderAiSlopHtml(state: FrontendDesignState): string {
   const cards = state.projects
     .slice(0, 3)
@@ -132,7 +132,7 @@ export function renderAiSlopHtml(state: FrontendDesignState): string {
         <div class="slop-icon">${['🚀', '✨', '🔥'][idx % 3]}</div>
         <h3>${escapeHtml(p.title)}!!</h3>
         <p>${escapeHtml(p.summary)}</p>
-        <span class="slop-pill">AI 推薦 ✨</span>
+        <span class="slop-pill">AI Pick ✨</span>
       </div>`,
     )
     .join('\n');
@@ -202,13 +202,13 @@ export function renderAiSlopHtml(state: FrontendDesignState): string {
   <div class="wrap">
     <header class="nav">
       <strong>✨ ${escapeHtml(state.brandName)} 🚀</strong>
-      <span>AI 驅動建築革命!!</span>
+      <span>AI-Powered Architecture Revolution!!</span>
     </header>
     <section class="hero">
       <div class="badge">✨ NEW 2026 AI-POWERED ARCHITECTURE 🚀</div>
-      <h1>引領未來的極致空間美學革命!!</h1>
-      <p class="sub">我們用最無縫、最創新的頂級設計魔法，全面賦能您的夢幻建築空間體驗，立即解鎖 10 倍設計效率！</p>
-      <a href="#works" class="cta">🚀 立即免費開啟旅程 ✨</a>
+      <h1>Revolutionary Next-Gen Spatial Aesthetics!!</h1>
+      <p class="sub">We empower your dream architectural space with seamless, cutting-edge design magic to unlock 10x design efficiency today!</p>
+      <a href="#works" class="cta">🚀 Start Your Free Journey Now ✨</a>
     </section>
     <section id="works" class="grid">${cards}</section>
   </div>
@@ -216,13 +216,13 @@ export function renderAiSlopHtml(state: FrontendDesignState): string {
 </html>`;
 }
 
-/** 渲染「進化後：通過 A-Lang V2 藝術感規則與設計社群萃取的純前端建築官網」 */
+/** Render the "After: crafted static architectural site passing A-Lang V2 craft rules and design scouting" */
 export function renderCraftedStudioHtml(state: FrontendDesignState, version: number): string {
   const { palette, typography } = state;
   const categoryLabels: Record<ProjectCategory, string> = {
-    residential: '住宅再生',
-    cultural: '文化展演',
-    public: '公共構築',
+    residential: 'Residential Renewal',
+    cultural: 'Cultural Space',
+    public: 'Public Pavilion',
   };
 
   const projectsHtml = state.projects
@@ -248,14 +248,14 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
           <p class="project-summary">${escapeHtml(p.summary)}</p>
           <div class="project-foot">
             <dl class="project-specs">
-              <div><dt>地點</dt><dd>${escapeHtml(p.location)}</dd></div>
-              <div><dt>面積</dt><dd class="num">${p.areaSqm} m²</dd></div>
-              <div><dt>年份</dt><dd class="num">${p.year}</dd></div>
+              <div><dt>Location</dt><dd>${escapeHtml(p.location)}</dd></div>
+              <div><dt>Area</dt><dd class="num">${p.areaSqm} m²</dd></div>
+              <div><dt>Year</dt><dd class="num">${p.year}</dd></div>
             </dl>
             <div class="project-actions">
-              <div class="swatch-row" aria-label="主要材質色票">${swatches}</div>
+              <div class="swatch-row" aria-label="Primary material swatches">${swatches}</div>
               <button type="button" class="text-action" data-open-dossier="${escapeHtml(p.id)}">
-                檢視圖面檔案
+                View Architectural Dossier
               </button>
             </div>
           </div>
@@ -338,7 +338,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
       font-weight: 500;
     }
 
-    /* 安靜的導覽列（自然流不遮擋閱讀空間與圖面按鈕） */
+    /* Quiet navigation bar (natural flow without obscuring content or drawing buttons) */
     .site-header {
       border-bottom: 1px solid var(--hairline);
       background: var(--bg);
@@ -406,7 +406,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
     .nav-cta:hover, .nav-cta:focus-visible { background: #363028; color: var(--surface); }
     .nav-cta:active { transform: scale(0.98); }
 
-    /* 首屏非對稱 5:7 建築展覽分割 */
+    /* Above-the-fold asymmetric 5:7 architectural monograph split */
     .hero {
       padding: 80px 0 88px;
       border-bottom: 1px solid var(--hairline);
@@ -474,7 +474,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
     }
     .link-secondary:hover { border-color: var(--ink); }
 
-    /* 專屬互動視覺核心：建築日照剖面圖（One Bright Moment） */
+    /* Signature interactive focal point: architectural daylight section (One Bright Moment) */
     .daylight-stage {
       background: var(--surface);
       border: 1px solid var(--hairline);
@@ -555,7 +555,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
       border-color: var(--ink);
     }
 
-    /* 作品典藏（非對稱 7:5 畫廊編排） */
+    /* Spatial archive (asymmetric 7:5 gallery layout) */
     .works-section {
       padding: 88px 0;
       border-bottom: 1px solid var(--hairline);
@@ -703,7 +703,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
     }
     .text-action:hover { border-bottom-color: var(--accent); }
 
-    /* 方法論與設計社群溯源 */
+    /* Methodology & design community provenance */
     .craft-section {
       padding: 80px 0;
       border-bottom: 1px solid var(--hairline);
@@ -739,7 +739,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
       text-align: right;
     }
 
-    /* 洽詢區塊 */
+    /* Consultation section */
     .inquiry-section {
       padding: 80px 0 96px;
     }
@@ -783,7 +783,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
       margin: 0;
     }
 
-    /* 建築檔案 Dialog */
+    /* Architectural dossier dialog */
     dialog.dossier-dialog {
       width: min(560px, calc(100vw - 32px));
       padding: 28px;
@@ -865,9 +865,9 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
         <span class="brand-title">${escapeHtml(state.brandName)}</span>
         <span class="brand-sub">${escapeHtml(state.brandSub)}</span>
       </a>
-      <nav class="nav-links" aria-label="主要導覽">
-        <a href="#works">典藏作品</a>
-        <a href="#craft">構築方法</a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#works">Archive</a>
+        <a href="#craft">Methodology</a>
         <a href="#inquiry" class="nav-cta" id="jump-inquiry">${escapeHtml(state.primaryCta)}</a>
       </nav>
     </div>
@@ -888,49 +888,49 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
           </div>
         </div>
 
-        <div class="daylight-stage" aria-label="互動式建築日照剖面模型">
+        <div class="daylight-stage" aria-label="Interactive architectural daylight section model">
           <div class="stage-head">
-            <span class="mono-code"><span class="crosshair" aria-hidden="true">+</span>FIG. 01 / 剖面日照模擬 25.03°N</span>
+            <span class="mono-code"><span class="crosshair" aria-hidden="true">+</span>FIG. 01 / DAYLIGHT SECTION 25.03°N</span>
             <div class="stage-metrics">
-              <span class="mono-code">時刻 <strong class="num" id="sun-time-label">10:30</strong></span>
-              <span class="mono-code">仰角 <strong class="num" id="sun-alt-label">54°</strong></span>
-              <span class="mono-code">室內色溫 <strong class="num" id="sun-kelvin-label">4800K</strong></span>
+              <span class="mono-code">TIME <strong class="num" id="sun-time-label">10:30</strong></span>
+              <span class="mono-code">ALT <strong class="num" id="sun-alt-label">54°</strong></span>
+              <span class="mono-code">CCT <strong class="num" id="sun-kelvin-label">4800K</strong></span>
             </div>
           </div>
 
           <div class="stage-canvas-wrap">
-            <svg id="daylight-svg" viewBox="0 0 640 340" role="img" aria-label="斜屋頂天窗與清水模牆面之即時日照光束剖面圖">
+            <svg id="daylight-svg" viewBox="0 0 640 340" role="img" aria-label="Live daylight beam section across pitched skylight and exposed concrete wall">
               <rect id="sky-bg" x="0" y="0" width="640" height="270" fill="#efe9df" />
               <line x1="0" y1="270" x2="640" y2="270" stroke="#1f1b16" stroke-width="1.5" />
               <rect x="0" y="270" width="640" height="70" fill="#e6dfd3" />
-              <!-- 太陽軌跡弧線 -->
+              <!-- Sun path arc -->
               <path d="M 70 230 Q 320 22 570 230" fill="none" stroke="rgba(31,27,22,0.16)" stroke-dasharray="4 6" stroke-width="1" />
               <circle id="sun-disc" cx="250" cy="76" r="10" fill="${palette.accent}" />
-              <!-- 穿透天窗的光束多邊形 -->
+              <!-- Light beam polygon through skylight -->
               <polygon id="light-beam" points="292,102 356,102 452,270 348,270" fill="${palette.accent}" fill-opacity="0.18" />
-              <!-- 建築結構剖面 -->
+              <!-- Structural section -->
               <path d="M 110 270 L 110 132 L 292 102 M 356 102 L 530 138 L 530 270" fill="none" stroke="#1f1b16" stroke-width="2.4" />
-              <!-- 天窗玻璃線 -->
+              <!-- Skylight glazing line -->
               <line x1="292" y1="102" x2="356" y2="102" stroke="${palette.accent}" stroke-width="2" />
-              <!-- 室內中庭隔牆與地板標高線 -->
+              <!-- Interior courtyard partition and floor datum -->
               <line x1="224" y1="186" x2="224" y2="270" stroke="#1f1b16" stroke-width="1.6" />
               <line x1="110" y1="194" x2="224" y2="194" stroke="rgba(31,27,22,0.28)" stroke-width="1" />
               <line x1="418" y1="214" x2="530" y2="214" stroke="#1f1b16" stroke-width="1.2" />
-              <!-- 比例尺與座標文字 -->
+              <!-- Scale bar and coordinate annotations -->
               <text x="24" y="308" font-family="IBM Plex Mono, monospace" font-size="11" fill="#5e554a">SECTION A-A'  SCALE 1:100</text>
-              <text id="daylight-mood" x="424" y="308" font-family="Noto Sans TC, sans-serif" font-size="12" fill="#5e554a">上午斜光落入中庭牆面</text>
+              <text id="daylight-mood" x="424" y="308" font-family="Noto Sans TC, sans-serif" font-size="12" fill="#5e554a">Morning raking light grazes the courtyard wall</text>
             </svg>
           </div>
 
           <div class="stage-controls">
             <div class="slider-group">
-              <label for="sun-slider">日照時刻</label>
-              <input id="sun-slider" type="range" min="420" max="1080" step="15" value="630" aria-label="調整日照時刻" />
+              <label for="sun-slider">Solar Time</label>
+              <input id="sun-slider" type="range" min="420" max="1080" step="15" value="630" aria-label="Adjust solar time" />
             </div>
-            <div class="preset-group" role="group" aria-label="快速切換日照時段">
-              <button type="button" class="preset-btn" data-minutes="510" aria-pressed="false">晨光 08:30</button>
-              <button type="button" class="preset-btn" data-minutes="750" aria-pressed="false">正午 12:30</button>
-              <button type="button" class="preset-btn" data-minutes="1005" aria-pressed="false">暮光 16:45</button>
+            <div class="preset-group" role="group" aria-label="Quick solar time presets">
+              <button type="button" class="preset-btn" data-minutes="510" aria-pressed="false">Morning 08:30</button>
+              <button type="button" class="preset-btn" data-minutes="750" aria-pressed="false">Noon 12:30</button>
+              <button type="button" class="preset-btn" data-minutes="1005" aria-pressed="false">Dusk 16:45</button>
             </div>
           </div>
         </div>
@@ -942,13 +942,13 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
         <div class="section-head">
           <div>
             <span class="mono-code"><span class="crosshair" aria-hidden="true">+</span>SELECTED ARCHIVE / ${state.projects.length} WORKS</span>
-            <h2 class="section-title">空間典藏</h2>
+            <h2 class="section-title">Spatial Archive</h2>
           </div>
-          <div class="filter-bar" role="group" aria-label="依空間類型篩選作品">
-            <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">全部作品</button>
-            <button type="button" class="filter-btn" data-filter="residential" aria-pressed="false">住宅再生</button>
-            <button type="button" class="filter-btn" data-filter="cultural" aria-pressed="false">文化展演</button>
-            <button type="button" class="filter-btn" data-filter="public" aria-pressed="false">公共構築</button>
+          <div class="filter-bar" role="group" aria-label="Filter projects by typology">
+            <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All Works</button>
+            <button type="button" class="filter-btn" data-filter="residential" aria-pressed="false">Residential Renewal</button>
+            <button type="button" class="filter-btn" data-filter="cultural" aria-pressed="false">Cultural Space</button>
+            <button type="button" class="filter-btn" data-filter="public" aria-pressed="false">Public Pavilion</button>
           </div>
         </div>
 
@@ -962,12 +962,12 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
       <div class="container craft-grid">
         <div>
           <span class="mono-code"><span class="crosshair" aria-hidden="true">+</span>AESTHETIC LINEAGE / V${version}</span>
-          <h2 class="section-title">設計語彙與審美約束</h2>
+          <h2 class="section-title">Design Language & Craft Constraints</h2>
           <p class="craft-note">
-            本介面由 State-Loop 透過鎖定頂尖設計社群與建築工作室研究萃取美學基因，並以 Z3 形式化規格鎖死零紫藍發光、零 Emoji、單一點綴色與非對稱比例尺。
+            Crafted by State-Loop from allowlisted design galleries and architectural studios, with Z3 formal specifications enforcing zero purple glow, zero emoji icons, a single accent color, and asymmetric proportion.
           </p>
         </div>
-        <ul class="scout-list" aria-label="參考設計社群來源">
+        <ul class="scout-list" aria-label="Curated design community sources">
           ${scoutsHtml}
         </ul>
       </div>
@@ -977,26 +977,26 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
       <div class="container">
         <div class="inquiry-box">
           <div>
-            <span class="mono-code"><span class="crosshair" aria-hidden="true">+</span>COMMISSION / 年度開放名額 <span class="num">${state.inquirySlotsOpen}</span> 席</span>
-            <h2 class="section-title">預約初步基地訪談</h2>
+            <span class="mono-code"><span class="crosshair" aria-hidden="true">+</span>COMMISSION / OPEN SLOTS THIS YEAR: <span class="num">${state.inquirySlotsOpen}</span></span>
+            <h2 class="section-title">Schedule an Initial Site Consultation</h2>
             <p class="craft-note">
-              留下基地位置與空間類型，我們將於三個工作天內回覆初步評估與現勘時程。
+              Share your site location and spatial typology; we will respond within three business days with an initial assessment and site visit schedule.
             </p>
           </div>
           <form class="inquiry-form" id="inquiry-form">
             <div class="field">
-              <label for="client-name">聯絡人稱呼</label>
-              <input id="client-name" name="name" type="text" placeholder="例如：林先生" required />
+              <label for="client-name">Contact Name</label>
+              <input id="client-name" name="name" type="text" placeholder="e.g., Alex Lin" required />
             </div>
             <div class="field">
-              <label for="project-type">空間類型</label>
+              <label for="project-type">Project Typology</label>
               <select id="project-type" name="type">
-                <option value="residential">住宅再生</option>
-                <option value="cultural">文化展演</option>
-                <option value="public">公共構築</option>
+                <option value="residential">Residential Renewal</option>
+                <option value="cultural">Cultural Space</option>
+                <option value="public">Public Pavilion</option>
               </select>
             </div>
-            <button type="submit" class="btn-primary">送出預約需求</button>
+            <button type="submit" class="btn-primary">Submit Consultation Request</button>
             <p class="form-status" id="form-status" role="status" aria-live="polite"></p>
           </form>
         </div>
@@ -1008,9 +1008,9 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
     <div class="dialog-head">
       <div>
         <span class="mono-code" id="dossier-code">FIG. 00</span>
-        <h3 id="dossier-title">作品名稱</h3>
+        <h3 id="dossier-title">Project Title</h3>
       </div>
-      <button type="button" class="dialog-close" id="dossier-close">關閉</button>
+      <button type="button" class="dialog-close" id="dossier-close">Close</button>
     </div>
     <p id="dossier-summary"></p>
     <div class="dialog-meta" id="dossier-meta"></div>
@@ -1027,7 +1027,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
     (() => {
       const PROJECTS = ${serializedProjects};
 
-      // 1. 互動日照剖面模擬（07:00 = 420m 至 18:00 = 1080m）
+      // 1. Interactive daylight section simulation (07:00 = 420m to 18:00 = 1080m)
       const slider = document.getElementById('sun-slider');
       const timeLabel = document.getElementById('sun-time-label');
       const altLabel = document.getElementById('sun-alt-label');
@@ -1056,7 +1056,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
         sunDisc.setAttribute('cx', String(sx));
         sunDisc.setAttribute('cy', String(sy));
 
-        // 依太陽位置計算穿透天窗 (292..356, y=102) 投射到地面 (y=270) 的光束落點
+        // Compute floor beam projection (y=270) through skylight (292..356, y=102) from solar position
         const offset = Math.round((0.5 - t) * 230);
         const gLeft = Math.max(120, Math.min(460, 292 + offset));
         const gRight = Math.max(184, Math.min(524, 356 + offset));
@@ -1064,13 +1064,13 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
 
         if (t < 0.32) {
           skyBg.setAttribute('fill', '#f2ece1');
-          moodLabel.textContent = '晨光斜射入東側清水模牆面';
+          moodLabel.textContent = 'Morning light slants across the east concrete wall';
         } else if (t < 0.68) {
           skyBg.setAttribute('fill', '#efeae2');
-          moodLabel.textContent = '正午高角度日光垂直灑落中庭';
+          moodLabel.textContent = 'High midday sun drops vertically into the courtyard';
         } else {
           skyBg.setAttribute('fill', '#ece3d5');
-          moodLabel.textContent = '午後暖光沿檜木地坪緩緩拉長';
+          moodLabel.textContent = 'Warm afternoon light stretches across the hinoki floor';
         }
 
         presetBtns.forEach((btn) => {
@@ -1087,7 +1087,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
       });
       updateDaylight(slider.value);
 
-      // 2. 作品分類篩選
+      // 2. Project typology filter
       const filterBtns = Array.from(document.querySelectorAll('.filter-btn'));
       const cards = Array.from(document.querySelectorAll('.project-card'));
       filterBtns.forEach((btn) => {
@@ -1100,7 +1100,7 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
         });
       });
 
-      // 3. 建築檔案 Dialog
+      // 3. Architectural dossier dialog
       const dialog = document.getElementById('dossier-dialog');
       const dCode = document.getElementById('dossier-code');
       const dTitle = document.getElementById('dossier-title');
@@ -1116,13 +1116,13 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
           dTitle.textContent = item.title;
           dSummary.textContent = item.summary;
           dMeta.textContent =
-            '基地面積 ' + item.areaSqm + ' m² ｜ 主要材構：' + item.materials.join('、') + ' ｜ 採光筆記：' + item.daylightNote;
+            'Site Area ' + item.areaSqm + ' m² | Materials: ' + item.materials.join(', ') + ' | Daylight: ' + item.daylightNote;
           dialog.showModal();
         });
       });
       dClose.addEventListener('click', () => dialog.close());
 
-      // 4. 洽詢區互動回饋
+      // 4. Consultation form feedback
       const form = document.getElementById('inquiry-form');
       const statusEl = document.getElementById('form-status');
       const focusInquiry = () => {
@@ -1137,10 +1137,10 @@ export function renderCraftedStudioHtml(state: FrontendDesignState, version: num
         const typeSelect = document.getElementById('project-type');
         const typeText = typeSelect.options[typeSelect.selectedIndex].text;
         if (!nameVal) {
-          statusEl.textContent = '請輸入聯絡人稱呼後再送出。';
+          statusEl.textContent = 'Please enter a contact name before submitting.';
           return;
         }
-        statusEl.textContent = '已收到 ' + nameVal + ' 的「' + typeText + '」基地訪談預約，將於三個工作天內聯繫。';
+        statusEl.textContent = 'Received ' + typeText + ' consultation request from ' + nameVal + '; we will reply within three business days.';
         form.reset();
       });
     })();

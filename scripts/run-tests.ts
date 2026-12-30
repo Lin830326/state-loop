@@ -1,12 +1,12 @@
-// 測試清單由目錄自動產生，避免手寫檔名遺漏。
-// 用法：node scripts/run-tests.ts [--node-only] [--list] [其他 node --test 參數]
+// Auto-discovers test files from directories so hand-maintained lists never miss a file.
+// Usage: node scripts/run-tests.ts [--node-only] [--list] [extra node --test args]
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** 需要本機 alang（與 z3）才能通過的測試檔；test:node 略過它們 */
+/** Test files that require local alang (and z3) to pass; skipped by test:node. */
 export const NEEDS_ALANG: readonly string[] = [
   'tests/aesa_v3_closed_loop.test.ts',
   'tests/aesa_v3_kernel_e2e.test.ts',
@@ -38,8 +38,8 @@ export const NEEDS_ALANG: readonly string[] = [
 ];
 
 /**
- * --node-only 時把裝有 alang 的目錄移出 PATH：沒有 alang 的 CI 工作跑的就是這組，
- * 誤把需要 alang 的測試留在清單外，本機也會立刻失敗（spawn alang ENOENT）。
+ * Under --node-only, strip directories containing alang from PATH to mirror CI jobs without alang,
+ * so any test accidentally omitted from NEEDS_ALANG fails locally immediately (spawn alang ENOENT).
  */
 export function envWithoutAlang(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out = { ...env };
@@ -53,7 +53,7 @@ export function envWithoutAlang(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
-/** 每個測試檔都會再開沙箱執行緒與子行程：核心多的機器用 node 預設的並行數，會把沙箱 1 秒的時限擠爆 */
+/** Each test file spawns sandbox threads and child processes; Node's default high-core concurrency can starve the 1s sandbox timeout. */
 export function concurrencyArgs(args: readonly string[], cpus: number = availableParallelism()): string[] {
   if (args.some((arg) => arg.startsWith('--test-concurrency'))) return [];
   return [`--test-concurrency=${Math.max(1, Math.min(4, cpus - 1))}`];
@@ -66,7 +66,7 @@ export function selectTests(
 ): string[] {
   const missing = needsAlang.filter((file) => !existsSync(join(root, file)));
   if (missing.length > 0) {
-    throw new Error(`NEEDS_ALANG 列出的測試檔不存在，請更新清單：${missing.join(', ')}`);
+    throw new Error(`Test file(s) listed in NEEDS_ALANG do not exist; please update the list: ${missing.join(', ')}`);
   }
   return ['generated', 'tests']
     .flatMap((dir) =>

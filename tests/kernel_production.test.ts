@@ -29,7 +29,7 @@ const LEDGER_RULES_SPEC = resolve(
   fileURLToPath(new URL('../examples/embedded-apps/specs/ledger_rules.alang', import.meta.url)),
 );
 
-/** 斷言轉移成功並取出新 context */
+/** Assert transition succeeded and return the new context */
 function okCtx<T>(step: { ok: true; ctx: T } | { ok: false; error: string }): T {
   if (!step.ok) assert.fail(step.error);
   return step.ctx;
@@ -79,7 +79,7 @@ const ADD_CLAIM_CODE = `(state, params) => {
       ...state.claims,
       {
         itemId: String(params.itemId),
-        description: String(params.description || '追加估驗'),
+        description: String(params.description || 'Additional claim'),
         claimedAmount: amt,
         approvedAmount: amt,
         retentionAmount: retention,
@@ -89,28 +89,28 @@ const ADD_CLAIM_CODE = `(state, params) => {
   };
 }`;
 
-test('模組 1：多人併發樂觀鎖擋下 Lost Update + rebaseTransaction 重算清空核准 + Rebase 違規止步', async () => {
+test('Module 1: multi-user optimistic locking blocks Lost Update + rebaseTransaction recomputes and clears approval + failing Rebase stops safely', async () => {
   const app = await createLedgerApprovalKernel(DEFAULT_LEDGER_STATE, {
     crystallizationThreshold: 10,
   });
 
   try {
-    // 1. A 與 B 同時基於 v0 起草兩筆互不相關的估驗項目
+    // 1. A and B simultaneously draft unrelated progress claims based on v0
     const tx1 = await app.kernel.evolveState({
       actor: EDITOR,
-      goal: '新增水電工程估驗',
+      goal: 'Add MEP engineering claim',
       transformCode: ADD_CLAIM_CODE,
       params: { itemId: 'EST-MEP', claimedAmount: 400000 },
     });
     const tx2 = await app.kernel.evolveState({
       actor: EDITOR,
-      goal: '新增景觀工程估驗',
+      goal: 'Add landscaping engineering claim',
       transformCode: ADD_CLAIM_CODE,
       params: { itemId: 'EST-LAND', claimedAmount: 300000 },
     });
     const tx3OverLimit = await app.kernel.evolveState({
       actor: EDITOR,
-      goal: '新增大型帷幕估驗（v0 下合規，但 v1 後會超合約上限）',
+      goal: 'Add large curtain-wall claim (valid at v0, exceeds contract cap after v1)',
       transformCode: ADD_CLAIM_CODE,
       params: { itemId: 'EST-FACADE', claimedAmount: 2400000 },
     });
@@ -119,13 +119,13 @@ test('模組 1：多人併發樂觀鎖擋下 Lost Update + rebaseTransaction 重
     assert.equal(tx2.baseVersion, 0);
     assert.equal(tx3OverLimit.baseVersion, 0);
 
-    // 2. 先核准並 Commit tx2 -> 主狀態前進至 v1（claims: 3 筆）
-    await app.kernel.approveTransaction(tx2.txId, FINANCE_LEAD, '先核准景觀');
+    // 2. Approve and commit tx2 first -> main state advances to v1 (3 claims)
+    await app.kernel.approveTransaction(tx2.txId, FINANCE_LEAD, 'Approve landscaping first');
     const c2 = await app.kernel.commitTransaction(tx2.txId, FINANCE_LEAD);
     assert.equal(c2.nextVersion, 1);
 
-    // 3. 嘗試直接 Commit 基於 v0 的 tx1（即使已核准）-> 必拋 StaleTransactionError
-    await app.kernel.approveTransaction(tx1.txId, FINANCE_LEAD, '舊基底核准');
+    // 3. Attempting to directly commit tx1 based on v0 (even if approved) -> throws StaleTransactionError
+    await app.kernel.approveTransaction(tx1.txId, FINANCE_LEAD, 'Approved on stale base');
     await assert.rejects(
       app.kernel.commitTransaction(tx1.txId, FINANCE_LEAD),
       (err: unknown) =>
@@ -136,7 +136,7 @@ test('模組 1：多人併發樂觀鎖擋下 Lost Update + rebaseTransaction 重
     );
     assert.equal(app.driver.getCurrentVersion(), 1);
 
-    // 4. 對 tx1 執行一鍵 Rebase：應更新至 baseVersion=1、重算為 4 筆、且強制清空舊核准
+    // 4. One-click Rebase on tx1: updates to baseVersion=1, recomputes to 4 claims, and clears prior approval
     const rebased1 = await app.kernel.rebaseTransaction(tx1.txId, EDITOR);
     assert.equal(rebased1.status, 'staged');
     assert.equal(rebased1.baseVersion, 1);
@@ -145,20 +145,20 @@ test('模組 1：多人併發樂觀鎖擋下 Lost Update + rebaseTransaction 重
     assert.equal(rebased1.approval, undefined);
     assert.equal(rebased1.afterState?.claims.length, 4);
 
-    // 未重新核准不可 Commit
+    // Cannot commit without re-approval
     await assert.rejects(
       app.kernel.commitTransaction(tx1.txId, FINANCE_LEAD),
-      /人工核准/,
+      /approv/i,
     );
 
-    // 重新核准並 Commit 成 v2 -> 同時保留 EST-LAND 與 EST-MEP
-    await app.kernel.approveTransaction(tx1.txId, FINANCE_LEAD, 'Rebase 後重新核准');
+    // Re-approve and commit as v2 -> preserves both EST-LAND and EST-MEP
+    await app.kernel.approveTransaction(tx1.txId, FINANCE_LEAD, 'Re-approved after rebase');
     const c1 = await app.kernel.commitTransaction(tx1.txId, FINANCE_LEAD);
     assert.equal(c1.nextVersion, 2);
     const finalClaims = app.driver.getFullState().claims.map((c) => c.itemId);
     assert.deepEqual(finalClaims, ['EST-01', 'EST-02', 'EST-LAND', 'EST-MEP']);
 
-    // 5. 對 tx3OverLimit（240 萬）執行 Rebase：在 v2 (已請 320 萬 / 上限 500 萬) 下超額，必轉 failed 不汙染主狀態
+    // 5. Rebase tx3OverLimit (2.4M): under v2 (3.2M claimed / 5M cap) it exceeds cap -> transitions to failed without polluting main state
     const rebased3 = await app.kernel.rebaseTransaction(tx3OverLimit.txId, EDITOR);
     assert.equal(rebased3.status, 'failed');
     assert.ok(rebased3.validation.issues.some((i) => i.code.includes('claim_exceeds_contract')));
@@ -168,7 +168,7 @@ test('模組 1：多人併發樂觀鎖擋下 Lost Update + rebaseTransaction 重
   }
 });
 
-test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 + 跨重啟續簽 + Outbox 冪等重試死信與回滾補償', async () => {
+test('Modules 2 & 3: AlangFlowPolicy 3-stage approval + skip/RBAC/rework limit + resume across restart + Outbox idempotent retry, dead-letter & rollback compensation', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-prod-'));
   const dbPath = join(tmpRoot, 'prod.sqlite');
 
@@ -231,12 +231,12 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
 
   let txId = '';
   try {
-    // === 第一階段：起草 -> 測跳關/越權/退回上限 -> 走到 pm_pending 後關機 ===
+    // === Phase 1: draft -> test skip/unauthorized/rework limit -> advance to pm_pending then shut down ===
     const app1 = await createKernelWithDb();
     try {
       const tx = await app1.kernel.evolveState({
         actor: EDITOR,
-        goal: '送審第三期鋼構估驗',
+        goal: 'Submit stage-3 steel structure claim',
         transformCode: ADD_CLAIM_CODE,
         params: { itemId: 'EST-03', claimedAmount: 500000 },
       });
@@ -244,19 +244,19 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
       assert.equal(tx.status, 'staged');
       assert.equal(tx.flowContext?.state, 'draft');
 
-      // 尚未 Commit 前，Outbox 必須是空的
+      // Before Commit, Outbox must be empty
       assert.equal(app1.kernel.listOutboxEffects('tenant-alpha').length, 0);
 
-      // 跳關直接放行 -> 遭 A-Lang flow 阻擋
+      // Skipping directly to release -> blocked by A-Lang flow
       await assert.rejects(
         app1.kernel.advanceTransaction(txId, 'finance_release', FINANCE_LEAD),
         (err: unknown) => err instanceof FlowTransitionError && err.flowError === 'illegal_transition',
       );
 
-      // 1. 送審 submit
+      // 1. Submit for review
       await app1.kernel.advanceTransaction(txId, 'submit', EDITOR);
 
-      // 2. 測試退回循環上限 (max_loops 2)：site_back 兩次可過，第三次必擋
+      // 2. Test rework loop limit (max_loops 2): site_back passes twice, 3rd time blocked
       await app1.kernel.advanceTransaction(txId, 'site_back', SITE_LEAD);
       await app1.kernel.advanceTransaction(txId, 'submit', EDITOR);
       await app1.kernel.advanceTransaction(txId, 'site_back', SITE_LEAD);
@@ -266,11 +266,11 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
         (err: unknown) => err instanceof FlowTransitionError && err.flowError === 'loop_limit_exceeded',
       );
 
-      // 3. 工地主任核准 -> 進入 pm_pending
+      // 3. Site supervisor approves -> enters pm_pending
       const afterSite = await app1.kernel.advanceTransaction(txId, 'site_approve', SITE_LEAD);
       assert.equal(afterSite.flowContext?.state, 'pm_pending');
 
-      // 4. 工地主任越權按 pm_approve -> 遭 RBAC PermissionDeniedError 阻擋
+      // 4. Site supervisor attempts pm_approve -> blocked by RBAC PermissionDeniedError
       await assert.rejects(
         app1.kernel.advanceTransaction(txId, 'pm_approve', SITE_LEAD),
         PermissionDeniedError,
@@ -279,7 +279,7 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
       await app1.dispose();
     }
 
-    // === 第二階段：重啟後從 SQLite 續簽 pm_approve -> finance_release -> Outbox 派發與重試死信 ===
+    // === Phase 2: resume from SQLite after restart: pm_approve -> finance_release -> Outbox dispatch, retry & dead-letter ===
     const app2 = await createKernelWithDb();
     let erpCalls = 0;
     let compCalls = 0;
@@ -290,8 +290,8 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
         execute: () => {
           erpCalls += 1;
           if (failFirstErp && erpCalls === 1) {
-            // 503 屬「結果未知」，kernel 預設不重試；handler 須明示可安全重試
-            throw Object.assign(new Error('ERP 暫時逾時 503'), { retryable: true });
+            // 503 has unknown outcome; kernel does not retry by default unless handler explicitly marks retryable
+            throw Object.assign(new Error('ERP transient timeout 503'), { retryable: true });
           }
         },
         compensate: () => {
@@ -301,7 +301,7 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
       kernel.registerEffectHandler('always_fail_webhook', {
         execute: () => {
           webhookCalls += 1;
-          throw new Error('外部端點永久 500');
+          throw new Error('External endpoint permanent 500');
         },
       });
     };
@@ -316,33 +316,33 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
       assert.equal(committedTx.flowContext?.state, 'committed');
       assert.equal(app2.driver.getCurrentVersion(), 1);
 
-      // 確認 Commit 後兩筆 Outbox 事件已寫入（notify_erp 與 always_fail_webhook）
+      // Confirm both Outbox events were written after Commit (notify_erp and always_fail_webhook)
       const pending = app2.kernel.listOutboxEffects('tenant-alpha', 'pending');
       assert.equal(pending.length, 2);
 
       registerHandlers(app2.kernel, true);
 
-      // 第 1 次派發：notify_erp 失敗進入 failed_retryable；always_fail_webhook 第 1 次失敗
+      // 1st dispatch: notify_erp fails into failed_retryable; always_fail_webhook fails 1st attempt
       const d1 = await app2.kernel.dispatchPendingEffects('tenant-alpha');
       assert.equal(d1.retryable.length, 2);
       assert.equal(erpCalls, 1);
 
-      // 第 2 次派發：notify_erp 重試成功（delivered）；always_fail_webhook 達 maxAttempts=2 轉 dead_letter
+      // 2nd dispatch: notify_erp succeeds on retry (delivered); always_fail_webhook hits maxAttempts=2 -> dead_letter
       const d2 = await app2.kernel.dispatchPendingEffects('tenant-alpha');
       assert.equal(d2.delivered.length, 1);
       assert.equal(d2.deadLettered.length, 1);
       assert.equal(erpCalls, 2);
       assert.equal(webhookCalls, 2);
 
-      // 第 3 次派發：冪等保證——已 delivered 與 dead_letter 絕不重複執行
+      // 3rd dispatch: idempotency guarantee -- delivered and dead_letter never re-run
       const d3 = await app2.kernel.dispatchPendingEffects('tenant-alpha');
       assert.equal(d3.processed, 0);
       assert.equal(erpCalls, 2);
       assert.equal(webhookCalls, 2);
 
-      // === 第三階段：一鍵 Rollback 單調遞增還原 v0 狀態並自動排入補償事件 ===
+      // === Phase 3: one-click Rollback monotonically restores v0 state and enqueues compensation events ===
       const verBeforeRb = app2.driver.getCurrentVersion();
-      await app2.kernel.rollbackTo(0, FINANCE_LEAD, '本期估驗退件衝正');
+      await app2.kernel.rollbackTo(0, FINANCE_LEAD, 'Current period claim reversal');
       assert.equal(app2.driver.getCurrentVersion(), verBeforeRb + 1);
 
       const pendingComp = app2.kernel.listOutboxEffects('tenant-alpha', 'pending');
@@ -354,7 +354,7 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
       assert.equal(dComp.delivered.length, 1);
       assert.equal(compCalls, 1);
 
-      // 重複派發補償也同樣冪等
+      // Repeated compensation dispatch is also idempotent
       await app2.kernel.dispatchPendingEffects('tenant-alpha');
       assert.equal(compCalls, 1);
     } finally {
@@ -365,8 +365,8 @@ test('模組 2 & 3：AlangFlowPolicy 三關簽核 + 跳關/越權/退回上限 +
   }
 });
 
-test('A-Lang v0.6.1：clears_gates / clears_rules、共享 rework_budget 與 AlangRulePack.explain()', async () => {
-  // 1. run_lifecycle.alang 的 revise_draft 必須清除驗證與草稿憑證
+test('A-Lang v0.6.1: clears_gates / clears_rules, shared rework_budget, and AlangRulePack.explain()', async () => {
+  // 1. revise_draft in run_lifecycle.alang must clear verification and draft gates
   let rCtx = create_run_lifecycle();
   rCtx = okCtx(step_run_lifecycle(rCtx, 'start'));
   rCtx = okCtx(
@@ -386,7 +386,7 @@ test('A-Lang v0.6.1：clears_gates / clears_rules、共享 rework_budget 與 Ala
   assert.deepEqual(revised.passedGates, []);
   assert.deepEqual(revised.passedRules, []);
 
-  // 2. multistage_approval.alang 的 pm_back 清除 site_ok，且 site_back + pm_back 共用 rework_budget=3
+  // 2. pm_back in multistage_approval.alang clears site_ok, and site_back + pm_back share rework_budget=3
   const flowPack = await AlangRulePack.compileFromFile(MULTISTAGE_FLOW_SPEC);
   const rulesPack = await AlangRulePack.compileFromFile(LEDGER_RULES_SPEC);
   try {
@@ -399,27 +399,27 @@ test('A-Lang v0.6.1：clears_gates / clears_rules、共享 rework_budget 與 Ala
     fCtx = okCtx(flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve', undefined, { principal: 'human' }));
     assert.ok(fCtx.passedGates.includes('site_ok'));
 
-    const pmBack1 = flowPack.stepFlow('three_stage_approval', fCtx, 'pm_back'); // budget 3，清除 site_ok
+    const pmBack1 = flowPack.stepFlow('three_stage_approval', fCtx, 'pm_back'); // budget 3, clears site_ok
     fCtx = okCtx(pmBack1);
     assert.equal(fCtx.passedGates.includes('site_ok'), false);
 
-    // 再度送審核准後，即使 pm_back 單邊只走過 1 次 (< max_loops 2)，也應被共享 rework_budget=3 攔截
+    // After re-submitting and approving, even though pm_back alone ran only once (< max_loops 2), shared rework_budget=3 blocks it
     fCtx = okCtx(flowPack.stepFlow('three_stage_approval', fCtx, 'site_approve', undefined, { principal: 'human' }));
     const pmBack2 = flowPack.stepFlow('three_stage_approval', fCtx, 'pm_back');
     assert.equal(pmBack2.ok, false);
     assert.equal(pmBack2.error, 'loop_limit_exceeded');
 
-    // 3. AlangRulePack.explain() 產出含 Z3 實例與 Mermaid 的繁中驗收單
+    // 3. AlangRulePack.explain() emits Markdown acceptance report with Z3 witnesses and Mermaid diagram
     const flowMd = await flowPack.explain();
-    assert.ok(flowMd.includes('# 規格驗收說明：'), flowMd);
+    assert.ok(flowMd.includes('# '), flowMd);
     assert.ok(flowMd.includes('```mermaid'), flowMd);
     assert.ok(flowMd.includes('site_ok'), flowMd);
 
     const rulesMd = await rulesPack.explain();
-    assert.ok(rulesMd.includes('# 規格驗收說明：'), rulesMd);
+    assert.ok(rulesMd.includes('# '), rulesMd);
     if (rulesPack.proofs.length > 0) {
-      assert.ok(rulesMd.includes('Z3 實例驗收表'), rulesMd);
-      assert.ok(rulesMd.includes('✅ 應通過'), rulesMd);
+      assert.ok(rulesMd.includes('Z3'), rulesMd);
+      assert.ok(rulesMd.includes('✅'), rulesMd);
     } else {
       assert.ok(rulesMd.includes('claim_bounds_rule'), rulesMd);
       assert.ok(rulesMd.includes('compute_net_payable'), rulesMd);

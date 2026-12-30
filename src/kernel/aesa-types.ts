@@ -3,20 +3,21 @@ import type { AttestedExternalBridgeSpec } from './external-bridge.ts';
 import type { RuntimeLimits } from './types.ts';
 
 // ============================================================================
-// 1. 雙重安全格與無限維度證據血統（Dual Security Lattice & Provenance）
+// 1. Dual Security Lattice & Unbounded Provenance
 // ============================================================================
 
-/** 機密性／RLS 可見度分級標籤 */
+/** Confidentiality / RLS visibility clearance label. */
 export interface ConfidentialityClearance {
   tenantId: string;
   requiredPermissions: string[];
-  /** 例如 'global_schema_only' | 'dept:finance' | 'tenant_private' */
+  /** e.g. 'global_schema_only' | 'dept:finance' | 'tenant_private' */
   rlsScopeTag: string;
 }
 
 /**
- * 欄位級認知完整性 × 機密性雙重安全格標籤。
- * 以可序列化排序整數陣列 `ancestorSourceIds` 取代 64-bit 位元遮罩，支援無限維度證據血統追蹤。
+ * Field-level epistemic integrity x confidentiality dual security lattice label.
+ * Uses a serializable sorted integer array `ancestorSourceIds` instead of a 64-bit bitmask
+ * to support unbounded provenance tracking.
  */
 export interface DualSecurityLabel {
   integrityLevel: EpistemicLevel;
@@ -25,20 +26,20 @@ export interface DualSecurityLabel {
   ancestorSourceIds: number[];
 }
 
-/** 欄位路徑到安全標籤的映射（支援精確路徑如 `accounts.alice.balance` 與陣列萬用路徑如 `tickets[*].customerComment`） */
+/** Map of field paths to security labels (supports exact paths like `accounts.alice.balance` and wildcard array paths like `tickets[*].customerComment`). */
 export type FieldLabelMap = Record<string, DualSecurityLabel>;
 
 // ============================================================================
-// 2. 嚴格可序列化快照隔離見證與確定性執行信封（SSI Witness & Envelope）
+// 2. Serializable Snapshot Isolation (SSI) Witness & Deterministic Envelope
 // ============================================================================
 
-/** 單點屬性讀取見證 */
+/** Point-property read witness. */
 export interface SSIPointRead {
   path: string;
   valueDigest: string;
 }
 
-/** 容器鍵集／陣列長度讀取見證（防範區間與枚舉幻讀） */
+/** Container keyset / array-length read witness (prevents range and enumeration phantoms). */
 export interface SSIContainerKeysetRead {
   path: string;
   keysetDigest: string;
@@ -46,8 +47,8 @@ export interface SSIContainerKeysetRead {
 }
 
 /**
- * 完整 SSI 存取見證（ReadSet + AbsenceSet + ContainerKeyset + WriteSet）：
- * 覆蓋寫偏斜（Write Skew）、插入幻讀（Absence Phantom）與容器區間幻讀（Keyset Phantom）。
+ * Full SSI access witness (ReadSet + AbsenceSet + ContainerKeyset + WriteSet):
+ * covers write skew, absence phantoms, and container keyset phantoms.
  */
 export interface SSIAccessWitness {
   pointReads: SSIPointRead[];
@@ -75,13 +76,13 @@ export interface SSIConflictCheckResult {
   requiresDeterministicReplay: boolean;
 }
 
-/** 由核心顯式注入零能力沙盒的確定性環境（取代宿主時鐘與非確定性亂數） */
+/** Deterministic execution environment explicitly injected into the zero-capability sandbox (replaces host clock and RNG). */
 export interface DeterministicExecutionEnv {
   logicalTimestamp: string;
   deterministicSeed: number;
 }
 
-/** 附帶完整 SSI 見證與欄位級汙點推導標籤的沙盒執行結果 */
+/** Sandbox execution result carrying full SSI witness and field-level derived taint label. */
 export interface VerifiedExecutionEnvelope<TResult = unknown> {
   output: TResult;
   witness: SSIAccessWitness;
@@ -92,7 +93,7 @@ export interface VerifiedExecutionEnvelope<TResult = unknown> {
 }
 
 // ============================================================================
-// 3. 資產生命週期、兩級驗證主權、唯讀工具與職業技能包
+// 3. Asset Lifecycle, Two-Tier Verification Sovereignty, Read-Only Tools & Skill Packs
 // ============================================================================
 
 export type AssetLifecycleState =
@@ -105,10 +106,10 @@ export type AssetLifecycleState =
   | 'superseded'
   | 'quarantined';
 
-/** 兩級驗證主權：Class-A 強制形式化數學證明；Class-B 走差分隱私保留集＋淨室盲審＋人類金標校準 */
+/** Two-tier verification sovereignty: Class-A enforces formal mathematical proofs; Class-B uses DP holdouts, clean-room blind audits, and human gold calibration. */
 export type VerificationSovereigntyClass = 'class_a_formal' | 'class_b_grounded';
 
-/** 隨時有效序貫檢定（Anytime-Valid e-Process）狀態 */
+/** Anytime-valid sequential test (e-Process) state. */
 export interface EProcessState {
   wealth: number;
   observations: number;
@@ -116,7 +117,7 @@ export interface EProcessState {
   alpha: number;
 }
 
-/** 歸零式對數似然比累積和漂移偵測器（Resetting CUSUM）狀態 */
+/** Resetting CUSUM log-likelihood-ratio drift detector state. */
 export interface CusumDriftState {
   statistic: number;
   alarmThreshold: number;
@@ -126,7 +127,7 @@ export interface CusumDriftState {
   alarmed: boolean;
 }
 
-/** 具 zCDP 隱私預算記帳之可銷毀差分隱私保留集世代 */
+/** Burnable differentially private holdout epoch with zCDP privacy budget accounting. */
 export interface BurnableHoldoutEpoch {
   epochId: string;
   domain: string;
@@ -147,7 +148,7 @@ export interface ThresholdoutVerdict {
   reason: string;
 }
 
-/** 規範化唯讀通用工具（老師的粉筆與評分尺） */
+/** Canonical read-only general-purpose diagnostic tool. */
 export interface CanonicalReadOnlyTool {
   toolId: string;
   tenantId: string;
@@ -161,7 +162,7 @@ export interface CanonicalReadOnlyTool {
   sourceCode: string;
   tier: 'tier0_wasm' | 'tier1_isolate' | 'tier2_attested_cli';
   wasmSha256?: string;
-  /** 當 tier === 'tier2_attested_cli' 時，綁定經雜湊驗真之外部唯讀 CLI 橋接規格 */
+  /** When tier === 'tier2_attested_cli', binds the hash-attested external read-only CLI bridge spec. */
   externalBridge?: AttestedExternalBridgeSpec;
   distinctTaskDigests: string[];
   distinctSessionIds: string[];
@@ -186,7 +187,7 @@ export interface SkillAblationMetrics {
   eValue: number;
 }
 
-/** 經因果歸因睡眠整理器聚類合成之職業技能包（老師的教學方法論） */
+/** Skill pack synthesized by the causal sleep consolidator. */
 export interface ConsolidatedSkillPack {
   skillId: string;
   tenantId: string;
@@ -216,10 +217,10 @@ export interface ConsolidatedSkillPack {
 }
 
 // ============================================================================
-// 4. CaMeL 雙 LLM 特權分離、宿主錨定與對稱補償契約
+// 4. CaMeL Dual-LLM Privilege Separation, Host Anchoring & Symmetric Compensation
 // ============================================================================
 
-/** P-LLM 所見之不透明未信任資料控制碼（隔離原始 untrusted 位元組） */
+/** Opaque untrusted data handle visible to P-LLM (isolates raw untrusted bytes). */
 export interface OpaqueUntrustedRef {
   refId: string;
   fieldPath: string;
@@ -227,7 +228,7 @@ export interface OpaqueUntrustedRef {
   label: DualSecurityLabel;
 }
 
-/** Q-LLM 確定性去汙點閘口所允許的封閉輸出結構 */
+/** Closed output schema permitted by the deterministic Q-LLM declassifier gate. */
 export type DeclassifierSchema =
   | { kind: 'enum'; allowedValues: string[] }
   | { kind: 'int_range'; min: number; max: number }
@@ -241,14 +242,14 @@ export interface QuarantinedExtractionResult<T = unknown> {
   auditedAt: string;
 }
 
-/** 宿主外部資料庫 CDC/WAL 條件原子寫入契約 */
+/** Host external database CDC/WAL conditional atomic write contract. */
 export interface HostAnchoredCommitCondition {
   externalLsn: string;
   fencingToken: number;
   requiredReadDigests: SSIPointRead[];
 }
 
-/** 外部不可逆副作用對稱補償 Saga 綁定契約 */
+/** Symmetric compensating Saga binding for irreversible external side effects. */
 export interface CompensatingSagaBinding {
   effectName: string;
   compensatingEffectName: string;
@@ -256,13 +257,13 @@ export interface CompensatingSagaBinding {
   requiresHardwareCoSign?: boolean;
 }
 
-/** 零常數記憶外洩靜態掃描結果 */
+/** Static scan result for zero constant-memorization leakage. */
 export interface ZeroMemorizationScanResult {
   passed: boolean;
   leakedLiterals: string[];
 }
 
-/** 零能力唯讀工具執行請求 */
+/** Zero-capability read-only tool execution request. */
 export interface SSIReadOnlyToolRequest<TState = unknown> {
   sourceCode: string;
   state: TState;
@@ -273,7 +274,7 @@ export interface SSIReadOnlyToolRequest<TState = unknown> {
   limits?: RuntimeLimits;
 }
 
-/** 附帶完整 SSI 存取見證之狀態轉換執行請求 */
+/** State transform execution request with full SSI access witness. */
 export interface SSITransformRequest<TState = unknown> {
   sourceCode: string;
   state: TState;

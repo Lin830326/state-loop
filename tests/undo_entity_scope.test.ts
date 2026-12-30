@@ -1,4 +1,4 @@
-// 一個核心治理多份遠端資料時，還原其中一份不可影響其他份
+// When one kernel governs multiple remote entities, undoing one must never affect the others
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,7 +28,7 @@ const A = actorFor('a');
 const B = actorFor('b');
 const AMBIGUOUS = { code: 'E_ROLLBACK_ENTITY_AMBIGUOUS' };
 
-/** 遠端宿主：每個租戶的每個 entity 各有自己的版本號，還原時產生新版本 */
+/** Remote host: each entity per tenant has its own version sequence; undo produces a new version */
 function remoteHost() {
   const histories = new Map<string, Order[]>();
   const historyOf = (actor: ActorContext): Order[] => {
@@ -92,13 +92,13 @@ function setup(
 }
 
 for (const [label, other] of [
-  ['同租戶的另一份資料', B],
-  ['另一個租戶', actorFor('a', 't2')],
+  ['another entity in same tenant', B],
+  ['another tenant', actorFor('a', 't2')],
 ] as const) {
-  test(`${label}先還原過，不影響這一份要還原到哪一版`, async () => {
+  test(`prior undo on ${label} does not affect which version this entity rolls back to`, async () => {
     const { kernel, add, host } = setup();
     for (const item of ['b1', 'b2']) await add(other, item);
-    await kernel.undo(other); // other 的 v3 是 v1 的內容
+    await kernel.undo(other); // other's v3 has v1's content
     for (const item of ['a1', 'a2', 'a3']) await add(A, item);
     assert.deepEqual((await kernel.undo(A)).items, ['a1', 'a2']);
     assert.deepEqual(host.items(A), ['a1', 'a2']);
@@ -106,7 +106,7 @@ for (const [label, other] of [
   });
 }
 
-test('還原甲不會把乙的交易標成已還原，也不會取消或補償乙的外部動作', async () => {
+test('undoing entity A does not mark B transactions as rolled back or cancel/compensate B effects', async () => {
   const { kernel, add, charged, refunded, statusOf, effectStatusOf } = setup();
   const b1 = await add(B, 'b1');
   const a1 = await add(A, 'a1');
@@ -119,13 +119,13 @@ test('還原甲不會把乙的交易標成已還原，也不會取消或補償�
 
   assert.deepEqual([statusOf(a1.txId), statusOf(a2.txId)], ['rolled_back', 'rolled_back']);
   assert.deepEqual([statusOf(b1.txId), statusOf(b2.txId)], ['committed', 'committed']);
-  assert.deepEqual(effectStatusOf(a2.txId), ['dead_letter'], '甲尚未送出的動作仍要取消');
+  assert.deepEqual(effectStatusOf(a2.txId), ['dead_letter'], 'unsent effects of A must still be cancelled');
   assert.deepEqual(effectStatusOf(b2.txId), ['delivered']);
   assert.deepEqual(charged, ['b1', 'a1', 'b2']);
   assert.deepEqual(refunded, ['a1']);
 });
 
-test('甲的還原紀錄寫入失敗時，乙的還原仍會真的執行，甲重試只補寫紀錄', async () => {
+test('when recording undo for A fails, B undo still executes and retrying A only backfills the record', async () => {
   const { kernel, add, host, store } = setup();
   for (const [actor, item] of [[A, 'a1'], [A, 'a2'], [B, 'b1'], [B, 'b2']] as const) await add(actor, item);
   const save = store.saveTransaction.bind(store);
@@ -137,10 +137,10 @@ test('甲的還原紀錄寫入失敗時，乙的還原仍會真的執行，甲�
   store.saveTransaction = save;
   assert.deepEqual((await kernel.undo(B)).items, ['b1']);
   assert.deepEqual((await kernel.undo(A)).items, ['a1']);
-  assert.deepEqual([host.historyOf(A).length, host.historyOf(B).length], [4, 4], '重試不會再多退一版');
+  assert.deepEqual([host.historyOf(A).length, host.historyOf(B).length], [4, 4], 'retry must not roll back an extra version');
 });
 
-test('重新開啟資料庫後仍分得出是哪一份資料', async () => {
+test('entities remain distinguishable after reopening the database', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-undo-entity-'));
   const host = remoteHost();
   const stores: SqliteKernelStore[] = [];
@@ -166,14 +166,14 @@ test('重新開啟資料庫後仍分得出是哪一份資料', async () => {
   }
 });
 
-test('同一份資料由不同 rlsScope 的人提交：沒設 entityId 就拒絕，且什麼都不動', async () => {
+test('same entity committed by actors with different rlsScope: rejected without entityId and makes no changes', async () => {
   const approver = actorFor('a', 't1', { role: 'approver' });
   for (const revert of ['undo', 'rollbackTo'] as const) {
     const { kernel, add, host, store, refunded } = setup();
     await add(approver, 'a1');
     await add(A, 'a2');
     await kernel.dispatchPendingEffects();
-    assert.deepEqual((await kernel.undo(A)).items, ['a1'], 'v2 是自己提交的，分得清楚');
+    assert.deepEqual((await kernel.undo(A)).items, ['a1'], 'v2 was committed by self and is unambiguous');
     const before = JSON.stringify([store.loadTransactions('orders'), store.loadOutboxEffects('orders')]);
     await assert.rejects(revert === 'undo' ? kernel.undo(approver) : kernel.rollbackTo(0, A), AMBIGUOUS);
     assert.equal(host.historyOf(A).length, 4);
@@ -183,16 +183,16 @@ test('同一份資料由不同 rlsScope 的人提交：沒設 entityId 就拒絕
   }
 });
 
-test('設定 entityId 後，不同 rlsScope 的人可以還原同一份資料，別份仍不受影響', async () => {
+test('with entityId set, actors with different rlsScope can undo the same entity without affecting others', async () => {
   const approver = actorFor('a', 't1', { role: 'approver' });
   const { kernel, add, host, refunded, statusOf } = setup({ entityId: (actor: ActorContext) => actor.rlsScope.entity });
   await add(approver, 'a1');
   await add(A, 'a2');
   const b1 = await add(B, 'b1');
   const other = await add(actorFor('a', 't2'), 'other-tenant');
-  host.historyOf(B).push({ items: ['b1', '外部系統自己改的'] });
+  host.historyOf(B).push({ items: ['b1', 'modified by external system'] });
   await kernel.dispatchPendingEffects();
-  // b 的 v2 是外部改的；a 的 v2 有宿主給的代號，確定不是 b 的，不必拒絕
+  // b's v2 was modified externally; a's v2 carries host-assigned entityId so it is clearly not b's and need not be rejected
   assert.deepEqual((await kernel.undo(B)).items, ['b1']);
   await kernel.undo(approver);
   await kernel.undo(A);
@@ -202,13 +202,13 @@ test('設定 entityId 後，不同 rlsScope 的人可以還原同一份資料，
   assert.deepEqual([statusOf(b1.txId), statusOf(other.txId)], ['committed', 'committed']);
 });
 
-test('舊版寫入的紀錄沒有記下是哪一份：拒絕還原；宣告整個領域只有一份後可以', async () => {
+test('legacy records without entityId: undo is rejected until domain is declared single-entity', async () => {
   const { kernel, add, store, host } = setup();
   for (const item of ['a1', 'a2']) await add(A, item);
   for (const tx of store.loadTransactions<Order>('orders')) store.saveTransaction({ ...tx, entityKey: undefined });
   await assert.rejects(kernel.undo(A), AMBIGUOUS);
   const a3 = await add(A, 'a3');
-  assert.deepEqual((await kernel.undo(A)).items, ['a1', 'a2'], '升級後的變更可以還原');
+  assert.deepEqual((await kernel.undo(A)).items, ['a1', 'a2'], 'post-upgrade changes can be undone');
   assert.equal(store.loadTransactions('orders').find((tx) => tx.txId === a3.txId)?.status, 'rolled_back');
   await assert.rejects(kernel.undo(A), AMBIGUOUS);
 
@@ -217,7 +217,7 @@ test('舊版寫入的紀錄沒有記下是哪一份：拒絕還原；宣告整�
   assert.deepEqual((await single.kernel.undo(actorFor('a', 't1', { role: 'approver' }))).items, []);
 });
 
-test('整個領域共用一份狀態時，另一個租戶接著還原會繼續往前，不會來回跳', async () => {
+test('when the whole domain shares one state, undo by another tenant continues monotonically without bouncing', async () => {
   const store = new SqliteKernelStore(':memory:');
   const driver = new SqliteStateDriver<Order>({ domain: 'shared', store, initialState: { items: [] } });
   const kernel = new StateKernel<Order>({ driver, store, governanceMode: 'direct_tx' });

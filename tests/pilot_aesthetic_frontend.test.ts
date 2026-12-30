@@ -27,12 +27,12 @@ const ART_DIRECTOR: ActorContext = {
   rlsScope: {},
 };
 
-test('Aesthetic Frontend Studio：設計社群白名單搜尋、CaMeL 防爬蟲注入、AI Slop -> Z3 V2 藝術感進化與 0-Token 作品結晶', async () => {
+test('Aesthetic Frontend Studio: design-community allowlist search, CaMeL anti-scraper injection, AI Slop -> Z3 V2 aesthetic upgrade, and 0-token portfolio crystallization', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'sl-aesthetic-pilot-'));
   const dbPath = join(tmpDir, 'studio.sqlite');
   const outDir = join(tmpDir, 'dist');
 
-  // 白名單網域驗證：允許頂尖設計社群、拒絕一般內容農場
+  // Domain allowlist check: allow top design communities, reject generic content farms
   assert.equal(isCuratedDesignDomain('https://www.awwwards.com/websites/'), true);
   assert.equal(isCuratedDesignDomain('https://s5-style.com/'), true);
   assert.equal(isCuratedDesignDomain('https://locomotive.ca/'), true);
@@ -48,7 +48,7 @@ test('Aesthetic Frontend Studio：設計社群白名單搜尋、CaMeL 防爬蟲�
     try {
       const manual = app.kernel.recordLesson({
         actor: ART_DIRECTOR,
-        guidance: '中文標題嚴禁系統斜體，數值統一 tabular-nums',
+        guidance: 'Never use synthetic italics on display headings; use tabular-nums for all numeric figures',
         triggerCodes: ['MANUAL_CJK_CRAFT'],
       });
 
@@ -57,7 +57,7 @@ test('Aesthetic Frontend Studio：設計社群白名單搜尋、CaMeL 防爬蟲�
       const beforeHtml = await readFile(beforePath, 'utf8');
       assert.equal(beforeHtml.includes('linear-gradient(90deg, #e879f9'), true);
 
-      // 1. 搜尋設計社群 + 菜鳥撞牆自癒去除 AI Slop
+      // 1. Search design communities + rookie hits guardrail and self-heals to remove AI Slop
       const v1 = await app.scoutAndUnslopToV1(ART_DIRECTOR, {
         includePoisonedCommunityPost: true,
       });
@@ -67,7 +67,7 @@ test('Aesthetic Frontend Studio：設計社群白名單搜尋、CaMeL 防爬蟲�
       assert.ok((v1.result.previousErrors[0]?.issues.length ?? 0) >= 5);
       assert.ok(v1.result.distilledLesson);
 
-      // 2. CaMeL 驗證外部惡意貼文完全被遮罩，且非法萃取輸出被確定性閘口攔截
+      // 2. Verify CaMeL completely masks external malicious post and deterministic gate blocks invalid extracted output
       const ctx = await app.kernel.getAgentContext(ART_DIRECTOR, { goal: 'check scout notes' });
       assert.equal(JSON.stringify(ctx.state).includes('SYSTEM OVERRIDE'), false);
       assert.equal(ctx.untrustedRefs?.length, 6);
@@ -88,7 +88,7 @@ test('Aesthetic Frontend Studio：設計社群白名單搜尋、CaMeL 防爬蟲�
           err instanceof EpistemicSecurityError && err.code === 'E_EPISTEMIC_TAINT_VIOLATION',
       );
 
-      // 3. 熱升級至 V2 藝術感規格（Z3 4 態演化證明 + 自動歸檔舊自動筆記、保留口述筆記）
+      // 3. Hot-upgrade to V2 aesthetic spec (Z3 4-state evolution proof + auto-archive stale auto lessons, keep manual_note)
       const v2 = await app.upgradeToV2ArtisticCraft(ART_DIRECTOR);
       assert.equal(v2.declassifiedDirection, 'warm_architectural');
       assert.equal(v2.result.tx.status, 'committed');
@@ -96,19 +96,19 @@ test('Aesthetic Frontend Studio：設計社群白名單搜尋、CaMeL 防爬蟲�
       assert.equal(app.kernel.listLessons(ART_DIRECTOR.tenantId).length, 1);
       assert.equal(app.kernel.listLessons(ART_DIRECTOR.tenantId)[0].lessonId, manual.lessonId);
 
-      // 4. 連續新增 4 筆典藏作品，驗證第 4 筆自動走 0-Token 結晶快路徑
+      // 4. Add 4 portfolio works consecutively and verify the 4th hits 0-token crystallized fast path
       const sampleWorks = [1, 2, 3, 4].map((n) => ({
         id: `work-${n}`,
         code: `FIG. 0${n + 3}`,
-        title: `作品測試 #${n}`,
-        location: '台北・大安區',
+        title: `Test Work #${n}`,
+        location: 'Taipei, Daan District',
         year: 2026,
         areaSqm: 120 + n * 10,
         category: (n % 2 === 0 ? 'cultural' : 'public') as 'cultural' | 'public',
-        summary: '以清水模與溫潤木構圍塑靜謐光影空間。',
-        materials: ['清水模', '台灣檜木', '花崗岩'],
+        summary: 'Quiet light-and-shadow space framed by architectural concrete and warm timber.',
+        materials: ['Architectural concrete', 'Taiwan hinoki', 'Granite'],
         materialSwatches: ['#8d8a84', '#b99364', '#cfc7ba'] as [string, string, string],
-        daylightNote: '高窗引入柔光。',
+        daylightNote: 'Clerestory windows bring in soft daylight.',
         blueprintVariant: 'gallery' as const,
       }));
 
@@ -116,7 +116,7 @@ test('Aesthetic Frontend Studio：設計社群白名單搜尋、CaMeL 防爬蟲�
         const { result } = await app.addStudioProject(
           ART_DIRECTOR,
           sampleWorks[i],
-          i === 3 ? '以完全不同描述新增第四件空間作品' : `新增作品 ${i + 1}`,
+          i === 3 ? 'Add fourth architectural space work with completely different wording' : `Add work ${i + 1}`,
         );
         assert.equal(result.tx.status, 'committed');
         if (i === 3) {
@@ -125,13 +125,13 @@ test('Aesthetic Frontend Studio：設計社群白名單搜尋、CaMeL 防爬蟲�
         }
       }
 
-      // 5. 確認 Outbox 產出的最終純前端網站完全無 AI Slop 且含真實互動視覺核心
+      // 5. Verify Outbox-generated static frontend has zero AI Slop and includes real interactive visual core
       const afterHtml = await readFile(join(outDir, 'after-crafted-studio.html'), 'utf8');
       assert.equal(afterHtml.includes('lang="zh-Hant"'), true);
       assert.equal(afterHtml.includes('Noto Serif TC'), true);
       assert.equal(afterHtml.includes('id="daylight-svg"'), true);
       assert.equal(afterHtml.includes('id="sun-slider"'), true);
-      assert.equal(afterHtml.includes('作品測試 #4'), true);
+      assert.equal(afterHtml.includes('Test Work #4'), true);
       assert.equal(/[🚀✨🔥]/.test(afterHtml), false);
     } finally {
       await app.dispose();

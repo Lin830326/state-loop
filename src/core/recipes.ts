@@ -36,10 +36,10 @@ function toSafeSlug(name: string): string {
 }
 
 /**
- * 雙循環沉澱引擎（RecipeRegistry）。
- * - 內循環：記錄每次成功任務的可重跑腳本（ExecutionScriptRecord）
- * - 外循環：將穩定可復用的腳本升格為 0-Token 重跑配方（RecipeRecord），
- *   並同步投影至沙盒 `/context/tools/` 供後續任務直接調用。
+ * Dual-loop distillation engine (RecipeRegistry).
+ * - Inner loop: records replayable scripts from successful runs (ExecutionScriptRecord)
+ * - Outer loop: promotes stable reusable scripts into 0-Token replay recipes (RecipeRecord),
+ *   projecting them to `/context/tools/` for direct invocation in subsequent runs.
  */
 export class RecipeRegistry {
   private readonly storeDir?: string;
@@ -90,7 +90,7 @@ export class RecipeRegistry {
     );
   }
 
-  /** 記錄單次成功任務的可重跑腳本 */
+  /** Record a replayable script from a single successful run. */
   async recordExecution(input: RecordExecutionInput): Promise<ExecutionScriptRecord> {
     await this.ensureLoaded();
     const record: ExecutionScriptRecord = {
@@ -107,13 +107,13 @@ export class RecipeRegistry {
     return record;
   }
 
-  /** 查詢某次任務留存的腳本紀錄 */
+  /** Look up the recorded script for a given run. */
   async getRecordedExecution(runId: string): Promise<ExecutionScriptRecord | null> {
     await this.ensureLoaded();
     return this.traces.get(runId) ?? null;
   }
 
-  /** 將可重跑腳本升格為 0-Token 重跑配方 */
+  /** Promote a replayable script into a 0-Token replay recipe. */
   async promoteToRecipe(input: PromoteRecipeInput): Promise<RecipeRecord> {
     await this.ensureLoaded();
     this.seq += 1;
@@ -147,7 +147,7 @@ export class RecipeRegistry {
     return record;
   }
 
-  /** 依領域與租戶查詢已升格的配方（嚴格隔離租戶） */
+  /** List promoted recipes by domain and tenant (enforcing strict tenant isolation). */
   async listRecipes(domain: string, tenantId: string): Promise<RecipeRecord[]> {
     await this.ensureLoaded();
     return Array.from(this.recipes.values()).filter(
@@ -155,7 +155,7 @@ export class RecipeRegistry {
     );
   }
 
-  /** 取得單筆配方（若跨租戶則回傳 null） */
+  /** Get a single recipe (returns null across tenants). */
   async getRecipe(recipeId: string, tenantId: string): Promise<RecipeRecord | null> {
     await this.ensureLoaded();
     const rec = this.recipes.get(recipeId);
@@ -164,8 +164,8 @@ export class RecipeRegistry {
   }
 
   /**
-   * 將已升格的配方投影至沙盒的 `/context/tools/`，
-   * 讓新任務可以直接看到並執行沉澱下來的工具腳本。
+   * Project promoted recipes into the sandbox `/context/tools/` directory
+   * so new tasks can directly discover and invoke crystallized tool scripts.
    */
   async projectToolsToContext(
     domain: string,
@@ -177,14 +177,14 @@ export class RecipeRegistry {
 
     await mkdir(targetToolsDir, { recursive: true });
     const indexLines: string[] = [
-      `# 已沉澱工具與 0-Token 配方清單（領域：${domain}）`,
+      `# Promoted Tools & 0-Token Recipes (Domain: ${domain})`,
       '',
     ];
 
     for (const item of items) {
       await writeFile(join(targetToolsDir, item.toolFilename), item.scriptContent, 'utf8');
       indexLines.push(
-        `- **${item.name}**（\`${item.toolFilename}\`，ID: \`${item.recipeId}\`）：${item.description}`,
+        `- **${item.name}** (\`${item.toolFilename}\`, ID: \`${item.recipeId}\`): ${item.description}`,
       );
     }
 
@@ -192,7 +192,7 @@ export class RecipeRegistry {
     return items.length;
   }
 
-  /** 更新 0-Token 重跑統計數據 */
+  /** Update 0-Token replay statistics. */
   async markReplayResult(recipeId: string, ok: boolean): Promise<void> {
     await this.ensureLoaded();
     const rec = this.recipes.get(recipeId);

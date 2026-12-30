@@ -21,17 +21,17 @@ const rows = metrics
   .join('');
 
 const html = \`<!doctype html>
-<html lang="zh-Hant" data-state-loop-preview="sandboxed">
+<html lang="en" data-state-loop-preview="sandboxed">
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-  <title>\${period} 營運敘事報表</title>
+  <title>\${period} Operations Narrative Report</title>
   <style>body{font-family:sans-serif;padding:24px;}table{border-collapse:collapse;width:100%;}th,td{border:1px solid #ccc;padding:8px;}</style>
 </head>
 <body>
-  <h1>\${period} 敘事營運報表（部門：\${department}）</h1>
+  <h1>\${period} Narrative Operations Report (Department: \${department})</h1>
   <table>
-    <thead><tr><th>指標代碼</th><th>指標名稱</th><th>實績</th><th>目標</th><th>現場備註</th></tr></thead>
+    <thead><tr><th>Metric ID</th><th>Metric Name</th><th>Actual</th><th>Target</th><th>Field Notes</th></tr></thead>
     <tbody>\${rows}</tbody>
   </table>
 </body>
@@ -51,7 +51,7 @@ const bankTotalCents = bankEntries.reduce((s, e) => s + e.amountCents, 0);
 const ledgerTotalCents = ledgerEntries.reduce((s, e) => s + e.amountCents, 0);
 const netVarianceCents = bankTotalCents - ledgerTotalCents;
 
-// 以手續費或科目差異對應異常與借貸平衡調整分錄
+// Match anomalies and balanced debit/credit adjusting entries from fee or account variances.
 const feeEntry = bankEntries.find((e) => e.amountCents < 0) ?? bankEntries[0];
 const absVariance = Math.abs(netVarianceCents);
 
@@ -69,7 +69,7 @@ const payload = {
   anomalies: [
     {
       entryId: feeEntry.entryId,
-      reason: '銀行已扣繳但 ERP 帳簿尚未過帳之手續費差異',
+      reason: 'Bank fee deducted by bank but not yet posted to ERP ledger',
       expectedCents: 0,
       actualCents: netVarianceCents,
       deltaCents: netVarianceCents,
@@ -78,13 +78,13 @@ const payload = {
   adjustments: [
     {
       accountCode: '6120',
-      memo: '補認列銀行手續費支出',
+      memo: 'Recognize bank fee expense',
       debitCents: absVariance,
       creditCents: 0,
     },
     {
       accountCode: '1102',
-      memo: '調減銀行存款餘額',
+      memo: 'Adjust bank cash balance',
       debitCents: 0,
       creditCents: absVariance,
     },
@@ -139,45 +139,45 @@ async function main(): Promise<void> {
       rlsScope: { department: 'construction', entityId: 'TW-HQ' },
     };
 
-    console.log('=== [1] 領域一：敘事 HTML 報表（冷啟動 → 閉環修正 → Draft/Commit → 雙循環沉澱）===');
+    console.log('=== [1] Domain 1: Narrative HTML Report (Cold Start -> Self-Heal -> Draft/Commit -> Dual-Loop Distillation) ===');
     const reportAdapter = new NarrativeReportAdapter();
     const run1 = await engine.runTask({
       adapter: reportAdapter,
       actor: engineer,
-      goal: '產出 2026-Q4 工務部營運敘事 HTML 報表',
+      goal: 'Generate 2026-Q4 construction department operations narrative HTML report',
       params: { period: '2026-Q4' },
       tokensUsed: 1800,
       executor: async ({ sandbox }) => {
-        // 模擬第 1 次錯誤嘗試：含 <script> 與外連
+        // Simulate 1st failing attempt: contains <script> and external link
         await writeFile(
           join(sandbox.outputDir, 'report.html'),
-          '<html><body><script>alert(1)</script><a href="https://evil.example">外連</a></body></html>',
+          '<html><body><script>alert(1)</script><a href="https://evil.example">external</a></body></html>',
           'utf8',
         );
         const failRes = await sandbox.runCommand('verify-output');
-        console.log(`  第 1 次 verify-output exitCode=${failRes.exitCode}（資安掃描已攔截）`);
+        console.log(`  1st verify-output exitCode=${failRes.exitCode} (blocked by security scan)`);
 
-        // 第 2 次修正：寫入純本機可重跑腳本並執行
+        // 2nd fix: write a pure local replayable script and run it
         await writeFile(join(sandbox.workDir, 'generate.mjs'), REPORT_SCRIPT, 'utf8');
         await sandbox.runNodeScript(REPORT_SCRIPT, 'generate.mjs');
         const passRes = await sandbox.runCommand('verify-output');
-        console.log(`  第 2 次 verify-output exitCode=${passRes.exitCode}（通過 CSP / 沙盒 / 資安掃描）`);
+        console.log(`  2nd verify-output exitCode=${passRes.exitCode} (passed CSP / sandbox / security scan)`);
       },
     });
-    console.log(`  Run ${run1.runId} 目前狀態：${run1.lifecycle.state}（強制先進 Draft）`);
+    console.log(`  Run ${run1.runId} status: ${run1.lifecycle.state} (staged as Draft first)`);
 
     const reportCommit = await engine.commitRun(run1.runId, reportAdapter, engineer);
-    console.log(`  已 Commit 報表版本：v${reportCommit.version}`);
+    console.log(`  Committed report version: v${reportCommit.version}`);
 
     await engine.promoteRunToSample(run1.runId, engineer, {
-      title: '工務部季度報表標準格式',
+      title: 'Construction quarterly report standard format',
       tags: ['construction', 'html'],
     });
     const reportRecipe = await engine.promoteRunToRecipe(run1.runId, engineer, {
       name: 'construction_kpi_html',
-      description: '依工務部 KPI 快照組裝離線沙盒 HTML 報表',
+      description: 'Assemble offline sandboxed HTML report from construction KPI snapshot',
     });
-    console.log(`  已沉澱活範本與 0-Token 配方：${reportRecipe.toolFilename}`);
+    console.log(`  Promoted live sample and 0-Token recipe: ${reportRecipe.toolFilename}`);
 
     const replayReport = await engine.replayRecipe({
       recipeId: reportRecipe.recipeId,
@@ -186,37 +186,37 @@ async function main(): Promise<void> {
       params: { period: '2027-Q1' },
     });
     console.log(
-      `  2027-Q1 0-Token Replay 完成：state=${replayReport.lifecycle.state}, tokensUsed=${replayReport.tokensUsed}`,
+      `  2027-Q1 0-Token Replay complete: state=${replayReport.lifecycle.state}, tokensUsed=${replayReport.tokensUsed}`,
     );
 
-    console.log('\n=== [2] 領域二：異常數據對帳 JSON（數值平衡驗證 + 人工核准閘門 + Rollback）===');
+    console.log('\n=== [2] Domain 2: Reconciliation JSON (Balance Verification + Human Approval Gate + Rollback) ===');
     const reconAdapter = new ReconciliationJsonAdapter();
     const run2 = await engine.runTask({
       adapter: reconAdapter,
       actor: engineer,
-      goal: '執行 2026-12 TW-HQ 銀行與 ERP 異常對帳',
+      goal: 'Run 2026-12 TW-HQ bank vs ERP reconciliation',
       params: { period: '2026-12', entityId: 'TW-HQ' },
       tokensUsed: 1450,
       executor: async ({ sandbox }) => {
         await writeFile(join(sandbox.workDir, 'generate.mjs'), RECON_SCRIPT, 'utf8');
         await sandbox.runNodeScript(RECON_SCRIPT, 'generate.mjs');
         const res = await sandbox.runCommand('verify-output');
-        console.log(`  對帳 verify-output exitCode=${res.exitCode}（借貸平衡與差異閉環通過）`);
+        console.log(`  Reconciliation verify-output exitCode=${res.exitCode} (debit/credit balance and variance closed)`);
       },
     });
-    console.log(`  Run ${run2.runId} 目前狀態：${run2.lifecycle.state}`);
+    console.log(`  Run ${run2.runId} status: ${run2.lifecycle.state}`);
 
-    await engine.approveDraft(run2.runId, controller, '確認手續費差異分錄無誤，准予過帳');
+    await engine.approveDraft(run2.runId, controller, 'Confirmed bank fee adjusting entry; approved for posting');
     const reconCommit = await engine.commitRun(run2.runId, reconAdapter, controller);
-    console.log(`  人工核准後已 Commit 總帳版本：v${reconCommit.version}`);
+    console.log(`  Committed ledger version after human approval: v${reconCommit.version}`);
 
     const reconRecipe = await engine.promoteRunToRecipe(run2.runId, controller, {
       name: 'monthly_bank_reconciliation',
-      description: '自動計算銀行與 ERP 淨差異並產生借貸平衡調整分錄',
+      description: 'Compute bank vs ERP net variance and generate balanced adjusting entries',
     });
 
-    const rb = await engine.rollbackRun(run2.runId, reconAdapter, controller, 0, '示範一鍵回滾至期初');
-    console.log(`  已一鍵 Rollback：v${rb.fromVersion} -> v${rb.toVersion}，狀態：${engine.getRun(run2.runId)?.lifecycle.state}`);
+    const rb = await engine.rollbackRun(run2.runId, reconAdapter, controller, 0, 'Demo one-click rollback to opening state');
+    console.log(`  One-click Rollback: v${rb.fromVersion} -> v${rb.toVersion}, state: ${engine.getRun(run2.runId)?.lifecycle.state}`);
 
     const replayRecon = await engine.replayRecipe({
       recipeId: reconRecipe.recipeId,
@@ -225,7 +225,7 @@ async function main(): Promise<void> {
       params: { period: '2027-01', entityId: 'TW-HQ' },
     });
     console.log(
-      `  2027-01 0-Token 對帳 Replay：state=${replayRecon.lifecycle.state}, tokensUsed=${replayRecon.tokensUsed}（仍停在 Draft 等候人工核准）`,
+      `  2027-01 0-Token Reconciliation Replay: state=${replayRecon.lifecycle.state}, tokensUsed=${replayRecon.tokensUsed} (still held in Draft awaiting human approval)`,
     );
   } finally {
     await rm(tmpRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });

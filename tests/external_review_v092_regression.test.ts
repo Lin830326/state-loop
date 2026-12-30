@@ -30,8 +30,8 @@ const ADMIN_ACTOR: ActorContext = {
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 
-test('v0.9.2 回歸 1：動態 import() 在 ZeroCapabilityRuntime 與 SSI 沙盒均被同步攔截且絕不拖垮主行程', async () => {
-  // 1. 直接呼叫 executeIsolatedTransform 必拋 RuntimeSecurityError，後續正常轉換完全不受影響
+test('v0.9.2 regression 1: dynamic import() is synchronously blocked in ZeroCapabilityRuntime and SSI sandbox without crashing the host process', async () => {
+  // 1. Direct executeIsolatedTransform call throws RuntimeSecurityError while subsequent valid transforms remain unaffected
   await assert.rejects(
     () =>
       executeIsolatedTransform({
@@ -42,7 +42,7 @@ test('v0.9.2 回歸 1：動態 import() 在 ZeroCapabilityRuntime 與 SSI 沙盒
     (err: unknown) => err instanceof RuntimeSecurityError && err.code === 'RUNTIME_NONDETERMINISTIC_API',
   );
 
-  // 2. SSI 沙盒同樣阻斷 import() 與 import.meta
+  // 2. SSI sandbox also blocks import() and import.meta
   await assert.rejects(
     () =>
       executeTransformWithSSIWitness({
@@ -53,7 +53,7 @@ test('v0.9.2 回歸 1：動態 import() 在 ZeroCapabilityRuntime 與 SSI 沙盒
     (err: unknown) => err instanceof RuntimeSecurityError && err.code === 'RUNTIME_NONDETERMINISTIC_API',
   );
 
-  // 3. 真實獨立子行程壓測：執行完非法 import() 後等待事件迴圈多個 tick，並執行下一位使用者的合法轉換，主行程必存活
+  // 3. Real child-process stress test: after running illegal import(), wait several event-loop ticks and run another user's valid transform; host process stays alive
   const runtimeUrl = pathToFileURL(join(REPO_ROOT, 'src', 'kernel', 'runtime.ts')).href;
   const childScript = `
 import { executeIsolatedTransform } from ${JSON.stringify(runtimeUrl)};
@@ -85,7 +85,7 @@ console.log(JSON.stringify({ blocked, nextV: nextUser.nextState.v }));
   assert.equal(parsed.nextV, 11);
 });
 
-test('v0.9.2 回歸 2：復原（Undo / Rollback）採單調遞增版本號，絕不重用舊版號或允許 ABA 過期覆寫', async () => {
+test('v0.9.2 regression 2: Undo / Rollback uses monotonically increasing version numbers, never reusing old versions or allowing ABA stale overwrites', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-v092-mono-'));
   const dbPath = join(dir, 'kernel.sqlite');
   const store = new SqliteKernelStore(dbPath);
@@ -115,18 +115,18 @@ test('v0.9.2 回歸 2：復原（Undo / Rollback）採單調遞增版本號，�
     });
     assert.equal(driver.getCurrentVersion(), 2);
 
-    // 復原回 v1 的狀態 → 版本必須推進至 v3（絕不退回 v1 重用 v2！）
+    // Roll back to v1 state -> version must advance to v3 (never revert to v1 and reuse v2)
     const restored = await kernel.undo(ADMIN_ACTOR, 'revert bad v2');
     assert.deepEqual(restored, { rev: 'v1' });
     assert.equal(driver.getCurrentVersion(), 3);
 
-    // 所有歷史快照 v0, v1, v2, v3 皆完整留存於稽核鏈
+    // All historical snapshots v0, v1, v2, v3 are preserved in the audit chain
     assert.deepEqual(driver.getVersionState(0), { rev: 'v0' });
     assert.deepEqual(driver.getVersionState(1), { rev: 'v1' });
     assert.deepEqual(driver.getVersionState(2), { rev: 'v2' });
     assert.deepEqual(driver.getVersionState(3), { rev: 'v1' });
 
-    // 舊請求持 baseVersion=1 企圖寫入 v2（ABA 攻擊）必須被 CAS 拒絕
+    // Stale request with baseVersion=1 attempting to write v2 (ABA attack) must be rejected by CAS
     await assert.rejects(
       () =>
         driver.commitState(
@@ -136,7 +136,7 @@ test('v0.9.2 回歸 2：復原（Undo / Rollback）採單調遞增版本號，�
       (err: unknown) => (err as { code?: string }).code === 'REMOTE_VERSION_CONFLICT',
     );
 
-    // 合法新修改推進至 v4
+    // Valid new modification advances to v4
     await kernel.evolveState({
       actor: ADMIN_ACTOR,
       goal: 'push_v4',
@@ -149,12 +149,12 @@ test('v0.9.2 回歸 2：復原（Undo / Rollback）採單調遞增版本號，�
   }
 });
 
-test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣款，並支援顯式安全失敗之原子搶鎖重試', async () => {
+test('v0.9.2 regression 3: Tool Firewall locks external failures in unknown state by default to prevent double charges, and supports atomic retry for explicit safe failures', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-v092-fw-'));
   const fw = createToolFirewall({ domain: 'payments', dbPath: join(dir, 'pay.sqlite') });
 
   try {
-    // 1. 預設 Fail-Closed：HTTP 502（非 timeout 字串）仍鎖未知態，同 idempotencyKey 重試絕不二次扣款
+    // 1. Default Fail-Closed: HTTP 502 (even without "timeout" text) locks unknown state; retrying same idempotencyKey never double-charges
     let chargeCount = 0;
     const chargeCard = fw.guardTool({
       name: 'charge_card',
@@ -177,9 +177,9 @@ test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣
     const retry = await chargeCard({ orderId: 'ORD-502', amount: 1200 }, { idempotencyKey: 'pay:ORD-502' });
     assert.equal(retry.ok, false);
     assert.equal(retry.status, 'unknown_state_in_flight');
-    assert.equal(chargeCount, 1, '同冪等鍵重試絕對不可再次扣款！');
+    assert.equal(chargeCount, 1, 'Retrying the same idempotency key must never double-charge');
 
-    // 2. 若呼叫端顯式標記 pre-flight 失敗為安全可重試，則原子搶鎖允許單次安全重試（併發重試仍只進一次）
+    // 2. When caller explicitly marks pre-flight failure as safe to retry, atomic lock allows one safe retry (concurrent retries still run only once)
     let safeRuns = 0;
     const preflightTool = fw.guardTool({
       name: 'reserve_slot',
@@ -201,7 +201,7 @@ test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣
       preflightTool({ slotId: 'S1' }, { idempotencyKey: 'slot:S1' }),
       preflightTool({ slotId: 'S1' }, { idempotencyKey: 'slot:S1' }),
     ]);
-    assert.equal(safeRuns, 2, '併發重試只能有一個搶到原子鎖並執行');
+    assert.equal(safeRuns, 2, 'Only one concurrent retry may acquire the atomic lock and execute');
     const statuses = [s2a.status, s2b.status].sort();
     assert.deepEqual(statuses, ['executed', 'unknown_state_in_flight']);
   } finally {
@@ -210,7 +210,7 @@ test('v0.9.2 回歸 3：Tool Firewall 外部失敗預設鎖未知態防重複扣
   }
 });
 
-test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不靜默互相覆寫且皆回成功', async () => {
+test('v0.9.2 regression 4: MCP Server enforces optimistic locking across dual windows, never silently overwriting while returning success', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-v092-mcp-'));
   const ws = join(dir, 'shared-ws');
   mkdirSync(ws, { recursive: true });
@@ -236,13 +236,13 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
       initialState: { title: 'init', count: 0 },
     });
 
-    // 視窗 A 與視窗 B 同時間讀取 v0
+    // Window A and Window B both read v0 simultaneously
     const ctxA = await call(mcpA, 'sl_get_context', { workspaceDir: ws });
     const ctxB = await call(mcpB, 'sl_get_context', { workspaceDir: ws });
     assert.equal(ctxA.currentVersion, 0);
     assert.equal(ctxB.currentVersion, 0);
 
-    // 視窗 A 提交成功（v0 -> v1）
+    // Window A commits successfully (v0 -> v1)
     const commitA = await call(mcpA, 'sl_commit', {
       workspaceDir: ws,
       goal: 'window_a_edit',
@@ -252,7 +252,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
     assert.equal(commitA.ok, true);
     assert.equal(commitA.currentVersion, 1);
 
-    // 視窗 B 在未重讀最新狀態下直接提交 → 必須回傳 conflict，絕不可靜默蓋掉視窗 A！
+    // Window B commits without re-reading latest state -> must return conflict, never silently overwrite Window A
     const commitBStale = await call(mcpB, 'sl_commit', {
       workspaceDir: ws,
       goal: 'window_b_stale_edit',
@@ -265,7 +265,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
     assert.equal(commitBStale.expectedVersion, 0);
     assert.equal(commitBStale.actualVersion, 1);
 
-    // 視窗 B 重新呼叫 sl_get_context 看到 from-A（v1）後，即可正常推進至 v2
+    // After Window B calls sl_get_context again and sees from-A (v1), it can advance cleanly to v2
     const ctxB2 = await call(mcpB, 'sl_get_context', { workspaceDir: ws });
     assert.equal(ctxB2.currentVersion, 1);
     assert.equal((ctxB2.state as { title: string }).title, 'from-A');
@@ -285,7 +285,7 @@ test('v0.9.2 回歸 4：MCP Server 雙視窗操作自動執行樂觀鎖，絕不
   }
 });
 
-test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.example 與非機密唯讀，且 CLI 遵守 exit 0 JSON 協定', async () => {
+test('v0.9.2 regression 5: Hook blocks rm -fr / and git reset --hard, allows .env.example and non-sensitive reads, and CLI follows exit 0 JSON protocol', async () => {
   const ws = mkdtempSync(join(tmpdir(), 'sl-v092-hook-'));
   const outsideFile = join(tmpdir(), `sl-outside-readme-${Date.now()}.txt`);
   writeFileSync(outsideFile, 'public doc', 'utf8');
@@ -293,7 +293,7 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
   writeFileSync(join(ws, '.env'), 'SECRET=123\n', 'utf8');
 
   try {
-    // 1. 必擋：rm -fr /、rm -r -f ~、rm --recursive --force /、git reset --hard、git clean -fd
+    // 1. Must block: rm -fr /, rm -r -f ~, rm --recursive --force /, git reset --hard, git clean -fd
     for (const badCmd of [
       'rm -fr /',
       'rm -r -f ~',
@@ -303,10 +303,10 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
       'git checkout -- .',
     ]) {
       const dec = evaluatePreToolHook({ tool_name: 'Bash', tool_input: { command: badCmd } }, { workspaceRoot: ws });
-      assert.equal(dec.allow, false, `預期封鎖危險指令：${badCmd}`);
+      assert.equal(dec.allow, false, `Expected dangerous command to be blocked: ${badCmd}`);
     }
 
-    // 2. 放行：.env.example / .env.sample 與非敏感工作區外唯讀 Read（降低正常開發誤擋）
+    // 2. Allow: .env.example / .env.sample and non-sensitive read-only access outside workspace (reduces false positives)
     const envEx = evaluatePreToolHook(
       { tool_name: 'Read', tool_input: { file_path: join(ws, '.env.example') }, cwd: ws },
       { workspaceRoot: ws },
@@ -319,7 +319,7 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
     );
     assert.equal(readOut.allow, true);
 
-    // 3. 仍必擋：工作區外 Write 與任何位置之真實 .env 讀取
+    // 3. Still block: writes outside workspace and reading real .env anywhere
     const writeOut = evaluatePreToolHook(
       { tool_name: 'Write', tool_input: { file_path: outsideFile }, cwd: ws },
       { workspaceRoot: ws },
@@ -332,12 +332,12 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
     );
     assert.equal(readRealEnv.allow, false);
 
-    // 4. Gemini CLI / Claude Code 協定格式化驗證
+    // 4. Verify Gemini CLI / Claude Code protocol formatting
     const geminiJson = formatHookResponse(readRealEnv, 'gemini');
     assert.equal(geminiJson.decision, 'deny');
     assert.ok(typeof geminiJson.reason === 'string');
 
-    // 5. CLI 子進程實測：預設以 exit 0 輸出完整 JSON 至 stdout（不讓宿主丟棄 stdout）
+    // 5. CLI subprocess test: defaults to exit 0 with full JSON on stdout (so hosts do not discard stdout)
     const cliPath = join(REPO_ROOT, 'src', 'cli.ts');
     const cliProc = spawnSync(process.execPath, [cliPath, 'hook', 'pre-tool', '--workspace', ws], {
       input: JSON.stringify({ hook_event_name: 'BeforeTool', tool_name: 'Bash', tool_input: { command: 'rm -fr /' } }),
@@ -348,12 +348,12 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
     assert.equal(cliOut.decision, 'deny');
     assert.match(cliOut.reason, /DESTRUCTIVE_RM_ROOT/);
 
-    // 6. audit-skill 可直接從 state-loop/firewall 匯入且回報誠實 verdict + caveat
+    // 6. audit-skill can be imported directly from state-loop/firewall and reports honest verdict + caveat
     const audit = auditSkillTarget(join(ws, '.env.example'));
     assert.equal(audit.verdict, 'no_known_patterns_found');
     assert.ok(audit.caveat.length > 20);
 
-    // 7. v0.9.3 高階 Shell 繞過變體（/bin/rm -fr /、git -C <dir> reset --hard / push --force / clean -fd）
+    // 7. v0.9.3 advanced shell evasion variants (/bin/rm -fr /, git -C <dir> reset --hard / push --force / clean -fd)
     for (const evasionCmd of [
       '/bin/rm -fr /',
       '/usr/bin/rm -r -f ~',
@@ -364,7 +364,7 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
       'git -C subdir checkout -- .',
     ]) {
       const dec = evaluatePreToolHook({ tool_name: 'Bash', tool_input: { command: evasionCmd } }, { workspaceRoot: ws });
-      assert.equal(dec.allow, false, `預期攔截繞過變體：${evasionCmd}`);
+      assert.equal(dec.allow, false, `Expected evasion variant to be blocked: ${evasionCmd}`);
     }
   } finally {
     await removeTempDir(ws);
@@ -372,7 +372,7 @@ test('v0.9.2 回歸 5：Hook 封堵 rm -fr / 與 git reset --hard，放行 .env.
   }
 });
 
-test('v0.9.3 回歸 6：4 個獨立子行程併發撞擊同一 ToolFirewall idempotencyKey，嚴格只扣款 1 次零 SQLITE_BUSY', async () => {
+test('v0.9.3 regression 6: 4 independent child processes concurrently hitting the same ToolFirewall idempotencyKey charge strictly once with zero SQLITE_BUSY', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-v093-fw-mp-'));
   const dbPath = join(dir, 'shared-pay.sqlite');
   const chargeLog = join(dir, 'charges.log');
@@ -426,7 +426,7 @@ console.log(JSON.stringify({ workerId, ok: res.ok, status: res.status }));
     const outcomes = await Promise.all(['w1', 'w2', 'w3', 'w4'].map(runWorker));
     const { readFileSync } = await import('node:fs');
     const lines = readFileSync(chargeLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
-    assert.equal(lines.length, 1, `4 個併發進程只允許實際扣款 1 次，實測 ${lines.length} 次 (${lines.join(',')})`);
+    assert.equal(lines.length, 1, `4 concurrent processes must charge strictly once, got ${lines.length} (${lines.join(',')})`);
     const executedCount = outcomes.filter((o) => o.status === 'executed').length;
     assert.equal(executedCount, 1);
   } finally {
@@ -434,7 +434,7 @@ console.log(JSON.stringify({ workerId, ok: res.ok, status: res.status }));
   }
 });
 
-test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同時競寫零靜默覆寫', async () => {
+test('v0.9.3 regression 7: MCP sl_undo dual-window optimistic lock + real dual-process concurrent writes with zero silent overwrites', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-v093-mcp-undo-'));
   const ws = join(dir, 'ws');
   mkdirSync(ws, { recursive: true });
@@ -461,16 +461,16 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
     });
     await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v1', expectedVersion: 0, mergePatch: { val: 'v1' } });
 
-    // A 與 B 同讀 v1
+    // A and B both read v1
     assert.equal((await call(mcpA, 'sl_get_context', { workspaceDir: ws })).currentVersion, 1);
     assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 1);
 
-    // A 推進至 v2
+    // A advances to v2
     const cA = await call(mcpA, 'sl_commit', { workspaceDir: ws, goal: 'to_v2', expectedVersion: 1, mergePatch: { val: 'v2' } });
     assert.equal(cA.ok, true);
     assert.equal(cA.currentVersion, 2);
 
-    // 過期視窗 B 在沒看過 v2 的情況下呼叫 sl_undo → 必須回傳 conflict，絕不靜默撤銷 A 的 v2！
+    // Stale window B calls sl_undo without having seen v2 -> must return conflict, never silently undo A's v2
     const staleUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'stale undo attempt', expectedVersion: 1 });
     assert.equal(staleUndo.ok, false);
     assert.equal(staleUndo.status, 'conflict');
@@ -478,14 +478,14 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
     assert.equal(staleUndo.expectedVersion, 1);
     assert.equal(staleUndo.actualVersion, 2);
 
-    // B 重新 sl_get_context 看到 v2 後，再呼叫 sl_undo 即可單調遞增至 v3（內容還原 v1）
+    // After B calls sl_get_context again and sees v2, sl_undo succeeds and monotonically advances to v3 (restoring v1 content)
     assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 2);
     const okUndo = await call(mcpB, 'sl_undo', { workspaceDir: ws, reason: 'informed undo', expectedVersion: 2 });
     assert.equal(okUndo.ok, true);
     assert.equal(okUndo.currentVersion, 3);
     assert.equal((okUndo.restoredState as { val: string }).val, 'v1');
 
-    // A 與 B 同時在 v3 發起併發提交（Promise.all 毫秒級競寫）→ 嚴格只能有一方成功、另一方 conflict！
+    // A and B concurrently submit at v3 (Promise.all race) -> strictly one succeeds and the other gets conflict
     assert.equal((await call(mcpA, 'sl_get_context', { workspaceDir: ws })).currentVersion, 3);
     assert.equal((await call(mcpB, 'sl_get_context', { workspaceDir: ws })).currentVersion, 3);
     const [raceA, raceB] = await Promise.all([
@@ -494,7 +494,7 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
     ]);
     const okCount = [raceA, raceB].filter((r) => r.ok === true).length;
     const conflictCount = [raceA, raceB].filter((r) => r.status === 'conflict').length;
-    assert.equal(okCount, 1, `併發競寫只允許一方成功，實得 A=${JSON.stringify(raceA)} B=${JSON.stringify(raceB)}`);
+    assert.equal(okCount, 1, `Concurrent write race must allow strictly one winner, got A=${JSON.stringify(raceA)} B=${JSON.stringify(raceB)}`);
     assert.equal(conflictCount, 1);
   } finally {
     await mcpA.closeAll();
@@ -503,13 +503,13 @@ test('v0.9.3 回歸 7：MCP sl_undo 雙視窗樂觀鎖＋真實雙子行程同�
   }
 });
 
-test('v0.9.3 回歸 8：編譯產物 dist/*.mjs 通過 --no-experimental-strip-types 純 ESM 相容性壓測（模擬 Node 22 LTS）', async () => {
+test('v0.9.3 regression 8: built dist/*.mjs passes --no-experimental-strip-types pure ESM compatibility test (simulating Node 22 LTS)', async () => {
   const distCli = join(REPO_ROOT, 'dist', 'src', 'cli.mjs');
   const distCore = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'core.mjs')).href;
   const distFw = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'firewall.mjs')).href;
   const distMcp = pathToFileURL(join(REPO_ROOT, 'dist', 'src', 'entries', 'mcp.mjs')).href;
 
-  // 若尚未建置則略過（CI 與 oss:check 均會先執行 npm run build）
+  // Skip if not built yet (CI and oss:check always run npm run build first)
   const probe = spawnSync(
     process.execPath,
     [

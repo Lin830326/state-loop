@@ -4,15 +4,15 @@ import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // ============================================================================
-// State-Loop Apache 2.0 公開倉發佈前清查與乾淨匯出腳本（零外部依賴）
-// 用法：
-//   npm run oss:check                           # 掃描即將公開檔案是否含私有標記／本機路徑／機密
-//   npm run oss:export -- ../state-loop-public  # 通過掃描後，匯出無私有歷史污染之乾淨 Apache 2.0 公開目錄
+// State-Loop Apache-2.0 public release preflight audit & clean export script (zero external dependencies)
+// Usage:
+//   npm run oss:check                           # Scan candidate public files for private markers / local paths / secrets
+//   npm run oss:export -- ../state-loop-public  # Export a clean Apache-2.0 public directory with no private history after passing checks
 // ============================================================================
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-/** 私有商業備忘與本機暫存目錄（永遠不匯出至公開倉） */
+/** Private notes and local cache directories (never exported to the public repo). */
 const EXCLUDED_DIRS = new Set([
   '.git',
   'node_modules',
@@ -50,25 +50,25 @@ const BINARY_EXTS = new Set([
 const FORBIDDEN_FILE_EXTS = new Set(['.sqlite', '.sqlite-shm', '.sqlite-wal', '.db', '.pem', '.key']);
 
 const SENSITIVE_PATTERNS: Array<{ id: string; label: string; regex: RegExp }> = [
-  { id: 'PRIVATE_MARKER', label: '私有倉標記 (PRIVATE-ONLY)', regex: /PRIVATE-ONLY/ },
+  { id: 'PRIVATE_MARKER', label: 'Private repo marker (PRIVATE-ONLY)', regex: /PRIVATE-ONLY/ },
   {
     id: 'WINDOWS_USER_PATH',
-    label: '本機 Windows 個人目錄路徑',
+    label: 'Local Windows user directory path',
     regex: /[A-Za-z]:\\Users\\[^\\\s`"']+/i,
   },
   {
     id: 'WINDOWS_DRIVE_LOCAL_PATH',
-    label: '本機 Windows 磁碟絕對路徑 (D:\\ 等)',
+    label: 'Local Windows absolute drive path (D:\\ etc.)',
     regex: /\b[D-Z]:\\[^\s`"')>]+/,
   },
   {
     id: 'UNIX_HOME_PATH',
-    label: '本機 macOS/Linux 個人目錄路徑',
+    label: 'Local macOS/Linux home directory path',
     regex: /(?:^|[\s`"'(])(\/Users\/[A-Za-z0-9_.-]+\/|\/home\/[A-Za-z0-9_.-]+\/)/,
   },
   {
     id: 'SECRET_KEY_PATTERN',
-    label: '疑似 API Key 或私鑰外洩',
+    label: 'Suspected API key or private key leak',
     regex: /(sk-proj-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[0-9A-Za-z]{25,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)/,
   },
 ];
@@ -136,13 +136,13 @@ async function runPreflight(): Promise<{
 }> {
   const violations: PreflightViolation[] = [];
 
-  // 1. 必備開源合規檔案檢核
+  // 1. Required open-source compliance files check
   for (const requiredFile of ['LICENSE', 'NOTICE', 'SECURITY.md', 'CONTRIBUTING.md', 'README.md', 'package.json']) {
     if (!existsSync(join(ROOT_DIR, requiredFile))) {
       violations.push({
         file: requiredFile,
         rule: 'MISSING_REQUIRED_FILE',
-        detail: `缺少公開倉必備檔案 ${requiredFile}`,
+        detail: `Missing required public repository file: ${requiredFile}`,
       });
     }
   }
@@ -153,7 +153,7 @@ async function runPreflight(): Promise<{
       violations.push({
         file: 'LICENSE',
         rule: 'INVALID_LICENSE',
-        detail: 'LICENSE 檔案未包含標準 Apache License Version 2.0 全文',
+        detail: 'LICENSE file does not contain the full Apache License Version 2.0 text',
       });
     }
   }
@@ -169,14 +169,14 @@ async function runPreflight(): Promise<{
       violations.push({
         file: 'package.json',
         rule: 'PACKAGE_LICENSE_MISMATCH',
-        detail: `package.json license 應為 "Apache-2.0"（目前：${String(pkg.license)}）`,
+        detail: `package.json license must be "Apache-2.0" (found: ${String(pkg.license)})`,
       });
     }
     if (Object.keys(pkg.dependencies ?? {}).length > 0 || Object.keys(pkg.devDependencies ?? {}).length > 0) {
       violations.push({
         file: 'package.json',
         rule: 'NON_ZERO_DEPS',
-        detail: '違反零外部 npm 依賴紅線（dependencies 與 devDependencies 必須為空）',
+        detail: 'Violates zero external npm dependencies rule (dependencies and devDependencies must be empty)',
       });
     }
     for (const [binName, binTarget] of Object.entries(pkg.bin ?? {})) {
@@ -184,13 +184,13 @@ async function runPreflight(): Promise<{
         violations.push({
           file: 'package.json',
           rule: 'BROKEN_BIN_ENTRY',
-          detail: `bin.${binName} 指向不存在的檔案：${binTarget}`,
+          detail: `bin.${binName} points to a non-existent file: ${binTarget}`,
         });
       }
     }
   }
 
-  // 2. 掃描所有候選公開檔案
+  // 2. Scan all candidate public files
   const { publicFiles, excludedItems } = await collectPublicFiles(ROOT_DIR, ROOT_DIR);
 
   for (const rel of publicFiles) {
@@ -199,12 +199,12 @@ async function runPreflight(): Promise<{
       violations.push({
         file: rel,
         rule: 'FORBIDDEN_ARTIFACT_EXT',
-        detail: `不應出現在公開倉的資料庫或金鑰副檔名：${ext}`,
+        detail: `Forbidden database or key file extension in public repository: ${ext}`,
       });
       continue;
     }
 
-    // 跳過二進位媒體檔與掃描器本身（掃描器原始碼含正規式規則字串）
+    // Skip binary media files and this scanner itself (its source contains regex pattern strings).
     if (BINARY_EXTS.has(ext) || rel === 'scripts/oss-preflight.ts') continue;
 
     const full = join(ROOT_DIR, rel);
@@ -213,7 +213,7 @@ async function runPreflight(): Promise<{
 
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      // 跳過架構測試中用來「禁止」敏感模式的正規表達式定義行本身
+      // Skip the forbiddenPatterns regex definition line in architecture tests.
       if (rel === 'tests/architecture.test.ts' && /^\s*const\s+forbiddenPatterns\s*=/.test(line)) {
         continue;
       }
@@ -247,7 +247,7 @@ function sanitizeExportedAgentsMd(raw: string): string {
 async function exportCleanOssDir(outDirRaw: string, publicFiles: string[]): Promise<void> {
   const outDir = resolve(outDirRaw);
   if (outDir === ROOT_DIR || outDir.startsWith(`${ROOT_DIR}${process.platform === 'win32' ? '\\' : '/'}`)) {
-    throw new Error(`匯出目標目錄不可位於來源倉庫內部：${outDir}`);
+    throw new Error(`Export target directory must not be inside the source repository: ${outDir}`);
   }
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true });
@@ -277,7 +277,7 @@ async function main(): Promise<void> {
   console.log(`Excluded private/cache : ${result.excludedItems.length} (${result.excludedItems.join(', ')})`);
 
   if (!result.ok) {
-    console.error(`\n[FAILED] 偵測到 ${result.violations.length} 項公開倉阻斷問題：`);
+    console.error(`\n[FAILED] Detected ${result.violations.length} blocking issue(s) for public release:`);
     for (const v of result.violations) {
       console.error(`  - [${v.rule}] ${v.file}: ${v.detail}`);
     }
@@ -285,19 +285,19 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log(`[PASSED] 0 項違規 — 所有候選公開檔案均通過授權、零依賴與敏感資訊檢核。`);
+  console.log(`[PASSED] 0 violations -- all candidate public files passed license, zero-dependency, and sensitive-data checks.`);
 
   if (exportIdx >= 0) {
     if (!exportTarget) {
-      console.error('使用 --export 時必須指定輸出目錄，例如：npm run oss:export -- ../state-loop-public');
+      console.error('An output directory is required with --export, e.g.: npm run oss:export -- ../state-loop-public');
       process.exitCode = 1;
       return;
     }
     await exportCleanOssDir(exportTarget, result.publicFiles);
     const resolvedOut = resolve(exportTarget);
-    console.log(`\n[EXPORTED] 已產出 100% 乾淨無私有歷史污染之 Apache-2.0 公開目錄：`);
+    console.log(`\n[EXPORTED] Clean Apache-2.0 public directory written (no private history):`);
     console.log(`  ${resolvedOut}`);
-    console.log(`\n下一步可於該目錄驗收並推送至全新 Public GitHub 倉：`);
+    console.log(`\nNext steps to verify and push to a fresh public GitHub repository:`);
     console.log(`  cd "${resolvedOut}"`);
     console.log(`  npm run test:core`);
     console.log(`  git init && git add -A && git commit -m "feat: initial Apache-2.0 open-source release (v0.7.0)"`);
@@ -305,6 +305,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('[oss-preflight] 執行失敗：', err);
+  console.error('[oss-preflight] Execution failed:', err);
   process.exitCode = 1;
 });

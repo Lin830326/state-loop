@@ -44,9 +44,9 @@ function resolveDefaultSkillPath(): string {
     // bundled CJS environments may not provide a file: import.meta.url
   }
   if (baseDir) {
-    // 1. 原始碼路徑 src/core/engine.ts -> ../../skills/SKILL.md
+    // 1. Source path: src/core/engine.ts -> ../../skills/SKILL.md
     candidates.push(resolve(baseDir, '../../skills/SKILL.md'));
-    // 2. 編譯發布路徑 dist/src/core/engine.mjs -> ../../../skills/SKILL.md
+    // 2. Built distribution path: dist/src/core/engine.mjs -> ../../../skills/SKILL.md
     candidates.push(resolve(baseDir, '../../../skills/SKILL.md'));
   }
   candidates.push(resolve(process.cwd(), 'skills/SKILL.md'));
@@ -56,7 +56,7 @@ function resolveDefaultSkillPath(): string {
   return candidates[0] ?? resolve(process.cwd(), 'skills/SKILL.md');
 }
 
-/** 狀態機閘門或治理規則拒絕轉換時拋出的錯誤 */
+/** Error thrown when a state machine gate or governance rule rejects a transition */
 export class LifecycleGateError extends Error {
   readonly code: string;
   readonly ruleErrors: string[];
@@ -64,7 +64,7 @@ export class LifecycleGateError extends Error {
 
   constructor(error: string, ruleErrors: string[] = [], state = 'unknown') {
     const detail = ruleErrors.length > 0 ? ` (${ruleErrors.join(', ')})` : '';
-    super(`治理狀態機拒絕操作：${error}${detail}，目前狀態：${state}`);
+    super(`Governance state machine rejected operation: ${error}${detail}, current state: ${state}`);
     this.name = 'LifecycleGateError';
     this.code = error;
     this.ruleErrors = ruleErrors;
@@ -72,19 +72,19 @@ export class LifecycleGateError extends Error {
   }
 }
 
-/** 找不到目標 Run 時拋出的錯誤 */
+/** Error thrown when the target Run cannot be found */
 export class RunNotFoundError extends Error {
   readonly code = 'RUN_NOT_FOUND';
   readonly runId: string;
 
   constructor(runId: string) {
-    super(`找不到任務紀錄：${runId}`);
+    super(`Run record not found: ${runId}`);
     this.name = 'RunNotFoundError';
     this.runId = runId;
   }
 }
 
-/** 跨租戶存取遭拒錯誤 */
+/** Error thrown when cross-tenant access is denied */
 export class TenantIsolationError extends Error {
   readonly code = 'TENANT_ISOLATION_DENIED';
 
@@ -100,7 +100,7 @@ export interface StateLoopEngineOptions {
   sampleStore?: LiveSampleStore;
   recipeRegistry?: RecipeRegistry;
   runStore?: RunStore;
-  /** 若未傳入 runStore 而指定 dbPath，會自動建立 SqliteRunStore */
+  /** Automatically creates a SqliteRunStore when dbPath is provided without runStore */
   dbPath?: string;
   keepSandbox?: boolean;
 }
@@ -111,7 +111,7 @@ export interface RunTaskOptions<TSnapshot = unknown> {
   goal: string;
   executor: AgentExecutor;
   params?: Record<string, unknown>;
-  /** 最大確定性驗證嘗試次數（需符合 alang 規格 1..10，且受 retry_verify max_loops 5 約束） */
+  /** Maximum deterministic verification attempts (must satisfy alang spec 1..10 and retry_verify max_loops 5) */
   maxVerifyAttempts?: number;
   mode?: RunMode;
   recipeId?: string;
@@ -164,14 +164,14 @@ interface ActiveSandboxSession<TSnapshot = unknown> {
 }
 
 /**
- * State-Loop 通用接入引擎（StateLoopEngine）。
- * 整合：
- *   - HostStateAdapter（唯讀快照 + 確定性驗證 + Draft/Commit/Rollback）
- *   - alang + Z3 驗證過的 run_lifecycle 治理狀態機
- *   - SandboxRunner（唯讀 /input、/context 與可讀寫 /work、/output + verify-output 閉環）
- *   - RunStore / SqliteRunStore（領域無關的治理狀態與稽核持久化）
- *   - LiveSampleStore（冷啟動極簡、人工核准沉澱活範本）
- *   - RecipeRegistry（雙循環沉澱引擎與 0-Token 重跑）
+ * Universal State-Loop integration engine (StateLoopEngine).
+ * Integrates:
+ *   - HostStateAdapter (read-only snapshot + deterministic validation + Draft/Commit/Rollback)
+ *   - alang + Z3-verified run_lifecycle governance state machine
+ *   - SandboxRunner (read-only /input, /context and writable /work, /output + verify-output loop)
+ *   - RunStore / SqliteRunStore (domain-agnostic governance state and audit persistence)
+ *   - LiveSampleStore (minimal cold-start, human-approved live samples)
+ *   - RecipeRegistry (dual-loop crystallization and 0-token replay)
  */
 export class StateLoopEngine {
   readonly workspaceDir: string;
@@ -224,8 +224,8 @@ export class StateLoopEngine {
   }
 
   /**
-   * 執行一次受控沙盒任務，結束時最多停在 `staged_draft`（或 `failed`），
-   * 永遠不會跳過 Draft 與核准閘門直接 Commit。
+   * Executes a controlled sandbox task, stopping at `staged_draft` (or `failed`) at most,
+   * never bypassing Draft and approval gates to commit directly.
    */
   async runTask<TSnapshot = unknown>(
     options: RunTaskOptions<TSnapshot>,
@@ -267,10 +267,10 @@ export class StateLoopEngine {
   }
 
   /**
-   * 開啟一個可暫停的外部 Agent 沙盒工作區（免 API Key 接力模式）：
-   * 引擎建置好唯讀 `/input`、`/context` 與 `verify-output` 後停在 `running`，
-   * 由外部（本機 CLI、IDE AI 助手或人工腳本）直接對 `/work` 與 `/output` 寫作並驗證，
-   * 完成後呼叫 `finalizeSandboxRun(runId, actor)` 收卷進入 `staged_draft`。
+   * Opens a pausable external agent sandbox workspace (API-key-free handoff mode):
+   * the engine sets up read-only `/input`, `/context`, and `verify-output` and stays in `running`,
+   * allowing an external runner (local CLI, IDE AI assistant, or manual script) to write to `/work`
+   * and `/output` and verify, then call `finalizeSandboxRun(runId, actor)` to stage into `staged_draft`.
    */
   async openSandboxRun<TSnapshot = unknown>(
     options: OpenSandboxRunOptions<TSnapshot>,
@@ -306,7 +306,7 @@ export class StateLoopEngine {
     };
   }
 
-  /** 對仍在開放中的外部沙盒執行一次確定性驗證 */
+  /** Run deterministic verification once on an open external sandbox */
   async verifySandboxRun(runId: string, actor: ActorContext): Promise<ValidationReport> {
     const session = this.requireOpenSession(runId, actor);
     const report = await session.performVerification();
@@ -314,7 +314,7 @@ export class StateLoopEngine {
     return report;
   }
 
-  /** 收卷外部沙盒，完成唯讀檢查、確定性驗證與先進 Draft */
+  /** Finalize an open external sandbox: verify read-only integrity, run deterministic validation, and stage Draft */
   async finalizeSandboxRun(runId: string, actor: ActorContext): Promise<RunRecord> {
     const session = this.requireOpenSession(runId, actor);
     try {
@@ -327,11 +327,11 @@ export class StateLoopEngine {
     }
   }
 
-  /** 取消進行中的外部沙盒並標記為 failed */
+  /** Cancel an active external sandbox and mark it as failed */
   async cancelSandboxRun(
     runId: string,
     actor: ActorContext,
-    reason = '外部任務已取消',
+    reason = 'External task cancelled',
   ): Promise<RunRecord> {
     const session = this.requireOpenSession(runId, actor);
     try {
@@ -359,7 +359,7 @@ export class StateLoopEngine {
     }
   }
 
-  /** 人工核准 Draft（通過 RBAC 檢查後寫入 approval 憑證） */
+  /** Human-approve a Draft (records approval credential after RBAC check) */
   async approveDraft(
     runId: string,
     approver: ActorContext,
@@ -368,7 +368,7 @@ export class StateLoopEngine {
     assertPermission(approver, 'state:approve');
     const run = this.requireRun(runId);
     if (run.actor.tenantId !== approver.tenantId) {
-      throw new TenantIsolationError('不可跨租戶核准草稿');
+      throw new TenantIsolationError('Cross-tenant draft approval is forbidden');
     }
     if (run.lifecycle.state !== 'staged_draft' || !run.draft) {
       throw new LifecycleGateError('invalid_state_for_approval', [], run.lifecycle.state);
@@ -389,7 +389,7 @@ export class StateLoopEngine {
     return run.draft;
   }
 
-  /** 駁回 Draft */
+  /** Reject a Draft */
   async rejectDraft(
     runId: string,
     actor: ActorContext,
@@ -398,7 +398,7 @@ export class StateLoopEngine {
     assertPermission(actor, 'state:approve');
     const run = this.requireRun(runId);
     if (run.actor.tenantId !== actor.tenantId) {
-      throw new TenantIsolationError('不可跨租戶駁回草稿');
+      throw new TenantIsolationError('Cross-tenant draft rejection is forbidden');
     }
     const prevState = run.lifecycle.state;
     const step = step_run_lifecycle(run.lifecycle, 'reject_draft');
@@ -406,7 +406,7 @@ export class StateLoopEngine {
       throw new LifecycleGateError(step.error, step.ruleErrors, run.lifecycle.state);
     }
     run.lifecycle = step.ctx;
-    run.error = `草稿已被駁回：${reason}`;
+    run.error = `Draft rejected: ${reason}`;
     run.updatedAt = new Date().toISOString();
     this.persistRun(run);
     this.recordAudit(run, actor, 'draft_rejected', prevState, run.lifecycle.state, { reason });
@@ -414,9 +414,9 @@ export class StateLoopEngine {
   }
 
   /**
-   * 正式 Commit Draft。
-   * 必須通過 alang 的 commit_policy_rule（RBAC + 條件式人工核准 + 版本號檢查）
-   * 與 approval_gate 閘門，否則狀態保持不變並拋出 LifecycleGateError。
+   * Formally commit a Draft.
+   * Must pass alang's commit_policy_rule (RBAC + conditional human approval + version check)
+   * and approval_gate; otherwise state remains unchanged and LifecycleGateError is thrown.
    */
   async commitRun<TCommitMeta = Record<string, unknown>>(
     runId: string,
@@ -425,7 +425,7 @@ export class StateLoopEngine {
   ): Promise<CommitRecord<TCommitMeta>> {
     const run = this.requireRun(runId);
     if (run.actor.tenantId !== actor.tenantId) {
-      throw new TenantIsolationError('不可跨租戶 Commit 草稿');
+      throw new TenantIsolationError('Cross-tenant draft commit is forbidden');
     }
     if (!run.draft) {
       throw new LifecycleGateError('draft_missing', [], run.lifecycle.state);
@@ -444,8 +444,8 @@ export class StateLoopEngine {
         draft_version: run.draft.draftVersion,
       },
     }, {
-      // approval_gate 為 human 閘門：要求人工核准時，非 human 主體的核准紀錄一律拒絕。
-      // 不要求核准、或尚無核准紀錄時交給 commit_policy_rule 判定（後者回報 human_approval_required）
+      // approval_gate is a human gate: when human approval is required, non-human approval records are rejected.
+      // When approval is not required or missing, defer to commit_policy_rule (which reports human_approval_required).
       authorizeGate: () =>
         !run.draft?.requiresHumanApproval ||
         !run.draft.approval ||
@@ -470,8 +470,8 @@ export class StateLoopEngine {
   }
 
   /**
-   * 一鍵 Rollback 至指定歷史版本。
-   * 必須通過 alang 的 rollback_policy_rule（RBAC + 目標版本嚴格小於目前版本）。
+   * One-click rollback to a specified historical version.
+   * Must pass alang's rollback_policy_rule (RBAC + target version strictly less than current version).
    */
   async rollbackRun(
     runId: string,
@@ -482,7 +482,7 @@ export class StateLoopEngine {
   ): Promise<RollbackRecord> {
     const run = this.requireRun(runId);
     if (run.actor.tenantId !== actor.tenantId) {
-      throw new TenantIsolationError('不可跨租戶執行 Rollback');
+      throw new TenantIsolationError('Cross-tenant rollback is forbidden');
     }
 
     const prevState = run.lifecycle.state;
@@ -516,7 +516,7 @@ export class StateLoopEngine {
     return rollback;
   }
 
-  /** 設為參考範例（Promote to Sample）：只允許已 Commit 的滿意成品沉澱 */
+  /** Promote to Sample: only committed artifacts may be promoted as reference samples */
   async promoteRunToSample(
     runId: string,
     actor: ActorContext,
@@ -525,7 +525,7 @@ export class StateLoopEngine {
     assertPermission(actor, 'sample:promote');
     const run = this.requireRun(runId);
     if (run.actor.tenantId !== actor.tenantId) {
-      throw new TenantIsolationError('不可跨租戶升格活範本');
+      throw new TenantIsolationError('Cross-tenant sample promotion is forbidden');
     }
     if (run.lifecycle.state !== 'committed' || !run.commit || !run.draft) {
       throw new LifecycleGateError(
@@ -554,7 +554,7 @@ export class StateLoopEngine {
     return sample;
   }
 
-  /** 將已 Commit 任務的可重跑腳本升格為 0-Token Recipe */
+  /** Promote a committed run's replayable script into a 0-token Recipe */
   async promoteRunToRecipe(
     runId: string,
     actor: ActorContext,
@@ -563,7 +563,7 @@ export class StateLoopEngine {
     assertPermission(actor, 'recipe:promote');
     const run = this.requireRun(runId);
     if (run.actor.tenantId !== actor.tenantId) {
-      throw new TenantIsolationError('不可跨租戶升格 0-Token 配方');
+      throw new TenantIsolationError('Cross-tenant 0-token recipe promotion is forbidden');
     }
     if (run.lifecycle.state !== 'committed') {
       throw new LifecycleGateError(
@@ -576,7 +576,7 @@ export class StateLoopEngine {
     const recorded = await this.recipeRegistry.getRecordedExecution(runId);
     const scriptContent = run.scriptContent ?? recorded?.scriptContent;
     if (!scriptContent) {
-      throw new Error(`任務 ${runId} 沒有可重跑腳本，無法升格為 Recipe`);
+      throw new Error(`Run ${runId} has no replayable script and cannot be promoted to a Recipe`);
     }
 
     const recipe = await this.recipeRegistry.promoteToRecipe({
@@ -598,9 +598,9 @@ export class StateLoopEngine {
   }
 
   /**
-   * 0-Token Recipe Replay：
-   * 不呼叫任何 LLM（tokensUsed = 0），直接在受控沙盒內執行已沉澱配方腳本，
-   * 並同樣經過確定性驗證與 Draft / 核准 / Commit 治理狀態機。
+   * 0-Token Recipe Replay:
+   * Executes a crystallized recipe script directly in the controlled sandbox without calling any LLM
+   * (tokensUsed = 0), still passing through deterministic validation and the Draft / Approval / Commit state machine.
    */
   async replayRecipe<TSnapshot = unknown>(
     options: ReplayRecipeOptions<TSnapshot>,
@@ -610,18 +610,18 @@ export class StateLoopEngine {
       options.actor.tenantId,
     );
     if (!recipe) {
-      throw new Error(`找不到配方 ${options.recipeId}（或租戶權限不符）`);
+      throw new Error(`Recipe ${options.recipeId} not found (or tenant access denied)`);
     }
     if (recipe.domain !== options.adapter.domain) {
       throw new Error(
-        `配方領域 (${recipe.domain}) 與目標宿主領域 (${options.adapter.domain}) 不符`,
+        `Recipe domain (${recipe.domain}) does not match target host domain (${options.adapter.domain})`,
       );
     }
 
     const run = await this.runTask({
       adapter: options.adapter,
       actor: options.actor,
-      goal: options.goal ?? `0-Token 重跑配方：${recipe.name}`,
+      goal: options.goal ?? `0-token replay recipe: ${recipe.name}`,
       params: options.params,
       mode: 'recipe_replay',
       recipeId: recipe.recipeId,
@@ -629,11 +629,11 @@ export class StateLoopEngine {
       executor: async ({ sandbox }) => {
         const res = await sandbox.runNodeScript(recipe.scriptContent, 'recipe_replay.mjs');
         if (res.exitCode !== 0) {
-          throw new Error(`配方腳本執行失敗 (exit ${res.exitCode}): ${res.stderr}`);
+          throw new Error(`Recipe script failed (exit ${res.exitCode}): ${res.stderr}`);
         }
         const verifyRes = await sandbox.runCommand('verify-output');
         if (verifyRes.exitCode !== 0) {
-          // 交由引擎接續處理 fail_run 狀態轉換
+          // Let the engine handle the fail_run state transition
           return;
         }
       },
@@ -644,7 +644,7 @@ export class StateLoopEngine {
     return run;
   }
 
-  /** 清理未關閉的開放沙盒並關閉持久化連線（避免測試或程序殘留 handle） */
+  /** Clean up any open sandboxes and close persistent connections (prevents lingering handles in tests/processes) */
   async close(): Promise<void> {
     const sessions = Array.from(this.openSessions.values());
     for (const session of sessions) {
@@ -706,7 +706,7 @@ export class StateLoopEngine {
     let sandbox: SandboxRunner | undefined;
     const performVerification = async (): Promise<ValidationReport> => {
       if (!sandbox) {
-        throw new Error('沙盒尚未初始化');
+        throw new Error('Sandbox has not been initialized');
       }
 
       if (budgetExhausted || verifyAttempts >= params.maxVerifyAttempts) {
@@ -716,7 +716,7 @@ export class StateLoopEngine {
           issues: [
             {
               code: 'VERIFY_RETRY_BUDGET_EXCEEDED',
-              message: `已達驗證重試上限（${params.maxVerifyAttempts} 次），請停止重試或檢視先前錯誤`,
+              message: `Verification retry limit reached (${params.maxVerifyAttempts} attempts); stop retrying or inspect prior errors`,
               severity: 'error',
             },
           ],
@@ -747,7 +747,7 @@ export class StateLoopEngine {
                 ...report.issues,
                 {
                   code: 'LIFECYCLE_RETRY_LIMIT_EXCEEDED',
-                  message: `狀態機已攔截超額重試：${retryStep.error}`,
+                  message: `State machine blocked excess retries: ${retryStep.error}`,
                   severity: 'error',
                 },
               ],
@@ -815,10 +815,10 @@ export class StateLoopEngine {
   ): Promise<RunRecord<TSnapshot>> {
     const { sandbox, adapter, actor, snapshot, runRecord } = session;
 
-    // 1. 確保沙盒唯讀區在執行結束後依然完好
+    // 1. Ensure sandbox read-only directories remain intact after execution
     await sandbox.assertReadOnlyIntegrity();
 
-    // 2. 若尚未驗證或 /output 內容在最後一次驗證後有變動，補跑一次確定性驗證
+    // 2. Run deterministic verification if not yet verified or if /output changed since the last check
     const currentState = session.getState();
     if (!currentState.lastValidation || !currentState.lastValidation.ok) {
       if (!currentState.budgetExhausted) {
@@ -838,7 +838,7 @@ export class StateLoopEngine {
     const lastValidation = finalState.lastValidation;
     const lastCandidate = finalState.lastCandidate;
 
-    // 3. 若最終未通過驗證，進入 failed 終態
+    // 3. Enter terminal failed state if final validation did not pass
     if (!lastValidation || !lastValidation.ok || !lastCandidate) {
       const prevState = runRecord.lifecycle.state;
       const failStep = step_run_lifecycle(runRecord.lifecycle, 'fail_run');
@@ -847,7 +847,7 @@ export class StateLoopEngine {
       }
       runRecord.error =
         lastValidation?.issues.map((i) => `${i.code}: ${i.message}`).join('; ') ??
-        '確定性驗證未通過';
+        'Deterministic validation failed';
       runRecord.updatedAt = new Date().toISOString();
       this.persistRun(runRecord as RunRecord);
       this.recordAudit(
@@ -861,7 +861,7 @@ export class StateLoopEngine {
       return runRecord;
     }
 
-    // 4. 通過 verify_gate_rule，推進至 validated（驗證器由本 Engine 執行，故主體為 verifier）
+    // 4. Pass verify_gate_rule and advance to validated (validator is run by this Engine, so principal is verifier)
     const verifyPassStep = step_run_lifecycle(runRecord.lifecycle, 'verify_pass', {
       verify_gate_rule: {
         verify_passed: true,
@@ -892,7 +892,7 @@ export class StateLoopEngine {
       attempts: finalState.verifyAttempts,
     });
 
-    // 5. 強制先進 Draft
+    // 5. Mandatory staging into Draft
     const stageStep = step_run_lifecycle(runRecord.lifecycle, 'stage_draft');
     if (!stageStep.ok) {
       throw new LifecycleGateError(
@@ -925,7 +925,7 @@ export class StateLoopEngine {
 
     const stagedDraft = await adapter.stageDraft(draftInput, actor);
 
-    // 6. 雙循環內循環：若有可重跑腳本，自動記錄到 RecipeRegistry
+    // 6. Dual-loop inner loop: automatically record replayable script in RecipeRegistry
     if (lastCandidate.scriptContent) {
       const scriptFilename = lastCandidate.scriptPath ?? 'generate.mjs';
       await this.recipeRegistry.recordExecution({
@@ -998,7 +998,7 @@ export class StateLoopEngine {
       throw new RunNotFoundError(runId);
     }
     if (session.actor.tenantId !== actor.tenantId) {
-      throw new TenantIsolationError('不可跨租戶操作進行中的沙盒');
+      throw new TenantIsolationError('Cross-tenant access to an active sandbox is forbidden');
     }
     return session;
   }

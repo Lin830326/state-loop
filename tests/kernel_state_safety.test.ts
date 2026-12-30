@@ -40,13 +40,13 @@ async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
     try {
       await removeTempDir(dir);
     } catch (err) {
-      // 斷言失敗時資料庫尚未關閉（Windows 無法刪檔），不可讓清理錯誤蓋掉原始失敗
+      // DB may still be open on assertion failure (Windows locks file); do not mask original failure with cleanup error
       if (passed) throw err;
     }
   }
 }
 
-/** 以 0.9.1 實際寫出的 schema 與資料列重建舊資料庫 */
+/** Reconstruct legacy database using the exact schema and rows written by 0.9.1 */
 function loadOldDb(dir: string): string {
   const dbPath = join(dir, 'old.sqlite');
   const db = new DatabaseSync(dbPath);
@@ -68,7 +68,7 @@ const addItem = (kernel: StateKernel<Items>, id: string) =>
     }),
   });
 
-test('持久化儲存搭配 InMemoryStateDriver 一律拒絕啟動', async () => {
+test('Persistent store paired with InMemoryStateDriver always refuses startup', async () => {
   await withDir(async (dir) => {
     assert.throws(
       () => new StateKernel({ driver: memoryDriver(), governanceMode: 'direct_tx', dbPath: join(dir, 'a.sqlite') }),
@@ -95,7 +95,7 @@ test('持久化儲存搭配 InMemoryStateDriver 一律拒絕啟動', async () =>
   });
 });
 
-test('createGuardedKernel 收到檔案型 store 覆寫時改用 SqliteStateDriver', async () => {
+test('createGuardedKernel switches to SqliteStateDriver when given a file-backed store override', async () => {
   await withDir(async (dir) => {
     const store = new SqliteKernelStore(join(dir, 'a.sqlite'));
     const made = await createGuardedKernel<Items>({ initialState: { items: [] }, kernelOverrides: { store } });
@@ -108,7 +108,7 @@ async function guarded(extra: Record<string, unknown> = {}) {
   return createGuardedKernel<Items>({ initialState: { items: [] }, tenantId: 'local', ...extra });
 }
 
-test('儲存交易紀錄失敗後重試，記憶體狀態只套用一次', async () => {
+test('Retrying after transaction record save failure applies in-memory state only once', async () => {
   const made = await guarded();
   const save = made.store.saveTransaction.bind(made.store);
   let armed = true;
@@ -126,7 +126,7 @@ test('儲存交易紀錄失敗後重試，記憶體狀態只套用一次', async
   await made.close();
 });
 
-test('effectExtractor 拋錯後重試同一筆待審事務，狀態只套用一次', async () => {
+test('Retrying the same staged transaction after effectExtractor throws applies state only once', async () => {
   let armed = true;
   const made = await guarded({
     governanceMode: 'approval_gate',
@@ -157,7 +157,7 @@ function shopKernel(dbPath: string) {
   return { store, driver, kernel: new StateKernel({ driver, store, governanceMode: 'approval_gate' }) };
 }
 
-test('0.9.1 資料庫的過期待審事務即使版本號相同也不得覆蓋新資料', async () => {
+test('Stale staged transaction from 0.9.1 DB cannot overwrite newer data even with matching version number', async () => {
   await withDir(async (dir) => {
     const { store, driver, kernel } = shopKernel(loadOldDb(dir));
     const pending = kernel.listTransactions('local').find((t) => t.status === 'staged');
@@ -180,7 +180,7 @@ const priceTo = (kernel: StateKernel<{ price: number }>, actor: ActorContext, pr
     planner: async () => ({ transformCode: '(s, p) => ({ ...s, price: p.price })' }),
   });
 
-test('舊形式（無基底摘要）且內容未變的待審事務仍可提交', async () => {
+test('Legacy-format staged transaction (without base digest) can still commit when state is unchanged', async () => {
   await withDir(async (dir) => {
     const { store, driver, kernel } = shopKernel(loadOldDb(dir));
     const { tx } = await priceTo(kernel, ACTOR, 300);
@@ -194,7 +194,7 @@ test('舊形式（無基底摘要）且內容未變的待審事務仍可提交',
   });
 });
 
-test('提案者僅見 RLS 範圍時，全域核准者仍可提交未過期事務', async () => {
+test('When proposer only sees RLS scope, global approver can still commit a non-stale transaction', async () => {
   type S = { a: number; secret: number };
   const driver = new InMemoryStateDriver<S>({
     domain: 'rls',
@@ -214,7 +214,7 @@ test('提案者僅見 RLS 範圍時，全域核准者仍可提交未過期事務
   assert.deepEqual(driver.getFullState(), { a: 2, secret: 9 });
 });
 
-test('未指定 tenantId 時沿用只含 default-tenant 的舊資料庫', async () => {
+test('Reuses legacy DB containing only default-tenant when tenantId is omitted', async () => {
   await withDir(async (dir) => {
     const dbPath = loadOldDb(dir);
     const open = (extra: { tenantId?: string } = {}) =>
@@ -236,7 +236,7 @@ test('未指定 tenantId 時沿用只含 default-tenant 的舊資料庫', async 
   });
 });
 
-test('回滾後其他行程立刻提交：回滾紀錄仍對應自己的版本，下一次 undo 還原正確', async () => {
+test('Another process commits right after rollback: rollback record keeps its own version and next undo restores accurately', async () => {
   await withDir(async (dir) => {
     const store = new SqliteKernelStore(join(dir, 'k.sqlite'));
     const other = new SqliteStateDriver<Items>({ domain: 'd', initialState: { items: [] }, store });
@@ -251,22 +251,22 @@ test('回滾後其他行程立刻提交：回滾紀錄仍對應自己的版本�
     await other.commitState({ items: ['other'] }, { version: 4, actor: ACTOR, summary: 'other process' });
     const rollback = store.loadTransactions('d').find((t) => t.mode === 'rollback');
     assert.equal(rollback?.nextVersion, 3);
-    assert.deepEqual((await kernel.undo(ACTOR)).items, ['a'], 'v4 的前一版是 v3 的內容');
+    assert.deepEqual((await kernel.undo(ACTOR)).items, ['a'], 'Previous version of v4 is v3 content');
     kernel.close();
   });
 });
 
 // ---------------------------------------------------------------------------
-// undo／rollback 原子性、補償唯一性、決策併發、agent 核准、派發租約
+// undo/rollback atomicity, compensation uniqueness, decision concurrency, agent approval, dispatch lease
 // ---------------------------------------------------------------------------
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-/** 在交易中同步停住，讓另一個行程有時間插入 */
+/** Pause synchronously inside a transaction to give another process time to interleave */
 const block = (ms: number) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 const src = (rel: string) => pathToFileURL(resolve(import.meta.dirname, '..', 'src', rel)).href;
 
-/** 以真實子行程開啟同一個資料庫；body 可用 kernel/store/ACTOR/addItem 與 marker（讓父行程知道已走到） */
+/** Open the same DB in a real child process; body can use kernel/store/ACTOR/addItem and marker (to signal parent) */
 function child(dir: string, body: string, mode = 'direct_tx') {
   const file = join(dir, `child-${Math.random().toString(36).slice(2)}.mjs`);
   writeFileSync(
@@ -301,7 +301,7 @@ async function waitMarker(dir: string): Promise<void> {
     if (existsSync(join(dir, 'marker'))) return;
     await sleep(20);
   }
-  throw new Error('子行程未到達注入點');
+  throw new Error('Child process did not reach injection point');
 }
 
 function fileKernel(
@@ -327,7 +327,7 @@ const failOnceOnRollbackRecord = (store: { saveTransaction: (tx: any) => void })
   };
 };
 
-test('undo 的回滾紀錄寫入失敗時狀態不變，重試不會把撤銷掉的變更放回來', async () => {
+test('When undo rollback record fails to write, state stays unchanged and retry does not restore undone change', async () => {
   await withDir(async (dir) => {
     const { store, driver, kernel } = fileKernel(dir);
     for (const id of ['a', 'b', 'c']) await addItem(kernel, id);
@@ -342,7 +342,7 @@ test('undo 的回滾紀錄寫入失敗時狀態不變，重試不會把撤銷掉
   });
 });
 
-test('記憶體狀態驅動器：回滾紀錄寫不進去時狀態也不回滾', async () => {
+test('In-memory state driver: state does not roll back if rollback record fails to write', async () => {
   const store = new InMemoryKernelStore();
   const driver = memoryDriver();
   const kernel = new StateKernel<Items>({ driver, store, governanceMode: 'direct_tx' });
@@ -355,7 +355,7 @@ test('記憶體狀態驅動器：回滾紀錄寫不進去時狀態也不回滾',
   assert.deepEqual((await kernel.undo(ACTOR)).items, []);
 });
 
-test('無法撤回的遠端型驅動器：明確回報未記錄，重試 undo 只補寫紀錄、不再多退一步', async () => {
+test('Irreversible remote driver: explicitly reports unrecorded rollback; retrying undo only backfills record without stepping back again', async () => {
   const inner = memoryDriver();
   const remote = {
     domain: 'd',
@@ -371,11 +371,11 @@ test('無法撤回的遠端型驅動器：明確回報未記錄，重試 undo �
   for (const id of ['a', 'b', 'c']) await addItem(kernel, id);
   failOnceOnRollbackRecord(store);
   await assert.rejects(kernel.undo(ACTOR), { code: 'E_ROLLBACK_UNRECORDED' });
-  assert.deepEqual((await kernel.undo(ACTOR)).items, ['a', 'b'], '重試完成同一次 undo');
+  assert.deepEqual((await kernel.undo(ACTOR)).items, ['a', 'b'], 'Retry completes the same undo');
   assert.deepEqual((await kernel.undo(ACTOR)).items, ['a']);
 });
 
-test('undo 途中行程被強制終止：狀態與紀錄要嘛都寫入、要嘛都沒有', async () => {
+test('Process killed mid-undo: state and record are either both written or neither', async () => {
   await withDir(async (dir) => {
     const seed = fileKernel(dir);
     for (const id of ['a', 'b', 'c']) await addItem(seed.kernel, id);
@@ -394,7 +394,7 @@ await kernel.undo(ACTOR);`,
   });
 });
 
-test('另一個行程在 undo 進行中也按 undo，不會把剛撤銷的變更還原回來', async () => {
+test('Concurrent undo from another process does not restore the just-undone change', async () => {
   await withDir(async (dir) => {
     const seed = fileKernel(dir);
     for (const id of ['a', 'b', 'c']) await addItem(seed.kernel, id);
@@ -443,17 +443,17 @@ function effectKernel(dir?: string) {
 
 const refunds = (sent: string[]) => sent.filter((s) => s.startsWith('refund')).sort();
 
-test('不論 undo／重做順序，每筆正向副作用只補償一次', async () => {
+test('Regardless of undo/redo order, each forward side effect is compensated at most once', async () => {
   await withDir(async (dir) => {
     const { kernel, sent } = effectKernel(dir);
     await addItem(kernel, 'a');
     await addItem(kernel, 'b');
     await kernel.dispatchPendingEffects();
     await kernel.undo(ACTOR);
-    await kernel.undo(ACTOR); // 補償尚未派發時再 undo 一次
+    await kernel.undo(ACTOR); // Undo again before compensation is dispatched
     await kernel.dispatchPendingEffects();
     assert.deepEqual(refunds(sent), ['refund a', 'refund b']);
-    await addItem(kernel, 'c'); // 重做：新的副作用
+    await addItem(kernel, 'c'); // Redo: new side effect
     await kernel.dispatchPendingEffects();
     await kernel.undo(ACTOR);
     await kernel.dispatchPendingEffects();
@@ -464,7 +464,7 @@ test('不論 undo／重做順序，每筆正向副作用只補償一次', async 
   });
 });
 
-test('補償進了 dead_letter 之後，再 undo 不會另開一筆補償', async () => {
+test('After compensation enters dead_letter, another undo does not create a duplicate compensation', async () => {
   const { kernel, sent, fail } = effectKernel();
   await addItem(kernel, 'a');
   await addItem(kernel, 'b');
@@ -479,7 +479,7 @@ test('補償進了 dead_letter 之後，再 undo 不會另開一筆補償', asyn
   assert.equal(kernel.listOutboxEffects('local').filter((e) => e.isCompensation).length, 2);
 });
 
-test('舊鍵格式的補償紀錄：不再新增，已排入的重複補償也只執行一次', async () => {
+test('Legacy-key compensation records: no new duplicates created, and already queued duplicates run only once', async () => {
   const { store, kernel, sent } = effectKernel();
   await addItem(kernel, 'a');
   await addItem(kernel, 'b');
@@ -503,7 +503,7 @@ test('舊鍵格式的補償紀錄：不再新增，已排入的重複補償也�
 
 const stagedIn = async (kernel: StateKernel<Items>) => (await addItem(kernel, 'x')).tx.txId;
 
-test('兩個行程同時核准同一筆事務：只有一方成功，不會蓋掉原核准人；提交前仍可駁回', async () => {
+test('Two processes approving the same tx concurrently: only one succeeds without overwriting approver; still rejectable before commit', async () => {
   await withDir(async (dir) => {
     const main = fileKernel(dir, {}, 'approval_gate');
     const txId = await stagedIn(main.kernel);
@@ -532,7 +532,7 @@ await kernel.approveTransaction(${JSON.stringify(txId)}, ACTOR); kernel.close();
   });
 });
 
-test('重算（rebase）期間完成的核准不會被悄悄清掉', async () => {
+test('Approval completed during rebase is not silently cleared', async () => {
   let slow = false;
   const kernel = new StateKernel<Items>({
     driver: memoryDriver(),
@@ -556,7 +556,7 @@ test('重算（rebase）期間完成的核准不會被悄悄清掉', async () =>
   assert.equal(kernel.getTransaction(txId)?.approval?.approvedBy, ACTOR.userId);
 });
 
-test('提交進行中（非共享儲存的驅動器）不可駁回，已提交的事務不會倒回', async () => {
+test('Cannot reject while commit is in flight (non-shared-store driver), and committed tx never reverts', async () => {
   const driver = memoryDriver();
   const commit = driver.commitState.bind(driver);
   driver.commitState = async (s, m) => {
@@ -576,7 +576,7 @@ test('提交進行中（非共享儲存的驅動器）不可駁回，已提交�
   assert.deepEqual(driver.getFullState().items, ['x']);
 });
 
-test('外部儲存已套用、紀錄卻沒寫成：之後不可重算再套用一次，駁回也不會宣稱沒有生效', async () => {
+test('External store applied but record failed to persist: cannot rebase and reapply, and reject will not claim no effect', async () => {
   for (const applied of [true, false]) {
     await withDir(async (dir) => {
       const stateStore = new SqliteKernelStore(join(dir, 'state.sqlite'));
@@ -608,10 +608,10 @@ test('外部儲存已套用、紀錄卻沒寫成：之後不可重算再套用�
         assert.match(closed.error ?? '', /TX_COMMIT_OUTCOME_UNKNOWN/);
         assert.deepEqual(driver.getFullState().items, ['x']);
       } else {
-        // 沒收到回應：看起來沒生效，但那次提交可能還在路上
+        // No response received: looks unapplied, but that commit may still be in flight
         const closed = await kernel.rejectTransaction(txId, ACTOR, 'no');
         assert.equal(closed.status, 'failed');
-        assert.match(closed.error ?? '', /TX_COMMIT_OUTCOME_UNKNOWN.*仍是 v0/);
+        assert.match(closed.error ?? '', /TX_COMMIT_OUTCOME_UNKNOWN.*v0/);
         assert.deepEqual(driver.getFullState().items, []);
       }
       kernel.close();
@@ -620,7 +620,7 @@ test('外部儲存已套用、紀錄卻沒寫成：之後不可重算再套用�
   }
 });
 
-/** 遠端狀態：驗版本後才套用；mode 決定下一次提交怎麼失敗 */
+/** Remote state: checks version before applying; mode controls how the next commit fails */
 function remoteDriver() {
   const inner = memoryDriver();
   const remote = { late: undefined as undefined | (() => Promise<void>), mode: 'ok', readDelayMs: 0 };
@@ -668,7 +668,7 @@ async function approvedOnRemote() {
 
 const UNKNOWN = { code: 'TX_COMMIT_OUTCOME_UNKNOWN' };
 
-test('提交逾時後重試遇到版本衝突：第一次可能已生效，不可重算再套用', async () => {
+test('Retry after commit timeout hits version conflict: first attempt may have taken effect, cannot rebase and reapply', async () => {
   const { items, remote, kernel, txId } = await approvedOnRemote();
   remote.mode = 'late';
   await assert.rejects(kernel.commitTransaction(txId, ACTOR), /timeout/);
@@ -678,7 +678,7 @@ test('提交逾時後重試遇到版本衝突：第一次可能已生效，不�
   assert.deepEqual(items(), ['x']);
 });
 
-test('提交逾時後在版本未動時重算：遲到的提交生效後，不可再重算套用', async () => {
+test('Rebase after commit timeout while version unchanged: once late commit lands, cannot rebase and reapply', async () => {
   const { items, remote, kernel, txId } = await approvedOnRemote();
   remote.mode = 'late';
   await assert.rejects(kernel.commitTransaction(txId, ACTOR), /timeout/);
@@ -690,7 +690,7 @@ test('提交逾時後在版本未動時重算：遲到的提交生效後，不�
   assert.deepEqual(items(), ['x']);
 });
 
-test('直接提交沒收到回應：fulfill 停下回報，不會再套用一次', async () => {
+test('Direct commit receives no response: fulfill stops and reports without applying twice', async () => {
   for (const mode of ['response lost', 'late']) {
     const { driver, remote, items } = remoteDriver();
     const store = new InMemoryKernelStore();
@@ -714,7 +714,7 @@ test('直接提交沒收到回應：fulfill 停下回報，不會再套用一次
   }
 });
 
-test('核准後提交：變更已套用但紀錄寫不進去時回報結果不明，重試不會再套用', async () => {
+test('Commit after approval: when change applies but record fails to save, reports unknown outcome and retry does not reapply', async () => {
   const { driver, items } = remoteDriver();
   const store = new InMemoryKernelStore();
   const kernel = new StateKernel<Items>({ driver, store, governanceMode: 'approval_gate' });
@@ -730,12 +730,12 @@ test('核准後提交：變更已套用但紀錄寫不進去時回報結果不�
   assert.deepEqual(items(), ['x']);
 });
 
-test('直接提交時任何一個寫入點失敗，同一筆變更都不會套用兩次', async () => {
+test('Failure at any write point during direct commit never applies the same change twice', async () => {
   const append = "(s) => ({ ...s, items: [...s.items, 'x'] })";
   const writes = (store: object) =>
     Object.getOwnPropertyNames(Object.getPrototypeOf(store)).filter((name) => /^(?:save|allocate|transition|rekey|prune|runAtomic)/.test(name));
   await withDir(async (dir) => {
-    // 每個案例用自己的 domain，共用同一個檔案：連續開關上百個資料庫檔會讓作業系統停頓
+    // Each case uses its own domain in a shared DB file: opening/closing hundreds of SQLite files stalls the OS
     const sqlite = new SqliteKernelStore(join(dir, 'k.sqlite'));
     let cases = 0;
     const setups = {
@@ -799,7 +799,7 @@ test('直接提交時任何一個寫入點失敗，同一筆變更都不會套�
               );
             target[write] = original;
             cases += 1;
-            const label = `${name} ${write}×${times}${crystallized ? ' action' : ''}: ${result}, ${items().length} 次`;
+            const label = `${name} ${write}x${times}${crystallized ? ' action' : ''}: ${result}, ${items().length} times`;
             if (items().length > 1 || (result === 'committed') !== (items().length === 1 && !result.startsWith('threw'))) problems.push(label);
             if (result.startsWith('threw') && items().length === 1 && !result.includes('TX_COMMIT_OUTCOME_UNKNOWN')) problems.push(label);
           }
@@ -808,12 +808,12 @@ test('直接提交時任何一個寫入點失敗，同一筆變更都不會套�
     }
     sqlite.close();
     assert.deepEqual(problems, []);
-    assert.ok(cases > 100, `只跑了 ${cases} 種`);
+    assert.ok(cases > 100, `Only ran ${cases} cases`);
     assert.ok(routes.has('crystallized_action') && routes.has('agent_emergent'), [...routes].join());
   });
 });
 
-test('內建驅動器在寫入前拋錯：確定沒生效，駁回後是「已駁回」', async () => {
+test('Built-in driver throws before writing: definitely not applied, status becomes rejected after rejection', async () => {
   const mergeScoped = () => {
     throw new Error('merge refused');
   };
@@ -834,7 +834,7 @@ test('內建驅動器在寫入前拋錯：確定沒生效，駁回後是「已�
   });
 });
 
-test('提交逾時後駁回，遲到的提交才生效：紀錄不會寫成「已駁回」', async () => {
+test('Rejected after commit timeout and late commit later lands: record does not say rejected', async () => {
   const { items, remote, kernel, txId } = await approvedOnRemote();
   remote.mode = 'late';
   await assert.rejects(kernel.commitTransaction(txId, ACTOR), /timeout/);
@@ -845,7 +845,7 @@ test('提交逾時後駁回，遲到的提交才生效：紀錄不會寫成「�
   assert.match(closed.error ?? '', /TX_COMMIT_OUTCOME_UNKNOWN/);
 });
 
-test('重算期間有人提交且沒收到回應：重算要重來，不可蓋掉那次提交的標記', async () => {
+test('Someone commits with no response during rebase: rebase must restart and not overwrite that commit marker', async () => {
   const { items, remote, kernel, txId } = await approvedOnRemote();
   remote.readDelayMs = 100;
   const rebasing = assert.rejects(kernel.rebaseTransaction(txId, ACTOR), { code: 'TX_CONCURRENT_UPDATE' });
@@ -858,7 +858,7 @@ test('重算期間有人提交且沒收到回應：重算要重來，不可蓋�
   assert.deepEqual(items(), ['x']);
 });
 
-test('alang_flow 提交沒收到回應後走到駁回終態：狀態是 failed 並說明可能已生效', async () => {
+test('alang_flow reaches rejected terminal state after commit timeout: status is failed and notes possible side effect', async () => {
   const pack = {
     getFlowGatePrincipals: () => ({}),
     getFlowEdgePassedGates: () => [],
@@ -883,7 +883,7 @@ test('alang_flow 提交沒收到回應後走到駁回終態：狀態是 failed �
   assert.deepEqual(items(), ['x']);
 });
 
-test('alang_flow 併發推進同一事務：駁回不會被另一個推進悄悄蓋掉', async () => {
+test('alang_flow concurrent advances on same tx: rejection is not silently overwritten by another advance', async () => {
   const pack = {
     getFlowGatePrincipals: () => ({}),
     getFlowEdgePassedGates: () => [],
@@ -909,7 +909,7 @@ test('alang_flow 併發推進同一事務：駁回不會被另一個推進悄悄
   assert.equal(kernel.getTransaction(tx.txId)?.flowContext?.state, ['rejected', 'pm_pending'][winner]);
 });
 
-test('宿主宣告為 agent 的主體不可核准事務', async () => {
+test('Principal declared as agent by host cannot approve transactions', async () => {
   const made = await guarded({ governanceMode: 'approval_gate' });
   const { tx } = await addItem(made.kernel, 'X');
   await assert.rejects(made.kernel.approveTransaction(tx.txId, { ...ACTOR, principalKind: 'agent' }), {
@@ -923,7 +923,7 @@ test('宿主宣告為 agent 的主體不可核准事務', async () => {
 const mailKernel = (dir: string, leaseMs: number) =>
   fileKernel(dir, { effectExtractor: () => [{ effectName: 'mail', payload: {} }], outboxLeaseMs: leaseMs });
 
-test('派發中的行程死亡：租約到期後轉 dead_letter 並標明結果不明，絕不重送', async () => {
+test('Dispatching process dies: moves to dead_letter after lease expires with unknown outcome, never re-dispatched', async () => {
   await withDir(async (dir) => {
     const res = await child(
       dir,
@@ -939,7 +939,7 @@ await kernel.dispatchPendingEffects();`,
     let calls = 0;
     kernel.registerEffectHandler('mail', { execute: async () => void (calls += 1) });
     await kernel.dispatchPendingEffects();
-    assert.equal(kernel.listOutboxEffects('local')[0].status, 'dispatching', '租約未到期前不可接手');
+    assert.equal(kernel.listOutboxEffects('local')[0].status, 'dispatching', 'Cannot take over before lease expires');
     store.transitionOutboxStatus(stuck.effectId, ['dispatching'], { ...stuck, leaseExpiresAt: Date.now() - 1 });
     const report = await kernel.dispatchPendingEffects();
     const [dead] = kernel.listOutboxEffects('local');
@@ -951,7 +951,7 @@ await kernel.dispatchPendingEffects();`,
   });
 });
 
-test('派發期間持續續租；租約仍被判過期時，晚到的成功照樣記為 delivered', async () => {
+test('Lease renews continuously during dispatch; if lease still expires, late completion is still marked delivered', async () => {
   await withDir(async (dir) => {
     const a = mailKernel(dir, 300);
     const b = mailKernel(dir, 300);

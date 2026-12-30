@@ -23,8 +23,8 @@ function compactText(text: string, maxLen: number): string {
 }
 
 /**
- * 計算領域無關之踩坑經驗指紋（24-hex SHA-256），
- * 確保同一租戶重複踩到相同規則錯誤時原地累加 hits 而非無限膨脹上下文。
+ * Compute a domain-agnostic lesson fingerprint (24-hex SHA-256) so repeated
+ * identical rule failures within the same tenant increment `hits` in place instead of bloating context.
  */
 export function computeLessonFingerprint(input: {
   domain: string;
@@ -59,8 +59,8 @@ export type VeteranLessonDraft = Omit<
 >;
 
 /**
- * 0-Token 確定性自癒經驗提煉器：
- * 將「第 1..k-1 次撞到驗證錯誤 → 第 k 次成功修復」濃縮為一行可行動的避坑便條（<= 240 字）。
+ * 0-Token deterministic self-heal lesson distiller:
+ * condenses "attempts 1..k-1 hit validation errors -> attempt k succeeded" into a single actionable note (<= 240 chars).
  */
 export function distillSelfHealLesson(input: {
   domain: string;
@@ -126,8 +126,8 @@ export function distillSelfHealLesson(input: {
 }
 
 /**
- * 0-Token 確定性結晶退回經驗提煉器：
- * 當已結晶之 0-Token Action 在邊界輸入觸發退回並由 Planner 成功補位時，記錄其邊界風險。
+ * 0-Token deterministic crystallization-fallback lesson distiller:
+ * records boundary risks when a crystallized 0-Token action falls back to the planner and succeeds.
  */
 export function distillActionFallbackLesson(input: {
   domain: string;
@@ -181,7 +181,7 @@ export function distillActionFallbackLesson(input: {
   };
 }
 
-/** 抽取中英混合檢索詞元（英數單字 ＋ CJK 雙字組），供低成本相關性排序 */
+/** Extract mixed Latin words and CJK 2-gram tokens for low-cost relevance ranking. */
 function extractMatchTokens(text: string): Set<string> {
   const tokens = new Set<string>();
   const lower = text.toLowerCase();
@@ -198,9 +198,9 @@ function extractMatchTokens(text: string): Set<string> {
 }
 
 /**
- * 老員工踩坑記憶登錄庫（LessonRegistry）：
- *   - 依 (domain, tenantId, fingerprint) 原地去重與累計 hits，嚴格防止記憶膨脹
- *   - 支援依當前 goal / params 相關性與人工口述優先度排序，僅注入 Top-K 精簡條目
+ * Veteran lesson registry (LessonRegistry):
+ *   - Deduplicates in place by (domain, tenantId, fingerprint) and accumulates hits to prevent memory bloat
+ *   - Ranks lessons by goal/param relevance and manual-note priority, injecting only compact Top-K entries
  */
 export class LessonRegistry {
   private readonly byId = new Map<string, VeteranLesson>();
@@ -294,7 +294,7 @@ export class LessonRegistry {
     return archivedList;
   }
 
-  /** 依指紋集合批量歸檔經驗（供淘汰過時臨摹技能包時連動清除無效臨摹經驗，預設僅限 apprenticeship） */
+  /** Bulk-archive lessons by fingerprint set (used when retiring stale apprenticeship skill packs; defaults to apprenticeship only). */
   archiveByFingerprints(
     domain: string,
     tenantId: string,

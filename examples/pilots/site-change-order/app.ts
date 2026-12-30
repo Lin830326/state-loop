@@ -29,19 +29,19 @@ export const SITE_SPEC_V2_PATH = resolve(CURRENT_DIR, 'specs/site_change_v2.alan
 
 export type ChangeOrderUrgency = 'normal' | 'urgent';
 
-/** 單筆工地設計變更單 */
+/** Single construction site design change order */
 export interface ChangeOrderItem {
   orderId: string;
   zone: string;
   title: string;
   amount: number;
   urgency: ChangeOrderUrgency;
-  /** 來自外部 Line / 工班表單的原始備註（在 CaMeL 雙域模型中標為 untrusted） */
+  /** Raw note from external messaging / contractor forms (marked untrusted in CaMeL dual-domain model) */
   vendorMessage: string;
   photoRef?: string;
 }
 
-/** 工地變更單專案狀態（交由 StateKernel 進行 Draft / Verify / Commit / Rollback 治理） */
+/** Site change-order project state governed by StateKernel (Draft / Verify / Commit / Rollback) */
 export interface SiteChangeOrderState {
   projectName: string;
   contractBudget: number;
@@ -54,9 +54,9 @@ export interface SiteChangeOrderAppOptions {
   initialOrders?: ChangeOrderItem[];
   tenantId?: string;
   dbPath?: string;
-  /** Outbox 匯出工地簽核報表（JSON + Markdown）的目標目錄 */
+  /** Target directory for Outbox site approval reports (JSON + Markdown) */
   outDir?: string;
-  /** 啟用規格版本（冷重啟恢復時可指定 'v2'） */
+  /** Active policy spec version (can specify 'v2' when recovering from cold restart) */
   policyVersion?: 'v1' | 'v2';
   crystallizationThreshold?: number;
   canaryTrafficRatio?: number;
@@ -64,7 +64,7 @@ export interface SiteChangeOrderAppOptions {
   currentModelEpoch?: string;
 }
 
-/** 標準化的新增變更單純轉換函式（重複 3 次後會自動結晶成 0-Token Action） */
+/** Standard pure transform for adding a change order (auto-crystallizes into a 0-Token Action after 3 runs) */
 export const ADD_CHANGE_ORDER_CODE = `(state, params) => ({
   ...state,
   orders: [
@@ -81,7 +81,7 @@ export const ADD_CHANGE_ORDER_CODE = `(state, params) => ({
   ],
 })`;
 
-/** 唯讀診斷工具：即時計算剩餘變更預備金、已使用比率與各工區追加金額統計 */
+/** Read-only diagnostic tool: computes remaining change-order budget headroom, utilization %, and per-zone totals */
 export const DIAGNOSE_BUDGET_HEADROOM_CODE = `(state, params) => {
   const spent = state.orders.reduce((sum, item) => sum + Number(item.amount || 0), 0);
   const remaining = state.contractBudget - spent;
@@ -135,7 +135,7 @@ function createSiteValidators(pack: AlangRulePack): StateValidator<SiteChangeOrd
     }),
   );
 
-  // 結構確定性護欄：檢查 orderId 唯一性與必要欄位非空
+  // Deterministic structural guardrail: verify unique orderId and non-empty required fields
   const structuralValidator: StateValidator<SiteChangeOrderState> = ({ after }) => {
     const issues: ValidationIssue[] = [];
     const seenIds = new Set<string>();
@@ -143,13 +143,13 @@ function createSiteValidators(pack: AlangRulePack): StateValidator<SiteChangeOrd
       if (!order.orderId || !order.orderId.trim()) {
         issues.push({
           code: 'E_EMPTY_ORDER_ID',
-          message: '變更單編號不可為空',
+          message: 'Change order ID must not be empty',
           severity: 'error',
         });
       } else if (seenIds.has(order.orderId)) {
         issues.push({
           code: 'E_DUPLICATE_ORDER_ID',
-          message: `變更單編號重複：${order.orderId}`,
+          message: `Duplicate change order ID: ${order.orderId}`,
           severity: 'error',
           path: `orders.${order.orderId}`,
         });
@@ -159,7 +159,7 @@ function createSiteValidators(pack: AlangRulePack): StateValidator<SiteChangeOrd
       if (!order.zone || !order.zone.trim()) {
         issues.push({
           code: 'E_EMPTY_ZONE',
-          message: `變更單 ${order.orderId} 缺少施工區域`,
+          message: `Change order ${order.orderId} is missing construction zone`,
           severity: 'error',
           path: `orders.${order.orderId}.zone`,
         });
@@ -175,14 +175,14 @@ function renderSiteReportMarkdown(state: SiteChangeOrderState, version: number):
   const spent = state.orders.reduce((sum, item) => sum + item.amount, 0);
   const remaining = state.contractBudget - spent;
   const lines = [
-    `# ${state.projectName} — 設計變更單控管報表 (v${version})`,
+    `# ${state.projectName} — Change Order Control Report (v${version})`,
     '',
-    `- **合約變更預備金**：${state.contractBudget.toLocaleString('en-US')} 元`,
-    `- **累計核定追加**：${spent.toLocaleString('en-US')} 元`,
-    `- **剩餘可用額度**：${remaining.toLocaleString('en-US')} 元`,
-    `- **變更單總筆數**：${state.orders.length} 筆`,
+    `- **Contract Contingency Budget**: ${state.contractBudget.toLocaleString('en-US')} TWD`,
+    `- **Cumulative Approved Additions**: ${spent.toLocaleString('en-US')} TWD`,
+    `- **Remaining Headroom**: ${remaining.toLocaleString('en-US')} TWD`,
+    `- **Total Change Orders**: ${state.orders.length}`,
     '',
-    '| 單號 | 區域 | 變更項目 | 緊急程度 | 金額 (TWD) | 現場照片 |',
+    '| Order ID | Zone | Title | Urgency | Amount (TWD) | Site Photo |',
     '| :--- | :--- | :--- | :--- | ---: | :--- |',
   ];
   for (const item of state.orders) {
@@ -195,13 +195,13 @@ function renderSiteReportMarkdown(state: SiteChangeOrderState, version: number):
 }
 
 /**
- * 工地變更單與請款控管小助手（SiteChangeOrderApp）
+ * Construction Site Change-Order & Claim Governance Copilot (SiteChangeOrderApp)
  *
- * 完整實戰展示 State-Loop v0.5.0：
- * - A-Lang Ω Z3 規格把關與 V1 -> V2 熱升級
- * - CaMeL 雙域汙點隔離（自動遮罩工班外部訊息 vendorMessage）
- * - Action-First 0-Token 結晶、老員工踩坑記憶與 Transactional Outbox 補償報表
- * - SL-AESA v3 全閉環：Canary 確定性分流、fulfill() 自動遙測、Probation 反事實消融重考
+ * Full State-Loop v0.5.0 pilot demonstrating:
+ * - A-Lang Z3 specification gating and V1 -> V2 hot upgrades
+ * - CaMeL dual-domain taint isolation (auto-masking external vendorMessage fields)
+ * - Action-First 0-Token crystallization, veteran lessons, and Transactional Outbox compensation reports
+ * - SL-AESA v3 closed loops: deterministic canary routing, fulfill() auto-telemetry, and probation counterfactual ablation
  */
 export class SiteChangeOrderApp {
   readonly driver: DurableStateDriver<SiteChangeOrderState>;
@@ -232,7 +232,7 @@ export class SiteChangeOrderApp {
     const activePack = await AlangRulePack.compileFromFile(specPath);
 
     const initialState: SiteChangeOrderState = {
-      projectName: options.projectName ?? '中正路新建工程 A 棟',
+      projectName: options.projectName ?? 'Zhongzheng Rd. New Build — Tower A',
       contractBudget: options.contractBudget ?? 800_000,
       orders: options.initialOrders ?? [],
     };
@@ -242,7 +242,7 @@ export class SiteChangeOrderApp {
       initialState,
     }, options.dbPath);
 
-    // 將外部工班備註標記為 untrusted，預設在 getAgentContext() 自動啟用 CaMeL 汙點隔離
+    // Mark external contractor notes as untrusted so getAgentContext() enforces CaMeL taint isolation by default
     const fieldLabels: FieldLabelMap = {
       'orders[*].vendorMessage': {
         integrityLevel: 'untrusted',
@@ -282,7 +282,7 @@ export class SiteChangeOrderApp {
       },
     });
 
-    // 註冊 Outbox 副作用與回滾補償：Commit 與 Undo 都會同步重建實體 JSON + Markdown 報表
+    // Register Outbox side effects and rollback compensation: both Commit and Undo rebuild JSON + Markdown reports on disk
     if (options.outDir) {
       const targetOutDir = options.outDir;
       const writeReports = async (): Promise<void> => {
@@ -320,19 +320,19 @@ export class SiteChangeOrderApp {
     });
   }
 
-  /** 取得最新完整專案狀態 */
+  /** Get the latest full project state */
   getState(): SiteChangeOrderState {
     return this.driver.getFullState();
   }
 
   /**
-   * 內建確定性智慧工地 Planner（零外部依賴，亦可替換為 createOpenAICompatiblePlanner 接真實 LLM）：
-   * - 自動從 kernelContext.rulesSource 解析當前 A-Lang 規則的緊急單與單筆上限
-   * - 若先前嘗試被規則擋下，或從 veteranLessons 讀到過往踩坑紀錄，會自動將超額金額修正至合規上限
+   * Built-in deterministic site Planner (zero external dependencies; replaceable with createOpenAICompatiblePlanner):
+   * - Automatically parses urgent and single-order caps from kernelContext.rulesSource
+   * - Automatically clamps over-cap amounts when prior attempts fail validation or veteranLessons warn about the cap
    */
   createAdaptivePlanner(options?: {
     usedToolIds?: string[];
-    /** 測試用：模擬菜鳥第一次沒看規矩直接硬填原金額 */
+    /** For testing: simulate a rookie agent submitting the raw over-cap amount on attempt 1 */
     naiveFirstAttempt?: boolean;
   }): KernelPlanner<SiteChangeOrderState> {
     return async (ctx) => {
@@ -370,7 +370,7 @@ export class SiteChangeOrderApp {
 
       const cap = isUrgent ? urgentCap : singleCap;
 
-      // 若原金額合規，直接輸出完全一致的標準化程式碼以利 PatternObserver 結晶成 0-Token Action
+      // If the raw amount is compliant, emit identical canonical code so PatternObserver crystallizes it into a 0-Token Action
       if (rawAmount <= cap) {
         return {
           transformCode: ADD_CHANGE_ORDER_CODE,
@@ -379,7 +379,7 @@ export class SiteChangeOrderApp {
         };
       }
 
-      // 撞牆或有老員工記憶時，自動調整至合法額度上限
+      // After hitting a rule or reading veteran lessons, clamp to the compliant cap
       const clampedCode = `(state, params) => ({
         ...state,
         orders: [
@@ -404,7 +404,7 @@ export class SiteChangeOrderApp {
     };
   }
 
-  /** 提交一張工地設計變更單（優先走已結晶 0-Token Action，失敗或未命中才走 Planner 自癒）並派發 Outbox 報表 */
+  /** Submit a site design change order (prefers crystallized 0-Token Action, falls back to Planner self-healing) and dispatch Outbox reports */
   async submitChangeOrder(input: {
     actor: ActorContext;
     order: ChangeOrderItem;
@@ -415,7 +415,7 @@ export class SiteChangeOrderApp {
     canaryTrafficRatio?: number;
     recordTelemetry?: boolean;
     maxAttempts?: number;
-    /** 選配：跳過 0-Token Action 快路徑，強制走 Planner 湧現路徑（適用於需載入技能包評估的複雜任務） */
+    /** Optional: bypass the 0-Token Action fast path to force Planner execution (useful for complex tasks evaluating skill packs) */
     bypassFastPath?: boolean;
   }): Promise<{
     result: FulfillResult<SiteChangeOrderState>;
@@ -433,7 +433,7 @@ export class SiteChangeOrderApp {
 
     const result = await this.kernel.fulfill({
       actor: input.actor,
-      goal: input.goal ?? `新增工地變更單 ${input.order.orderId}`,
+      goal: input.goal ?? `Add site change order ${input.order.orderId}`,
       params,
       sessionId: input.sessionId,
       usedToolIds: input.usedToolIds,
@@ -451,14 +451,14 @@ export class SiteChangeOrderApp {
     return { result, outboxReport };
   }
 
-  /** 透過 CaMeL 隔離 Q-LLM + 確定性枚舉閘口，安全從 untrusted 工班訊息萃取出緊急等級 */
+  /** Safely extract urgency level from untrusted contractor messages via CaMeL quarantined Q-LLM + deterministic enum gate */
   async extractUrgencySafely(input: {
     context: AgentKernelContext<SiteChangeOrderState>;
     refId: string;
     classifier: (rawVendorMessage: string) => Promise<unknown> | unknown;
   }): Promise<QuarantinedExtractionResult<ChangeOrderUrgency>> {
     if (!input.context.untrustedVault) {
-      throw new Error('當前上下文未包含 untrustedVault（沒有需要去汙點的未信任欄位）');
+      throw new Error('Current context does not include untrustedVault (no untrusted fields require declassification)');
     }
     return this.kernel.extractDeclassifiedField<ChangeOrderUrgency>({
       vault: input.context.untrustedVault,
@@ -469,10 +469,10 @@ export class SiteChangeOrderApp {
     });
   }
 
-  /** 註冊「工地預算餘額診斷工具」並回傳工具 ID（支援重複觀察歸併與 Holdout 驗收） */
+  /** Register the read-only site budget headroom diagnostic tool and return its toolId */
   async registerBudgetDiagnosisTool(actor: ActorContext): Promise<string> {
     const probeCorpus = [
-      { state: this.getState(), params: { zone: 'B1-防水' } },
+      { state: this.getState(), params: { zone: 'B1-Waterproofing' } },
       {
         state: { projectName: 'probe', contractBudget: 500_000, orders: [] },
         params: {},
@@ -482,7 +482,7 @@ export class SiteChangeOrderApp {
     const obs = this.kernel.registerReadOnlyToolObservation({
       actor,
       name: 'diagnose_budget_headroom',
-      description: '即時盤點合約剩餘變更預備金與各施工區域累計追加金額',
+      description: 'Inspect remaining contract contingency budget and cumulative additions per site zone',
       sourceCode: DIAGNOSE_BUDGET_HEADROOM_CODE,
       behavioralSignatureHash: sig.behavioralSignatureHash,
       ioShapeSignature: sig.ioShapeSignature,
@@ -503,7 +503,7 @@ export class SiteChangeOrderApp {
     return obs.tool.toolId;
   }
 
-  /** 熱升級至 V2 收緊預算規格（經 Z3 4 態演化證明，自動歸檔舊自動筆記並將舊工具／技能轉 probation） */
+  /** Hot-upgrade to tightened V2 budget policy (Z3 4-state evolution proof; archives stale auto lessons and moves tools/skills to probation) */
   async upgradePolicyToV2(actor: ActorContext): Promise<EvolveRulePacksReport> {
     const nextPack = await AlangRulePack.compileFromFile(SITE_SPEC_V2_PATH);
     this.v2Pack = nextPack;
@@ -514,7 +514,7 @@ export class SiteChangeOrderApp {
     );
   }
 
-  /** 對 probation 狀態的工具或技能包執行反事實消融重考並結案 */
+  /** Run counterfactual ablation re-testing on a probation tool or skill pack and resolve its lifecycle */
   async retestProbationAsset(input: {
     actor: ActorContext;
     assetKind: 'tool' | 'skill';
@@ -531,7 +531,7 @@ export class SiteChangeOrderApp {
     });
   }
 
-  /** 一鍵 Undo 回到上一版並透過 Outbox 自動補償重建實體報表 */
+  /** One-click Undo to previous version and rebuild disk reports via Outbox compensation */
   async undoLastChange(actor: ActorContext, reason: string): Promise<{
     restoredVersion: number;
     outboxReport?: EffectDispatchReport;

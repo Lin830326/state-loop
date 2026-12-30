@@ -101,7 +101,7 @@ function runChildWorker(dbPath: string, workerId: number, increments: number): P
   });
 }
 
-test('SqliteStateDriver：單進程跨實例共享同一 SQLite 檔零腦裂與 CAS 衝突偵測', async () => {
+test('SqliteStateDriver: cross-instance single-process SQLite sharing with zero split-brain and CAS conflict detection', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-sqlite-driver-'));
   const dbPath = join(dir, 'kernel.sqlite');
   const storeA = new SqliteKernelStore(dbPath);
@@ -133,7 +133,7 @@ test('SqliteStateDriver：單進程跨實例共享同一 SQLite 檔零腦裂與 
       runtimeLimits: { fallbackMode: 'vm_isolated_fallback' },
     });
 
-    // A 推進至 v1，B 立即看見 v1 且不會覆蓋 A 的提交
+    // A advances to v1; B immediately sees v1 and does not overwrite A's commit
     const txA = await kernelA.evolveState({
       actor: ADMIN_ACTOR,
       goal: 'inc_a',
@@ -143,7 +143,7 @@ test('SqliteStateDriver：單進程跨實例共享同一 SQLite 檔零腦裂與 
     assert.equal(driverB.getCurrentVersion(), 1);
     assert.deepEqual(await driverB.readState(ADMIN_ACTOR), { count: 10 });
 
-    // B 基於過期 v0 強制嘗試 commitState 必須觸發 RemoteVersionConflictError
+    // B forcing commitState on stale v0 must trigger RemoteVersionConflictError
     await assert.rejects(
       () =>
         driverB.commitState(
@@ -154,7 +154,7 @@ test('SqliteStateDriver：單進程跨實例共享同一 SQLite 檔零腦裂與 
         err instanceof Error && (err as { code?: string }).code === 'REMOTE_VERSION_CONFLICT',
     );
 
-    // B 透過 kernelB 正常演化會讀到 v1 並推進至 v2
+    // B evolving normally through kernelB reads v1 and advances to v2
     const txB = await kernelB.evolveState({
       actor: ADMIN_ACTOR,
       goal: 'inc_b',
@@ -164,7 +164,7 @@ test('SqliteStateDriver：單進程跨實例共享同一 SQLite 檔零腦裂與 
     assert.equal(driverA.getCurrentVersion(), 2);
     assert.deepEqual(await driverA.readState(ADMIN_ACTOR), { count: 15 });
 
-    // 單調遞增 Undo：將 v1 狀態還原為全新 v3（永不重用 v2），雙實例一致並拒絕過期 ABA 寫入
+    // Monotonic Undo: restores v1 state as brand-new v3 (never reusing v2); both instances agree and reject stale ABA writes
     const rolled = await kernelA.undo(ADMIN_ACTOR, 'verify cross-handle undo');
     assert.deepEqual(rolled, { count: 10 });
     assert.equal(driverB.getCurrentVersion(), 3);
@@ -188,17 +188,17 @@ test('SqliteStateDriver：單進程跨實例共享同一 SQLite 檔零腦裂與 
   }
 });
 
-test('SqliteStateDriver：4 個真實獨立 Node 子進程併發寫入同一 SQLite 零遺失、零 SQLITE_BUSY', async () => {
+test('SqliteStateDriver: 4 real independent Node child processes concurrently writing same SQLite with zero loss and zero SQLITE_BUSY', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-multiproc-'));
   const dbPath = join(dir, 'kernel.sqlite');
 
-  // 先建立 v0 種子
+  // Seed initial v0 state
   const seedStore = new SqliteKernelStore(dbPath);
   seedStore.ensureInitialVersion('multi-proc-counter', { count: 0, log: [] });
   seedStore.close();
 
   const workers = 4;
-  const incrementsPerWorker = 15; // 總計 60 筆跨進程真實併發提交
+  const incrementsPerWorker = 15; // 60 total real cross-process concurrent commits
   try {
     await Promise.all(
       Array.from({ length: workers }, (_, idx) => runChildWorker(dbPath, idx + 1, incrementsPerWorker)),

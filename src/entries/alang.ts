@@ -1,7 +1,7 @@
-// Subpath: "state-loop/alang" — 選配 A-Lang Ω Z3 規則包、CAS 記憶、Farkas 憑證與規則蒸餾
+// Subpath: "state-loop/alang" — Optional A-Lang Ω Z3 rule packs, CAS memory, Farkas certificates, and rule distillation
 export * from '../../generated/run_lifecycle.ts';
 export * from '../../generated/tool_firewall.ts';
-// 兩份產生檔都宣告 RuleResult（型別相同），需指定一份
+// Both generated files declare RuleResult (identical type); re-export explicitly from one.
 export type { RuleResult } from '../../generated/run_lifecycle.ts';
 export * from '../kernel/alang-pack.ts';
 export * from '../kernel/lesson-distiller.ts';

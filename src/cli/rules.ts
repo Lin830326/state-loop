@@ -5,9 +5,9 @@ import type { AlangSpecContent } from '../kernel/alang-pack.ts';
 import type { ApprovedRules, RulesReview } from '../mcp/approved-rules.ts';
 import { createStateLoopMcpServer } from '../mcp/server.ts';
 
-const VIA_LABEL = { first_load: '第一次載入時收下', update: '比對後更新', human: '人工核准' } as const;
+const VIA_LABEL = { first_load: 'accepted on first load', update: 'updated after diff', human: 'human approved' } as const;
 
-/** 規格檔可能是代理寫的：控制字元與雙向文字會讓畫面顯示的和實際內容不同，一律印成代碼 */
+/** Spec files may be written by agents: escape control and bidi characters so displayed text matches actual content. */
 export function visibleText(text: string): string {
   return text.replace(
     /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,
@@ -15,7 +15,7 @@ export function visibleText(text: string): string {
   );
 }
 
-/** 逐行比較，只留有改的地方和前後各 3 行；沒有不同回傳空陣列 */
+/** Line-by-line diff keeping only changed hunks with 3 lines of context; returns empty array if identical. */
 export function lineDiff(before: string, after: string): string[] {
   const a = before === '' ? [] : before.split('\n');
   const b = after === '' ? [] : after.split('\n');
@@ -31,7 +31,7 @@ export function lineDiff(before: string, after: string): string[] {
   if (x.length * y.length > 4_000_000) {
     marks.push(...x.map((l): [' ' | '-' | '+', string] => ['-', l]), ...y.map((l): [' ' | '-' | '+', string] => ['+', l]));
   } else {
-    // 最長共同子序列：same[i][j] 是 x[i..] 與 y[j..] 的共同行數
+    // Longest common subsequence: same[i][j] is the number of common lines between x[i..] and y[j..].
     const width = y.length + 1;
     const same = new Uint32Array((x.length + 1) * width);
     for (let i = x.length - 1; i >= 0; i -= 1) {
@@ -74,16 +74,16 @@ export function lineDiff(before: string, after: string): string[] {
 }
 
 const fileText = (file: AlangSpecContent['files'][number]): string =>
-  'text' in file ? file.text.replaceAll('\r\n', '\n') : `（二進位內容，base64）\n${file.base64}`;
+  'text' in file ? file.text.replaceAll('\r\n', '\n') : `(binary content, base64)\n${file.base64}`;
 
 function filesOf(rules: ApprovedRules | undefined): Map<string, string> {
   const out = new Map<string, string>();
   for (const [i, spec] of (rules?.specs ?? []).entries()) {
     for (const file of spec.content.files) {
       const text = fileText(file);
-      // 兩份規格可能用到同一個檔名而內容不同，漏列就等於沒給人看過
+      // Two specs may reference the same filename with different contents; list both so nothing is hidden from review.
       const taken = out.has(file.path) && out.get(file.path) !== text;
-      out.set(taken ? `${file.path}（第 ${i + 1} 份規格 ${spec.name}）` : file.path, text);
+      out.set(taken ? `${file.path} (spec #${i + 1} ${spec.name})` : file.path, text);
     }
   }
   return out;
@@ -91,13 +91,13 @@ function filesOf(rules: ApprovedRules | undefined): Map<string, string> {
 
 function settingsOf(rules: ApprovedRules | undefined): Map<string, string> {
   if (!rules) return new Map();
-  const alangSpecs = rules.config.alangSpecs.map((s) => (s.source ? { ...s, source: '（內容列在規格檔）' } : s));
+  const alangSpecs = rules.config.alangSpecs.map((s) => (s.source ? { ...s, source: '(content shown in spec files)' } : s));
   return new Map(
     Object.entries({ ...rules.config, alangSpecs }).map(([key, value]) => [key, JSON.stringify(value, null, 2)]),
   );
 }
 
-/** 核准過的規則改成磁碟上的規則，會改到哪些地方 */
+/** Compute what would change when switching from approved rules to the rules on disk. */
 export function describeRuleChanges(
   approved: ApprovedRules | undefined,
   proposed: ApprovedRules,
@@ -107,25 +107,25 @@ export function describeRuleChanges(
     for (const name of new Set([...before.keys(), ...after.keys()])) {
       const lines = lineDiff(before.get(name) ?? '', after.get(name) ?? '');
       if (lines.length === 0) continue;
-      const state = !before.has(name) ? '新增' : !after.has(name) ? '移除' : '修改';
-      out.push({ title: `${state}${kind} ${visibleText(name)}`, lines });
+      const state = !before.has(name) ? 'Added' : !after.has(name) ? 'Removed' : 'Modified';
+      out.push({ title: `${state} ${kind} ${visibleText(name)}`, lines });
     }
   };
-  compare('規格檔', filesOf(approved), filesOf(proposed));
-  compare('設定', settingsOf(approved), settingsOf(proposed));
+  compare('spec file', filesOf(approved), filesOf(proposed));
+  compare('setting', settingsOf(approved), settingsOf(proposed));
   return out;
 }
 
 function printStatus(review: RulesReview): void {
-  console.log(`工作區：${visibleText(review.workspaceDir)}`);
+  console.log(`Workspace: ${visibleText(review.workspaceDir)}`);
   if (review.approved) {
     const { seq, via, approvedBy, approvedAt } = review.approved.record;
-    console.log(`生效中：第 ${seq} 次核准（${VIA_LABEL[via]}），${visibleText(approvedBy)}，${approvedAt}`);
+    console.log(`Active: approval #${seq} (${VIA_LABEL[via]}), by ${visibleText(approvedBy)}, at ${approvedAt}`);
   } else if (!review.problem) {
-    console.log('還沒有核准紀錄：MCP 第一次載入時會收下目前的檔案。');
+    console.log('No approval record yet: MCP will accept the current files on first load.');
   }
-  if (review.problem) console.log(`無法載入：${review.problem}`);
-  if (review.proposedError) console.log(`磁碟上的規則沒有通過檢查：${visibleText(review.proposedError)}`);
+  if (review.problem) console.log(`Unable to load: ${review.problem}`);
+  if (review.proposedError) console.log(`On-disk rules failed validation: ${visibleText(review.proposedError)}`);
 }
 
 function defaultApprover(): string {
@@ -136,17 +136,17 @@ function defaultApprover(): string {
   }
 }
 
-/** `state-loop rules` 看目前生效的規則和差異；`state-loop rules approve` 由人在終端機核准。回傳結束代碼 */
+/** `state-loop rules` shows active rules and diff; `state-loop rules approve` lets a human approve in a TTY. Returns exit code. */
 export async function runRulesCommand(options: {
   approve: boolean;
   workspaceDir: string;
   approvedBy?: string;
-  /** 測試用；預設是目前的終端機 */
+  /** For testing; defaults to the current terminal. */
   terminal?: { input: NodeJS.ReadableStream & { isTTY?: boolean }; output: NodeJS.WritableStream & { isTTY?: boolean } };
 }): Promise<number> {
   const { input, output } = options.terminal ?? { input: process.stdin, output: process.stdout };
   if (options.approve && !(input.isTTY && output.isTTY)) {
-    console.error('[State-Loop] rules approve 只能由人在互動式終端機執行（輸入或輸出不可轉向）。');
+    console.error('[State-Loop] rules approve must be run by a human in an interactive terminal (stdin/stdout cannot be redirected).');
     return 2;
   }
   const server = createStateLoopMcpServer({ defaultWorkspaceDir: options.workspaceDir });
@@ -157,35 +157,35 @@ export async function runRulesCommand(options: {
     const titles = changes.map((c) => c.title);
     if (changes.length > 0) {
       const text = changes.map((c) => `${c.title}\n${c.lines.join('\n')}\n`).join('\n');
-      console.log(`\n磁碟上的規則${review.approved ? '和核准過的差異' : '內容'}：\n\n${text}`);
+      console.log(`\nOn-disk rules ${review.approved ? 'diff vs approved' : 'content'}:\n\n${text}`);
     }
-    if (changes.length === 0 && review.approved && review.proposed) console.log('磁碟上的規則和核准過的相同。');
+    if (changes.length === 0 && review.approved && review.proposed) console.log('On-disk rules match the approved rules.');
 
     if (!options.approve) {
       if (changes.length > 0 && review.approved) {
-        console.log('目前仍照核准過的規則執行。要改用磁碟上的規則，請執行 state-loop rules approve');
+        console.log('Still running with previously approved rules. To adopt on-disk rules, run: state-loop rules approve');
       }
       return review.problem ? 1 : 0;
     }
     if (!review.proposed) return 1;
     if (changes.length === 0 && review.approved) return 0;
 
-    // 內容很長時前面會捲出畫面，問之前再列一次改了哪些項目
-    console.log(`共 ${titles.length} 項變更：${titles.join('、')}\n`);
+    // Re-list changed items right before the prompt in case a long diff scrolled off screen.
+    console.log(`${titles.length} change(s): ${titles.join(', ')}\n`);
     const code = String(randomInt(1000, 10_000));
     const rl = createInterface({ input, output });
     const answer = await Promise.race([
-      rl.question(`核准後以上內容就會生效。輸入 ${code} 核准，直接按 Enter 取消：`),
-      // Ctrl+C 或輸入結束時 question() 不會有結果
+      rl.question(`These changes will take effect once approved. Enter ${code} to approve, or press Enter to cancel: `),
+      // question() never resolves on Ctrl+C or EOF
       new Promise<string>((done) => rl.once('close', () => done(''))),
     ]);
     rl.close();
     if (answer.trim() !== code) {
-      console.log('已取消，規則沒有變更。');
+      console.log('Cancelled; rules unchanged.');
       return 1;
     }
     const approval = await server.approveRules(review, options.approvedBy?.trim() || defaultApprover());
-    console.log(`已核准（第 ${approval.seq} 次）。執行中的 MCP 伺服器下一次呼叫就會改用新規則。`);
+    console.log(`Approved (#${approval.seq}). Running MCP servers will load the new rules on the next call.`);
     return 0;
   } finally {
     await server.closeAll();

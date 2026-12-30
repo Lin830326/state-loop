@@ -1,4 +1,4 @@
--- 由 state-loop 0.9.4 實際寫入（只含有資料的表）：信件類工具，以及執行中斷的一筆。用於升級測試，請勿手動修改
+-- Written by state-loop 0.9.4 (non-empty tables only): messaging tools and one interrupted execution. Used for upgrade tests; do not edit manually.
 CREATE TABLE kernel_outbox (
         effect_id TEXT PRIMARY KEY,
         idempotency_key TEXT NOT NULL,

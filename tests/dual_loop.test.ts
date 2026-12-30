@@ -37,7 +37,7 @@ const html = \`<!doctype html>
 writeFileSync(join(process.env.STATE_LOOP_OUTPUT_DIR, 'report.html'), html, 'utf8');
 `;
 
-test('雙循環引擎：冷啟動零範本 -> Promote Sample/Recipe -> /context 投影與跨租戶隔離 -> 0-Token Replay', async () => {
+test('dual-loop engine: cold start -> promote sample/recipe -> /context projection and cross-tenant isolation -> 0-token replay', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-dual-'));
   try {
     const sampleStore = new LiveSampleStore(join(tmpRoot, 'samples'));
@@ -77,13 +77,13 @@ test('雙循環引擎：冷啟動零範本 -> Promote Sample/Recipe -> /context 
       rlsScope: { department: 'construction' },
     };
 
-    // 1. 冷啟動檢查：/context/samples 與 /context/tools 不存在，只有極簡 SKILL.md
+    // 1. Cold-start check: /context/samples and /context/tools do not exist; only minimal SKILL.md is present
     let coldSamplesDirExists = true;
     let coldToolsDirExists = true;
     const run1 = await engine.runTask({
       adapter,
       actor: alphaUser,
-      goal: '冷啟動產出 2026-Q4 報表',
+      goal: 'Cold-start generate 2026-Q4 report',
       params: { period: '2026-Q4' },
       tokensUsed: 1500,
       executor: async ({ sandbox }) => {
@@ -101,9 +101,9 @@ test('雙循環引擎：冷啟動零範本 -> Promote Sample/Recipe -> /context 
     assert.equal(coldToolsDirExists, false);
     assert.equal(run1.lifecycle.state, 'staged_draft');
 
-    // 未 Commit 的 Draft 不能 Promote Sample / Recipe
+    // Uncommitted drafts cannot be promoted to Sample / Recipe
     await assert.rejects(
-      engine.promoteRunToSample(run1.runId, alphaUser, { title: '過早升格' }),
+      engine.promoteRunToSample(run1.runId, alphaUser, { title: 'Premature promotion' }),
       LifecycleGateError,
     );
     await assert.rejects(
@@ -114,25 +114,25 @@ test('雙循環引擎：冷啟動零範本 -> Promote Sample/Recipe -> /context 
       LifecycleGateError,
     );
 
-    // 2. Commit 後升格為活範本與 0-Token 配方
+    // 2. After commit, promote to live sample and 0-token recipe
     await engine.commitRun(run1.runId, adapter, alphaUser);
     const sample = await engine.promoteRunToSample(run1.runId, alphaUser, {
-      title: '標準工務季報',
+      title: 'Standard Engineering Quarterly Report',
       tags: ['construction', 'q4'],
     });
     const recipe = await engine.promoteRunToRecipe(run1.runId, alphaUser, {
       name: 'kpi_html_builder',
-      description: '自動組裝工務部離線 HTML 報表',
+      description: 'Auto-assemble offline HTML report for engineering dept',
       tags: ['html', 'kpi'],
     });
 
-    // 3. tenant-alpha 的下一個任務應在 /context/samples 與 /context/tools 看到沉澱物
+    // 3. tenant-alpha's next run should see promoted artifacts in /context/samples and /context/tools
     let alphaSamplesCount = 0;
     let alphaToolsFiles: string[] = [];
     await engine.runTask({
       adapter,
       actor: alphaUser,
-      goal: '確認活範本與工具箱已投影',
+      goal: 'Verify live samples and toolkits are projected',
       params: { period: '2027-Q1' },
       executor: async ({ sandbox }) => {
         const samplesDir = join(sandbox.contextDir, 'samples');
@@ -145,16 +145,16 @@ test('雙循環引擎：冷啟動零範本 -> Promote Sample/Recipe -> /context 
         await sandbox.runNodeScript(VALID_REPORT_SCRIPT, 'generate.mjs');
       },
     });
-    assert.ok(alphaSamplesCount >= 2); // sampleId 目錄 + INDEX.md
+    assert.ok(alphaSamplesCount >= 2); // sampleId directory + INDEX.md
     assert.ok(alphaToolsFiles.includes(recipe.toolFilename));
 
-    // 4. tenant-beta（不同租戶）不可看到 tenant-alpha 的活範本或工具
+    // 4. tenant-beta (different tenant) must not see tenant-alpha's samples or tools
     let betaSeesAlphaSamples = true;
     let betaSeesAlphaTools = true;
     await engine.runTask({
       adapter,
       actor: betaUser,
-      goal: '檢查跨租戶隔離',
+      goal: 'Verify cross-tenant isolation',
       params: { period: '2026-Q4' },
       executor: async ({ sandbox }) => {
         betaSeesAlphaSamples = existsSync(join(sandbox.contextDir, 'samples'));
@@ -166,7 +166,7 @@ test('雙循環引擎：冷啟動零範本 -> Promote Sample/Recipe -> /context 
     assert.equal(betaSeesAlphaSamples, false);
     assert.equal(betaSeesAlphaTools, false);
 
-    // 5. 重建新的 Store / Engine 實例（模擬重啟落盤），進行 0-Token Recipe Replay
+    // 5. Recreate Store / Engine instances (simulating restart) and perform 0-token recipe replay
     const reloadedSampleStore = new LiveSampleStore(join(tmpRoot, 'samples'));
     const reloadedRegistry = new RecipeRegistry(join(tmpRoot, 'recipes'));
     const reloadedEngine = new StateLoopEngine({

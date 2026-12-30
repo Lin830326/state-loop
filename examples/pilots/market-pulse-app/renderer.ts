@@ -10,19 +10,20 @@ function escapeHtml(text: string): string {
 }
 
 /**
- * 鮮價誌 FRESH LENS v2 — 日式精簡 2.5D 真實攝影行銷網站編譯器
+ * FRESH LENS v2 - Japanese Minimalist 2.5D Real-Photography Marketing Site Compiler
  *
- * 經由「複刻 → 理解 → 學習 → 應用」臨摹循環吸收台灣知名企業行銷官網（Newscan）與日式極簡 2.5D 設計系統：
- * - 以 6 張統一自然窗光的真實日系生鮮攝影取代冰冷抽象 3D 幾何柱
- * - 採日式「間（Ma）」和紙留白 ＋ 縱排漢字視覺錨點 ＋ 2.5D 三層視差景深（底層攝影 × 中層準星引線 × 頂層浮空價格字卡）
- * - 結合 GSAP ScrollTrigger 滾動轉場、原生 View Transitions API 字卡平滑切換與可中斷打字機小白解讀
+ * Synthesizes enterprise marketing site patterns (Newscan) and Japanese minimalist 2.5D craft
+ * via the Copy -> Understand -> Learn -> Apply apprenticeship loop:
+ * - Replaces cold abstract 3D columns with 6 natural-window-lit editorial fresh-food photos
+ * - Uses Japanese "Ma" washi whitespace + vertical typographic anchors + 3-layer 2.5D parallax depth
+ * - Combines GSAP ScrollTrigger transitions, native View Transitions API, and interruptible typewriter verdicts
  */
 export function renderMarketPulseHtml(state: MarketPulseState, revision: number): string {
   const safeDataJson = JSON.stringify({
     channels: state.channels,
     products: state.products.map((p) => ({
       ...p,
-      // CaMeL 防護：絕不把 untrusted 外部爬蟲原始備註渲染進公開前端
+      // CaMeL guard: never render untrusted external scraper notes into the public frontend
       scrapedFeedNote: undefined,
     })),
     seasonalEvents: state.seasonalEvents,
@@ -67,18 +68,18 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     .map(
       (ev, idx) => `
       <button type="button" class="month-chip" data-month="${ev.month}" aria-pressed="${idx === 7 ? 'true' : 'false'}">
-        <span class="num">${String(ev.month).padStart(2, '0')}月</span>
+        <span class="num">${escapeHtml(ev.label)}</span>
         <span class="month-delta num ${ev.deltaYoYPct > 0 ? 'is-up' : 'is-down'}">${ev.deltaYoYPct > 0 ? '+' : ''}${ev.deltaYoYPct}%</span>
       </button>`,
     )
     .join('\n');
 
   return `<!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(state.appName)} ${escapeHtml(state.appEnglish)} — 一拍就懂的五大通路買菜比價 App</title>
+  <title>${escapeHtml(state.appName)} — Five-Channel Grocery Price Lens App</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+TC:wght@400;500;600&family=Noto+Serif+TC:wght@600;700&display=swap" rel="stylesheet" />
@@ -131,7 +132,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       letter-spacing: 0.02em;
     }
 
-    /* 安靜的日式頂部導覽列（自然流，絕不遮擋內容） */
+    /* Quiet Japanese-style top navigation bar (natural flow, never obscures content) */
     .topbar {
       border-bottom: 1px solid var(--hairline);
       background: var(--bg);
@@ -204,7 +205,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     .savings-hud strong { color: var(--good); font-weight: 600; }
 
     /* ======================================================================
-       Chapter 1：日式精簡首屏 — 大幅留白 ＋ 縱排漢字 ＋ 2.5D 真實攝影鏡頭舞台
+       Chapter 1: Japanese Minimalist Hero - Whitespace + Vertical Stamp + 2.5D Photo Lens Stage
        ====================================================================== */
     .hero-section {
       padding: 56px 0 88px;
@@ -258,7 +259,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       user-select: none;
     }
 
-    /* 場景定位與對比基準控制列 */
+    /* Channel selector and comparison baseline ribbon */
     .control-ribbon {
       display: flex;
       justify-content: space-between;
@@ -308,7 +309,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       border-color: var(--accent);
     }
 
-    /* 主互動舞台：左 7（日式 2.5D 真實食材攝影觀景窗）＋ 右 5（彈出式漲跌診斷字卡） */
+    /* Main interactive stage: Left 7 (2.5D photo viewfinder) + Right 5 (pop-out price diagnosis card) */
     .scanner-grid {
       display: grid;
       grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
@@ -330,7 +331,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       perspective: 1100px;
       box-shadow: 0 18px 40px rgba(26, 31, 27, 0.08);
     }
-    /* Layer 0：真實雜誌攝影（2.5D 底層視差） */
+    /* Layer 0: Editorial photography (2.5D base parallax) */
     .stage-photo-layer {
       position: absolute;
       inset: -4%;
@@ -358,7 +359,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       pointer-events: none;
     }
 
-    /* Layer 1：細緻鏡頭對焦框 ＋ 掃描線 ＋ 食材精準座標針 */
+    /* Layer 1: Lens focus reticle + scan beam + ingredient coordinate pin */
     .reticle-corner {
       position: absolute;
       width: 22px;
@@ -398,7 +399,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       text-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
     }
 
-    /* Layer 2：2.5D 浮空景深標註（隨滑鼠錯層位移，產生立體書般的手感） */
+    /* Layer 2: 2.5D floating depth annotations (parallax shift on pointer move) */
     .stage-overlay-25d {
       position: absolute;
       inset: 0;
@@ -441,7 +442,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       box-shadow: 0 8px 20px rgba(22, 27, 23, 0.16);
     }
 
-    /* 左下角浮空 2.5D 即時價格浮卡（模擬手機鏡頭 AR 疊層） */
+    /* Bottom-left floating 2.5D live price card (simulates mobile AR lens overlay) */
     .floating-lens-card {
       position: absolute;
       left: 22px;
@@ -473,7 +474,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     .flc-title { font-size: 13px; font-weight: 600; color: var(--ink); }
     .flc-sub { font-size: 11px; color: var(--secondary); font-family: var(--font-mono); }
 
-    /* 真實縮圖貨架選單 */
+    /* Real thumbnail shelf selector */
     .shelf-row-head {
       display: flex;
       justify-content: space-between;
@@ -538,7 +539,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     .tile-name { font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .tile-cat { font-size: 11px; color: var(--muted); }
 
-    /* 右側彈出式漲跌分析字卡（View Transitions + 打字機） */
+    /* Right-side pop-out price analysis card (View Transitions + Typewriter) */
     .price-card {
       background: var(--surface);
       border: 1px solid var(--hairline-strong);
@@ -683,7 +684,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     .basket-toast { margin: 0; min-height: 20px; font-size: 13px; color: var(--good); font-weight: 500; }
 
     /* ======================================================================
-       Chapter 2：2.5D 滾動視差行銷故事帶（為什麼一年差一萬八）
+       Chapter 2: 2.5D Scroll Parallax Story Band (Why households overpay NT$18,600/yr)
        ====================================================================== */
     .story-section {
       padding: 96px 0;
@@ -753,7 +754,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     }
     .story-body p { margin: 0; font-size: 14px; color: var(--secondary); line-height: 1.7; }
 
-    /* Chapter 3 & 4：五通路攻略與季節波動儀 */
+    /* Chapter 3 & 4: Five-channel playbook and seasonal volatility meter */
     .chapter-section {
       padding: 88px 0;
       border-bottom: 1px solid var(--hairline);
@@ -872,7 +873,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     .event-index { font-family: var(--font-mono); font-size: 46px; font-weight: 600; line-height: 1; color: #7ae3aa; }
     .event-tip { margin: 0; font-size: 15px; line-height: 1.75; color: #d6e2d9; }
 
-    /* Chapter 5：防盤子互動挑戰 ＋ 行銷下載轉換收口 */
+    /* Chapter 5: Anti-overpay interactive challenge + app download CTA */
     .quiz-section { padding: 88px 0 64px; border-bottom: 1px solid var(--hairline); }
     .quiz-stage {
       background: var(--surface);
@@ -909,7 +910,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     .quiz-feedback p { margin: 0; font-size: 14px; line-height: 1.7; }
     .quiz-nav-row { margin-top: 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 
-    /* 行銷下載收口區 */
+    /* Marketing download CTA section */
     .cta-section { padding: 72px 0 96px; }
     .cta-box {
       background: var(--deep);
@@ -962,7 +963,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     }
     .waitlist-status { margin: 0; min-height: 20px; font-size: 13px; color: #7ae3aa; }
 
-    /* 完整五通路比價 Dialog */
+    /* Full five-channel comparison dialog */
     dialog.compare-dialog {
       width: min(580px, calc(100vw - 32px));
       padding: 28px;
@@ -1011,47 +1012,47 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
         <span class="brand-zh">${escapeHtml(state.appName)}</span>
         <span class="brand-en">${escapeHtml(state.appEnglish)}</span>
       </a>
-      <nav class="nav-group" aria-label="主導覽">
-        <a href="#scanner">實境試拍</a>
-        <a href="#story">省錢原理</a>
-        <a href="#channels">五大通路</a>
-        <a href="#quiz">防盤子測驗</a>
+      <nav class="nav-group" aria-label="Primary navigation">
+        <a href="#scanner">Live Lens</a>
+        <a href="#story">How It Saves</a>
+        <a href="#channels">Five Channels</a>
+        <a href="#quiz">Price Quiz</a>
         <div class="savings-hud" aria-live="polite">
-          <span>試算已省下</span>
+          <span>Est. Saved</span>
           <strong class="num" id="hud-savings">$0</strong>
         </div>
-        <a href="#download" class="nav-download">免費領取 App</a>
+        <a href="#download" class="nav-download">Get Free App</a>
       </nav>
     </div>
   </header>
 
   <main>
-    <!-- Chapter 1：日式精簡首屏 ＋ 2.5D 真實攝影觀景窗 ＋ 彈出式漲跌字卡 -->
+    <!-- Chapter 1: Minimalist Hero + 2.5D Photo Viewfinder + Pop-Out Price Card -->
     <section id="scanner" class="hero-section">
       <div class="container">
         <div class="hero-banner">
           <div>
             <div class="hero-kicker">
               <span class="kicker-line" aria-hidden="true"></span>
-              <span>${escapeHtml(state.versionLabel)} · 傳統市場 / 超市 / 大賣場 / COSTCO / 量販</span>
+              <span>${escapeHtml(state.versionLabel)} · WET MARKET / SUPERMARKET / HYPERMARKET / COSTCO / WHOLESALE</span>
             </div>
-            <h1 class="hero-title">買菜前對準一拍，<span class="accent-word">三秒看穿</span>貴了還是賺到</h1>
+            <h1 class="hero-title">Point your lens before you buy, <span class="accent-word">know in 3 seconds</span> if it is a deal</h1>
           </div>
           <p class="hero-sub">
-            同一顆高麗菜、同一盒溫體五花肉，不同大門價差可達兩成以上。站在貨架前打開鏡頭，自動比對去年同期、上一季與五大通路即時行情，讓買菜小白一眼做出最划算決定。
+            The same head of cabbage or pack of pork belly can swing by over 20% across doors. Open your camera at the shelf to compare YoY history, last quarter, and live prices across five retail channels at a glance.
           </p>
-          <div class="vertical-stamp" aria-hidden="true">今日鮮價觀測</div>
+          <div class="vertical-stamp" aria-hidden="true">DAILY FRESH INDEX</div>
         </div>
 
         <div class="control-ribbon">
-          <div class="ribbon-cluster" role="group" aria-label="選擇目前所在賣場通路">
-            <span class="ribbon-label">你現在人在</span>
+          <div class="ribbon-cluster" role="group" aria-label="Select current shopping channel">
+            <span class="ribbon-label">Shopping at</span>
             ${channelTabsHtml}
           </div>
-          <div class="ribbon-cluster" role="group" aria-label="選擇歷史比較基準">
-            <span class="ribbon-label">對比基準</span>
-            <button type="button" class="basis-btn" data-basis="yoy" aria-pressed="true">同比去年同期</button>
-            <button type="button" class="basis-btn" data-basis="qoq" aria-pressed="false">對比上季同期</button>
+          <div class="ribbon-cluster" role="group" aria-label="Select historical comparison baseline">
+            <span class="ribbon-label">Compare vs</span>
+            <button type="button" class="basis-btn" data-basis="yoy" aria-pressed="true">Last Year (YoY)</button>
+            <button type="button" class="basis-btn" data-basis="qoq" aria-pressed="false">Last Quarter (QoQ)</button>
           </div>
         </div>
 
@@ -1075,8 +1076,8 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
               <div class="scan-beam" id="scan-beam" aria-hidden="true"></div>
 
               <div class="lens-top-bar">
-                <span id="lens-loc-readout">LENS LOCKED · 社區生鮮超市</span>
-                <span id="lens-sku-caption">SKU VEG-014 · 2.5D 實境比價中</span>
+                <span id="lens-loc-readout">LENS LOCKED · Neighborhood Supermarket</span>
+                <span id="lens-sku-caption">SKU VEG-014 · 2.5D Live Price Check</span>
               </div>
 
               <div class="stage-overlay-25d" id="overlay-layer">
@@ -1089,18 +1090,18 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
                 <div class="floating-lens-card" id="floating-lens-card">
                   <span class="flc-badge is-good" id="flc-badge">-21.9%</span>
                   <div class="flc-copy">
-                    <span class="flc-title" id="flc-title">高山高麗菜 · 超市 $82</span>
-                    <span class="flc-sub" id="flc-sub">比去年同期省 $23 · 全通路最低 $59</span>
+                    <span class="flc-title" id="flc-title">High-Mountain Cabbage · Supermarket $82</span>
+                    <span class="flc-sub" id="flc-sub">Save $23 vs YoY · Channel floor $59</span>
                   </div>
                 </div>
               </div>
             </div>
 
             <div class="shelf-row-head">
-              <span>點選真實貨架食材，體驗開鏡頭即時抓價</span>
-              <button type="button" class="scan-next-btn" id="scan-next-btn">掃描下一樣食材</button>
+              <span>Tap any shelf item to try live lens price detection</span>
+              <button type="button" class="scan-next-btn" id="scan-next-btn">Scan Next Item</button>
             </div>
-            <div class="shelf-grid" role="group" aria-label="選擇貨架食材進行實境試拍">
+            <div class="shelf-grid" role="group" aria-label="Select shelf item for live lens scan">
               ${shelfItemsHtml}
             </div>
           </div>
@@ -1109,9 +1110,9 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
             <div>
               <div class="card-top">
                 <div>
-                  <span class="mono-meta" id="card-sku">VEG-014 · 當季葉菜</span>
-                  <h2 class="card-title" id="card-name">高山高麗菜</h2>
-                  <span class="mono-meta" id="card-unit">標準計價單位：每顆（約 1.2kg）</span>
+                  <span class="mono-meta" id="card-sku">VEG-014 · Seasonal Greens</span>
+                  <h2 class="card-title" id="card-name">High-Mountain Cabbage</h2>
+                  <span class="mono-meta" id="card-unit">Standard unit: per head (~1.2kg)</span>
                 </div>
                 <span class="verdict-pill is-good" id="card-delta-pill">-21.9%</span>
               </div>
@@ -1119,26 +1120,26 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
               <div class="price-hero-row" style="margin-top:16px">
                 <div class="big-price" id="card-price">$82</div>
                 <div class="price-compare-meta">
-                  <span id="card-baseline-label">去年同期均價 <strong class="num">$105</strong></span>
-                  <span id="card-best-hint">全通路最低：量販批發 <strong class="num">$59</strong></span>
+                  <span id="card-baseline-label">Last Year Avg <strong class="num">$105</strong></span>
+                  <span id="card-best-hint">Lowest Channel: Wholesale <strong class="num">$59</strong></span>
                 </div>
               </div>
 
               <div class="typewriter-box" style="margin-top:16px">
-                <span class="tw-label">LIVE BUYER VERDICT · 買菜小白一句話建議</span>
+                <span class="tw-label">LIVE BUYER VERDICT · PLAIN-LANGUAGE ADVICE</span>
                 <p class="tw-text"><span id="typewriter-output"></span><span class="tw-cursor" aria-hidden="true"></span></p>
               </div>
 
               <div class="swap-strip" style="margin-top:12px">
-                <strong>聰明替代建議：</strong><span id="card-swap"></span>
+                <strong>Smart Swap: </strong><span id="card-swap"></span>
               </div>
             </div>
 
             <div>
-              <div class="mini-bars" id="mini-bars" aria-label="五大通路價格橫向對照"></div>
+              <div class="mini-bars" id="mini-bars" aria-label="Five-channel horizontal price comparison"></div>
               <div class="card-actions" style="margin-top:18px">
-                <button type="button" class="btn-basket" id="add-basket-btn">放進菜籃試算省多少</button>
-                <button type="button" class="btn-detail" id="open-compare-btn">五通路明細</button>
+                <button type="button" class="btn-basket" id="add-basket-btn">Add to Basket Savings</button>
+                <button type="button" class="btn-detail" id="open-compare-btn">All 5 Channels</button>
               </div>
               <p class="basket-toast" id="basket-toast" role="status" aria-live="polite"></p>
             </div>
@@ -1147,51 +1148,51 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       </div>
     </section>
 
-    <!-- Chapter 2：2.5D 滾動視差行銷故事帶 -->
+    <!-- Chapter 2: 2.5D Scroll Parallax Story Band -->
     <section id="story" class="story-section">
       <div class="container">
         <div class="story-banner reveal-block">
           <div>
-            <span class="mono-meta">WHY FRESH LENS · 為什麼買菜小白最容易多花冤枉錢</span>
+            <span class="mono-meta">WHY FRESH LENS · WHERE GROCERY BUDGETS QUIETLY LEAK</span>
             <div class="stat-hook num">NT$ 18,600</div>
             <p class="chapter-sub">
-              雙人小家庭一年在肉品與生鮮上的通路價差與季節買高成本。不用背菜價表，把鏡頭打開交給鮮價誌就好。
+              The annual cost a two-person household loses to cross-channel price spreads and seasonal peaks. Skip memorizing price sheets — just open the lens.
             </p>
           </div>
           <div class="story-cards">
             <article class="story-card reveal-card" data-audit-content>
               <div class="story-img-wrap">
-                <img src="./assets/hero-cabbage.jpg" alt="對準高麗菜掃描" class="story-img" loading="lazy" />
-                <span class="story-float-chip">01 · 對準一拍</span>
+                <img src="./assets/hero-cabbage.jpg" alt="Scanning cabbage on shelf" class="story-img" loading="lazy" />
+                <span class="story-float-chip">01 · Point &amp; Scan</span>
               </div>
               <div class="story-body">
                 <span class="mono-meta">STEP 01</span>
-                <h3>鏡頭辨識自動換算單位</h3>
-                <p>台斤、公克、大盒裝自動換算成同一基準，不再被賣場標價單位搞混。</p>
+                <h3>Auto Unit Normalization</h3>
+                <p>Converts catties, grams, and bulk trays into one clean unit so shelf labels never confuse you.</p>
               </div>
             </article>
 
             <article class="story-card reveal-card" data-audit-content>
               <div class="story-img-wrap">
-                <img src="./assets/item-salmon.jpg" alt="挪威鮭魚菲力紅綠燈警示" class="story-img" loading="lazy" />
-                <span class="story-float-chip">02 · 紅綠燈對照</span>
+                <img src="./assets/item-salmon.jpg" alt="Norwegian salmon fillet traffic-light alert" class="story-img" loading="lazy" />
+                <span class="story-float-chip">02 · Traffic Light</span>
               </div>
               <div class="story-body">
                 <span class="mono-meta">STEP 02</span>
-                <h3>秒看同比去年與上季漲跌</h3>
-                <p>綠燈甜蜜點直接拿、紅燈短期偏貴立刻跳出高 CP 值替代食材。</p>
+                <h3>Instant YoY &amp; QoQ Readout</h3>
+                <p>Green means seasonal sweet spot; red flags short-term spikes and suggests high-value swaps.</p>
               </div>
             </article>
 
             <article class="story-card reveal-card" data-audit-content>
               <div class="story-img-wrap">
-                <img src="./assets/item-beef.jpg" alt="美國無骨牛小排通路價差" class="story-img" loading="lazy" />
-                <span class="story-float-chip">03 · 選對大門</span>
+                <img src="./assets/item-beef.jpg" alt="US boneless short rib channel spread" class="story-img" loading="lazy" />
+                <span class="story-float-chip">03 · Pick the Door</span>
               </div>
               <div class="story-body">
                 <span class="mono-meta">STEP 03</span>
-                <h3>橫向對比五大通路地板價</h3>
-                <p>一眼看清這塊牛小排該在超市買小盒，還是週末去 Costco 一次省近百元。</p>
+                <h3>Five-Channel Floor Benchmark</h3>
+                <p>See instantly whether to grab a small supermarket pack or save nearly NT$100 at Costco this weekend.</p>
               </div>
             </article>
           </div>
@@ -1199,40 +1200,40 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       </div>
     </section>
 
-    <!-- Chapter 3：五大通路攻略 -->
+    <!-- Chapter 3: Five-Channel Playbook -->
     <section id="channels" class="chapter-section">
       <div class="container">
         <div class="chapter-head reveal-block">
           <div>
             <span class="mono-meta">CHAPTER 03 · FIVE-CHANNEL PLAYBOOK</span>
-            <h2 class="chapter-title">五大通路怎麼挑，點一張字卡馬上懂</h2>
+            <h2 class="chapter-title">Master All Five Channels with One Tap</h2>
           </div>
           <p class="chapter-sub">
-            點擊任意通路卡片，平滑展開該通路最強品類、小白雷區與最佳採買時段。
+            Select any retail channel card to reveal its strongest categories, beginner pitfalls, and best shopping hours.
           </p>
         </div>
 
-        <div class="channel-cards-grid" role="group" aria-label="選擇通路檢視攻略">
+        <div class="channel-cards-grid" role="group" aria-label="Select channel to view playbook">
           ${channelCardsHtml}
         </div>
 
         <div class="channel-drawer reveal-block" id="channel-drawer" data-audit-content>
           <div>
             <span class="mono-meta" id="drawer-code">CHANNEL PLAYBOOK</span>
-            <h3 class="drawer-title" id="drawer-name">傳統早市</h3>
+            <h3 class="drawer-title" id="drawer-name">Traditional Morning Market</h3>
             <p class="chapter-sub" id="drawer-spread"></p>
           </div>
           <div class="drawer-grid">
             <div class="drawer-cell">
-              <h4>最划算主場品類</h4>
+              <h4>Best Value Categories</h4>
               <p id="drawer-best"></p>
             </div>
             <div class="drawer-cell">
-              <h4>小白常見雷區</h4>
+              <h4>Common Pitfalls</h4>
               <p id="drawer-watch"></p>
             </div>
             <div class="drawer-cell">
-              <h4>最佳採買時段</h4>
+              <h4>Prime Shopping Window</h4>
               <p id="drawer-time"></p>
             </div>
           </div>
@@ -1240,33 +1241,33 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       </div>
     </section>
 
-    <!-- Chapter 4：12 個月季節菜價波動儀 -->
+    <!-- Chapter 4: 12-Month Seasonal Price Pulse -->
     <section id="seasonal" class="chapter-section">
       <div class="container">
         <div class="chapter-head reveal-block">
           <div>
             <span class="mono-meta">CHAPTER 04 · 12-MONTH SEASONAL PULSE</span>
-            <h2 class="chapter-title">摸透一年 12 個月菜價起伏，颱風季照樣省</h2>
+            <h2 class="chapter-title">Track All 12 Months and Beat Typhoon Spikes</h2>
           </div>
           <p class="chapter-sub">
-            點擊下方任意月份節點，即時切換當月物價指數、同比去年漲跌與當季買菜求生策略。
+            Click any month node below to inspect the composite price index, YoY change, and seasonal buying strategy.
           </p>
         </div>
 
         <div class="seasonal-layout reveal-block">
           <div class="chart-box">
-            <svg id="seasonal-svg" viewBox="0 0 720 230" role="img" aria-label="全年 12 個月生鮮物價指數波動曲線"></svg>
-            <div class="month-strip" role="group" aria-label="選擇月份檢視季節行情">
+            <svg id="seasonal-svg" viewBox="0 0 720 230" role="img" aria-label="12-month fresh produce composite price index curve"></svg>
+            <div class="month-strip" role="group" aria-label="Select month to inspect seasonal pricing">
               ${monthButtonsHtml}
             </div>
           </div>
 
           <aside class="event-spotlight" id="event-spotlight" data-audit-content>
             <div>
-              <span class="mono-meta" style="color:#9ab0a0" id="event-month-tag">MONTH 08 · 季節行情</span>
-              <h3 id="event-headline">年度菜價最高峰</h3>
+              <span class="mono-meta" style="color:#9ab0a0" id="event-month-tag">MONTH 08 · SEASONAL PULSE</span>
+              <h3 id="event-headline">Annual Produce Price Peak</h3>
               <div class="event-index" id="event-index">138</div>
-              <span class="mono-meta" style="color:#b7c8bc" id="event-yoy">菜價綜合指數（基準 100 · YoY +31%）</span>
+              <span class="mono-meta" style="color:#b7c8bc" id="event-yoy">Composite Price Index (Base 100 · YoY +31%)</span>
             </div>
             <p class="event-tip" id="event-tip"></p>
           </aside>
@@ -1274,18 +1275,18 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       </div>
     </section>
 
-    <!-- Chapter 5：防盤子 30 秒挑戰小遊戲 -->
+    <!-- Chapter 5: 30-Second Smart Shopper Quiz -->
     <section id="quiz" class="quiz-section">
       <div class="container">
         <div class="quiz-stage reveal-block" data-audit-content>
           <div>
             <span class="mono-meta">CHAPTER 05 · INTERACTIVE CHALLENGE</span>
-            <h2 class="chapter-title">30 秒防盤子實戰測驗</h2>
+            <h2 class="chapter-title">30-Second Smart Shopper Quiz</h2>
             <p class="chapter-sub" style="margin-top:12px">
-              模擬你站在賣場貨架前打開鏡頭的那一秒——憑直覺做選擇，立刻揭曉去年同期價差與你的採買段位。
+              Step up to the chiller and test your instincts — make a call and see the real YoY spread plus your buyer rank.
             </p>
             <p class="mono-meta" style="margin-top:20px">
-              目前戰績：<strong class="num" style="color:var(--ink)" id="quiz-score-label">0 / 3 題答對</strong>
+              Current Score: <strong class="num" style="color:var(--ink)" id="quiz-score-label">0 / 3 correct</strong>
             </p>
           </div>
 
@@ -1295,37 +1296,37 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
               <div class="quiz-pip" id="pip-1"></div>
               <div class="quiz-pip" id="pip-2"></div>
             </div>
-            <span class="mono-meta" id="quiz-counter">情境題 01 / 03 · 社區超市</span>
+            <span class="mono-meta" id="quiz-counter">SCENARIO 01 / 03 · Supermarket</span>
             <h3 class="quiz-scenario" id="quiz-scenario"></h3>
 
-            <div class="quiz-options" role="group" aria-label="選擇你的採買判斷">
-              <button type="button" class="quiz-opt-btn" data-answer="buy">立刻放進菜籃</button>
-              <button type="button" class="quiz-opt-btn" data-answer="wait">太貴先忍住別買</button>
-              <button type="button" class="quiz-opt-btn" data-answer="switch">換去別的通路買</button>
+            <div class="quiz-options" role="group" aria-label="Choose your buying decision">
+              <button type="button" class="quiz-opt-btn" data-answer="buy">Buy It Now</button>
+              <button type="button" class="quiz-opt-btn" data-answer="wait">Too Pricey, Skip</button>
+              <button type="button" class="quiz-opt-btn" data-answer="switch">Switch Channel</button>
             </div>
 
             <div class="quiz-feedback" aria-live="polite">
-              <p id="quiz-feedback-text">選擇一個判斷，鏡頭系統會立刻為你揭曉去年同期價差。</p>
+              <p id="quiz-feedback-text">Pick a decision and the lens will reveal the year-over-year price spread.</p>
             </div>
 
             <div class="quiz-nav-row">
-              <span class="mono-meta" id="quiz-rank-text">完成三題即可解鎖採買段位</span>
-              <button type="button" class="btn-detail" id="quiz-next-btn">下一題情境</button>
+              <span class="mono-meta" id="quiz-rank-text">Finish all 3 scenarios to unlock your buyer rank</span>
+              <button type="button" class="btn-detail" id="quiz-next-btn">Next Scenario</button>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Chapter 6：行銷下載轉換區 -->
+    <!-- Chapter 6: Early Access CTA -->
     <section id="download" class="cta-section">
       <div class="container">
         <div class="cta-box reveal-block">
           <div>
-            <span class="mono-meta" style="color:#9ab0a0">EARLY ACCESS · iOS / ANDROID 免費搶先版</span>
-            <h2>下次走進超市前，先把鏡頭準備好</h2>
+            <span class="mono-meta" style="color:#9ab0a0">EARLY ACCESS · FREE iOS / ANDROID PREVIEW</span>
+            <h2>Have Your Lens Ready Before Your Next Grocery Run</h2>
             <p>
-              留下 Email 立即領取鮮價誌搶先體驗下載連結，並免費取得《台灣五大通路四季省錢採買月曆》電子手冊。
+              Leave your email for instant early-access download links plus the free Seasonal Five-Channel Savings Calendar guide.
             </p>
           </div>
           <form class="waitlist-form" id="waitlist-form">
@@ -1334,11 +1335,11 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
                 type="email"
                 id="waitlist-email"
                 class="waitlist-input"
-                placeholder="輸入你的 Email（例如：lin@example.com）"
-                aria-label="輸入 Email 領取搶先體驗連結"
+                placeholder="Enter your email (e.g., alex@example.com)"
+                aria-label="Enter email for early-access link"
                 required
               />
-              <button type="submit" class="waitlist-submit">免費領取體驗</button>
+              <button type="submit" class="waitlist-submit">Get Early Access</button>
             </div>
             <p class="waitlist-status" id="waitlist-status" role="status" aria-live="polite"></p>
           </form>
@@ -1351,16 +1352,16 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
     <div class="dialog-top">
       <div>
         <span class="mono-meta" id="dlg-sku">SKU</span>
-        <h3 id="dlg-title">五通路完整比價表</h3>
+        <h3 id="dlg-title">Five-Channel Price Comparison</h3>
       </div>
-      <button type="button" class="btn-detail" id="dlg-close" style="height:34px">關閉</button>
+      <button type="button" class="btn-detail" id="dlg-close" style="height:34px">Close</button>
     </div>
     <table class="dialog-table">
       <thead>
         <tr>
-          <th>通路名稱</th>
-          <th>特性備註</th>
-          <th>換算單價</th>
+          <th>Channel</th>
+          <th>Highlight</th>
+          <th>Unit Price</th>
         </tr>
       </thead>
       <tbody id="dlg-tbody"></tbody>
@@ -1369,7 +1370,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
 
   <footer>
     <div class="container footer-inner">
-      <span>${escapeHtml(state.appName)} ${escapeHtml(state.appEnglish)} · 五大通路肉品菜價鏡頭分析 App</span>
+      <span>${escapeHtml(state.appName)} · Five-Channel Fresh Price Lens App</span>
       <span class="mono-meta">State-Loop v0.5.0 · Apprenticeship (Newscan / S5-Style / 2.5D Craft) · Rev.${revision}</span>
     </div>
   </footer>
@@ -1417,7 +1418,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       }
 
       // ----------------------------------------------------------------------
-      // 日式 2.5D 多圖層視差景深互動（底層真實食材攝影 vs 頂層懸浮價格字卡錯層位移）
+      // 2.5D multi-layer parallax depth interaction (base photo vs floating price card)
       // ----------------------------------------------------------------------
       const stage25d = document.getElementById('stage-25d');
       const photoLayer = document.getElementById('photo-layer');
@@ -1473,7 +1474,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
         const bestIdx = pricesArr.indexOf(minP);
         const bestChan = DATA.channels[bestIdx];
 
-        // 更新 2.5D 真實攝影與浮空座標針
+        // Update 2.5D photography and floating coordinate pin
         const imgEl = document.getElementById('active-food-img');
         if (imgEl.getAttribute('src') !== prod.imagePath) {
           imgEl.setAttribute('src', prod.imagePath);
@@ -1485,7 +1486,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
         document.getElementById('hotspot-tag').textContent = prod.hotspot.tag;
 
         document.getElementById('lens-loc-readout').textContent = 'LENS LOCKED · ' + chan.name;
-        document.getElementById('lens-sku-caption').textContent = 'SKU ' + prod.skuCode + ' · 2.5D 實境比價中';
+        document.getElementById('lens-sku-caption').textContent = 'SKU ' + prod.skuCode + ' · 2.5D Live Price Check';
 
         const isGood = deltaPct <= 3;
         const flcBadge = document.getElementById('flc-badge');
@@ -1494,13 +1495,13 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
         document.getElementById('flc-title').textContent =
           prod.name + ' · ' + chan.shortName + ' $' + currPrice;
         document.getElementById('flc-sub').textContent =
-          (diffDollar >= 0 ? '比基準省 $' + diffDollar : '比基準貴 $' + Math.abs(diffDollar)) +
-          ' · 最低 ' + bestChan.shortName + ' $' + minP;
+          (diffDollar >= 0 ? 'Save $' + diffDollar + ' vs base' : '+$' + Math.abs(diffDollar) + ' vs base') +
+          ' · Best: ' + bestChan.shortName + ' $' + minP;
 
-        // 更新右側漲跌分析字卡
+        // Update right-side price analysis card
         document.getElementById('card-sku').textContent = prod.skuCode + ' · ' + prod.categoryLabel;
         document.getElementById('card-name').textContent = prod.name;
-        document.getElementById('card-unit').textContent = '標準計價單位：' + prod.unit;
+        document.getElementById('card-unit').textContent = 'Standard unit: ' + prod.unit;
 
         const pill = document.getElementById('card-delta-pill');
         pill.className = 'verdict-pill ' + (isGood ? 'is-good' : 'is-warn');
@@ -1523,10 +1524,10 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
         displayedPrice = currPrice;
 
         document.getElementById('card-baseline-label').innerHTML =
-          (activeBasis === 'yoy' ? '去年同期均價 ' : '上一季同期均價 ') +
+          (activeBasis === 'yoy' ? 'Last Year Avg ' : 'Last Quarter Avg ') +
           '<strong class="num">$' + basePrice + '</strong>';
         document.getElementById('card-best-hint').innerHTML =
-          '全通路最低：' + bestChan.shortName + ' <strong class="num">$' + minP + '</strong>';
+          'Lowest Channel: ' + bestChan.shortName + ' <strong class="num">$' + minP + '</strong>';
 
         runTypewriter(document.getElementById('typewriter-output'), prod.rookieVerdict);
         document.getElementById('card-swap').textContent = prod.smartSwap;
@@ -1590,14 +1591,14 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
         totalSaved += saved;
         document.getElementById('hud-savings').textContent = '$' + totalSaved;
         document.getElementById('basket-toast').textContent =
-          '已加入「' + prod.name + '」菜籃試算，選對通路預估省下 $' + saved + '。';
+          'Added "' + prod.name + '" to basket — choosing the right channel saves est. $' + saved + '.';
       });
 
       const dlg = document.getElementById('compare-dialog');
       document.getElementById('open-compare-btn').addEventListener('click', () => {
         const prod = DATA.products.find((p) => p.id === activeProductId);
         document.getElementById('dlg-sku').textContent = prod.skuCode + ' · ' + prod.unit;
-        document.getElementById('dlg-title').textContent = prod.name + ' — 五大通路即時比價';
+        document.getElementById('dlg-title').textContent = prod.name + ' — Five-Channel Live Prices';
         document.getElementById('dlg-tbody').innerHTML = DATA.channels
           .map((c) => {
             const p = prod.channelPrices[c.id];
@@ -1608,7 +1609,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       });
       document.getElementById('dlg-close').addEventListener('click', () => dlg.close());
 
-      // Chapter 3：五大通路攻略字卡
+      // Chapter 3: Five-channel playbook cards
       function renderChannelDrawer(channelId) {
         const ch = DATA.channels.find((c) => c.id === channelId) || DATA.channels[0];
         document.querySelectorAll('.channel-card').forEach((btn) => {
@@ -1628,7 +1629,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       });
       renderChannelDrawer('traditional');
 
-      // Chapter 4：季節菜價曲線
+      // Chapter 4: Seasonal produce price curve
       let selectedMonth = 8;
       function drawSeasonalChart() {
         const svg = document.getElementById('seasonal-svg');
@@ -1664,16 +1665,16 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
 
         svg.innerHTML =
           '<line x1="' + padX + '" y1="' + baselineY + '" x2="' + (w - padX) + '" y2="' + baselineY + '" stroke="rgba(26,31,27,0.18)" stroke-dasharray="4 4" />' +
-          '<text x="' + padX + '" y="' + (baselineY - 6) + '" font-family="IBM Plex Mono, monospace" font-size="10" fill="#707972">基準線 100</text>' +
+          '<text x="' + padX + '" y="' + (baselineY - 6) + '" font-family="IBM Plex Mono, monospace" font-size="10" fill="#707972">Baseline 100</text>' +
           '<path id="seasonal-line" d="' + pathD + '" fill="none" stroke="#1a1f1b" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />' +
           dotsHtml;
 
         const ev = events.find((e) => e.month === selectedMonth) || events[7];
-        document.getElementById('event-month-tag').textContent = 'MONTH ' + String(ev.month).padStart(2, '0') + ' · 季節行情';
+        document.getElementById('event-month-tag').textContent = 'MONTH ' + String(ev.month).padStart(2, '0') + ' · SEASONAL PULSE';
         document.getElementById('event-headline').textContent = ev.headline;
         document.getElementById('event-index').textContent = String(ev.indexValue);
         document.getElementById('event-yoy').textContent =
-          '菜價綜合指數（基準 100 · 同比去年 ' + (ev.deltaYoYPct > 0 ? '+' : '') + ev.deltaYoYPct + '%）';
+          'Composite Price Index (Base 100 · YoY ' + (ev.deltaYoYPct > 0 ? '+' : '') + ev.deltaYoYPct + '%)';
         document.getElementById('event-tip').textContent = ev.tip;
 
         document.querySelectorAll('.month-chip').forEach((btn) => {
@@ -1688,7 +1689,7 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       });
       drawSeasonalChart();
 
-      // Chapter 5：防盤子 3 題互動測驗
+      // Chapter 5: 3-question interactive buyer quiz
       let quizIdx = 0;
       let quizCorrect = 0;
       let quizAnswered = false;
@@ -1696,12 +1697,12 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
         const item = DATA.quizItems[quizIdx];
         quizAnswered = false;
         document.getElementById('quiz-counter').textContent =
-          '情境題 0' + (quizIdx + 1) + ' / 0' + DATA.quizItems.length + ' · ' + item.channelName;
+          'SCENARIO 0' + (quizIdx + 1) + ' / 0' + DATA.quizItems.length + ' · ' + item.channelName;
         document.getElementById('quiz-scenario').textContent = item.scenario;
         document.getElementById('quiz-feedback-text').textContent =
-          '選擇一個判斷，鏡頭系統會立刻為你揭曉去年同期價差。';
+          'Pick a decision and the lens will reveal the year-over-year price spread.';
         document.getElementById('quiz-next-btn').textContent =
-          quizIdx === DATA.quizItems.length - 1 ? '重新開始測驗' : '下一題情境';
+          quizIdx === DATA.quizItems.length - 1 ? 'Restart Quiz' : 'Next Scenario';
 
         for (let i = 0; i < 3; i += 1) {
           const pip = document.getElementById('pip-' + i);
@@ -1720,17 +1721,17 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
             document.getElementById('hud-savings').textContent = '$' + totalSaved;
           }
           document.getElementById('quiz-score-label').textContent =
-            quizCorrect + ' / ' + DATA.quizItems.length + ' 題答對';
+            quizCorrect + ' / ' + DATA.quizItems.length + ' correct';
           document.getElementById('quiz-feedback-text').textContent =
-            (isRight ? '判斷正確！' : '差一點點！') + item.explanation;
+            (isRight ? 'Correct! ' : 'Almost! ') + item.explanation;
 
           if (quizIdx === DATA.quizItems.length - 1) {
             const rank =
               quizCorrect === 3
-                ? '段位解鎖：市場精算大師'
+                ? 'Rank Unlocked: Market Price Master'
                 : quizCorrect === 2
-                  ? '段位解鎖：懂買精明主婦／主夫'
-                  : '段位解鎖：買菜見習生（多開鏡頭少踩雷）';
+                  ? 'Rank Unlocked: Savvy Grocery Planner'
+                  : 'Rank Unlocked: Market Apprentice (keep scanning!)';
             document.getElementById('quiz-rank-text').textContent = rank;
           }
         });
@@ -1739,8 +1740,8 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
         if (quizIdx === DATA.quizItems.length - 1) {
           quizIdx = 0;
           quizCorrect = 0;
-          document.getElementById('quiz-score-label').textContent = '0 / 3 題答對';
-          document.getElementById('quiz-rank-text').textContent = '完成三題即可解鎖採買段位';
+          document.getElementById('quiz-score-label').textContent = '0 / 3 correct';
+          document.getElementById('quiz-rank-text').textContent = 'Finish all 3 scenarios to unlock your buyer rank';
         } else {
           quizIdx += 1;
         }
@@ -1748,18 +1749,18 @@ export function renderMarketPulseHtml(state: MarketPulseState, revision: number)
       });
       renderQuiz();
 
-      // Chapter 6：搶先下載表單回饋
+      // Chapter 6: Early-access waitlist form feedback
       document.getElementById('waitlist-form').addEventListener('submit', (e) => {
         e.preventDefault();
         const input = document.getElementById('waitlist-email');
         const val = input.value.trim();
         if (!val) return;
         document.getElementById('waitlist-status').textContent =
-          '已寄出搶先體驗邀請與四季採買月曆至 ' + val + '，期待陪你逛下一次市場。';
+          'Sent early-access invite and seasonal savings calendar to ' + val + '. Happy shopping!';
         input.value = '';
       });
 
-      // GSAP ScrollTrigger 滾動視差轉場
+      // GSAP ScrollTrigger scroll-parallax transitions
       if (window.gsap && window.ScrollTrigger) {
         window.gsap.registerPlugin(window.ScrollTrigger);
         document.querySelectorAll('.reveal-block').forEach((el) => {

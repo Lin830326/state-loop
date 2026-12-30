@@ -31,14 +31,14 @@ const EDITOR_ACTOR: ActorContext = {
   rlsScope: { department: 'construction' },
 };
 
-test('resolveSandboxSafePath：阻擋 .. 與絕對路徑跳脫沙盒', () => {
+test('resolveSandboxSafePath: blocks .. and absolute paths escaping sandbox', () => {
   const base = join(tmpdir(), 'sbx-path-guard');
   assert.ok(resolveSandboxSafePath(base, 'sub/file.txt').startsWith(base));
   assert.throws(() => resolveSandboxSafePath(base, '../escape.txt'));
   assert.throws(() => resolveSandboxSafePath(base, '/etc/passwd'));
 });
 
-test('開放沙盒接力模式（免 API Key）：openSandboxRun -> 外部寫檔 -> verifySandboxRun -> finalizeSandboxRun', async () => {
+test('open sandbox relay mode (no API key): openSandboxRun -> external write -> verifySandboxRun -> finalizeSandboxRun', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-open-sbx-'));
   const engine = new StateLoopEngine({
     workspaceDir: join(tmpRoot, 'sandboxes'),
@@ -50,20 +50,20 @@ test('開放沙盒接力模式（免 API Key）：openSandboxRun -> 外部寫檔
     const session = await engine.openSandboxRun({
       adapter,
       actor: EDITOR_ACTOR,
-      goal: '外部 AI 接力產出報表',
+      goal: 'External AI relay report generation',
       params: { period: '2026-Q4' },
     });
 
     assert.equal(session.run.lifecycle.state, 'running');
     assert.equal(engine.listOpenSandboxes('tenant-alpha').length, 1);
 
-    // 外部第 1 次寫入不合規 HTML，呼叫 verify 應失敗並保留在 running
+    // First external write produces non-compliant HTML; verify should fail and keep status running
     await writeFile(join(session.info.outputDir, 'report.html'), '<html><body>bad</body></html>', 'utf8');
     const badReport = await session.verify();
     assert.equal(badReport.ok, false);
     assert.equal(engine.getRun(session.runId)?.lifecycle.state, 'running');
 
-    // 外部寫入可重跑腳本並執行，產出正確 HTML 後收卷進 Draft
+    // External writes repeatable script and executes it; valid HTML finalizes into Draft
     await writeFile(join(session.info.workDir, 'generate.mjs'), VALID_REPORT_SCRIPT, 'utf8');
     await session.sandbox.runNodeScript(VALID_REPORT_SCRIPT, 'generate.mjs');
 
@@ -77,7 +77,7 @@ test('開放沙盒接力模式（免 API Key）：openSandboxRun -> 外部寫檔
   }
 });
 
-test('createCliBridgeExecutor：呼叫外部 CLI 指令並整合 verify-output 閉環', async () => {
+test('createCliBridgeExecutor: invokes external CLI command and integrates verify-output loop', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-cli-bridge-'));
   const externalToolPath = join(tmpRoot, 'external-cli.mjs');
   await writeFile(
@@ -100,7 +100,7 @@ test('createCliBridgeExecutor：呼叫外部 CLI 指令並整合 verify-output �
     const run = await engine.runTask({
       adapter,
       actor: EDITOR_ACTOR,
-      goal: '透過外部 CLI 執行產表',
+      goal: 'Generate report via external CLI',
       params: { period: '2026-Q4' },
       executor: createCliBridgeExecutor({
         command: process.execPath,
@@ -116,7 +116,7 @@ test('createCliBridgeExecutor：呼叫外部 CLI 指令並整合 verify-output �
   }
 });
 
-test('createOpenAICompatibleExecutor：模擬 Ollama/API tool-calling 迴圈、防路徑跳脫與 token 統計', async () => {
+test('createOpenAICompatibleExecutor: simulates Ollama/API tool-calling loop, path-escape protection, and token accounting', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-oai-exec-'));
   const engine = new StateLoopEngine({
     workspaceDir: join(tmpRoot, 'sandboxes'),
@@ -137,7 +137,7 @@ test('createOpenAICompatibleExecutor：模擬 Ollama/API tool-calling 迴圈、�
     }
 
     if (callIndex === 1) {
-      // 第 1 輪：試圖寫入唯讀 input 區（應被工具拒絕）＋ 寫入未合規 HTML 並呼叫 verify_output
+      // Turn 1: attempt to write read-only input dir (must be rejected) + write invalid HTML and call verify_output
       return new Response(
         JSON.stringify({
           usage: { total_tokens: 120 },
@@ -189,7 +189,7 @@ test('createOpenAICompatibleExecutor：模擬 Ollama/API tool-calling 迴圈、�
     }
 
     if (callIndex === 2) {
-      // 第 2 輪：寫入 /work/generate.mjs、執行 run_node 並驗證通過
+      // Turn 2: write /work/generate.mjs, run run_node, and pass verification
       return new Response(
         JSON.stringify({
           usage: { total_tokens: 230 },
@@ -236,7 +236,7 @@ test('createOpenAICompatibleExecutor：模擬 Ollama/API tool-calling 迴圈、�
       );
     }
 
-    // 第 3 輪：模型回報完成
+    // Turn 3: model reports completion
     return new Response(
       JSON.stringify({
         usage: { total_tokens: 50 },
@@ -244,7 +244,7 @@ test('createOpenAICompatibleExecutor：模擬 Ollama/API tool-calling 迴圈、�
           {
             message: {
               role: 'assistant',
-              content: '已完成報表產出並通過 verify_output。',
+              content: 'Report generated and passed verify_output.',
             },
           },
         ],
@@ -257,7 +257,7 @@ test('createOpenAICompatibleExecutor：模擬 Ollama/API tool-calling 迴圈、�
     const run = await engine.runTask({
       adapter,
       actor: EDITOR_ACTOR,
-      goal: '模擬本機 Ollama tool-calling 產表',
+      goal: 'Simulate local Ollama tool-calling report generation',
       params: { period: '2026-Q4' },
       executor: createOpenAICompatibleExecutor({
         baseUrl: 'http://127.0.0.1:11434/v1',

@@ -24,9 +24,9 @@ const BASE_LABEL: DualSecurityLabel = {
   ancestorSourceIds: [1],
 };
 
-test('Alpha-等價 AST 規範化與行為探針等價類：不同變數名與不同迴圈語法收斂為同一工具', async () => {
+test('Alpha-equivalent AST canonicalization and behavioral probe equivalence classes: renamed vars and different loops converge to same tool', async () => {
   const codeA = `(state, params) => state.orders.filter((x) => x.status === params.s).length`;
-  const codeB = `// 同構但變數全改名
+  const codeB = `// Isomorphic with all variables renamed
     (st, prm) => st.orders.filter((item) => item.status === prm.s).length`;
   const codeLoop = `(state, params) => {
     let count = 0;
@@ -36,11 +36,11 @@ test('Alpha-等價 AST 規範化與行為探針等價類：不同變數名與不
     return count;
   }`;
 
-  // 1. Alpha-等價：codeA 與 codeB 變數改名後 AST 雜湊完全一致
+  // 1. Alpha-equivalence: codeA and codeB produce identical AST hashes after variable renaming
   assert.equal(computeAlphaCanonicalHash(codeA), computeAlphaCanonicalHash(codeB));
   assert.notEqual(computeAlphaCanonicalHash(codeA), computeAlphaCanonicalHash(codeLoop));
 
-  // 2. 行為探針等價類：語法完全不同的 codeA 與 codeLoop 在探針集上產出相同 behavioralSignatureHash
+  // 2. Behavioral probe equivalence: syntactically distinct codeA and codeLoop produce identical behavioralSignatureHash on probes
   const probeCorpus = [
     {
       state: { orders: [{ status: 'pending' }, { status: 'paid' }, { status: 'pending' }] },
@@ -56,7 +56,7 @@ test('Alpha-等價 AST 規範化與行為探針等價類：不同變數名與不
   assert.equal(sigA.behavioralSignatureHash, sigLoop.behavioralSignatureHash);
   assert.equal(sigA.ioShapeSignature, sigLoop.ioShapeSignature);
 
-  // 3. ToolRegistry 跨任務獨立計數閘門：同一 Session 重複 5 次不晉升；跨 3 個不同 Session 與 Task 才轉 qualifying
+  // 3. ToolRegistry independent cross-task gate: 5 repeats in same session do not promote; 3 distinct sessions and tasks promote to qualifying
   const registry = new ToolRegistry({ minDistinctSessions: 3, minDistinctTasks: 3 });
 
   let lastToolId = '';
@@ -65,7 +65,7 @@ test('Alpha-等價 AST 規範化與行為探針等價類：不同變數名與不
       tenantId: 'tenant-alpha',
       domain: 'orders',
       name: 'count_by_status',
-      description: '依狀態統計訂單數',
+      description: 'Count orders by status',
       sovereigntyClass: 'class_a_formal',
       sourceCode: codeLoop,
       behavioralSignatureHash: sigLoop.behavioralSignatureHash,
@@ -81,12 +81,12 @@ test('Alpha-等價 AST 規範化與行為探針等價類：不同變數名與不
     assert.equal(res.tool.distinctSessionIds.length, 1);
   }
 
-  // 第 2 個獨立 Session / Task 用完全不同語法的 codeA，應歸併至同一個 toolId 並保留更精簡實作
+  // 2nd independent session/task using different syntax codeA should merge into the same toolId and keep the simpler implementation
   const res2 = registry.registerCandidateObservation({
     tenantId: 'tenant-alpha',
     domain: 'orders',
     name: 'count_by_status_v2',
-    description: '依狀態統計訂單數',
+    description: 'Count orders by status',
     sovereigntyClass: 'class_a_formal',
     sourceCode: codeA,
     behavioralSignatureHash: sigA.behavioralSignatureHash,
@@ -102,12 +102,12 @@ test('Alpha-等價 AST 規範化與行為探針等價類：不同變數名與不
   assert.equal(res2.tool.sourceCode, codeA);
   assert.equal(res2.tool.state, 'candidate');
 
-  // 第 3 個獨立 Session / Task 觸發 candidate -> qualifying
+  // 3rd independent session/task triggers candidate -> qualifying
   const res3 = registry.registerCandidateObservation({
     tenantId: 'tenant-alpha',
     domain: 'orders',
     name: 'count_by_status_v3',
-    description: '依狀態統計訂單數',
+    description: 'Count orders by status',
     sovereigntyClass: 'class_a_formal',
     sourceCode: codeB,
     behavioralSignatureHash: sigA.behavioralSignatureHash,
@@ -124,13 +124,13 @@ test('Alpha-等價 AST 規範化與行為探針等價類：不同變數名與不
   assert.equal(registry.listTools({ domain: 'orders' }).length, 1);
 });
 
-test('零常數記憶外洩閘門：候選工具寫死租戶機密常數直接隔離至 quarantined', () => {
+test('Zero-memorization leak gate: candidate tool hardcoding tenant secret literal is immediately quarantined', () => {
   const registry = new ToolRegistry();
   const res = registry.registerCandidateObservation({
     tenantId: 'tenant-alpha',
     domain: 'orders',
     name: 'leaky_tool',
-    description: '硬編碼機密 ID',
+    description: 'Hardcoded secret ID',
     sovereigntyClass: 'class_a_formal',
     sourceCode: `(state) => state.orders.filter((o) => o.owner === 'SECRET_TENANT_9981')`,
     behavioralSignatureHash: 'beh-leaky',
@@ -147,9 +147,9 @@ test('零常數記憶外洩閘門：候選工具寫死租戶機密常數直接�
   assert.equal(res.tool.state, 'quarantined');
 });
 
-test('混沌劇本 G & J2：Burnable Holdout zCDP 預算耗盡即鎖死銷毀，且強制因果時間分離輪換', () => {
+test('Chaos Scenarios G & J2: Burnable Holdout locks and burns when zCDP budget is exhausted and enforces causal time separation on rotation', () => {
   const pool = new BurnableHoldoutPool();
-  // sigma = 0.5 -> 每次查詢消耗 rho = 1 / (2 * 0.25) = 2.0；總預算 4.0 只允許查詢 2 次
+  // sigma = 0.5 -> each query consumes rho = 1 / (2 * 0.25) = 2.0; total budget 4.0 allows only 2 queries
   pool.registerEpoch({
     epochId: 'holdout-e1',
     domain: 'orders',
@@ -187,7 +187,7 @@ test('混沌劇本 G & J2：Burnable Holdout zCDP 預算耗盡即鎖死銷毀，
   assert.equal(pool.getEpoch('holdout-e1')?.status, 'burned');
   assert.equal(pool.getEpoch('holdout-e1')?.rhoBudgetRemaining, 0);
 
-  // 第 3 次查詢必須被硬阻斷
+  // 3rd query must be hard-blocked
   assert.throws(
     () =>
       pool.evaluateThresholdout({
@@ -201,7 +201,7 @@ test('混沌劇本 G & J2：Burnable Holdout zCDP 預算耗盡即鎖死銷毀，
     /HOLDOUT_EPOCH_BURNED/,
   );
 
-  // 嘗試用舊時間戳樣本輪換必須觸發 HOLDOUT_CAUSAL_LEAK
+  // Rotating with stale-timestamp samples must trigger HOLDOUT_CAUSAL_LEAK
   assert.throws(
     () =>
       pool.rotateEpoch('holdout-e1', {
@@ -217,7 +217,7 @@ test('混沌劇本 G & J2：Burnable Holdout zCDP 預算耗盡即鎖死銷毀，
     /HOLDOUT_CAUSAL_LEAK/,
   );
 
-  // 使用嚴格晚於 burnedAt 的未來因果後繼流量輪換成功
+  // Rotating with strictly post-burnedAt causal future traffic succeeds
   pool.rotateEpoch('holdout-e1', {
     epochId: 'holdout-e2',
     domain: 'orders',
@@ -231,13 +231,13 @@ test('混沌劇本 G & J2：Burnable Holdout zCDP 預算耗盡即鎖死銷毀，
   assert.equal(pool.getEpoch('holdout-e2')?.status, 'active');
 });
 
-test('混沌劇本 J3：e-Process 晉升、歸零式 CUSUM 無動量突變警報與模型代際補丁自動淘汰', () => {
+test('Chaos Scenario J3: e-Process promotion, zero-reset CUSUM momentum-free alarm, and automatic retirement on model epoch upgrade', () => {
   const registry = new ToolRegistry({ minDistinctSessions: 1, minDistinctTasks: 1 });
   const { tool } = registry.registerCandidateObservation({
     tenantId: 'tenant-alpha',
     domain: 'billing',
     name: 'check_invoice_gap',
-    description: '帳單差額診斷',
+    description: 'Billing variance diagnostics',
     sovereigntyClass: 'class_a_formal',
     sourceCode: `(state) => state.invoices.length`,
     behavioralSignatureHash: 'beh-inv',
@@ -250,7 +250,7 @@ test('混沌劇本 J3：e-Process 晉升、歸零式 CUSUM 無動量突變警報
   });
   assert.equal(tool.state, 'qualifying');
 
-  // 通過 Thresholdout 進入 canary_active
+  // Passes Thresholdout into canary_active
   registry.promoteToCanary(tool.toolId, {
     epochId: 'e1',
     passed: true,
@@ -260,7 +260,7 @@ test('混沌劇本 J3：e-Process 晉升、歸零式 CUSUM 無動量突變警報
   });
   assert.equal(registry.getTool(tool.toolId)?.state, 'canary_active');
 
-  // 1. e-Process 累積財富值跨越 1000 自動轉正為 active
+  // 1. e-Process wealth crossing 1000 automatically promotes to active
   let promoted = false;
   for (let i = 0; i < 15; i += 1) {
     const out = registry.recordOnlineOutcome(tool.toolId, { success: true, likelihoodRatio: 2.0 });
@@ -272,24 +272,24 @@ test('混沌劇本 J3：e-Process 晉升、歸零式 CUSUM 無動量突變警報
   assert.equal(promoted, true);
   assert.equal(registry.getTool(tool.toolId)?.state, 'active');
 
-  // 2. 連續 500 次成功後，CUSUM 統計量維持 0（絕不累積歷史動量）
+  // 2. After 500 consecutive successes, CUSUM statistic stays at 0 (no historical momentum)
   for (let i = 0; i < 500; i += 1) {
     registry.recordOnlineOutcome(tool.toolId, { success: true });
   }
   assert.equal(registry.getTool(tool.toolId)?.cusum.statistic, 0);
   assert.equal(registry.getTool(tool.toolId)?.state, 'active');
 
-  // 3. 業務突變開始連續失敗：CUSUM 應在 <= 15 筆失敗內立即警報並打回 probation
+  // 3. Sudden regression begins failing consecutively: CUSUM must alarm and demote to probation within <= 15 failures
   let failuresUntilAlarm = 0;
   for (let i = 1; i <= 15; i += 1) {
     const out = registry.recordOnlineOutcome(tool.toolId, { success: false });
     failuresUntilAlarm = i;
     if (out.transitionedTo === 'probation') break;
   }
-  assert.ok(failuresUntilAlarm <= 15, `預期 <= 15 筆內觸發 CUSUM，實際 ${failuresUntilAlarm}`);
+  assert.ok(failuresUntilAlarm <= 15, `expected CUSUM alarm within <= 15 failures, got ${failuresUntilAlarm}`);
   assert.equal(registry.getTool(tool.toolId)?.state, 'probation');
 
-  // 4. 先復原回 active，再模擬新模型世代上線 + 反事實消融顯示無增益 -> 自動淘汰為 superseded
+  // 4. Restore to active, then simulate new model epoch + counterfactual ablation showing no gain -> auto-retire to superseded
   registry.resolveProbation(tool.toolId, {
     passedRuleCheck: true,
     passRateDeltaBps: 350,

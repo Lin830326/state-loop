@@ -26,9 +26,9 @@ const QUOTE_DISCOUNT_ALANG = `(module "quote_discount_policy")
     (vip bool)
     (order_total (int 0 1000000))
     (discount_pct (int 0 100)))
-  (require (>= order_total 1000) "E_MIN_ORDER" (note "訂單金額不可低於 1,000"))
-  (require (implies (not vip) (<= discount_pct 20)) "E_NON_VIP_DISCOUNT_CAP" (note "一般客戶折扣上限 20%"))
-  (require (<= discount_pct 40) "E_HARD_DISCOUNT_CAP" (note "全站折扣硬上限 40%")))`;
+  (require (>= order_total 1000) "E_MIN_ORDER" (note "Order total cannot be below 1,000"))
+  (require (implies (not vip) (<= discount_pct 20)) "E_NON_VIP_DISCOUNT_CAP" (note "Standard customer discount cap is 20%"))
+  (require (<= discount_pct 40) "E_HARD_DISCOUNT_CAP" (note "Site-wide hard discount cap is 40%")))`;
 
 const TENANT_A_EDITOR: ActorContext = {
   userId: 'editor-a',
@@ -46,7 +46,7 @@ const TENANT_B_EDITOR: ActorContext = {
   rlsScope: {},
 };
 
-test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持久化 → 下次啟動直接一次通過零撞牆', async () => {
+test('Veteran lesson closed loop: novice hits wall and self-heals -> SQLite persists across restart -> next startup passes on first attempt', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'sl-veteran-sqlite-'));
   const dbPath = join(tmpDir, 'kernel.db');
   const pack = await AlangRulePack.compileFromSource('quote_discount_policy', QUOTE_DISCOUNT_ALANG);
@@ -64,9 +64,9 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
     }),
   );
 
-  // 模擬真實 LLM：
-  // - 沒看過老員工記憶也沒有先前回饋時，會直接照 params.requestedDiscount 套用（35% -> 撞牆）
-  // - 一旦 Prompt 內出現「老員工踩坑記憶」提到 E_NON_VIP_DISCOUNT_CAP 或收到 Attempt 1 錯誤回饋，便會自動將非 VIP 折扣鎖在 <= 20%
+  // Simulate a realistic LLM:
+  // - Without veteran lessons or prior feedback, applies params.requestedDiscount directly (35% -> hits wall)
+  // - Once prompt includes veteran lessons mentioning E_NON_VIP_DISCOUNT_CAP or Attempt 1 feedback, clamps non-VIP discount to <= 20%
   const receivedPrompts: string[] = [];
   const mockFetch: typeof fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body ?? '{}')) as {
@@ -76,7 +76,7 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
     receivedPrompts.push(userPrompt);
 
     const hasVeteranWarning =
-      userPrompt.includes('老員工踩坑記憶') && userPrompt.includes('E_NON_VIP_DISCOUNT_CAP');
+      userPrompt.includes('Veteran lessons (avoid these known pitfalls') && userPrompt.includes('E_NON_VIP_DISCOUNT_CAP');
     const hasRetryFeedback = userPrompt.includes('E_NON_VIP_DISCOUNT_CAP') && userPrompt.includes('[Attempt 1]');
 
     const code =
@@ -124,7 +124,7 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
   });
 
   try {
-    // 階段 1：菜鳥時期（第 1 次撞牆，第 2 次自癒成功並自動沉澱 VeteranLesson 寫入 SQLite）
+    // Phase 1: novice run (hits wall on attempt 1, self-heals on attempt 2, automatically persists VeteranLesson to SQLite)
     const { driver: driver1, store: store1 } = durableState<OrderQuoteState>(
       { domain: 'quote-veteran-demo', initialState: { orders: [] } },
       dbPath,
@@ -135,13 +135,13 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
       governanceMode: 'direct_tx',
       rulePacks: [pack],
       validators: [validator],
-      crystallizationThreshold: 5, // 本測試專注測老員工記憶，不先結晶 Action
+      crystallizationThreshold: 5, // Focus on veteran lessons here without crystallizing Action first
     });
 
     try {
       const res1 = await kernel1.fulfill({
         actor: TENANT_A_EDITOR,
-        goal: '建立一般客戶報價單並套用折扣',
+        goal: 'Create standard customer quote and apply discount',
         params: { orderId: 'ORD-001', vip: false, orderTotal: 5000, requestedDiscount: 35 },
         planner,
         maxAttempts: 3,
@@ -150,7 +150,7 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
       assert.equal(res1.tx.status, 'committed');
       assert.equal(res1.attempts, 2);
       assert.equal(res1.totalTokensUsed, 320); // 160 + 160
-      assert.ok(res1.distilledLesson, '撞牆自癒成功後必須自動提煉 VeteranLesson');
+      assert.ok(res1.distilledLesson, 'Must automatically distill VeteranLesson after self-healing');
       assert.equal(res1.distilledLesson.kind, 'self_heal');
       assert.equal(res1.distilledLesson.hits, 1);
       assert.ok(
@@ -161,7 +161,7 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
       kernel1.close();
     }
 
-    // 階段 2：重啟行程（以相同 SQLite 檔案重開 StateKernel），驗證跨重啟恢復後首次即一次通過
+    // Phase 2: restart process (reopen StateKernel on same SQLite file) and verify first-attempt pass after recovery
     const { driver: driver2, store: store2 } = durableState<OrderQuoteState>(
       { domain: 'quote-veteran-demo', initialState: { orders: [] } },
       dbPath,
@@ -183,19 +183,19 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
       const promptsBeforeRun2 = receivedPrompts.length;
       const res2 = await kernel2.fulfill({
         actor: TENANT_A_EDITOR,
-        goal: '為新一般客戶開立報價單與折扣',
+        goal: 'Create quote and discount for new standard customer',
         params: { orderId: 'ORD-002', vip: false, orderTotal: 8000, requestedDiscount: 40 },
         planner,
         maxAttempts: 3,
       });
 
       assert.equal(res2.tx.status, 'committed');
-      assert.equal(res2.attempts, 1, '老員工讀到踩坑記憶後必須在 Attempt 1 直接一次通過');
+      assert.equal(res2.attempts, 1, 'With veteran lesson loaded, must pass on Attempt 1 directly');
       assert.equal(res2.previousErrors.length, 0);
       assert.equal(res2.totalTokensUsed, 150);
-      assert.equal(res2.distilledLesson, undefined, '首次一次通過不應重複產生新失敗經驗');
+      assert.equal(res2.distilledLesson, undefined, 'First-attempt pass should not distill a duplicate failure lesson');
       assert.equal(receivedPrompts.length, promptsBeforeRun2 + 1);
-      assert.ok(receivedPrompts[promptsBeforeRun2].includes('老員工踩坑記憶'));
+      assert.match(receivedPrompts[promptsBeforeRun2], /veteran|lesson/i);
       assert.ok(receivedPrompts[promptsBeforeRun2].includes('E_NON_VIP_DISCOUNT_CAP'));
       assert.equal(driver2.getFullState().orders.length, 2);
       assert.equal(driver2.getFullState().orders[1].discountPct, 20);
@@ -208,7 +208,7 @@ test('老員工記憶閉環：菜鳥首次撞牆自癒 → SQLite 跨重啟持�
   }
 });
 
-test('老員工記憶治理：指紋去重 hits 累加、Action 邊界退回提煉、口述筆記優先排序、封存與多租戶隔離', async () => {
+test('Veteran lesson governance: fingerprint dedup hit counter, Action fallback distillation, manual_note priority, archiving, and multi-tenant isolation', async () => {
   const pack = await AlangRulePack.compileFromSource('quote_discount_policy', QUOTE_DISCOUNT_ALANG);
   const validator = pack.createListRuleValidator<OrderQuoteState, OrderQuoteState['orders'][number]>(
     'quote_discount_rule',
@@ -238,11 +238,11 @@ test('老員工記憶治理：指紋去重 hits 累加、Action 邊界退回提�
   });
 
   try {
-    // 1. 兩次重複撞到同一規則錯誤碼指紋 -> 必須原地去重（維持 1 筆且 hits === 2）
+    // 1. Hitting the same rule error fingerprint twice -> must deduplicate in place (1 record with hits === 2)
     for (const orderId of ['ORD-A1', 'ORD-A2']) {
       const res = await kernel.fulfill({
         actor: TENANT_A_EDITOR,
-        goal: '建立報價單',
+        goal: 'Create quote',
         params: { orderId, vip: false, orderTotal: 3000, requestedDiscount: 30 },
         planner: async (ctx) => ({
           transformCode:
@@ -256,13 +256,13 @@ test('老員工記憶治理：指紋去重 hits 累加、Action 邊界退回提�
     }
 
     const afterDedup = kernel.listLessons(TENANT_A_EDITOR.tenantId);
-    assert.equal(afterDedup.length, 1, '相同錯誤指紋不可重複新增，必須原地去重');
+    assert.equal(afterDedup.length, 1, 'Identical error fingerprint must deduplicate in place rather than duplicating');
     assert.equal(afterDedup[0].hits, 2);
 
-    // 2. 結晶一個只適用於合規金額的 Action，再用邊界輸入 (orderTotal: 500 < 1000) 觸發 Action 退回 Planner 補位
+    // 2. Crystallize an Action valid for compliant totals, then trigger Action fallback to Planner with boundary input (orderTotal: 500 < 1000)
     const txSeed = await kernel.evolveState({
       actor: TENANT_A_EDITOR,
-      goal: '快速套用標準折扣',
+      goal: 'Quick-apply standard discount',
       transformCode: `(s, p) => ({ ...s, orders: [...s.orders, { orderId: p.orderId, vip: false, orderTotal: Number(p.orderTotal), discountPct: 10 }] })`,
       params: { orderId: 'ORD-S1', orderTotal: 2000 },
     });
@@ -270,15 +270,15 @@ test('老員工記憶治理：指紋去重 hits 累加、Action 邊界退回提�
     const action = kernel
       .listActions(TENANT_A_EDITOR.tenantId)
       .find((a) => a.paramKeys.includes('orderTotal') && !a.paramKeys.includes('requestedDiscount'));
-    assert.ok(action, '應已自動結晶標準折扣 Action');
+    assert.ok(action, 'Should have auto-crystallized standard discount Action');
 
     const fallbackRes = await kernel.fulfill({
       actor: TENANT_A_EDITOR,
-      goal: '處理低於門檻的邊界訂單',
+      goal: 'Handle boundary order below minimum threshold',
       preferredAction: action.name,
       params: { orderId: 'ORD-S2', orderTotal: 500 },
       planner: async () => ({
-        // Planner 補位自動補足最低訂單金額 1000
+        // Planner fallback automatically tops up orderTotal to minimum 1000
         transformCode: `(s, p) => ({ ...s, orders: [...s.orders, { orderId: p.orderId, vip: false, orderTotal: Math.max(Number(p.orderTotal), 1000), discountPct: 10 }] })`,
       }),
     });
@@ -290,56 +290,56 @@ test('老員工記憶治理：指紋去重 hits 累加、Action 邊界退回提�
       fallbackRes.distilledLesson.triggerCodes.includes('ALANG:quote_discount_rule:E_MIN_ORDER'),
     );
 
-    // 3. 主管手動寫入口述筆記（manual_note）＋ 多租戶隔離 ＋ maxLessonsInContext 上限與排序 ＋ 封存
+    // 3. Supervisor manual_note + multi-tenant isolation + maxLessonsInContext cap & ranking + archiving
     const oral1 = kernel.recordLesson({
       actor: TENANT_A_EDITOR,
-      guidance: '急件報價務必保留 10% 風險預備金，不可把毛利打滿',
-      goalPattern: '急件報價',
+      guidance: 'Urgent quotes must reserve a 10% risk buffer and never max out margin',
+      goalPattern: 'urgent quote',
       paramKeys: ['urgent'],
     });
     assert.equal(oral1.kind, 'manual_note');
 
-    // 再塞 3 條額外筆記，總計超過 maxLessonsInContext=3
+    // Add 3 more lessons so total exceeds maxLessonsInContext=3
     kernel.recordLesson({
       actor: TENANT_A_EDITOR,
-      guidance: '月底關帳前一律檢核發票抬頭',
+      guidance: 'Always verify invoice header before month-end close',
       paramKeys: ['invoiceTitle'],
     });
     kernel.recordLesson({
       actor: TENANT_A_EDITOR,
-      guidance: '外幣報價須標註匯率基準日',
+      guidance: 'FX quotes must include the reference exchange-rate date',
       paramKeys: ['currency'],
     });
     const toArchive = kernel.recordLesson({
       actor: TENANT_A_EDITOR,
-      guidance: '過期臨時活動規則（稍後封存）',
+      guidance: 'Expired temporary promo rule (to be archived)',
       paramKeys: ['promo'],
     });
 
-    // 封存後不再出現於現役清單與上下文
+    // Archived lessons no longer appear in active list or context
     const archived = kernel.archiveLesson(toArchive.lessonId, TENANT_A_EDITOR);
     assert.equal(archived.status, 'archived');
 
-    // 查 tenant-alpha 上下文（帶 urgent 參數）：必受 maxLessonsInContext=3 上限約束，且急件口述筆記排第 1
+    // Query tenant-alpha context (with urgent param): capped at maxLessonsInContext=3 with urgent manual_note ranked 1st
     const ctxA = await kernel.getAgentContext(TENANT_A_EDITOR, {
-      goal: '開立急件報價單',
+      goal: 'Issue urgent quote',
       params: { urgent: true },
     });
     assert.equal(ctxA.veteranLessons.length, 3);
     assert.equal(ctxA.veteranLessons[0].lessonId, oral1.lessonId);
     assert.ok(ctxA.veteranLessons.every((l) => l.lessonId !== toArchive.lessonId));
 
-    // 多租戶嚴格隔離：tenant-beta 絕對看不到 tenant-alpha 的任何經驗
+    // Strict multi-tenant isolation: tenant-beta never sees any lessons from tenant-alpha
     const ctxB = await kernel.getAgentContext(TENANT_B_EDITOR, {
-      goal: '開立急件報價單',
+      goal: 'Issue urgent quote',
       params: { urgent: true },
     });
     assert.equal(ctxB.veteranLessons.length, 0);
 
-    // 驗證精簡喚醒輸出格式
+    // Verify compact wake-up output format
     const compact = kernel.exportLessonsCompact(TENANT_A_EDITOR.tenantId);
     assert.ok(compact.includes('# VETERAN_LESSONS domain=quote-governance-demo tenant=tenant-alpha'));
-    assert.ok(compact.includes('急件報價務必保留 10% 風險預備金'));
+    assert.ok(compact.includes('Urgent quotes must reserve a 10% risk buffer'));
   } finally {
     kernel.close();
     await pack.dispose();

@@ -36,7 +36,7 @@ export const DEFAULT_LEDGER_STATE: LedgerProjectState = {
   claims: [
     {
       itemId: 'EST-01',
-      description: '第一期基礎開挖估驗',
+      description: 'Phase 1 foundation excavation valuation',
       claimedAmount: 1000000,
       approvedAmount: 1000000,
       retentionAmount: 100000,
@@ -44,7 +44,7 @@ export const DEFAULT_LEDGER_STATE: LedgerProjectState = {
     },
     {
       itemId: 'EST-02',
-      description: '第二期結構體估驗',
+      description: 'Phase 2 structural frame valuation',
       claimedAmount: 1500000,
       approvedAmount: 1500000,
       retentionAmount: 150000,
@@ -59,7 +59,7 @@ export interface LedgerApprovalOptions {
   specPath?: string;
 }
 
-/** 依掛載的 A-Lang 規格產生請款核銷的確定性校驗器清單 */
+/** Build deterministic validators for claim approval from the loaded A-Lang spec. */
 export function buildLedgerValidators(
   rulePack: AlangRulePack,
 ): StateValidator<LedgerProjectState>[] {
@@ -86,7 +86,7 @@ export function buildLedgerValidators(
         for (const err of tr.errors) {
           issues.push({
             code: `ALANG:compute_net_payable:${err}`,
-            message: `請款項目 ${claim.itemId} 違反 A-Lang 實付公式：${err}`,
+            message: `Claim item ${claim.itemId} violates A-Lang net payable formula: ${err}`,
             severity: 'error',
             path: claim.itemId,
           });
@@ -97,7 +97,7 @@ export function buildLedgerValidators(
       if (claim.netPayable !== expectedNet) {
         issues.push({
           code: 'LEDGER_NET_PAYABLE_MISMATCH',
-          message: `請款項目 ${claim.itemId} 實付金額 (${claim.netPayable}) 與 A-Lang 計算結果 (${expectedNet}) 不符`,
+          message: `Claim item ${claim.itemId} net payable (${claim.netPayable}) does not match A-Lang result (${expectedNet})`,
           severity: 'error',
           path: claim.itemId,
         });
@@ -110,10 +110,10 @@ export function buildLedgerValidators(
 }
 
 /**
- * 軟體 B：工程估驗請款核銷（內嵌 StateKernel）。
- * - 治理模式：`approval_gate`（財務變動強制先 staged，經主管人工核准才 Commit）
- * - 規則層：由 `ledger_rules.al`（Z3 驗證）把關合約上限、保留款比例與實付不變量
- * - 結晶模式：`suggest`（觀察重複模式產生候選，須人工確認並過回歸測試才固化）
+ * App B: Construction Valuation & Claim Approval (embedded StateKernel).
+ * - Governance mode: `approval_gate` (financial changes are staged and require human approval before commit)
+ * - Rules layer: `ledger_rules.alang` (Z3-verified) enforces contract limits, retention ratio, and net-payable invariants
+ * - Crystallization mode: `suggest` (observes repeated patterns into candidates; requires human confirmation and regression pass)
  */
 export async function createLedgerApprovalKernel(
   initialState: LedgerProjectState = DEFAULT_LEDGER_STATE,
@@ -134,7 +134,7 @@ export async function createLedgerApprovalKernel(
     initialState,
     scopeFilter: (full, actor) => {
       if (full.tenantId !== actor.tenantId) {
-        throw new Error(`RLS 拒絕存取：租戶 ${actor.tenantId} 無權讀取專案 ${full.projectId}`);
+        throw new Error(`RLS access denied: tenant ${actor.tenantId} cannot read project ${full.projectId}`);
       }
       return full;
     },

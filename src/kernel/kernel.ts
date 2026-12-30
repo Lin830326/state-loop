@@ -168,12 +168,12 @@ interface VersionedEffectHandlerEntry {
   updatedAt: string;
 }
 
-/** 以持久化後的 JSON 形式比對狀態（忽略 undefined、鍵序） */
+/** Compare states in their persisted JSON form (ignoring undefined and key order) */
 function toJsonValue(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value ?? null));
 }
 
-/** 併發事務衝突：草稿所基於的基底版本已過期，必須先執行 Rebase */
+/** Concurrent transaction conflict: draft base version is stale and must be rebased first */
 export class StaleTransactionError extends Error {
   readonly code = 'TX_STALE_BASE_VERSION';
   readonly txId: string;
@@ -182,7 +182,7 @@ export class StaleTransactionError extends Error {
 
   constructor(txId: string, expectedBaseVersion: number, actualVersion: number, detail?: string) {
     super(
-      `事務 ${txId} 基底版本過期（${detail ?? `預期 v${expectedBaseVersion}，目前主狀態為 v${actualVersion}`}），請先執行 rebaseTransaction()`,
+      `Transaction ${txId} base version is stale (${detail ?? `expected v${expectedBaseVersion}, current state is v${actualVersion}`}); call rebaseTransaction() first`,
     );
     this.name = 'StaleTransactionError';
     this.txId = txId;
@@ -192,7 +192,7 @@ export class StaleTransactionError extends Error {
 }
 
 /**
- * 事務決策或回滾無法完成：code 為
+ * Transaction decision or rollback could not be completed; code is one of:
  * TX_NOT_STAGED / TX_ALREADY_DECIDED / TX_CONCURRENT_UPDATE / TX_COMMIT_IN_PROGRESS / TX_COMMIT_OUTCOME_UNKNOWN /
  * E_AGENT_APPROVAL_FORBIDDEN / E_ROLLBACK_UNRECORDED
  */
@@ -209,20 +209,20 @@ export class TransactionDecisionError extends Error {
 const isOutcomeUnknown = (err: unknown): boolean =>
   err instanceof TransactionDecisionError && err.code === 'TX_COMMIT_OUTCOME_UNKNOWN';
 
-/** 提交沒有收到結果時不可當成一般失敗：重試會把同一筆變更套用兩次 */
+/** Never treat an unknown commit outcome as a normal failure: retrying could apply the same change twice */
 function unknownOutcomeError(tx: KernelTransaction<unknown>, err: unknown): TransactionDecisionError {
   const reason = err instanceof Error ? err.message : String(err);
   return new TransactionDecisionError(
     'TX_COMMIT_OUTCOME_UNKNOWN',
-    `TX_COMMIT_OUTCOME_UNKNOWN: 事務 ${tx.txId} 開始提交後沒有收到結果，變更可能已經生效；請先核對目前狀態再重試：${reason}`,
+    `TX_COMMIT_OUTCOME_UNKNOWN: transaction ${tx.txId} started committing without returning a result; the change may already have taken effect. Check current state before retrying: ${reason}`,
     { cause: err },
   );
 }
 
-/** 提交佔用標記的租期（期間會自動續租） */
+/** Lease duration for a commit claim (auto-renewed while committing) */
 const COMMIT_CLAIM_MS = 60_000;
 
-/** A-Lang 自訂多關卡狀態機拒絕推進時拋出的錯誤 */
+/** Error thrown when an A-Lang custom multi-stage state machine denies a transition */
 export class FlowTransitionError extends Error {
   readonly code = 'ALANG_FLOW_TRANSITION_DENIED';
   readonly flowError: string;
@@ -230,7 +230,7 @@ export class FlowTransitionError extends Error {
 
   constructor(flowError: string, ruleErrors: string[] = [], hint = '') {
     const suffix = (ruleErrors.length > 0 ? ` (${ruleErrors.join(', ')})` : '') + hint;
-    super(`A-Lang 流程閘門拒絕推進：${flowError}${suffix}`);
+    super(`A-Lang flow gate denied transition: ${flowError}${suffix}`);
     this.name = 'FlowTransitionError';
     this.flowError = flowError;
     this.ruleErrors = ruleErrors;
@@ -246,70 +246,70 @@ export interface StateKernelOptions<TState = unknown> {
   crystallizationThreshold?: number;
   runtimeLimits?: RuntimeLimits;
   store?: KernelStore;
-  /** 若未提供 store 而指定 dbPath，將自動建立 SqliteKernelStore 實現跨重啟持久記憶 */
+  /** If store is omitted and dbPath is given, automatically creates a SqliteKernelStore for persistent memory across restarts */
   dbPath?: string;
   /**
-   * 允許 InMemoryStateDriver 搭配持久化儲存（預設 false）。僅適用單一行程且只想保存經驗／Action 的情境：
-   * 多行程併寫會靜默遺失已提交的變更。
+   * Allow InMemoryStateDriver with a persistent store (default: false). Only safe for single-process
+   * usage that only wants to persist lessons/actions; concurrent multi-process writes will silently lose commits.
    */
   allowVolatileState?: boolean;
-  /** governanceMode === 'alang_flow' 時必傳，定義自訂 .alang 流程與權限映射 */
+  /** Required when governanceMode === 'alang_flow'; defines the custom .alang flow and permission mapping */
   flowPolicy?: AlangFlowPolicy<TState>;
-  /** 萃取正式 Commit 後應寫入 Transactional Outbox 的外部副作用 */
+  /** Extracts external side effects to enqueue in the Transactional Outbox after a formal commit */
   effectExtractor?: EffectExtractor<TState>;
-  /** 五階認知安全格策略（預設嚴格阻斷未晉升之 untrusted / claim 輸入） */
+  /** 5-tier epistemic security lattice policy (defaults to blocking unpromoted untrusted / claim inputs) */
   epistemicPolicy?: KernelEpistemicPolicy;
-  /** 選配四腦區持久化 CAS 儲存目錄（供 evolveRulePacks 寫入 RFC-6962 透明稽核樹） */
+  /** Optional persistent CAS store directory (for evolveRulePacks to write RFC-6962 transparency audit trees) */
   casStoreDir?: string;
-  /** 是否在 fulfill() 撞牆自癒或 Action 邊界退回成功後自動提煉老員工踩坑經驗（預設 true） */
+  /** Auto-distill veteran lessons after fulfill() self-healing or action fallback succeeds (default: true) */
   autoDistillLessons?: boolean;
-  /** getAgentContext() 單次注入之老員工踩坑經驗上限（預設 5，設為 0 可停用注入） */
+  /** Max veteran lessons injected per getAgentContext() call (default: 5; set 0 to disable) */
   maxLessonsInContext?: number;
-  /** getAgentContext() 單次注入之無衝突職業技能包上限（預設 3） */
+  /** Max non-conflicting skill packs injected per getAgentContext() call (default: 3) */
   maxSkillsInContext?: number;
-  /** 唯讀工具跨任務晉升至 qualifying 所需之獨立 Session / Task 次數門檻（預設皆為 3） */
+  /** Distinct session/task thresholds required to promote read-only tools to qualifying (default: 3 each) */
   toolPromotionThreshold?: { minDistinctSessions?: number; minDistinctTasks?: number };
-  /** 欄位級雙重安全格標籤映射（供 runReadOnlyTool 與 getAgentContext CaMeL 淨化使用） */
+  /** Field-level dual security lattice label map (used by runReadOnlyTool and getAgentContext CaMeL sanitization) */
   fieldLabels?: FieldLabelMap;
-  /** 選配動態欄位安全標籤推導器（用於初始陣列為空時，於後續新增外部文字欄位時即時套用 CaMeL Vault 遮蔽） */
+  /** Optional dynamic field label resolver (applies CaMeL Vault masking as new external text fields appear in initially empty arrays) */
   fieldLabelsResolver?: (state: TState) => FieldLabelMap;
-  /** 金絲雀（canary_active）資產之確定性線上抽樣分流比例（0..1，預設 0.2，設為 0 停用分流） */
+  /** Deterministic online traffic split ratio for canary_active assets (0..1, default: 0.2; set 0 to disable) */
   canaryTrafficRatio?: number;
-  /** 是否在 fulfill() 結束時自動寫入 ExecutionTrace 並回報注入之技能／工具線上成敗（預設 true） */
+  /** Automatically record ExecutionTrace and report skill/tool outcomes when fulfill() finishes (default: true) */
   autoTelemetry?: boolean;
-  /** 目前模型世代標籤（預設 'epoch-default'，呼叫 onModelEpochUpgraded 時自動同步更新） */
+  /** Current model epoch label (default: 'epoch-default'; updated automatically by onModelEpochUpgraded) */
   currentModelEpoch?: string;
-  /** 當設定 fieldLabels 且含 untrusted 欄位時，是否在 getAgentContext() 自動啟用 CaMeL 雙域淨化（預設 true） */
+  /** Automatically enable CaMeL dual-domain sanitization in getAgentContext() when fieldLabels has untrusted fields (default: true) */
   sanitizeUntrustedInContext?: boolean;
-  /** fulfill() 未提供自訂 actionMatcher 時的 0-Token Action 比對策略（預設 'exact_name'；支援 'param_keys_unique' 與多動作同參數鍵分流 'intent_and_param_keys'） */
+  /** Default 0-Token Action matching strategy in fulfill() when no custom actionMatcher is provided (default: 'exact_name'; also supports 'param_keys_unique' and 'intent_and_param_keys') */
   actionMatchStrategy?: 'exact_name' | 'param_keys_unique' | 'intent_and_param_keys';
   /**
-   * 選配：當已結晶 Action 因長尾輸入格式退回慢路徑自癒成功後，若新程式碼通過「全部舊歷史樣本＋本次新樣本」
-   * 嚴格回歸驗證（不破壞任何既有案例），是否自動原地熱升級該 Action（預設 false）。
+   * Optional: when a crystallized action falls back to the slow path for a long-tail input and self-heals,
+   * automatically supersede it in place if the new code passes strict regression over all historical + new observations (default: false).
    */
   autoSupersedeOnFallback?: boolean;
-  /** 選配：Tier-2 外部確定性 CLI 橋接器允許執行的主程式白名單 */
+  /** Optional: allowlist of executable names for Tier-2 external deterministic CLI bridges */
   allowedBridgeExecutables?: string[];
   /**
-   * 選配：不可透過重寫轉換程式碼自癒的「純輸入紅線」驗證錯誤碼清單。
-   * 當結晶快路徑或慢路徑驗證失敗，且所有 error 級問題碼皆落於此清單時，
-   * fulfill() 將直接 Fast-Fail 拒單（快路徑 0-Token / 毫秒級秒拒），不再徒勞退回模型重試。
+   * Optional: input-redline validation error codes that cannot be fixed by rewriting transform code.
+   * When all error-level issues fall within this set, fulfill() fast-fails immediately (0-Token on fast path)
+   * instead of wasting retries in the planner loop.
    */
   nonRetryableErrorCodes?: string[];
-  /** Outbox 派發租約（毫秒，預設 30000，最小 100）；派發期間自動續租 */
+  /** Outbox dispatch lease duration in ms (default: 30000, min: 100); auto-renewed during dispatch */
   outboxLeaseMs?: number;
 }
 
 export interface EvolveStateOptions {
   actor: ActorContext;
   goal: string;
-  /** 純轉換函式表達式 (state, params, actions) => nextState */
+  /** Pure transform function expression (state, params, actions) => nextState */
   transformCode: string;
   params?: Record<string, unknown>;
   tokensUsed?: number;
-  /** 選配外部輸入之認知安全等級與主觀邏輯意見（未晉升污點將被阻斷） */
+  /** Optional epistemic security level and subjective logic opinion for external input (unpromoted taint is blocked) */
   epistemicInput?: EpistemicInputEnvelope;
-  /** 選配呼叫方明確攜帶之單調圍欄權杖（若 <= 當前水位將拋出 E_STALE_FENCING_TOKEN） */
+  /** Optional monotonic fencing token supplied by caller (throws E_STALE_FENCING_TOKEN if <= current watermark) */
   fencingToken?: number;
 }
 
@@ -320,7 +320,7 @@ export interface InvokeActionOptions {
   goal?: string;
   fencingToken?: number;
   epistemicInput?: EpistemicInputEnvelope;
-  /** 呼叫端讀到的版本；主狀態已前進時拋出 StaleTransactionError */
+  /** Version read by caller; throws StaleTransactionError if main state has advanced */
   expectedBaseVersion?: number;
 }
 
@@ -328,52 +328,52 @@ export interface FulfillOptions<TState = unknown> {
   actor: ActorContext;
   goal: string;
   params?: Record<string, unknown>;
-  /** 明確指定優先嘗試的 Action 名稱 */
+  /** Explicitly specify a preferred Action name to try first */
   preferredAction?: string;
-  /** 自訂比對器：依目標與參數選出應先嘗試的 0-Token Action */
+  /** Custom matcher selecting which 0-Token Action to try first for a given goal and params */
   actionMatcher?: (input: {
     goal: string;
     params: Record<string, unknown>;
     actions: CrystallizedAction[];
   }) => CrystallizedAction | undefined;
-  /** 湧現路徑產生器（未命中 Action 或 Action 遭遇邊界例外時呼叫） */
+  /** Emergent slow-path planner (invoked when no Action matches or when an Action hits a boundary error) */
   planner?: KernelPlanner<TState>;
-  /** 撞牆自癒最大嘗試次數（預設 3 次） */
+  /** Maximum self-healing attempts (default: 3) */
   maxAttempts?: number;
-  /** 選配外部輸入之認知安全等級與主觀邏輯意見 */
+  /** Optional epistemic security level and subjective logic opinion for external input */
   epistemicInput?: EpistemicInputEnvelope;
-  /** 選配單調圍欄權杖 */
+  /** Optional monotonic fencing token */
   fencingToken?: number;
-  /** 選配會話 ID（供金絲雀確定性分流與執行軌跡追蹤使用） */
+  /** Optional session ID (used for deterministic canary routing and execution trace tracking) */
   sessionId?: string;
-  /** 選配：宿主於呼叫 fulfill() 前已替本次任務執行之唯讀工具 ID 清單（併入因果歸因與 CUSUM/e-Process 回報） */
+  /** Optional: read-only tool IDs already run by the host before calling fulfill() (included in causal attribution and CUSUM/e-Process telemetry) */
   usedToolIds?: string[];
-  /** 選配：覆寫本次是否自動記錄 ExecutionTrace 與回報技能／工具成敗（未設時跟隨 Kernel.autoTelemetry） */
+  /** Optional: override whether to record ExecutionTrace and report skill/tool outcomes for this call */
   recordTelemetry?: boolean;
-  /** 選配：是否允許本次任務參與 canary_active 資產抽樣分流（預設 true） */
+  /** Optional: allow this task to participate in canary_active asset traffic splitting (default: true) */
   includeCanary?: boolean;
-  /** 選配：覆寫本次呼叫之金絲雀分流比例（0..1） */
+  /** Optional: override canary traffic split ratio for this call (0..1) */
   canaryTrafficRatio?: number;
-  /** 選配：覆寫本次是否對上下文中 untrusted 欄位執行 CaMeL 淨化 */
+  /** Optional: override CaMeL sanitization of untrusted fields in context for this call */
   sanitizeUntrusted?: boolean;
-  /** 選配：覆寫本次 0-Token Action 比對策略（'exact_name'、'param_keys_unique' 或 'intent_and_param_keys'） */
+  /** Optional: override 0-Token Action matching strategy for this call ('exact_name', 'param_keys_unique', or 'intent_and_param_keys') */
   actionMatchStrategy?: 'exact_name' | 'param_keys_unique' | 'intent_and_param_keys';
-  /** 選配：覆寫本次退回自癒成功後是否執行嚴格超集回歸原地升級 */
+  /** Optional: override in-place superset regression upgrade after fallback self-healing */
   autoSupersedeOnFallback?: boolean;
-  /** 選配：覆寫本次呼叫的不可重試輸入紅線錯誤碼清單（傳空陣列 [] 可暫停 Fast-Fail） */
+  /** Optional: override non-retryable input-redline error codes for this call (pass [] to disable fast-fail) */
   nonRetryableErrorCodes?: string[];
-  /** 選配：跳過自動 0-Token Action 比對（當呼叫端明確提供專屬 transformCode 時避免遭 param_keys_unique 誤劫持） */
+  /** Optional: skip automatic 0-Token Action matching (prevents param_keys_unique from intercepting an explicit custom transformCode) */
   skipActionFastPath?: boolean;
-  /** 選配：原子樂觀鎖預期基底版本（併發寫入若基底已變動立即拋出 StaleTransactionError） */
+  /** Optional: expected base version for atomic optimistic locking (throws StaleTransactionError on concurrent writes) */
   expectedBaseVersion?: number;
 }
 
 /**
- * 內嵌式未來軟體核心引擎（StateKernel）：
- *   - 邏輯安全 4 柱：RBAC/RLS 權限、事務隔離（Draft + 樂觀鎖/Rebase）、alang 規則與自訂流、版本撤銷
- *   - 執行安全第 5 圍欄：ZeroCapabilityRuntime（無 fs / 無網路 / 無 process / 超時與記憶體上限）
- *   - 長期記憶與安全出站：SqliteKernelStore 持久化 + Transactional Outbox 冪等重試與補償
- *   - 雙循環自癒入口：fulfill() 優先走 0-Token Action，未命中或遇邊界才退回 Planner 自癒閉環
+ * Embedded software governance kernel (StateKernel):
+ *   - 4 logic-safety pillars: RBAC/RLS permissions, transaction isolation (Draft + optimistic lock/Rebase), A-Lang rules/flows, version rollback
+ *   - Layer-5 runtime fence: ZeroCapabilityRuntime (no fs, no network, no process, timeout & memory caps)
+ *   - Persistent memory & safe egress: SqliteKernelStore + Transactional Outbox idempotent retry & compensation
+ *   - Dual-loop self-healing entry: fulfill() tries 0-Token Actions first, falling back to the Planner loop on miss or boundary failure
  */
 export class StateKernel<TState = unknown> {
   readonly driver: StateDriver<TState>;
@@ -420,7 +420,7 @@ export class StateKernel<TState = unknown> {
   private lastCasMerkleRoot = '';
   private readonly outboxLeaseMs: number;
   private readonly leaseHolderId = `kernel-${process.pid}-${randomBytes(6).toString('hex')}`;
-  /** 驅動器已回滾但紀錄寫入失敗（無法撤回的驅動器）：同一份資料下次 undo/rollback 先補寫 */
+  /** Rollbacks already applied in the driver whose ledger records failed to persist (non-revertible driver); flushed on next undo/rollback */
   private readonly pendingRollbacks = new Map<
     string,
     { targetVersion: number; version: number; restored: TState; write: () => void }
@@ -428,11 +428,11 @@ export class StateKernel<TState = unknown> {
 
   constructor(options: StateKernelOptions<TState>) {
     if (options.governanceMode === 'alang_flow' && !options.flowPolicy) {
-      throw new Error('governanceMode 為 "alang_flow" 時必須提供 flowPolicy');
+      throw new Error('flowPolicy is required when governanceMode is "alang_flow"');
     }
     this.outboxLeaseMs = options.outboxLeaseMs ?? 30_000;
     if (!Number.isInteger(this.outboxLeaseMs) || this.outboxLeaseMs < 100) {
-      throw new Error('outboxLeaseMs 必須是 >= 100 的整數毫秒');
+      throw new Error('outboxLeaseMs must be an integer >= 100 ms');
     }
     this.driver = options.driver;
     this.governanceMode = options.governanceMode;
@@ -480,11 +480,11 @@ export class StateKernel<TState = unknown> {
     ) {
       throw Object.assign(
         new Error(
-          'InMemoryStateDriver 不可搭配持久化儲存：多行程併寫會靜默遺失變更。請改用共享同一 store 的 SqliteStateDriver：\n' +
+          'InMemoryStateDriver cannot be paired with a persistent store: concurrent multi-process writes will silently lose commits. Use SqliteStateDriver sharing the same store instead:\n' +
             '  const store = new SqliteKernelStore(dbPath);\n' +
             '  const driver = new SqliteStateDriver({ domain, store, initialState });\n' +
             '  new StateKernel({ driver, store, governanceMode });\n' +
-            '或使用 createGuardedKernel({ initialState, dbPath })。若確定只有單一行程且只需保存經驗／Action，請傳 allowVolatileState: true。',
+            'Or use createGuardedKernel({ initialState, dbPath }). Pass allowVolatileState: true only if single-process and you only need persistent lessons/actions.',
         ),
         { code: 'E_VOLATILE_STATE_WITH_PERSISTENT_STORE' },
       );
@@ -518,7 +518,7 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 統一讀取驅動器快照（優先使用非同步 readSnapshot 以支援遠端異質 System of Record 與多實體路由）。
+   * Read a driver snapshot uniformly (prefers async readSnapshot to support remote heterogeneous Systems of Record and multi-entity routing).
    */
   private async readDriverSnapshot(actor: ActorContext): Promise<StateSnapshot<TState>> {
     if (this.driver.readSnapshot) {
@@ -532,7 +532,7 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 統一解析目前遠端／本地版本與選配修訂標籤（優先走非同步 resolveCurrentVersion 或 readSnapshot）。
+   * Resolve the current remote/local version and optional revision tag (prefers async resolveCurrentVersion or readSnapshot).
    */
   private async resolveDriverVersion(
     actor: ActorContext,
@@ -629,14 +629,14 @@ export class StateKernel<TState = unknown> {
     return Object.keys(merged).length > 0 ? merged : undefined;
   }
 
-  /** 給模型的錯誤訊息是否必須隱去細節（此狀態有 untrusted 欄位且未關閉淨化） */
+  /** Whether error details returned to the model must be redacted (when state has untrusted fields and sanitization is enabled) */
   hidesUntrustedDetail(state: TState, enabled = this.sanitizeUntrustedInContext): boolean {
     if (!enabled) return false;
     const labels = this.resolveEffectiveFieldLabels(state);
     return Boolean(labels) && Object.keys(labels!).length > 0;
   }
 
-  /** 交給模型的狀態一律先經過這裡：untrusted 欄位的原文移進 untrustedVault，只留下參照 */
+  /** Every state exposed to the model passes through here: raw untrusted fields move into untrustedVault, leaving opaque refs */
   sanitizeStateForAgent(
     state: TState,
     enabled = this.sanitizeUntrustedInContext,
@@ -653,9 +653,9 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 取得活在軟體裡的 Agent 上下文：
-   *   - 預設啟用 CaMeL 雙域淨化（若 fieldLabels 含 untrusted 欄位，原始資料抽離進 untrustedVault）
-   *   - 支援 active + 確定性金絲雀（canary_active）分流注入唯讀工具與無衝突職業技能包
+   * Build the embedded Agent context:
+   *   - Enables CaMeL dual-domain sanitization by default (moves untrusted raw values into untrustedVault)
+   *   - Injects active + deterministic canary-sampled read-only tools and non-conflicting skill packs
    */
   async getAgentContext(
     actor: ActorContext,
@@ -814,8 +814,8 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 搭配 getAgentContext() 產生的 untrustedVault 執行隔離 Q-LLM 萃取與確定性去汙點閘口，
-   * 確保來自 untrusted 欄位的資訊必須通過封閉 Schema 校驗後才可升格為 grounded。
+   * Run quarantined Q-LLM extraction and deterministic declassification over an untrustedVault from getAgentContext(),
+   * ensuring data from untrusted fields passes closed-schema validation before promotion to grounded.
    */
   async extractDeclassifiedField<T = unknown>(options: {
     vault: UntrustedPayloadVault;
@@ -857,7 +857,7 @@ export class StateKernel<TState = unknown> {
     return this.observer.listCandidates(this.driver.domain, tenantId, status);
   }
 
-  /** 手動寫入一條老員工經驗／主管口述避坑筆記（立即對該租戶生效並持久化） */
+  /** Manually record a veteran lesson / operator guidance note (immediately active and persisted for this tenant) */
   recordLesson(options: RecordLessonOptions): VeteranLesson {
     if (
       !hasPermission(options.actor, 'state:commit') &&
@@ -867,7 +867,7 @@ export class StateKernel<TState = unknown> {
     }
     const rawGuidance = options.guidance.replace(/\s+/g, ' ').trim();
     if (!rawGuidance) {
-      throw new Error('老員工經驗指引（guidance）不可為空');
+      throw new Error('Lesson guidance must not be empty');
     }
     const guidance = assertCleanTextField('guidance', rawGuidance);
     const triggerCodes =
@@ -903,11 +903,11 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 領域無關「複刻 → 理解 → 學習 → 應用」臨摹師承循環（Apprenticeship Learning Loop）：
-   *   1. 來源白名單校驗 ＋ CaMeL UntrustedPayloadVault 物理隔離所有外部 exemplar 原始素材
-   *   2. 交由無寫入權限的隔離拆解器（deconstructor）提煉結構、機制與經驗原則，並以確定性去汙點閘口把關
-   *   3. 通過提示詞注入偵測與零記憶外洩掃描後，寫入結構化 VeteranLesson（kind = 'apprenticeship'）
-   *   4. 選配合成候選 ConsolidatedSkillPack（state = 'candidate'），接軌 Holdout → Canary → Active / CUSUM 自動淘汰
+   * Domain-agnostic Apprenticeship Learning Loop (replicate -> understand -> learn -> apply):
+   *   1. Source allowlist check + CaMeL UntrustedPayloadVault isolation for all external exemplar materials
+   *   2. Privilegeless deconstructor distills structure, mechanisms, and lessons through a deterministic declassifier
+   *   3. Writes structured VeteranLesson (kind = 'apprenticeship') after prompt-injection and secret-leak checks
+   *   4. Optionally synthesizes a candidate ConsolidatedSkillPack entering Holdout -> Canary -> Active / CUSUM lifecycle
    */
   async learnFromExemplars(
     options: LearnFromExemplarsOptions,
@@ -972,12 +972,12 @@ export class StateKernel<TState = unknown> {
     };
   }
 
-  /** 列出指定租戶累積的老員工踩坑經驗（預設僅回傳現役 active 條目） */
+  /** List veteran lessons accumulated for a tenant (defaults to active lessons only) */
   listLessons(tenantId: string, includeArchived = false): VeteranLesson[] {
     return this.lessonRegistry.list(this.driver.domain, tenantId, includeArchived);
   }
 
-  /** 封存已過期的老員工經驗，使其不再注入 AgentKernelContext */
+  /** Archive a stale veteran lesson so it is no longer injected into AgentKernelContext */
   archiveLesson(lessonId: string, actor: ActorContext): VeteranLesson {
     if (
       !hasPermission(actor, 'state:commit') &&
@@ -988,43 +988,43 @@ export class StateKernel<TState = unknown> {
     }
     const archived = this.lessonRegistry.archive(this.driver.domain, actor.tenantId, lessonId);
     if (!archived) {
-      throw new Error(`找不到屬於租戶 ${actor.tenantId} 的老員工經驗：${lessonId}`);
+      throw new Error(`Lesson not found for tenant ${actor.tenantId}: ${lessonId}`);
     }
     this.store.saveLesson?.(archived);
     return archived;
   }
 
-  /** 輸出極簡低 Token 老員工經驗摘要文字（可直接貼入自訂代理喚醒提示） */
+  /** Export a compact low-token summary of veteran lessons (suitable for custom agent prompts) */
   exportLessonsCompact(tenantId: string, limit = 10): string {
     return this.lessonRegistry.formatCompact(this.driver.domain, tenantId, limit);
   }
 
-  /** 註冊外部副作用的執行與回滾補償處理器（由宿主執行，Sandbox 內程式碼永遠不可直接觸及外界） */
+  /** Register execute and compensate handlers for an external side effect (run by host; sandbox code never touches the outside world) */
   registerEffectHandler(effectName: string, handler: EffectHandler): void {
     this.effectHandlers.set(effectName, handler);
   }
 
   /**
-   * 註冊版本化外部副作用處理器（與 registerEffectHandler 100% 並存相容）：
-   *   - 支援同一 effectName 並存 active 基準版與 canary_active 金絲雀新版
-   *   - 金絲雀成功推進 e-Process（達門檻自動晉升為新 active、舊版轉 superseded）
-   *   - 金絲雀失敗推進重置式 CUSUM（達警戒自動打入 quarantined 並自動回退 active 舊版投遞）
+   * Register a versioned external side-effect handler (100% compatible with registerEffectHandler):
+   *   - Supports coexisting `active` baseline and `canary_active` candidate handlers for the same effectName
+   *   - Canary successes advance e-Process (auto-promoting to active and superseding the previous active handler)
+   *   - Canary failures advance resettable CUSUM (auto-quarantining on alarm and falling back to the active handler)
    */
   registerVersionedEffectHandler(
     effectName: string,
     registration: VersionedEffectHandlerRegistration,
   ): EffectHandlerEvolutionState {
     if (!effectName.trim()) {
-      throw new Error('effectName 不可為空');
+      throw new Error('effectName must not be empty');
     }
     if (!registration.handlerId.trim()) {
-      throw new Error('VersionedEffectHandlerRegistration.handlerId 不可為空');
+      throw new Error('VersionedEffectHandlerRegistration.handlerId must not be empty');
     }
     if (registration.bridgeSpec && registration.bridgeSpec.capabilityMode !== 'outbox_effect') {
       throw new ExternalBridgeError(
         'BRIDGE_CAPABILITY_MISMATCH',
         registration.bridgeSpec.bridgeId,
-        `Outbox 處理器僅允許綁定 capabilityMode 為 "outbox_effect" 的橋接規格（目前為 "${registration.bridgeSpec.capabilityMode}"）`,
+        `Outbox handler can only bind a bridge spec with capabilityMode "outbox_effect" (got "${registration.bridgeSpec.capabilityMode}")`,
       );
     }
 
@@ -1098,7 +1098,7 @@ export class StateKernel<TState = unknown> {
     return state;
   }
 
-  /** 查詢已註冊之版本化 Outbox 副作用處理器演化狀態（e-Process / CUSUM / 生命週期） */
+  /** Query evolution state (e-Process / CUSUM / lifecycle) of registered versioned Outbox handlers */
   getEffectHandlerStatus(effectName?: string): EffectHandlerEvolutionState[] {
     if (effectName !== undefined) {
       return (this.versionedEffectHandlers.get(effectName) ?? []).map((e) =>
@@ -1149,9 +1149,9 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 統一任務入口（Action-First ＋ 自癒閉環）：
-   *   1. 優先比對並嘗試已結晶的 0-Token Action（優化路徑）
-   *   2. 未命中、或 Action 在邊界情境違規時，自動退回 Planner 進入「讀取 .alang → 寫 f() → 撞牆回饋修正」自癒迴圈
+   * Unified task entry point (Action-First + self-healing loop):
+   *   1. Matches and tries a crystallized 0-Token Action first (fast path)
+   *   2. On miss or boundary violation, falls back to the Planner self-healing loop (read .alang -> write f() -> fix on feedback)
    */
   async fulfill(options: FulfillOptions<TState>): Promise<FulfillResult<TState>> {
     const startedAtMs = performance.now();
@@ -1241,7 +1241,7 @@ export class StateKernel<TState = unknown> {
         lastFailedActionTx = tx;
         fallbackReason = this.hidesUntrustedDetail(tx.beforeState, options.sanitizeUntrusted)
           ? redactedIssueSummary(tx.validation.issues)
-          : tx.error ?? `Action "${matchedAction.name}" 未通過確定性驗證`;
+          : tx.error ?? `Action "${matchedAction.name}" failed deterministic validation`;
 
         const fastFailCodes = matchAllNonRetryableErrorCodes(tx.validation.issues, nonRetryableSet);
         if (fastFailCodes) {
@@ -1299,7 +1299,7 @@ export class StateKernel<TState = unknown> {
           ...(telemetry ? { telemetry } : {}),
         };
       }
-      throw new Error('NO_PLANNER_AVAILABLE: 未命中已結晶 Action，且未提供 planner');
+      throw new Error('NO_PLANNER_AVAILABLE: no crystallized Action matched and no planner was provided');
     }
 
     const previousErrors: PlannerFailureFeedback[] = [];
@@ -1370,7 +1370,7 @@ export class StateKernel<TState = unknown> {
         if (tx.status === 'committed' || tx.status === 'staged') {
           let distilledLesson: VeteranLesson | undefined;
           let supersededAction: FulfillResult<TState>['supersededAction'];
-          // 提交後之經驗沉澱與結晶升級採最佳努力隔離，絕不可拋入外層重試迴圈導致已入帳狀態被重複提交
+          // Post-commit lesson distillation and action superseding are best-effort and must never trigger retry of a committed tx
           try {
             if (this.autoDistillLessons) {
               const paramKeys = Object.keys(params).sort();
@@ -1395,7 +1395,7 @@ export class StateKernel<TState = unknown> {
                   goal: options.goal,
                   paramKeys,
                   fallbackReason,
-                  failedActionIssues: lastFailedActionTx?.validation.issues, // 只取用代碼
+                  failedActionIssues: lastFailedActionTx?.validation.issues, // Only error codes are used
                   resolvedDiffPaths: tx.diffPaths,
                   rulePackDigest,
                 });
@@ -1427,7 +1427,7 @@ export class StateKernel<TState = unknown> {
               });
             }
           } catch {
-            // 狀態已完成合法提交，旁路學習／結晶失敗不得觸發業務轉換重跑
+            // State is already committed; side-channel learning/crystallization errors must not re-run the transform
           }
 
           const resolvedSkillIds =
@@ -1466,7 +1466,7 @@ export class StateKernel<TState = unknown> {
         previousErrors.push({
           attempt,
           transformCode: plan.transformCode,
-          error: hidden ? redactedIssueSummary(tx.validation.issues) : tx.error ?? '確定性驗證未通過',
+          error: hidden ? redactedIssueSummary(tx.validation.issues) : tx.error ?? 'Deterministic validation failed',
           issues: hidden ? redactIssues(tx.validation.issues) : tx.validation.issues,
         });
 
@@ -1534,7 +1534,7 @@ export class StateKernel<TState = unknown> {
     }
 
     throw new Error(
-      `自癒閉環在 ${maxAttempts} 次嘗試後仍失敗：${previousErrors.at(-1)?.error ?? '未知錯誤'}`,
+      `Self-healing loop failed after ${maxAttempts} attempt(s): ${previousErrors.at(-1)?.error ?? 'unknown error'}`,
     );
   }
 
@@ -1551,7 +1551,7 @@ export class StateKernel<TState = unknown> {
     return fps;
   }
 
-  /** 狀態可能已經提交：執行紀錄寫不進去時不可拋錯，否則 fulfill 會當作失敗再套用一次 */
+  /** State may already be committed: telemetry write failures must not throw or cause fulfill() to re-apply */
   private emitFulfillTelemetry(
     input: Parameters<StateKernel<TState>['recordFulfillTelemetry']>[0],
   ): FulfillTelemetryReport | undefined {
@@ -1639,8 +1639,8 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 讓 Agent 在軟體安全邊界內直接寫程式演化狀態（湧現能力主路徑）。
-   * 支援五階認知安全格把關（epistemicInput）與單調圍欄權杖防重放（fencingToken）。
+   * Let an Agent evolve state by writing code within the software safety boundary (emergent main path).
+   * Supports 5-tier epistemic security gating (epistemicInput) and monotonic fencing tokens (fencingToken).
    */
   async evolveState(
     options: EvolveStateOptions & { expectedBaseVersion?: number },
@@ -1660,9 +1660,9 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 註冊 Tier-0 零能力 W3C WebAssembly 結晶反射 Action：
-   *   - 將經 Z3 證明之 `.alang` transform 編譯為 `.wasm` ＋ `.albc` ＋ Farkas 證明憑證
-   *   - 以 SHA-256（及選配 Ed25519 私鑰分離簽章）鎖定二進位產物並寫入持久化儲存
+   * Register a Tier-0 zero-capability W3C WebAssembly crystallized reflex Action:
+   *   - Compiles a Z3-verified `.alang` transform into `.wasm` + `.albc` + Farkas proof certificates
+   *   - Pins binaries with SHA-256 (and optional detached Ed25519 signature) in persistent storage
    */
   async registerWasmReflexAction(
     options: WasmReflexRegistrationOptions,
@@ -1724,7 +1724,7 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 以 0-Token 直接呼叫已結晶固化成型的原生 Action（支援 Tier-0 WASM 反射與 Tier-1 Isolate 沙盒）。
+   * Invoke a crystallized native Action at 0 tokens (supports Tier-0 WASM reflex and Tier-1 Isolate sandbox).
    */
   async invokeAction(options: InvokeActionOptions): Promise<KernelTransaction<TState>> {
     const action = this.actionRegistry.get(
@@ -1734,12 +1734,12 @@ export class StateKernel<TState = unknown> {
     );
     if (!action) {
       throw new Error(
-        `領域 "${this.driver.domain}" 找不到已結晶的 Action "${options.name}"`,
+        `Crystallized Action "${options.name}" not found in domain "${this.driver.domain}"`,
       );
     }
     if (action.status === 'invalidated') {
       throw new Error(
-        `ACTION_INVALIDATED: Action "${action.name}" 已因規則改版失效（${action.invalidationReason ?? 'unknown'}）`,
+        `ACTION_INVALIDATED: Action "${action.name}" was invalidated due to rule evolution (${action.invalidationReason ?? 'unknown'})`,
       );
     }
 
@@ -1750,7 +1750,7 @@ export class StateKernel<TState = unknown> {
         ? await this.executeWasmReflexAction(action, options)
         : await this.executeStateMutation({
             actor: options.actor,
-            goal: options.goal ?? `執行已結晶 Action：${action.name}`,
+            goal: options.goal ?? `Invoke crystallized Action: ${action.name}`,
             mode: 'crystallized_action',
             actionName: action.name,
             sourceCode: action.sourceCode,
@@ -1772,16 +1772,16 @@ export class StateKernel<TState = unknown> {
           this.store.saveAction(updated);
         }
       } catch {
-        // 狀態已經提交：使用次數沒記到不可拋錯，否則呼叫端會再套用一次
+        // State is already committed: usage counter failure must not throw or cause re-application
       }
     }
     return tx;
   }
 
   /**
-   * 在最新主狀態版本上重算過期或待衝突草稿（Rebase）：
-   *   - 於 ZeroCapabilityRuntime 重跑原 transformCode 並重驗所有確定性規則
-   *   - 強制清空舊簽核憑證與重置自訂多關卡進度，杜絕拿舊簽核放行新狀態
+   * Recompute a stale or conflicting draft on the latest state version (Rebase):
+   *   - Re-runs original transformCode in ZeroCapabilityRuntime and re-validates all deterministic rules
+   *   - Clears prior approval credentials and resets custom flow progress so old approvals cannot approve new state
    */
   async rebaseTransaction(
     txId: string,
@@ -1809,7 +1809,7 @@ export class StateKernel<TState = unknown> {
       actor.tenantId,
     );
 
-    // 先於區域變數完成隔離執行與確定性驗證，絕不在 await 之前原地預改 tx.baseVersion（防併發審批 TOCTOU）
+    // Run isolated execution and deterministic validation in locals; never mutate tx.baseVersion before await (prevents concurrent approval TOCTOU)
     const isolated = await executeIsolatedTransform<TState>({
       sourceCode: txSnapshot.sourceCode,
       state: draftInputState,
@@ -1829,17 +1829,17 @@ export class StateKernel<TState = unknown> {
       this.governanceMode !== 'direct_tx',
     );
 
-    // 驗證完畢後重新核對最新交易狀態，避免期間已被併發 commit/reject 時把已結案交易倒回 staged
+    // Re-check latest persisted transaction after validation so concurrent commit/reject is never reverted to staged
     return this.atomic(() => {
       const latestTx = { ...this.requireTx(txId, actor.tenantId) };
       this.assertDecidable(latestTx, 'rebase');
       if (txRevision(latestTx) !== loadedRevision) {
         throw new TransactionDecisionError(
           'TX_CONCURRENT_UPDATE',
-          `事務 ${txId} 在重算期間已被其他呼叫或行程變更（例如剛完成核准），請重新讀取後再試`,
+          `Transaction ${txId} was modified by another call or process during rebase (e.g. just approved); reload and retry`,
         );
       }
-      // 版本沒動但提交結果仍不明時，標記要留著：遲到的提交可能在重算之後才生效
+      // Keep the claim intact if version hasn't moved but commit outcome is still unknown: a late commit may still land
       this.assertClaimUnchanged(latestTx, txSnapshot);
 
       latestTx.rebasedFromVersion = prevBase;
@@ -1877,11 +1877,11 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 推進自訂 A-Lang 多關卡流程（僅於 governanceMode === 'alang_flow' 使用）：
-   *   - 依 actionPermissions 檢查 RBAC
-   *   - 若啟用主體不可自簽模式或傳入 capabilityToken，強制核驗 Ed25519 簽章、動態撤銷表、主體類別與單調圍欄
-   *   - 由 alang 轉譯出的 stepFlow 強制驗證閘門與迴圈上限
-   *   - 唯有觸發 commitEffect 時，才核對樂觀版本鎖並正式寫入主狀態與 Outbox
+   * Advance a custom A-Lang multi-stage flow (used only when governanceMode === 'alang_flow'):
+   *   - Checks RBAC via actionPermissions
+   *   - Verifies Ed25519 signature, revocation registry, principal kind, and monotonic fence when capability tokens are enabled or supplied
+   *   - Enforces gates and loop bounds via generated stepFlow
+   *   - Checks optimistic version lock and commits state + Outbox only when commitEffect fires
    */
   async advanceTransaction(
     txId: string,
@@ -1891,13 +1891,13 @@ export class StateKernel<TState = unknown> {
     capabilityToken?: CapabilityToken,
   ): Promise<KernelTransaction<TState>> {
     if (this.governanceMode !== 'alang_flow' || !this.flowPolicy) {
-      throw new Error('只有 governanceMode 為 "alang_flow" 時才能呼叫 advanceTransaction()');
+      throw new Error('advanceTransaction() can only be called when governanceMode is "alang_flow"');
     }
 
     const tx = { ...this.requireTx(txId, actor.tenantId) };
     this.assertDecidable(tx, 'advance');
     if (!tx.flowContext) {
-      throw new Error(`事務 ${txId} 目前狀態為 ${tx.status}，無法推進流程`);
+      throw new Error(`Transaction ${txId} is in status "${tx.status}" and cannot advance flow`);
     }
     const loadedRevision = txRevision(tx);
 
@@ -1908,7 +1908,7 @@ export class StateKernel<TState = unknown> {
       assertPermission(actor, 'state:approve');
     }
 
-    // 主體不可自簽密碼學閘門驗證（human / verifier 閘門嚴禁 agent 自簽或使用已撤銷金鑰）
+    // Cryptographic non-self-signing gate check (human / verifier gates forbid agent self-signing or revoked keys)
     const gatePrincipals = this.flowPolicy.pack.getFlowGatePrincipals(this.flowPolicy.flowName);
     const passedGates = this.flowPolicy.pack.getFlowEdgePassedGates(
       this.flowPolicy.flowName,
@@ -1926,7 +1926,7 @@ export class StateKernel<TState = unknown> {
       if (!capabilityToken) {
         throw new CapabilitySecurityError(
           'E_PRINCIPAL_UNAUTHORIZED',
-          `動作 "${action}" 跨越主體保護閘門 [${restrictedGates.join(', ')}]，必須提供 Ed25519 CapabilityToken`,
+          `Action "${action}" crosses principal-protected gates [${restrictedGates.join(', ')}] and requires an Ed25519 CapabilityToken`,
         );
       }
       if (
@@ -1935,7 +1935,7 @@ export class StateKernel<TState = unknown> {
       ) {
         throw new CapabilitySecurityError(
           'E_PRINCIPAL_UNAUTHORIZED',
-          '啟用 CapabilityToken 閘門時必須於 flowPolicy.trustedPublicKeys 釘選可信主體公鑰清單（fail-closed，禁止自簽金鑰）',
+          'flowPolicy.trustedPublicKeys must pin trusted principal public keys when CapabilityToken gates are enabled (fail-closed; self-signed keys forbidden)',
         );
       }
       this.revocationRegistry.assertNotRevoked(capabilityToken);
@@ -1943,7 +1943,7 @@ export class StateKernel<TState = unknown> {
       if (!capabilityToken.spec_hash || !capabilityToken.spec_hash.trim()) {
         throw new CapabilitySecurityError(
           'E_INVALID_CAPABILITY_SIG',
-          'CapabilityToken 缺少必要之 spec_hash 規格雜湊綁定',
+          'CapabilityToken is missing required spec_hash binding',
         );
       }
       for (const gate of restrictedGates) {
@@ -1952,7 +1952,7 @@ export class StateKernel<TState = unknown> {
         if (boundKind !== reqPrincipal) {
           throw new CapabilitySecurityError(
             'E_PRINCIPAL_UNAUTHORIZED',
-            `公鑰未授權為主體 "${reqPrincipal}"（無法通過閘門 "${gate}"）`,
+            `Public key is not authorized as principal "${reqPrincipal}" (cannot pass gate "${gate}")`,
           );
         }
         verifyCapabilityToken(capabilityToken, {
@@ -1988,10 +1988,10 @@ export class StateKernel<TState = unknown> {
       actor,
       currentVersion,
     });
-    // 可信 ruleInputsExtractor 欄位具最高優先權，禁止被呼叫端 extraRuleInputs 覆寫
+    // Trusted ruleInputsExtractor fields take precedence and cannot be overridden by caller extraRuleInputs
     const ruleInputs = { ...(extraRuleInputs ?? {}), ...(extracted ?? {}) };
 
-    // 主體只來自已驗簽的憑證或宿主提供的 ActorContext；extraRuleInputs 無法影響
+    // Principal kind comes strictly from verified tokens or host-supplied ActorContext; extraRuleInputs cannot influence it
     const principalKind = actor.principalKind ?? 'agent';
     const enforceTokens = Boolean(this.flowPolicy.enforceCapabilityTokens);
     const step = this.flowPolicy.pack.stepFlow<AlangFlowContextShape>(
@@ -2009,7 +2009,7 @@ export class StateKernel<TState = unknown> {
 
     if (!step.ok) {
       const hint = step.error.startsWith('principal_forbidden:')
-        ? `。目前主體為 '${principalKind}'：請由宿主在 ActorContext.principalKind 宣告已驗證的主體類別，或提供受信任公鑰簽發的 CapabilityToken`
+        ? `. Current principal is '${principalKind}': have the host set ActorContext.principalKind or provide a CapabilityToken signed by a trusted key`
         : '';
       throw new FlowTransitionError(step.error, step.ruleErrors ?? [], hint);
     }
@@ -2038,9 +2038,9 @@ export class StateKernel<TState = unknown> {
     const rejectedStates = this.flowPolicy.rejectedStates ?? ['rejected'];
     if (rejectedStates.includes(step.ctx.state)) {
       const unknown = tx.commitClaim !== undefined;
-      const reason = `流程進入駁回終態：${step.ctx.state}`;
+      const reason = `Flow reached rejected terminal state: ${step.ctx.state}`;
       tx.status = unknown ? 'failed' : 'rejected';
-      tx.error = unknown ? `${commitOutcomeUnknown(tx, currentVersion)}；${reason}` : reason;
+      tx.error = unknown ? `${commitOutcomeUnknown(tx, currentVersion)}; ${reason}` : reason;
     }
     tx.updatedAt = new Date().toISOString();
     this.atomic(() => {
@@ -2051,7 +2051,7 @@ export class StateKernel<TState = unknown> {
     return tx;
   }
 
-  /** 動態熱更新軟體掛載的 .alang 規則與校驗器（更新後建議接著呼叫 revalidateActions） */
+  /** Hot-update attached .alang rule packs and validators (call revalidateActions afterward) */
   updateRules(
     rulePacks: AlangRulePack[],
     validators: StateValidator<TState>[],
@@ -2061,11 +2061,11 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 四腦區受控記憶演化熱升級（evolveRulePacks）：
-   *   1. 對所有既有與新版同名且含 (memory ...) 之規格執行 Z3 4 態演化證明
-   *      （未授權放寬紅線 E_MEMORY_ILLEGAL_RELAXATION 或 SELF_UNSAT 立即阻斷上線）
-   *   2. 若設定 casStoreDir，原子提交至 .alang-cas RFC-6962 透明稽核樹並錨定 Merkle Root
-   *   3. 切換規則包並觸發 revalidateActions 自動淘汰不合規之舊世代 Action
+   * Controlled 4-region memory evolution hot-upgrade (evolveRulePacks):
+   *   1. Runs Z3 4-state evolution proof on all matching (memory ...) specs
+   *      (blocks unauthorized relaxation E_MEMORY_ILLEGAL_RELAXATION or SELF_UNSAT)
+   *   2. If casStoreDir is set, atomically commits to .alang-cas RFC-6962 audit tree and anchors Merkle Root
+   *   3. Switches rule packs and runs revalidateActions to invalidate incompatible legacy Actions
    */
   async evolveRulePacks(
     nextPacks: AlangRulePack[],
@@ -2075,13 +2075,13 @@ export class StateKernel<TState = unknown> {
       humanAuthorized?: boolean;
       casStoreDir?: string;
       author?: string;
-      /** 規格熱升級時是否自動歸檔舊規格下產生的自動踩坑經驗（保留 manual_note，預設 true） */
+      /** Automatically archive auto-distilled lessons from older rule digests on upgrade (preserves manual_note; default: true) */
       archiveStaleLessons?: boolean;
-      /** 升級模式：replace（全量替換，預設）或 patch（僅依 pack.name 局部覆蓋，保留其他未提及規格包） */
+      /** Upgrade mode: 'replace' (full swap, default) or 'patch' (override only matching pack.name entries) */
       mode?: 'replace' | 'patch';
-      /** 顯式允許移除或重構替換的舊結晶記憶名稱清單（未授權且未列入時禁止靜默省略/改名） */
+      /** Explicit list of legacy memory names allowed to be removed/refactored (requires humanAuthorized: true) */
       allowedRemovedMemories?: string[];
-      /** 顯式允許移除或重構替換的舊規則名稱清單（未授權且未列入時禁止靜默省略/改名） */
+      /** Explicit list of legacy rule names allowed to be removed/refactored (requires humanAuthorized: true) */
       allowedRemovedRules?: string[];
     },
   ): Promise<EvolveRulePacksReport> {
@@ -2092,12 +2092,12 @@ export class StateKernel<TState = unknown> {
     const allowedRemovedRules = new Set(options?.allowedRemovedRules ?? []);
     if (allowedRemoved.size > 0 && options?.humanAuthorized !== true) {
       throw new Error(
-        `E_MEMORY_ILLEGAL_DELETION: 指定 allowedRemovedMemories (${[...allowedRemoved].join(', ')}) 必須搭配 humanAuthorized: true 才可移除或重構替換既有結晶記憶`,
+        `E_MEMORY_ILLEGAL_DELETION: specifying allowedRemovedMemories (${[...allowedRemoved].join(', ')}) requires humanAuthorized: true`,
       );
     }
     if (allowedRemovedRules.size > 0 && options?.humanAuthorized !== true) {
       throw new Error(
-        `E_RULE_ILLEGAL_DELETION: 指定 allowedRemovedRules (${[...allowedRemovedRules].join(', ')}) 必須搭配 humanAuthorized: true 才可移除或重構替換既有規則`,
+        `E_RULE_ILLEGAL_DELETION: specifying allowedRemovedRules (${[...allowedRemovedRules].join(', ')}) requires humanAuthorized: true`,
       );
     }
     const effectiveNextPacks: AlangRulePack[] =
@@ -2119,39 +2119,39 @@ export class StateKernel<TState = unknown> {
       for (const w of pack.catalog.worlds) nextWorldNames.add(w);
     }
 
-    // 1a. 反改名／反靜默省略防線（V2 + S4）：未授權不可靜默省略既有 memory、world 或 rule
+    // 1a. Anti-rename / anti-silent-omission defense (V2 + S4): forbid unauthorized omission of existing memories, worlds, or rules
     if (options?.humanAuthorized !== true) {
       for (const oldPack of this.rulePacksData) {
         for (const oldMem of oldPack.catalog.memories) {
           if (!nextMemoryNames.has(oldMem)) {
             throw new Error(
-              `E_MEMORY_ILLEGAL_DELETION: 結晶記憶 "${oldMem}" 在未授權情況下遭到省略或改名刪除（防規則漂白；需 humanAuthorized: true 方可移除或重構替換）`,
+              `E_MEMORY_ILLEGAL_DELETION: crystallized memory "${oldMem}" was omitted or renamed without authorization (requires humanAuthorized: true)`,
             );
           }
         }
         for (const oldRule of oldPack.catalog.rules) {
           if (!nextRuleNames.has(oldRule)) {
             throw new Error(
-              `E_RULE_ILLEGAL_DELETION: 規則 "${oldRule}" 在未授權情況下遭到省略或改名刪除（防規則漂白；需 humanAuthorized: true 方可移除或重構替換）`,
+              `E_RULE_ILLEGAL_DELETION: rule "${oldRule}" was omitted or renamed without authorization (requires humanAuthorized: true)`,
             );
           }
         }
         for (const oldWorld of oldPack.catalog.worlds) {
           if (!nextWorldNames.has(oldWorld)) {
             throw new Error(
-              `E_WORLD_ILLEGAL_DELETION: 語意世界 "${oldWorld}" 在未授權情況下遭到省略或刪除（需 humanAuthorized: true 方可移除）`,
+              `E_WORLD_ILLEGAL_DELETION: semantic world "${oldWorld}" was omitted or deleted without authorization (requires humanAuthorized: true)`,
             );
           }
         }
       }
     } else {
-      // 即使 humanAuthorized: true，若顯式提供 allowedRemovedMemories / allowedRemovedRules 則只允許刪除清單內項目
+      // Even with humanAuthorized: true, if allowedRemovedMemories / allowedRemovedRules is provided, restrict deletions to those lists
       if (allowedRemoved.size > 0) {
         for (const oldPack of this.rulePacksData) {
           for (const oldMem of oldPack.catalog.memories) {
             if (!nextMemoryNames.has(oldMem) && !allowedRemoved.has(oldMem)) {
               throw new Error(
-                `E_MEMORY_ILLEGAL_DELETION: 結晶記憶 "${oldMem}" 未列於 allowedRemovedMemories，拒絕刪除`,
+                `E_MEMORY_ILLEGAL_DELETION: crystallized memory "${oldMem}" is not listed in allowedRemovedMemories`,
               );
             }
           }
@@ -2162,7 +2162,7 @@ export class StateKernel<TState = unknown> {
           for (const oldRule of oldPack.catalog.rules) {
             if (!nextRuleNames.has(oldRule) && !allowedRemovedRules.has(oldRule)) {
               throw new Error(
-                `E_RULE_ILLEGAL_DELETION: 規則 "${oldRule}" 未列於 allowedRemovedRules，拒絕刪除`,
+                `E_RULE_ILLEGAL_DELETION: rule "${oldRule}" is not listed in allowedRemovedRules`,
               );
             }
           }
@@ -2170,7 +2170,7 @@ export class StateKernel<TState = unknown> {
       }
     }
 
-    // 1b. 同名 memory Z3 四態演化驗證（防未授權放寬與 SELF_UNSAT）
+    // 1b. Z3 4-state evolution verification for matching memories (blocks unauthorized relaxation and SELF_UNSAT)
     const evolutionReports: AlangMemoryEvolutionReport[] = [];
     for (const nextPack of effectiveNextPacks) {
       if (nextPack.catalog.memories.length === 0) continue;
@@ -2194,13 +2194,13 @@ export class StateKernel<TState = unknown> {
               ? 'E_MEMORY_ILLEGAL_RELAXATION'
               : 'E_MEMORY_EVOLUTION_DENIED');
           throw new Error(
-            `${code}: 結晶記憶 "${memName}" 演化檢核未通過（${rep.message ?? rep.classification ?? 'rejected'}）`,
+            `${code}: crystallized memory "${memName}" failed evolution check (${rep.message ?? rep.classification ?? 'rejected'})`,
           );
         }
       }
     }
 
-    // 1b-2. 同名 rule Z3 四態反放寬驗證（S5：防止 memory 不動卻偷放寬綁定 sl_commit 的 rule）
+    // 1b-2. Z3 4-state anti-relaxation check for matching rules (S5: prevents silently relaxing a rule bound to sl_commit while leaving memory untouched)
     if (options?.humanAuthorized !== true) {
       for (const nextPack of effectiveNextPacks) {
         if (nextPack.catalog.rules.length === 0) continue;
@@ -2223,14 +2223,14 @@ export class StateKernel<TState = unknown> {
               ? 'E_RULE_ILLEGAL_RELAXATION'
               : ruleRep.error_code ?? 'E_RULE_EVOLUTION_DENIED';
             throw new Error(
-              `${code}: 規則 "${ruleName}" 在未授權情況下遭放寬或演化檢核未通過（${ruleRep.message ?? ruleRep.classification ?? 'rejected'}）`,
+              `${code}: rule "${ruleName}" was relaxed without authorization or failed evolution check (${ruleRep.message ?? ruleRep.classification ?? 'rejected'})`,
             );
           }
         }
       }
     }
 
-    // 1c. 同名 world 跨代語意連續性驗證（必須在 CAS 提交與記憶體切換前完成，確保失敗時原子無殘留）
+    // 1c. Cross-generation semantic continuity check for matching worlds (must finish before CAS commit and in-memory swap)
     const worldEvolutionReports: AlangWorldEvolutionReport[] = [];
     for (const nextPack of effectiveNextPacks) {
       if (nextPack.catalog.worlds.length === 0) continue;
@@ -2253,13 +2253,13 @@ export class StateKernel<TState = unknown> {
               ? wRep.violations.map((v) => `${v.code}: ${v.message}`).join('; ')
               : 'rejected';
           throw new Error(
-            `${primaryCode}: 語意世界 "${worldName}" 跨代演化檢核未通過（${detail}）`,
+            `${primaryCode}: semantic world "${worldName}" failed evolution check (${detail})`,
           );
         }
       }
     }
 
-    // 2. CAS 提交（僅於 memory 與 world 全部過關後落盤，避免前半失敗仍汙染稽核樹）
+    // 2. CAS commit (persisted only after all memory and world checks pass so failures leave no partial audit entries)
     const targetCasDir = options?.casStoreDir ?? this.casStoreDir;
     let casMerkleRoot: string | undefined;
     if (targetCasDir) {
@@ -2272,7 +2272,7 @@ export class StateKernel<TState = unknown> {
         });
         if (!receipt.ok) {
           throw new Error(
-            `${receipt.error_code ?? 'E_CAS_COMMIT_FAILED'}: CAS 提交失敗（${receipt.message ?? pack.name}）`,
+            `${receipt.error_code ?? 'E_CAS_COMMIT_FAILED'}: CAS commit failed (${receipt.message ?? pack.name})`,
           );
         }
         if (receipt.merkle_root) {
@@ -2282,7 +2282,7 @@ export class StateKernel<TState = unknown> {
       }
     }
 
-    // 3. 分層雜湊判斷：若僅 world 敘事演進而契約雜湊未變，避免把現役 Tool/Skill 誤打入 probation
+    // 3. Layered digest check: if only world narrative evolved and contract digest is unchanged, avoid putting active tools/skills on probation
     const prevContractDigest = computeRulePacksDigest(this.rulePacksData);
     const nextContractDigest = computeRulePacksDigest(effectiveNextPacks);
     const contractChanged = prevContractDigest !== nextContractDigest;
@@ -2335,9 +2335,9 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 規則改版全面健檢：
-   * 當開發者更新了 `.alang` 規格後，對所有現役 Action 以其歷史樣本重跑新 `.alang` 規則；
-   * 仍合規者保留並更新規格雜湊，不合規者自動標記 `invalidated` 並解除模式鎖定。
+   * Full Action revalidation after rule upgrades:
+   * replays historical observations of all active Actions against the new `.alang` rules;
+   * compliant Actions are kept with updated digests, while non-compliant ones are invalidated and unlocked.
    */
   async revalidateActions(
     actor: ActorContext,
@@ -2359,7 +2359,7 @@ export class StateKernel<TState = unknown> {
     for (const action of activeActions) {
       if (action.tier === 'tier0_wasm') {
         if (action.validatedRuleDigest && action.validatedRuleDigest !== rulePackDigest) {
-          const reason = '規則已升級，Tier-0 WASM 反射動作無法自動回歸，須依新版規則重新編譯驗真';
+          const reason = 'Rules were upgraded; Tier-0 WASM reflex Action cannot auto-regress and must be recompiled and re-verified against the new rules';
           const invalidated = this.actionRegistry.invalidate(
             this.driver.domain,
             actor.tenantId,
@@ -2399,7 +2399,7 @@ export class StateKernel<TState = unknown> {
 
       if (observations.length === 0) {
         if (action.validatedRuleDigest && action.validatedRuleDigest !== rulePackDigest) {
-          const reason = '規則已升級且缺乏歷史回歸樣本，無法驗證舊結晶 Action 與新版規則相容';
+          const reason = 'Rules were upgraded and no historical regression samples exist to verify compatibility of this legacy Action';
           const invalidated = this.actionRegistry.invalidate(
             this.driver.domain,
             actor.tenantId,
@@ -2452,7 +2452,7 @@ export class StateKernel<TState = unknown> {
         if (updated) this.store.saveAction(updated);
         keptActions.push(action.name);
       } else {
-        const reason = regression.failureReason ?? '未通過新版規則檢核';
+        const reason = regression.failureReason ?? 'Failed validation against upgraded rules';
         const invalidated = this.actionRegistry.invalidate(
           this.driver.domain,
           actor.tenantId,
@@ -2499,7 +2499,7 @@ export class StateKernel<TState = unknown> {
     };
   }
 
-  /** 人工核准待審事務（approval_gate 模式） */
+  /** Human approval of a pending transaction (approval_gate mode) */
   async approveTransaction(
     txId: string,
     approver: ActorContext,
@@ -2520,7 +2520,7 @@ export class StateKernel<TState = unknown> {
     });
   }
 
-  /** 駁回待審事務 */
+  /** Reject a pending transaction */
   async rejectTransaction(
     txId: string,
     actor: ActorContext,
@@ -2528,14 +2528,14 @@ export class StateKernel<TState = unknown> {
   ): Promise<KernelTransaction<TState>> {
     assertPermission(actor, 'state:approve');
     const seen = this.requireTx(txId, actor.tenantId);
-    // 曾開始提交卻沒有留下結果：可能已生效，也可能還在路上，不能宣稱這筆變更沒有生效
+    // If a commit previously started without recording an outcome, it may have landed or still be in flight; never claim it didn't happen
     const head = seen.commitClaim ? (await this.resolveDriverVersion(actor)).version : seen.baseVersion;
     return this.atomic(() => {
       const tx = { ...this.requireTx(txId, actor.tenantId) };
       this.assertDecidable(tx, 'reject');
       this.assertClaimUnchanged(tx, seen);
       const unknown = tx.commitClaim !== undefined;
-      tx.error = unknown ? `${commitOutcomeUnknown(tx, head)}；駁回原因：${reason}` : `事務已被駁回：${reason}`;
+      tx.error = unknown ? `${commitOutcomeUnknown(tx, head)}; rejection reason: ${reason}` : `Transaction rejected: ${reason}`;
       tx.commitClaim = undefined;
       tx.status = unknown ? 'failed' : 'rejected';
       tx.updatedAt = new Date().toISOString();
@@ -2544,33 +2544,33 @@ export class StateKernel<TState = unknown> {
     });
   }
 
-  /** 正式提交已通過驗證與核准閘門的事務（含樂觀版本鎖檢查） */
+  /** Commit a transaction that passed validation and approval gates (with optimistic version lock check) */
   async commitTransaction(
     txId: string,
     actor: ActorContext,
   ): Promise<KernelTransaction<TState>> {
     assertPermission(actor, 'state:commit');
     if (this.governanceMode === 'alang_flow') {
-      throw new Error('alang_flow 模式請使用 advanceTransaction() 依 .alang 流程推進至 Commit');
+      throw new Error('In alang_flow mode, use advanceTransaction() to advance through the .alang flow to Commit');
     }
 
     const tx = { ...this.requireTx(txId, actor.tenantId) };
     this.assertDecidable(tx, 'commit');
     if (tx.afterState === undefined) {
-      throw new Error(`事務 ${txId} 目前狀態為 ${tx.status}，無法 Commit`);
+      throw new Error(`Transaction ${txId} is in status "${tx.status}" and cannot be committed`);
     }
     if (tx.requiresApproval && !tx.approval) {
-      throw new Error(`事務 ${txId} 需要先經人工核准（state:approve）才能 Commit`);
+      throw new Error(`Transaction ${txId} requires human approval (state:approve) before committing`);
     }
 
     return this.commitVerifiedTransaction(tx, actor, []);
   }
 
   /**
-   * 派發 Transactional Outbox 中待處理或可重試的外部副作用。
-   * 保證冪等：已 delivered 或已 dead_letter 的紀錄絕對不會重複執行。
-   * 同時支援版本化處理器（registerVersionedEffectHandler）之確定性 Canary 分流、
-   * e-Process 自動晉升轉正與 CUSUM 漂移隔離回退。
+   * Dispatch pending or retryable external side effects in the Transactional Outbox.
+   * Guarantees idempotency: delivered or dead_letter records are never re-executed.
+   * Also supports deterministic canary routing, e-Process promotion, and CUSUM quarantine fallback
+   * for versioned handlers (registerVersionedEffectHandler).
    */
   async dispatchPendingEffects(
     tenantId?: string,
@@ -2600,7 +2600,7 @@ export class StateKernel<TState = unknown> {
       this.atomic(() => {
         const nowClaim = new Date().toISOString();
         if (effect.isCompensation) {
-          // 舊版可能已排入重複補償：只有最早那筆可執行，且任一筆已送出後其餘作廢
+          // Older versions may have enqueued duplicate compensations: only the earliest may run, and once any delivers, the rest are dropped
           const siblings = compensationsOf(
             this.store.loadOutboxEffects(this.driver.domain, { tenantId: effect.tenantId, txId: effect.txId }),
             effect,
@@ -2644,7 +2644,7 @@ export class StateKernel<TState = unknown> {
         return true;
       });
 
-    /** 處理器執行期間續租；結束（成功或失敗）即停止並清掉記憶體中的租約欄位 */
+    /** Renew dispatch lease while handler executes; stop and clear in-memory lease fields on completion or error */
     const runLeased = async (effect: OutboxEffectRecord, run: () => Promise<void> | void): Promise<void> => {
       const stop = keepRenewing(() => this.renewDispatchLease(effect.effectId), this.outboxLeaseMs);
       try {
@@ -2681,7 +2681,7 @@ export class StateKernel<TState = unknown> {
         const current = this.store.loadOutboxEffectById?.(effect.effectId);
         const expired =
           current?.status === 'dead_letter' && Boolean(current.lastError?.includes(DISPATCH_LEASE_EXPIRED));
-        // 租約被判過期但原派發者其實成功了：仍要記為已送達
+        // Even if the lease was marked expired, the original dispatcher actually succeeded: still record as delivered
         if (expired) this.store.transitionOutboxStatus(effect.effectId, ['dead_letter'], doneRec);
         const rolledBack =
           !expired || this.store.loadTransactionById?.(effect.txId)?.status === 'rolled_back';
@@ -2938,7 +2938,7 @@ export class StateKernel<TState = unknown> {
     return report;
   }
 
-  /** 租約過期的派發中紀錄：外部結果不明，轉 dead_letter 供人查證，絕不自動重送 */
+  /** Dead-letter dispatching records whose lease expired: external outcome is unknown, so never auto-retry */
   private deadLetterAbandonedDispatches(tenantId?: string): string[] {
     const transition = this.store.transitionOutboxStatus?.bind(this.store);
     if (!transition) return [];
@@ -2952,7 +2952,7 @@ export class StateKernel<TState = unknown> {
             transition(e.effectId, ['dispatching'], {
               ...e,
               status: 'dead_letter',
-              lastError: `UNKNOWN_STATE_NO_BLIND_RETRY: ${DISPATCH_LEASE_EXPIRED} 派發者中斷，外部動作是否已執行不明，請查證後人工處理`,
+              lastError: `UNKNOWN_STATE_NO_BLIND_RETRY: ${DISPATCH_LEASE_EXPIRED} dispatcher interrupted; external execution outcome is unknown, verify manually`,
               leaseHolder: undefined,
               leaseExpiresAt: undefined,
               updatedAt: new Date(now).toISOString(),
@@ -2975,12 +2975,12 @@ export class StateKernel<TState = unknown> {
     });
   }
 
-  /** 依據 SQLite/記憶體之 rollback 交易鏈推算實體版本的邏輯源版本，徹底消除 Append-Only Undo 無限乒乓 */
+  /** Trace the logical source version along the rollback tx chain in SQLite/memory to prevent append-only undo ping-pong */
   private resolveLogicalSourceVersion(physicalVersion: number, actor: ActorContext): number {
     const rollbackTargetByVersion = new Map<number, number>();
     const entityKey = entityKeyFor(this.driver, actor);
     for (const tx of this.store.loadTransactions<TState>(this.driver.domain)) {
-      // 每份資料各有自己的版本號：別份資料的回滾紀錄不可用來推算這一份
+      // Each entity has its own version sequence: ignore rollback records from other entities
       if (entityKey !== undefined && (tx.tenantId !== actor.tenantId || tx.entityKey !== entityKey)) continue;
       if (tx.mode === 'rollback' && tx.status === 'committed') {
         const target =
@@ -2999,10 +2999,10 @@ export class StateKernel<TState = unknown> {
     return cursor;
   }
 
-  /** 一鍵 Undo 至前一邏輯版本（單調遞增 Append-Only，連按兩次穩定向前回溯至 v0 絕不乒乓） */
+  /** One-click Undo to the previous logical version (monotonic append-only; consecutive undos walk back to v0 without ping-pong) */
   async undo(
     actor: ActorContext,
-    reason = '一鍵 Undo',
+    reason = 'One-click Undo',
     expectedCurrentVersion?: number,
   ): Promise<TState> {
     const completed = await this.completePendingRollback(actor);
@@ -3012,27 +3012,27 @@ export class StateKernel<TState = unknown> {
       throw new StaleTransactionError('undo', expectedCurrentVersion, current);
     }
     if (current <= 0) {
-      throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
+      throw new Error('Already at initial version v0; no changes to undo');
     }
     const logicalCurrent = this.resolveLogicalSourceVersion(current, actor);
     if (logicalCurrent <= 0) {
-      throw new Error('已經是初始版本 v0，沒有可撤銷的變更');
+      throw new Error('Already at initial version v0; no changes to undo');
     }
-    // 目標是依 current 推算的：期間另一方改了版本就必須失敗，不可拿舊目標回滾
+    // Target is derived from `current`: fail if another writer advanced the version in the meantime
     return this.rollbackTo(logicalCurrent - 1, actor, reason, undefined, current);
   }
 
   /**
-   * 回滾至指定歷史版本（含 Fenced Saga Outbox Barrier 與回滾 CAS 防併發覆蓋）：
-   *   - 若傳入 incomingFencingToken，強制對齊 SQLite 最新水位驗證嚴格遞增（防殭屍回滾）
-   *   - 以 expectedCurrentVersion=prevVersion 執行原子 Append-Only 回滾，防抹除併發新版提交
-   *   - 寫入 mode='rollback' 交易鏈紀錄供連續 undo() 追溯邏輯前版（杜絕乒乓）
-   *   - 自動作廢所有尚未派發／派發中之過期正向 Outbox，並對已派發者排入補償事件
+   * Roll back to a historical version (with Fenced Saga Outbox Barrier and rollback CAS against concurrent writes):
+   *   - If incomingFencingToken is given, validates strict monotonicity against the SQLite watermark (blocks zombie rollbacks)
+   *   - Runs atomic append-only rollback with expectedCurrentVersion=prevVersion so concurrent newer commits are not clobbered
+   *   - Records a mode='rollback' tx chain entry so consecutive undo() calls trace logical prior versions cleanly
+   *   - Cancels pending/dispatching forward Outbox effects and enqueues compensations for already-delivered ones
    */
   async rollbackTo(
     targetVersion: number,
     actor: ActorContext,
-    reason = '版本回滾',
+    reason = 'Version rollback',
     incomingFencingToken?: number,
     expectedCurrentVersion?: number,
   ): Promise<TState> {
@@ -3077,10 +3077,10 @@ export class StateKernel<TState = unknown> {
       if (shared.rollbackState !== SqliteStateDriver.prototype.rollbackState) {
         throw new TransactionDecisionError(
           'E_ROLLBACK_OVERRIDE_UNSUPPORTED',
-          '共享 store 的 SqliteStateDriver 子類別請改為覆寫 rollbackStateSync()：回滾須與紀錄寫在同一個交易',
+          'Subclasses of SqliteStateDriver sharing a store must override rollbackStateSync() so rollback and audit records commit in one transaction',
         );
       }
-      // 版本、回滾紀錄、水位與 Outbox 在同一個交易：全部寫入或全部不寫
+      // Version, rollback record, watermark, and Outbox commit in a single transaction: all or nothing
       let restored: TState;
       try {
         restored = this.atomic(() => {
@@ -3099,7 +3099,7 @@ export class StateKernel<TState = unknown> {
     }
 
     const restored = await this.driver.rollbackState(targetVersion, actor, reason, prevVersion);
-    // 回滾 CAS 成功時版本必為 prevVersion + 1；事後重讀可能讀到其他行程剛提交的版本
+    // On CAS success the new version is always prevVersion + 1; re-reading afterward might see another process's commit
     const storeBacked = (this.driver as { storeBackedVersions?: boolean }).storeBackedVersions === true;
     const afterVersion = storeBacked ? prevVersion + 1 : this.driver.getCurrentVersion();
     const write = (): void => {
@@ -3120,15 +3120,15 @@ export class StateKernel<TState = unknown> {
       this.pendingRollbacks.set(this.pendingRollbackKey(actor), { targetVersion, version: afterVersion, restored, write });
       throw new TransactionDecisionError(
         'E_ROLLBACK_UNRECORDED',
-        `狀態已回滾至 v${targetVersion} 的內容（現為 v${afterVersion}），但回滾紀錄寫入失敗。` +
-          '排除儲存問題後在同一行程重試 undo()，只會補寫紀錄；行程若已結束，請改用 rollbackTo() 指定版本，勿直接 undo()',
+        `State rolled back to v${targetVersion} content (now v${afterVersion}), but writing rollback records failed. ` +
+          'Retry undo() in the same process after fixing storage to flush only the records; if the process exited, use rollbackTo() with an explicit version instead of undo()',
         { cause: err },
       );
     }
     return restored;
   }
 
-  /** 還原會取消或補償外部動作：分不清楚是不是同一份資料的交易時，在動到狀態之前就拒絕 */
+  /** Rollback cancels/compensates external effects: refuse before mutating state if entity ownership of intermediate txs is ambiguous */
   private assertRollbackEntityClear(
     actor: ActorContext,
     entityKey: string,
@@ -3143,12 +3143,12 @@ export class StateKernel<TState = unknown> {
     if (!unclear) return;
     throw new TransactionDecisionError(
       'E_ROLLBACK_ENTITY_AMBIGUOUS',
-      `無法從 v${current} 還原到 v${target}：v${unclear.nextVersion} 的交易 ${unclear.txId} ` +
+      `Cannot roll back from v${current} to v${target}: transaction ${unclear.txId} at v${unclear.nextVersion} ` +
         (unclear.entityKey === undefined
-          ? '是舊版寫入的，沒有記下屬於哪一份資料'
-          : '以不同的 rlsScope 或 entityId 設定寫入，無法判斷是不是同一份資料') +
-        '，還原可能取消或補償到別份資料的外部動作，因此沒有執行。整個領域只有一份資料時，請把驅動器的 entityId ' +
-        '設為固定字串；有多份資料時，請設為依 actor 回傳代號的函式，之後的交易就能分辨，這筆則請在外部系統還原',
+          ? 'was written by an older version without an entity key'
+          : 'was written with a different rlsScope or entityId configuration, so entity ownership is ambiguous') +
+        '; rolling back could cancel or compensate another entity\'s side effects, so it was aborted. ' +
+        'Set driver entityId to a constant string for single-entity domains, or a function of actor for multi-entity domains, and revert this transaction externally',
     );
   }
 
@@ -3156,7 +3156,7 @@ export class StateKernel<TState = unknown> {
     return `${actor.tenantId}\n${entityKeyFor(this.driver, actor) ?? ''}`;
   }
 
-  /** 補寫上次未寫入的回滾紀錄；版本仍停在那次回滾時，回傳它（視為同一次操作完成） */
+  /** Flush previously unrecorded rollback audit records; if version is still at that rollback, return it as completed */
   private async completePendingRollback(
     actor: ActorContext,
   ): Promise<{ targetVersion: number; restored: TState } | undefined> {
@@ -3164,7 +3164,7 @@ export class StateKernel<TState = unknown> {
     const pending = this.pendingRollbacks.get(key);
     if (!pending) return undefined;
     assertPermission(actor, 'state:rollback');
-    // 先讀版本：讀取失敗時保留這筆，下次才不會多退一版
+    // Read version first: keep pending entry if the read fails so we don't roll back an extra step next time
     const { version } = await this.resolveDriverVersion(actor);
     if (this.pendingRollbacks.get(key) !== pending) return undefined;
     pending.write();
@@ -3172,7 +3172,7 @@ export class StateKernel<TState = unknown> {
     return version === pending.version ? pending : undefined;
   }
 
-  /** 回滾的所有紀錄寫入（呼叫端負責交易邊界）；回傳寫過的事務供成功後更新快取 */
+  /** Write all rollback records (caller manages transaction boundary); returns written txs to update cache after commit */
   private writeRollbackRecords(input: {
     actor: ActorContext;
     reason: string;
@@ -3276,7 +3276,7 @@ export class StateKernel<TState = unknown> {
     return written;
   }
 
-  /** 每筆正向副作用終身只排一次補償（含舊鍵格式、待派發與 dead_letter 的紀錄） */
+  /** Enqueue at most one compensation per forward side effect over its lifetime (across legacy keys, pending, and dead_letter) */
   private enqueueCompensation(
     eff: OutboxEffectRecord,
     alreadyCompensated: boolean,
@@ -3307,8 +3307,8 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 人工確認固化結晶候選（suggest 模式使用）：
-   * 固化前同樣會用歷史真實樣本執行 100% 回歸測試。
+   * Manually approve and crystallize a candidate (for `suggest` mode):
+   * runs 100% regression verification against historical observations before registering.
    */
   async approveCrystallization(
     candidateId: string,
@@ -3318,20 +3318,20 @@ export class StateKernel<TState = unknown> {
     assertPermission(actor, 'recipe:promote');
     const candidate = this.observer.getCandidate(candidateId, actor.tenantId);
     if (!candidate) {
-      throw new Error(`找不到結晶候選：${candidateId}`);
+      throw new Error(`Crystallization candidate not found: ${candidateId}`);
     }
     if (candidate.status !== 'pending') {
-      throw new Error(`結晶候選 ${candidateId} 狀態為 ${candidate.status}，無法重複固化`);
+      throw new Error(`Crystallization candidate ${candidateId} is in status "${candidate.status}" and cannot be promoted again`);
     }
 
     return this.crystallizeCandidate(candidate, actor, {
       name: input?.name ?? candidate.suggestedName,
-      description: input?.description ?? '由觀察器自動偵測並經回歸驗證固化之 Action',
+      description: input?.description ?? 'Action detected by PatternObserver and crystallized after regression verification',
       autoCrystallized: false,
     });
   }
 
-  /** 關閉持久化資料庫連線（避免殘留檔案鎖） */
+  /** Close the persistent store connection (releases file locks) */
   close(): void {
     this.store.close();
   }
@@ -3352,14 +3352,14 @@ export class StateKernel<TState = unknown> {
     if (envelope.level === 'untrusted') {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        '拒絕將未經確定性驗證晉升的 untrusted 污點輸入直接演化至核心狀態',
+        'Refusing to evolve core state directly from unpromoted untrusted taint input',
       );
     }
 
     if (!envelope.opinion) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        'claim 等級輸入必須提供主觀邏輯共識意見並通過 promote_quorum 晉升後方可寫入',
+        'Claim-level input must provide a subjective logic opinion and pass promote_quorum before writing',
       );
     }
 
@@ -3394,7 +3394,7 @@ export class StateKernel<TState = unknown> {
       !action.wasmInputSchema ||
       !action.wasmOutputSchema
     ) {
-      throw new Error(`Tier-0 WASM Action "${action.name}" 缺少必要二進位或 ABI 定義`);
+      throw new Error(`Tier-0 WASM Action "${action.name}" is missing required binary or ABI metadata`);
     }
 
     const scope = `${this.driver.domain}::${options.actor.tenantId}`;
@@ -3418,7 +3418,7 @@ export class StateKernel<TState = unknown> {
       actorUserId: options.actor.userId,
       mode: 'crystallized_action',
       actionName: action.name,
-      goal: options.goal ?? `執行 Tier-0 WASM 反射 Action：${action.name}`,
+      goal: options.goal ?? `Invoke Tier-0 WASM reflex Action: ${action.name}`,
       sourceCode: action.sourceCode,
       params: structuredClone(params),
       baseVersion,
@@ -3448,7 +3448,7 @@ export class StateKernel<TState = unknown> {
 
       if (!res.ok) {
         tx.status = 'failed';
-        tx.error = `WASM_TRANSFORM_REJECTED: ${action.wasmTransformName} 輸入未通過形式化前置或後置條件`;
+        tx.error = `WASM_TRANSFORM_REJECTED: ${action.wasmTransformName} input failed formal pre- or post-conditions`;
         tx.validation = {
           ok: false,
           issues: [
@@ -3512,7 +3512,7 @@ export class StateKernel<TState = unknown> {
       try {
         this.persistTx(tx);
       } catch {
-        // 紀錄也寫不進去時，仍要讓呼叫端看到原本的錯誤（尤其是「結果不明」）
+        // Even if persisting the tx fails, propagate the original error (especially TX_COMMIT_OUTCOME_UNKNOWN)
       }
       throw err;
     }
@@ -3598,14 +3598,14 @@ export class StateKernel<TState = unknown> {
       tx.afterState = afterState;
       tx.diffPaths = computeStateDiffPaths(beforeState, afterState);
 
-      // CaMeL 汙點搬運洗白防線：禁止轉換函式將受 Vault 保護之 untrusted 欄位原文複製到非 untrusted 欄位明文洩出
+      // CaMeL taint-laundering guard: forbid copying vault-protected untrusted field contents into unprotected paths
       const taintLabels = this.resolveEffectiveFieldLabels(beforeState);
       if (taintLabels && Object.keys(taintLabels).length > 0) {
         const launderedPath = detectUntrustedTaintLaundering(beforeState, afterState, taintLabels);
         if (launderedPath) {
           throw new EpistemicSecurityError(
             'E_EPISTEMIC_TAINT_VIOLATION',
-            `偵測到疑似汙點搬運洗白：受保護之 untrusted 欄位內容遭複製至未受保護路徑 "${launderedPath}"`,
+            `Detected suspected taint laundering: protected untrusted field content copied to unprotected path "${launderedPath}"`,
           );
         }
       }
@@ -3656,7 +3656,7 @@ export class StateKernel<TState = unknown> {
       try {
         this.persistTx(tx);
       } catch {
-        // 紀錄也寫不進去時，仍要讓呼叫端看到原本的錯誤（尤其是「結果不明」）
+        // Even if persisting the tx fails, propagate the original error (especially TX_COMMIT_OUTCOME_UNKNOWN)
       }
       throw err;
     }
@@ -3742,9 +3742,9 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 版本號相同不代表內容相同（0.9.1 於 undo 後會重用版本號），故先前暫存的事務須再比對內容。
-   * 無摘要的舊事務改比對 beforeState（完整狀態或提交者可見範圍任一相符）；
-   * 不保留歷史的遠端驅動器由版本號與 revisionTag 把關。
+   * Identical version numbers do not guarantee identical content (0.9.1 reused versions after undo),
+   * so staged transactions also compare content. Legacy transactions without a digest compare beforeState;
+   * remote drivers without version history rely on version numbers and revisionTag.
    */
   private async assertStagedBaseUnchanged(
     tx: KernelTransaction<TState>,
@@ -3767,7 +3767,7 @@ export class StateKernel<TState = unknown> {
         tx.txId,
         tx.baseVersion,
         tx.baseVersion,
-        `版本號同為 v${tx.baseVersion}，但狀態內容已與暫存時不同`,
+        `version is still v${tx.baseVersion}, but state content changed since staging`,
       );
     }
   }
@@ -3780,7 +3780,7 @@ export class StateKernel<TState = unknown> {
     loadedRevision = txRevision(tx),
   ): Promise<KernelTransaction<TState>> {
     if (tx.afterState === undefined) {
-      throw new Error(`事務 ${tx.txId} 缺少 afterState，無法提交`);
+      throw new Error(`Transaction ${tx.txId} is missing afterState and cannot be committed`);
     }
 
     const scope = `${this.driver.domain}::${actor.tenantId}`;
@@ -3807,7 +3807,7 @@ export class StateKernel<TState = unknown> {
     const entityKey = entityKeyFor(this.driver, actor);
     const specHash = computeRulePacksDigest(this.rulePacksData);
     const now = new Date().toISOString();
-    // 提交途中任一步失敗時，事務物件須回到提交前的樣子，才能安全重試
+    // Snapshot pre-commit fields so the tx object can be restored cleanly if any step fails before commit
     const { status, baseVersion, nextVersion, fencingToken, casMerkleRoot, updatedAt } = tx;
     const restoreTx = (): void => {
       Object.assign(tx, { status, baseVersion, nextVersion, fencingToken, casMerkleRoot, updatedAt });
@@ -3868,7 +3868,7 @@ export class StateKernel<TState = unknown> {
         throw err;
       }
     } else {
-      // 驅動器提交需要 await：先佔用事務，期間其他決策與提交一律拒絕
+      // Async driver commit: claim the tx first so concurrent decisions/commits are rejected while in flight
       const releaseClaim = this.claimForCommit(tx, loadedRevision);
       let mayBeApplied = true;
       try {
@@ -3931,7 +3931,7 @@ export class StateKernel<TState = unknown> {
             enqueueEffects: () => this.saveOutboxRecords(effects),
           });
         } catch (err) {
-          // 記憶體狀態沒有交易可回滾：撤回剛寫入的版本，避免呼叫端重試時套用兩次
+          // In-memory state has no transaction rollback: revert the version just written so retries do not double-apply
           if (
             this.driver instanceof InMemoryStateDriver &&
             this.driver.commitState === InMemoryStateDriver.prototype.commitState
@@ -3953,7 +3953,7 @@ export class StateKernel<TState = unknown> {
       try {
         await this.observeAndMaybeCrystallize(tx, actor, tx.params);
       } catch {
-        // 狀態已成功提交，背景觀察／自動結晶衝突絕不可把已提交交易標為 failed
+        // State is already committed; background observation/crystallization errors must never mark the tx as failed
       }
     }
     return tx;
@@ -4063,20 +4063,19 @@ export class StateKernel<TState = unknown> {
             .filter((g): g is string => Boolean(g)),
         ),
       ).slice(0, 3);
-      const goalHint = sampleGoals.length > 0 ? `（目標：${sampleGoals.join(' / ')}）` : '';
+      const goalHint = sampleGoals.length > 0 ? ` (Goal: ${sampleGoals.join(' / ')})` : '';
       await this.crystallizeCandidate(candidate, actor, {
         name: candidate.suggestedName,
-        description: `自動觀察重複 ${candidate.occurrences} 次並通過回歸驗證固化之 0-Token Action${goalHint}`,
+        description: `Auto-crystallized 0-Token Action after ${candidate.occurrences} verified observations${goalHint}`,
         autoCrystallized: true,
       });
     }
   }
 
   /**
-   * 長尾退回自癒原地熱升級（Action Supersede）：
-   * 拿新程式碼重跑舊 Action 的「全部歷史樣本 ＋ 本次新樣本」嚴格回歸驗證。
-   * 唯有 100% 相容所有舊樣本且通過全部確定性規則驗證器，才允許原地取代舊 Action；
-   * 若破壞任何一筆舊樣本則直接拒絕升級，確保絕不退化。
+   * In-place hot upgrade on long-tail fallback self-healing (Action Supersede):
+   * runs strict regression with the new code over all historical observations + the new observation.
+   * Replaces the old Action only on 100% pass across all cases and deterministic validators.
    */
   private async trySupersedeFallbackAction(input: {
     previousAction: CrystallizedAction;
@@ -4202,7 +4201,7 @@ export class StateKernel<TState = unknown> {
     });
 
     if (!regression.ok) {
-      throw new Error(`自動結晶回歸驗證失敗：${regression.failureReason}`);
+      throw new Error(`Auto-crystallization regression verification failed: ${regression.failureReason}`);
     }
 
     const { normalizedHash } = normalizeTransformCode(candidate.representativeCode);
@@ -4229,22 +4228,22 @@ export class StateKernel<TState = unknown> {
   }
 
   // ============================================================================
-  // SL-AESA v3：唯讀工具演化、可銷毀保留集、因果睡眠整理與模型代際演進
+  // SL-AESA v3: Read-only tool evolution, burnable holdout, causal sleep consolidation, and model-epoch upgrades
   // ============================================================================
 
-  /** 註冊可銷毀差分隱私保留集世代並寫入持久化儲存 */
+  /** Register a burnable differentially private holdout epoch and persist it */
   registerHoldoutEpoch(epoch: BurnableHoldoutEpoch): void {
     this.holdoutPool.registerEpoch(epoch);
     this.store.saveHoldoutEpoch?.(epoch);
   }
 
-  /** 將已銷毀保留集輪換至因果後繼新世代並持久化 */
+  /** Rotate a burned holdout epoch to its causal successor epoch and persist it */
   rotateHoldoutEpoch(previousEpochId: string, nextEpoch: BurnableHoldoutEpoch): void {
     this.holdoutPool.rotateEpoch(previousEpochId, nextEpoch);
     this.store.saveHoldoutEpoch?.(nextEpoch);
   }
 
-  /** 記錄候選唯讀診斷工具觀察（支援語意等價歸併、零常數外洩隔離、tier2_attested_cli 與跨任務門檻晉升） */
+  /** Record a candidate read-only diagnostic tool observation (supports semantic merging, zero-literal-leak checks, tier2_attested_cli, and cross-task promotion) */
   registerReadOnlyToolObservation(input: {
     actor: ActorContext;
     name: string;
@@ -4264,13 +4263,13 @@ export class StateKernel<TState = unknown> {
     const tier = input.tier ?? (input.externalBridge ? 'tier2_attested_cli' : 'tier1_isolate');
     if (tier === 'tier2_attested_cli') {
       if (!input.externalBridge) {
-        throw new Error('tier2_attested_cli 唯讀工具必須提供 externalBridge 規格');
+        throw new Error('tier2_attested_cli read-only tools must provide an externalBridge spec');
       }
       if (input.externalBridge.capabilityMode !== 'read_only_inspector') {
         throw new ExternalBridgeError(
           'BRIDGE_CAPABILITY_MISMATCH',
           input.externalBridge.bridgeId,
-          `唯讀工具僅允許綁定 capabilityMode 為 "read_only_inspector" 的橋接規格（目前為 "${input.externalBridge.capabilityMode}"）`,
+          `Read-only tool can only bind a bridge spec with capabilityMode "read_only_inspector" (got "${input.externalBridge.capabilityMode}")`,
         );
       }
     }
@@ -4280,7 +4279,7 @@ export class StateKernel<TState = unknown> {
         ? `/* tier2_attested_cli:${input.externalBridge.bridgeId}@${input.externalBridge.version}:${input.externalBridge.expectedScriptSha256 ?? 'unpinned'} */`
         : '');
     if (!effectiveSourceCode) {
-      throw new Error('registerReadOnlyToolObservation 需要提供 sourceCode 或 externalBridge');
+      throw new Error('registerReadOnlyToolObservation requires either sourceCode or externalBridge');
     }
 
     const defaultLabel: DualSecurityLabel = input.securityLabel ?? {
@@ -4317,7 +4316,7 @@ export class StateKernel<TState = unknown> {
     return res;
   }
 
-  /** 註冊經 SHA-256 驗真之 Tier-2 外部唯讀 CLI 工具觀察（自動推導行為指紋與錨定摘要，完整納入 Holdout/Canary/e-Process/CUSUM 演化閉環） */
+  /** Register a SHA-256 attested Tier-2 external read-only CLI tool observation (auto-derives digests and integrates with Holdout/Canary/e-Process/CUSUM) */
   registerAttestedExternalTool(input: {
     actor: ActorContext;
     name: string;
@@ -4359,7 +4358,7 @@ export class StateKernel<TState = unknown> {
     });
   }
 
-  /** 使用可銷毀差分隱私保留集驗收 qualifying 工具並決定是否晉升至 canary_active */
+  /** Evaluate a qualifying tool against a burnable differentially private holdout epoch and decide promotion to canary_active */
   qualifyToolWithHoldout(
     toolId: string,
     input: {
@@ -4380,7 +4379,7 @@ export class StateKernel<TState = unknown> {
     return { tool, verdict };
   }
 
-  /** 記錄唯讀工具之線上隨機分流結果（驅動 e-Process 轉正或 CUSUM 退化警報） */
+  /** Record an online outcome for a read-only tool (drives e-Process promotion or CUSUM drift alarm) */
   recordToolOnlineOutcome(
     toolId: string,
     input: { success: boolean; likelihoodRatio?: number },
@@ -4390,7 +4389,7 @@ export class StateKernel<TState = unknown> {
     return res;
   }
 
-  /** 於零能力 SSI 沙盒或經雜湊驗真之 Tier-2 外部唯讀 CLI 橋接器中執行已授權唯讀工具，回傳結果、存取見證與雙重安全格標籤 */
+  /** Execute an authorized read-only tool in the zero-capability SSI sandbox or a SHA-256 attested Tier-2 external CLI bridge */
   async runReadOnlyTool<TResult = unknown>(options: {
     actor: ActorContext;
     toolIdOrName: string;
@@ -4408,11 +4407,11 @@ export class StateKernel<TState = unknown> {
       (t) => t.toolId === options.toolIdOrName || t.name === options.toolIdOrName,
     );
     if (!tool) {
-      throw new Error(`找不到唯讀工具：${options.toolIdOrName}`);
+      throw new Error(`Read-only tool not found: ${options.toolIdOrName}`);
     }
     if (!options.allowNonActive && tool.state !== 'active' && tool.state !== 'canary_active') {
       throw new Error(
-        `唯讀工具 "${tool.name}" (${tool.toolId}) 目前狀態為 ${tool.state}，不允許於線上呼叫`,
+        `Read-only tool "${tool.name}" (${tool.toolId}) is in state "${tool.state}" and cannot be invoked online`,
       );
     }
     for (const reqPerm of tool.securityLabel.confidentialityClearance.requiredPermissions) {
@@ -4423,13 +4422,13 @@ export class StateKernel<TState = unknown> {
 
     if (tool.tier === 'tier2_attested_cli') {
       if (!tool.externalBridge) {
-        throw new Error(`Tier-2 外部唯讀工具 "${tool.name}" 缺少 externalBridge 規格`);
+        throw new Error(`Tier-2 external read-only tool "${tool.name}" is missing an externalBridge spec`);
       }
       if (tool.externalBridge.capabilityMode !== 'read_only_inspector') {
         throw new ExternalBridgeError(
           'BRIDGE_CAPABILITY_MISMATCH',
           tool.externalBridge.bridgeId,
-          `唯讀工具不可派發非 read_only_inspector 之外部橋接規格`,
+          'Read-only tool cannot dispatch a non-read_only_inspector external bridge spec',
         );
       }
 
@@ -4448,7 +4447,7 @@ export class StateKernel<TState = unknown> {
         throw new ExternalBridgeError(
           bridgeRes.errorCode ?? 'BRIDGE_NON_ZERO_EXIT',
           tool.externalBridge.bridgeId,
-          bridgeRes.stderr ?? '外部唯讀工具執行失敗',
+          bridgeRes.stderr ?? 'External read-only tool execution failed',
         );
       }
 
@@ -4501,7 +4500,7 @@ export class StateKernel<TState = unknown> {
     });
   }
 
-  /** runReadOnlyTool() 之語意別名（支援 tier1_isolate 與 tier2_attested_cli 統一派發） */
+  /** Semantic alias for runReadOnlyTool() (supports both tier1_isolate and tier2_attested_cli) */
   async invokeReadOnlyTool<TResult = unknown>(options: {
     actor: ActorContext;
     toolIdOrName: string;
@@ -4513,7 +4512,7 @@ export class StateKernel<TState = unknown> {
     return this.runReadOnlyTool<TResult>(options);
   }
 
-  /** 記錄任務執行軌跡（含成功與失敗對照）供離線因果睡眠整理器使用 */
+  /** Record a task execution trace (success/failure contrast) for offline causal sleep consolidation */
   recordExecutionTrace(trace: ExecutionTraceRecord): void {
     const cloned = structuredClone(trace);
     if (!cloned.recordedAt) {
@@ -4526,14 +4525,14 @@ export class StateKernel<TState = unknown> {
     this.store.saveExecutionTrace?.(cloned);
   }
 
-  /** 列出該租戶已紀錄之執行軌跡（支援稽核與自訂查詢） */
+  /** List recorded execution traces for a tenant (for auditing and custom queries) */
   listExecutionTraces(tenantId?: string): ExecutionTraceRecord[] {
     return this.executionTraces
       .filter((t) => t.domain === this.driver.domain && (!tenantId || t.tenantId === tenantId))
       .map((t) => structuredClone(t));
   }
 
-  /** 執行離線因果歸因睡眠整理，將去噪後之高因果貢獻元件打包為候選職業技能包並持久化 */
+  /** Run offline causal-attribution sleep consolidation to package high-contribution components into candidate skill packs */
   consolidateSkills(options: {
     actor: ActorContext;
     defaultLabel?: DualSecurityLabel;
@@ -4541,15 +4540,15 @@ export class StateKernel<TState = unknown> {
     pairwiseInterference?: Record<string, string[]>;
     sensitiveLiterals?: string[];
     evaluatedModelEpoch?: string;
-    /** 依規格雜湊過濾軌跡：'current' 僅取當前規格包、'all' 或省略不過濾、或指定特定 digest */
+    /** Filter traces by rule pack digest: 'current', 'all' (or omitted for no filter), or a specific digest */
     rulePackDigest?: string | 'current' | 'all';
-    /** 依模型世代過濾軌跡：'current' 僅取當前模型世代、'all' 或省略不過濾、或指定特定 epoch */
+    /** Filter traces by model epoch: 'current', 'all' (or omitted for no filter), or a specific epoch */
     modelEpoch?: string | 'current' | 'all';
-    /** 僅納入此 ISO 時間戳之後（含）的軌跡 */
+    /** Only include traces recorded at or after this ISO timestamp */
     sinceTimestamp?: string;
-    /** 滑動時間窗上限（毫秒）：僅納入距 now 不超過此時間窗的軌跡 */
+    /** Sliding window max age in ms: only include traces within this window before `now` */
     maxTraceAgeMs?: number;
-    /** 計算滑動時間窗的基準時間（預設為當前時間） */
+    /** Reference timestamp for sliding window calculation (defaults to current time) */
     now?: Date | string;
   }): {
     candidateSkills: ConsolidatedSkillPack[];
@@ -4635,7 +4634,7 @@ export class StateKernel<TState = unknown> {
     };
   }
 
-  /** 使用可銷毀保留集驗收候選技能包並決定是否進入 canary_active */
+  /** Evaluate a candidate skill pack against a burnable holdout epoch and decide promotion to canary_active */
   qualifySkillWithHoldout(
     skillId: string,
     input: {
@@ -4656,7 +4655,7 @@ export class StateKernel<TState = unknown> {
     return { skill, verdict };
   }
 
-  /** 記錄職業技能包之線上表現（驅動 e-Process 轉正或 CUSUM 漂移降級） */
+  /** Record an online outcome for a skill pack (drives e-Process promotion or CUSUM drift demotion) */
   recordSkillOnlineOutcome(
     skillId: string,
     input: { success: boolean; likelihoodRatio?: number },
@@ -4683,7 +4682,7 @@ export class StateKernel<TState = unknown> {
     };
   }
 
-  /** 模型代際升級掃描：同步更新當前模型世代並將舊世代工具與技能包轉入 probation 以供反事實消融決定保留或淘汰 */
+  /** Model-epoch upgrade scan: updates currentModelEpoch and moves older-epoch tools/skills into probation for counterfactual ablation */
   onModelEpochUpgraded(newModelEpoch: string): {
     probationToolIds: string[];
     probationSkillIds: string[];
@@ -4691,7 +4690,7 @@ export class StateKernel<TState = unknown> {
     return handleModelEpochUpgrade(this.getEvolutionEngineContext(), newModelEpoch);
   }
 
-  /** 列出該租戶之唯讀診斷工具（可依生命週期狀態過濾） */
+  /** List read-only diagnostic tools for a tenant (optionally filtered by lifecycle state) */
   listTools(tenantId?: string, state?: AssetLifecycleState): CanonicalReadOnlyTool[] {
     return this.toolRegistry.listTools({
       domain: this.driver.domain,
@@ -4700,7 +4699,7 @@ export class StateKernel<TState = unknown> {
     });
   }
 
-  /** 列出該租戶之職業技能包（可依生命週期狀態過濾） */
+  /** List consolidated skill packs for a tenant (optionally filtered by lifecycle state) */
   listSkills(tenantId?: string, state?: AssetLifecycleState): ConsolidatedSkillPack[] {
     return this.skillRegistry.listSkills({
       domain: this.driver.domain,
@@ -4709,7 +4708,7 @@ export class StateKernel<TState = unknown> {
     });
   }
 
-  /** 列出目前處於 probation（留校察看／待反事實消融重測）狀態之唯讀工具與職業技能包 */
+  /** List read-only tools and skill packs currently in probation awaiting counterfactual ablation */
   listProbationAssets(tenantId?: string): {
     tools: CanonicalReadOnlyTool[];
     skills: ConsolidatedSkillPack[];
@@ -4728,7 +4727,7 @@ export class StateKernel<TState = unknown> {
     };
   }
 
-  /** 針對 probation 狀態之唯讀工具執行重考結案並持久化（通過轉 active、零/負增益轉 superseded、違規轉 quarantined） */
+  /** Resolve a probation read-only tool and persist it (pass -> active, zero/negative gain -> superseded, violation -> quarantined) */
   resolveToolProbation(
     toolId: string,
     input: {
@@ -4742,7 +4741,7 @@ export class StateKernel<TState = unknown> {
     return resolveToolProbationInEngine(this.getEvolutionEngineContext(), toolId, input);
   }
 
-  /** 針對 probation 狀態之職業技能包執行重考結案並持久化（通過轉 active、零/負增益轉 superseded、違規轉 quarantined；淘汰時預設自動歸檔綁定之 apprenticeship 經驗） */
+  /** Resolve a probation skill pack and persist it (pass -> active, zero/negative gain -> superseded, violation -> quarantined; archives bound apprenticeship lessons on retire by default) */
   resolveSkillProbation(
     skillId: string,
     input: {
@@ -4751,7 +4750,7 @@ export class StateKernel<TState = unknown> {
       passRateDeltaBps: number;
       newRuleDigest?: string;
       newModelEpoch?: string;
-      /** 技能包被淘汰為 superseded 或 quarantined 時，是否自動歸檔綁定之 apprenticeship 經驗（預設 true，保留 manual_note） */
+      /** Auto-archive bound apprenticeship lessons when the skill pack is retired to superseded or quarantined (default: true; preserves manual_note) */
       archiveBoundLessonsOnRetire?: boolean;
     },
   ): ConsolidatedSkillPack {
@@ -4759,9 +4758,9 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 輕量反事實消融重測器（Probation Ablation Helper）：
-   * 依據成對對照樣本（withAsset vs withoutAsset）或可選工具沙盒探測，自動計算 passRateDeltaBps
-   * 並結案持久化為 active / superseded / quarantined，徹底打通 probation 出口閉環。
+   * Lightweight counterfactual probation ablation helper:
+   * computes passRateDeltaBps from paired cases (withAsset vs withoutAsset) and optional tool sandbox probing,
+   * then resolves and persists the asset as active / superseded / quarantined.
    */
   async runProbationAblation(options: {
     actor: ActorContext;
@@ -4769,10 +4768,10 @@ export class StateKernel<TState = unknown> {
     assetId: string;
     cases?: ProbationAblationCase[];
     evaluator?: () => Promise<ProbationAblationCase[]> | ProbationAblationCase[];
-    /** 當 assetKind === 'tool' 時可選傳入探測參數，先於零能力沙盒重驗該工具是否仍可安全無誤執行 */
+    /** Optional probe params when assetKind === 'tool' to verify safe execution in the zero-capability sandbox first */
     toolProbeParams?: Record<string, unknown>;
     newModelEpoch?: string;
-    /** 當 assetKind === 'skill' 且結案淘汰為 superseded/quarantined 時，是否自動歸檔綁定之 apprenticeship 經驗（預設 true） */
+    /** Auto-archive bound apprenticeship lessons when a skill pack is retired to superseded/quarantined (default: true) */
     archiveBoundLessonsOnRetire?: boolean;
   }): Promise<ProbationAblationReport> {
     return runProbationAblationInEngine(this.getEvolutionEngineContext(), options);
@@ -4791,39 +4790,39 @@ export class StateKernel<TState = unknown> {
     if (refusal) throw new TransactionDecisionError(refusal.code, refusal.message);
   }
 
-  /** 須在 atomic() 內呼叫：等待期間有人開始提交過，就不能用先前讀到的結果判斷 */
+  /** Must be called inside atomic(): if a commit started while waiting, prior reads can no longer be trusted */
   private assertClaimUnchanged(latest: KernelTransaction<TState>, seen: KernelTransaction<TState>): void {
     if (latest.commitClaim?.holder !== seen.commitClaim?.holder) {
-      throw new TransactionDecisionError('TX_CONCURRENT_UPDATE', `事務 ${latest.txId} 在處理期間曾開始提交，請重新讀取後再試`);
+      throw new TransactionDecisionError('TX_CONCURRENT_UPDATE', `Transaction ${latest.txId} started committing during processing; reload and retry`);
     }
   }
 
-  /** 須在 atomic() 內呼叫：儲存中的事務自讀取後被別人改過就拒絕寫回 */
+  /** Must be called inside atomic(): reject writeback if stored transaction changed since it was read */
   private assertUnchanged(txId: string, loadedRevision: string): KernelTransaction<TState> | undefined {
     const stored = this.store.loadTransactionById?.<TState>(txId);
     if (!stored) return undefined;
     if (stored.status === 'rejected' || stored.status === 'committed') {
       throw new TransactionDecisionError(
         'TX_CONCURRENT_UPDATE',
-        `事務 ${txId} 在資料庫中已處於終態 "${stored.status}"，拒絕重複提交或復活`,
+        `Transaction ${txId} is already terminal ("${stored.status}") in the database; refusing duplicate commit or resurrection`,
       );
     }
     if (stored.commitClaim && stored.commitClaim.expiresAt > Date.now()) {
-      throw new TransactionDecisionError('TX_COMMIT_IN_PROGRESS', `事務 ${txId} 正在提交中`);
+      throw new TransactionDecisionError('TX_COMMIT_IN_PROGRESS', `Transaction ${txId} is currently committing`);
     }
     if (txRevision(stored) !== loadedRevision) {
       throw new TransactionDecisionError(
         'TX_CONCURRENT_UPDATE',
-        `事務 ${txId} 在處理期間已被其他呼叫或行程變更，請重新讀取後再試`,
+        `Transaction ${txId} was modified by another call or process during handling; reload and retry`,
       );
     }
     return stored;
   }
 
-  /** 提交拋錯後能否確定沒生效：只有內建的本機驅動器不會有遲到的寫入 */
+  /** Whether a commit error proves the write did not land: only built-in local drivers cannot have late writes */
   private knownNotCommitted(targetVersion: number): boolean {
     const { commitState } = this.driver;
-    // 記憶體驅動器只會在寫入前拋錯
+    // InMemoryStateDriver only throws before mutating state
     if (commitState === InMemoryStateDriver.prototype.commitState) return true;
     if (commitState !== SqliteStateDriver.prototype.commitState) return false;
     try {
@@ -4834,8 +4833,9 @@ export class StateKernel<TState = unknown> {
   }
 
   /**
-   * 佔用事務供非原子的驅動器提交；回傳解除函式（提交成功時紀錄已覆寫，解除為無作用）。
-   * 變更可能已生效卻沒有記錄到時，留下已過期的標記，之後的駁回與重算才不會當作沒發生。
+   * Claim a transaction for non-atomic driver commits; returns a release function (no-op once committed).
+   * If the mutation may have landed without being recorded, leaves an expired claim marker so later
+   * reject/rebase calls do not treat the commit as never having happened.
    */
   private claimForCommit(
     tx: KernelTransaction<TState>,
@@ -4860,7 +4860,7 @@ export class StateKernel<TState = unknown> {
       return Boolean(stored);
     });
     if (!claimed) {
-      // 直接提交的事務還沒存檔，沒有標記可解除
+      // Direct-commit transactions are not yet persisted, so there is no claim to release
       return () => {};
     }
     const stop = keepRenewing(write, COMMIT_CLAIM_MS);
@@ -4870,13 +4870,13 @@ export class StateKernel<TState = unknown> {
         this.atomic(() => {
           const stored = this.store.loadTransactionById?.<TState>(txId);
           if (stored?.commitClaim?.holder === holder) {
-            // 這次確定沒生效，不代表更早那次也沒有：先前留下的標記要還原
+            // Knowing this attempt didn't land does not clear an earlier unknown-outcome marker: restore it
             const left = mayBeApplied ? holder : earlier;
             this.store.saveTransaction({ ...stored, commitClaim: left ? { holder: left, expiresAt: 0 } : undefined });
           }
         });
       } catch {
-        // 解除失敗不可蓋掉提交本身的錯誤；佔用標記到期後自動失效
+        // Release failure must not mask the commit error; the claim expires automatically
       }
     };
   }
@@ -4898,7 +4898,7 @@ export class StateKernel<TState = unknown> {
         ? persisted
         : this.transactions.get(txId);
     if (!tx || tx.tenantId !== tenantId) {
-      throw new Error(`找不到事務紀錄：${txId}`);
+      throw new Error(`Transaction not found: ${txId}`);
     }
     this.transactions.set(txId, tx);
     return tx;

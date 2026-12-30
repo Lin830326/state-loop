@@ -169,7 +169,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # 建置需要 Node 24（stripTypeScriptTypes），之後切回最低版本驗證產物
+      # Build requires Node 24 (stripTypeScriptTypes), then switch back to the minimum version to verify artifacts
       - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:

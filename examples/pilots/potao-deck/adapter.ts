@@ -69,7 +69,7 @@ export const DEFAULT_POTAO_REPO_DIR = resolve(
 
 const moduleCache = new Map<string, Promise<PotaoDeckModule>>();
 
-/** 動態載入鄰近 potao-deck 的公開 ESM API（不修改 potao-deck 任何檔案） */
+/** Dynamically load the sibling potao-deck public ESM API without modifying any potao-deck files. */
 export function loadPotaoDeckModule(repoDir: string = DEFAULT_POTAO_REPO_DIR): Promise<PotaoDeckModule> {
   const resolved = resolve(repoDir);
   const cached = moduleCache.get(resolved);
@@ -77,7 +77,7 @@ export function loadPotaoDeckModule(repoDir: string = DEFAULT_POTAO_REPO_DIR): P
 
   const entryPath = join(resolved, 'src', 'index.mjs');
   if (!existsSync(entryPath)) {
-    throw new Error(`找不到 potao-deck 進入點：${entryPath}`);
+    throw new Error(`potao-deck entry point not found: ${entryPath}`);
   }
 
   const loading = import(pathToFileURL(entryPath).href) as Promise<PotaoDeckModule>;
@@ -85,7 +85,7 @@ export function loadPotaoDeckModule(repoDir: string = DEFAULT_POTAO_REPO_DIR): P
   return loading;
 }
 
-/** 讀取 potao-deck 內建 b-demo-onboarding.json 並驗證其初始完整性 */
+/** Read potao-deck's built-in b-demo-onboarding.json and validate its initial integrity. */
 export async function loadPotaoSampleDeck(
   repoDir: string = DEFAULT_POTAO_REPO_DIR,
 ): Promise<PotaoStoryState> {
@@ -98,7 +98,7 @@ export async function loadPotaoSampleDeck(
   return deck;
 }
 
-/** 組合雙層確定性校驗器：A-Lang（Z3 驗證過）+ potao-deck 原生 validateStory */
+/** Compose dual-layer deterministic validators: A-Lang (Z3-verified) + native potao-deck validateStory. */
 export function buildPotaoValidators(
   rulePack: AlangRulePack,
   potao: Pick<PotaoDeckModule, 'validateStory' | 'MAX_PAGES'>,
@@ -111,7 +111,7 @@ export function buildPotaoValidators(
     }),
   );
 
-  // Unicode 字數採 Array.from(str).length，與 potao-deck 的 [...str].length 完全一致
+  // Count Unicode code points with Array.from(str).length to match potao-deck's [...str].length
   const slideTextValidator = rulePack.createListRuleValidator<
     PotaoStoryState,
     { index: number; page: PotaoStoryPage }
@@ -153,10 +153,10 @@ export function buildPotaoValidators(
 }
 
 /**
- * 將 potao-deck 簡報產生器掛載至 StateKernel：
- * - 雙層規格檢查：potao_deck_rules.al + validateStory
- * - 治理模式可切換 direct_tx / approval_gate
- * - 可選 outDir：透過 Transactional Outbox 執行 buildStory() 寫出 .pptx / index.html，Undo/Rollback 時補償重建
+ * Mount the potao-deck slide generator onto StateKernel:
+ * - Dual-layer spec checks: potao_deck_rules.alang + validateStory
+ * - Switchable governanceMode: direct_tx / approval_gate
+ * - Optional outDir: executes buildStory() via Transactional Outbox to emit .pptx / index.html, rebuilding on Undo/Rollback
  */
 export async function createPotaoDeckKernel(
   initialState?: PotaoStoryState,
@@ -181,7 +181,7 @@ export async function createPotaoDeckKernel(
     scopeFilter: options.tenantId
       ? (full, actor) => {
           if (actor.tenantId !== options.tenantId) {
-            throw new Error(`RLS 拒絕存取：租戶 ${actor.tenantId} 無權操作簡報專案`);
+            throw new Error(`RLS access denied: tenant ${actor.tenantId} cannot access this presentation project`);
           }
           return full;
         }
@@ -223,7 +223,7 @@ export async function createPotaoDeckKernel(
           const version = Number(effect.payload.version);
           const state = driver.getVersionState(version) ?? driver.getFullState();
           await mkdir(targetOutDir, { recursive: true });
-          // buildStory 會處理資源證據與寫檔，一律傳入深拷貝以保護不可變版本快照
+          // buildStory handles asset evidence and file I/O; always pass a deep clone to protect immutable version snapshots
           await potao.buildStory(structuredClone(state), targetOutDir);
         },
         compensate: async () => {

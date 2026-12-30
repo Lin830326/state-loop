@@ -11,7 +11,7 @@ import type {
 export const DEFAULT_REMOTE_STATE_TIMEOUT_MS = 15_000;
 export const DEFAULT_REMOTE_VALIDATOR_TIMEOUT_MS = 30_000;
 
-/** 遠端異質系統連線、逾時或非預期狀態碼錯誤 */
+/** Error thrown on remote heterogeneous system connection, timeout, or unexpected HTTP status. */
 export class RemoteTransportError extends Error {
   readonly code: string;
   readonly statusCode?: number;
@@ -37,54 +37,54 @@ export class RemoteTransportError extends Error {
 }
 
 export interface RemoteTransportConfig {
-  /** 遠端服務基底 URL（例如 "http://127.0.0.1:8000"），與 socketPath 擇一提供 */
+  /** Remote service base URL (e.g. "http://127.0.0.1:8000"); provide either baseUrl or socketPath. */
   baseUrl?: string;
-  /** Unix Domain Socket 路徑（支援容器內網 --network none 隔離），與 baseUrl 擇一提供 */
+  /** Unix Domain Socket path (supports `--network none` container isolation); provide either baseUrl or socketPath. */
   socketPath?: string;
-  /** 固定額外 HTTP 標頭（如內部共享金鑰或服務識別） */
+  /** Static extra HTTP headers (e.g. shared internal secret or service ID). */
   headers?: Record<string, string>;
-  /** 動態標頭產生器（可依 actor 注入追蹤 ID 或憑證） */
+  /** Dynamic header builder (can inject trace IDs or credentials per actor). */
   getHeaders?: (actor: ActorContext) => Record<string, string> | Promise<Record<string, string>>;
-  /** 請求逾時毫秒數 */
+  /** Request timeout in milliseconds. */
   timeoutMs?: number;
-  /** 自訂 fetch 實作（供測試或自訂 HTTP 傳輸層注入） */
+  /** Custom fetch implementation (for testing or custom HTTP transport). */
   fetchImpl?: typeof fetch;
 }
 
 export type RemoteEndpointResolver = string | ((actor: ActorContext) => string);
 
 export interface HttpStateDriverEndpoints {
-  /** 讀取狀態快照端點（預設 "/state"） */
+  /** Snapshot read endpoint (default: "/state"). */
   readSnapshot?: RemoteEndpointResolver;
-  /** 選配：輕量查詢版本與修訂標籤端點（未設時 resolveCurrentVersion 會複用 readSnapshot） */
+  /** Optional lightweight version/revisionTag endpoint (when unset, resolveCurrentVersion reuses readSnapshot). */
   readVersion?: RemoteEndpointResolver;
-  /** 提交新狀態端點（預設 "/commit"） */
+  /** Commit new state endpoint (default: "/commit"). */
   commitState?: RemoteEndpointResolver;
-  /** 回滾至目標版本端點（預設 "/rollback"） */
+  /** Rollback to target version endpoint (default: "/rollback"). */
   rollbackState?: RemoteEndpointResolver;
 }
 
 export interface HttpStateDriverOptions<TState = unknown> extends RemoteTransportConfig {
-  /** 領域名稱（對應 StateKernel 與治理帳本之 domain） */
+  /** Domain name matching StateKernel and the governance ledger. */
   domain: string;
-  /** 這位操作者讀寫的是哪一份資料；整個領域只有一份時填固定字串（見 StateDriver.entityId） */
+  /** Identifies which entity an actor reads/writes; use a fixed string if the domain has only one entity (see StateDriver.entityId). */
   entityId?: StateDriver<TState>['entityId'];
-  /** 遠端端點路徑覆寫設定 */
+  /** Remote endpoint path overrides. */
   endpoints?: HttpStateDriverEndpoints;
-  /** 讀取快照／版本之 HTTP 方法（預設 'POST' 以安全攜帶完整 actor 與 rlsScope；亦可設為 'GET'） */
+  /** HTTP method for snapshot/version reads (default: 'POST' to safely pass full actor & rlsScope; may be 'GET'). */
   readMethod?: 'GET' | 'POST';
-  /** 選配：自訂快照回應解譯器（預設預期 { state, version, revisionTag? }） */
+  /** Optional custom snapshot parser (default expects { state, version, revisionTag? }). */
   parseSnapshot?: (raw: unknown, etagHeader?: string) => StateSnapshot<TState>;
 }
 
 export interface RemoteDomainValidatorOptions extends RemoteTransportConfig {
-  /** 驗證器識別名稱（用於錯誤追蹤與診斷） */
+  /** Validator identifier (used for error tracing and diagnostics). */
   name?: string;
-  /** 遠端驗證端點路徑（預設 "/validate"） */
+  /** Remote validation endpoint path (default: "/validate"). */
   endpoint?: RemoteEndpointResolver;
-  /** 傳輸異常或 5xx 錯誤策略：'fail_closed'（預設，回傳 ok=false 報告）或 'throw' */
+  /** Transport/5xx error policy: 'fail_closed' (default, returns ok=false report) or 'throw'. */
   onTransportError?: 'fail_closed' | 'throw';
-  /** 選配：自訂回應解譯器（預設預期標準 ValidationReport JSON） */
+  /** Optional custom response parser (default expects standard ValidationReport JSON). */
   parseReport?: (raw: unknown) => ValidationReport;
 }
 
@@ -103,7 +103,7 @@ function assertTransportConfigured(config: RemoteTransportConfig, owner: string)
   const hasBase = typeof config.baseUrl === 'string' && config.baseUrl.trim().length > 0;
   const hasSock = typeof config.socketPath === 'string' && config.socketPath.trim().length > 0;
   if (!hasBase && !hasSock) {
-    throw new Error(`${owner} 必須指定 baseUrl 或 socketPath 其中之一`);
+    throw new Error(`${owner} must specify either baseUrl or socketPath`);
   }
 }
 
@@ -199,7 +199,7 @@ async function requestOverUnixSocket(input: {
       req.destroy(
         new RemoteTransportError(
           'REMOTE_TIMEOUT',
-          `遠端 UDS 請求逾時（超過 ${input.timeoutMs}ms）：${input.path}`,
+          `Remote UDS request timed out (exceeded ${input.timeoutMs}ms): ${input.path}`,
           { endpoint: `unix://${input.socketPath}${input.path}` },
         ),
       );
@@ -213,7 +213,7 @@ async function requestOverUnixSocket(input: {
       rejectPromise(
         new RemoteTransportError(
           'REMOTE_NETWORK_ERROR',
-          `遠端 UDS 連線失敗（${input.path}）：${err.message}`,
+          `Remote UDS connection failed (${input.path}): ${err.message}`,
           { endpoint: `unix://${input.socketPath}${input.path}` },
         ),
       );
@@ -255,7 +255,7 @@ async function remoteJsonRequest(input: {
   if (!baseUrl) {
     throw new RemoteTransportError(
       'REMOTE_INVALID_CONFIG',
-      '缺少可用的遠端 baseUrl 設定',
+      'Missing usable remote baseUrl configuration',
       { endpoint: input.path },
     );
   }
@@ -281,8 +281,8 @@ async function remoteJsonRequest(input: {
     throw new RemoteTransportError(
       isAbort ? 'REMOTE_TIMEOUT' : 'REMOTE_NETWORK_ERROR',
       isAbort
-        ? `遠端請求逾時（超過 ${timeoutMs}ms）：${url}`
-        : `遠端請求失敗（${url}）：${err instanceof Error ? err.message : String(err)}`,
+        ? `Remote request timed out (exceeded ${timeoutMs}ms): ${url}`
+        : `Remote request failed (${url}): ${err instanceof Error ? err.message : String(err)}`,
       { endpoint: url },
     );
   }
@@ -306,14 +306,14 @@ function defaultParseSnapshot<TState>(
   etagHeader?: string,
 ): StateSnapshot<TState> {
   if (!isPlainRecord(raw)) {
-    throw new Error('遠端快照回應必須為 JSON 物件（需含 state 與 version 欄位）');
+    throw new Error('Remote snapshot response must be a JSON object containing state and version');
   }
   if (!('state' in raw) || raw.state === undefined) {
-    throw new Error('遠端快照回應缺少 state 欄位');
+    throw new Error('Remote snapshot response is missing state field');
   }
   const version = raw.version;
   if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
-    throw new Error(`遠端快照回應的 version 必須為非負整數，實際為：${String(version)}`);
+    throw new Error(`Remote snapshot version must be a non-negative integer, got: ${String(version)}`);
   }
   const revisionTag =
     typeof raw.revisionTag === 'string' && raw.revisionTag.trim()
@@ -327,10 +327,10 @@ function defaultParseSnapshot<TState>(
 }
 
 /**
- * 零依賴遠端 HTTP / UDS 狀態驅動器（HttpStateDriver）：
- * 讓 Node 內嵌之完整 StateKernel（含 A-Lang、VeteranLesson、CaMeL、0-Token 結晶與演化閉環）
- * 可直接治理任何異質語言宿主（Python / .NET / Java / Go）的 System of Record，
- * 支援遠端版本雜湊樂觀鎖（HTTP 409 → StaleTransactionError）與多實體作用域路由。
+ * Zero-dependency remote HTTP / UDS state driver (HttpStateDriver):
+ * Enables a Node-embedded StateKernel (with A-Lang, VeteranLesson, CaMeL, 0-Token crystallization,
+ * and evolution loops) to govern any heterogeneous System of Record (Python / .NET / Java / Go),
+ * supporting optimistic locking (HTTP 409 -> StaleTransactionError) and multi-entity routing.
  */
 export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
   readonly domain: string;
@@ -341,7 +341,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
 
   constructor(options: HttpStateDriverOptions<TState>) {
     if (!options.domain || !options.domain.trim()) {
-      throw new Error('HttpStateDriver 的 domain 不可為空');
+      throw new Error('HttpStateDriver domain must not be empty');
     }
     assertTransportConfigured(options, 'HttpStateDriver');
     this.domain = options.domain.trim();
@@ -369,7 +369,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
     if (res.status < 200 || res.status >= 300) {
       throw new RemoteTransportError(
         'REMOTE_READ_STATE_FAILED',
-        `遠端讀取狀態失敗（HTTP ${res.status}）：${path}`,
+        `Remote readState failed (HTTP ${res.status}): ${path}`,
         { endpoint: path, statusCode: res.status, responseBody: res.json ?? res.text },
       );
     }
@@ -381,7 +381,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
     } catch (err) {
       throw new RemoteTransportError(
         'REMOTE_INVALID_SNAPSHOT',
-        `無法解析遠端狀態快照（${path}）：${err instanceof Error ? err.message : String(err)}`,
+        `Failed to parse remote state snapshot (${path}): ${err instanceof Error ? err.message : String(err)}`,
         { endpoint: path, statusCode: res.status, responseBody: res.json ?? res.text },
       );
     }
@@ -416,7 +416,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
     if (res.status < 200 || res.status >= 300) {
       throw new RemoteTransportError(
         'REMOTE_READ_VERSION_FAILED',
-        `遠端查詢版本失敗（HTTP ${res.status}）：${path}`,
+        `Remote readVersion failed (HTTP ${res.status}): ${path}`,
         { endpoint: path, statusCode: res.status, responseBody: res.json ?? res.text },
       );
     }
@@ -429,7 +429,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
     ) {
       throw new RemoteTransportError(
         'REMOTE_INVALID_VERSION',
-        `遠端版本回應格式錯誤（${path}）：需包含非負整數 version`,
+        `Invalid remote version response (${path}): expected non-negative integer version`,
         { endpoint: path, statusCode: res.status, responseBody: res.json ?? res.text },
       );
     }
@@ -492,7 +492,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
           ? payload.message
           : typeof payload.error === 'string'
             ? payload.error
-            : `遠端狀態提交發生樂觀鎖衝突（HTTP 409）`;
+            : `Remote state commit optimistic lock conflict (HTTP 409)`;
       throw new RemoteVersionConflictError(serverMsg, {
         expectedVersion: meta.version - 1,
         actualVersion,
@@ -504,7 +504,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
     if (res.status < 200 || res.status >= 300) {
       throw new RemoteTransportError(
         'REMOTE_COMMIT_FAILED',
-        `遠端狀態提交失敗（HTTP ${res.status}）：${path}`,
+        `Remote state commit failed (HTTP ${res.status}): ${path}`,
         { endpoint: path, statusCode: res.status, responseBody: res.json ?? res.text },
       );
     }
@@ -542,7 +542,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
     if (res.status < 200 || res.status >= 300) {
       throw new RemoteTransportError(
         'REMOTE_ROLLBACK_FAILED',
-        `遠端版本回滾失敗（HTTP ${res.status}）：${path}`,
+        `Remote rollback failed (HTTP ${res.status}): ${path}`,
         { endpoint: path, statusCode: res.status, responseBody: res.json ?? res.text },
       );
     }
@@ -550,7 +550,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
     if (!isPlainRecord(res.json) || !('state' in res.json) || res.json.state === undefined) {
       throw new RemoteTransportError(
         'REMOTE_INVALID_ROLLBACK',
-        `遠端回滾回應缺少還原後的 state 欄位（${path}）`,
+        `Remote rollback response is missing restored state field (${path})`,
         { endpoint: path, statusCode: res.status, responseBody: res.json ?? res.text },
       );
     }
@@ -564,7 +564,7 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
   }
 
   /**
-   * 外部 System of Record 自行保管歷史版本快照，不重複複製寫入 Kernel 的 kernel_versions 表。
+   * The external System of Record owns historical version snapshots; do not duplicate into kernel_versions.
    */
   getVersionState(_version: number): TState | undefined {
     return undefined;
@@ -573,13 +573,13 @@ export class HttpStateDriver<TState = unknown> implements StateDriver<TState> {
 
 function defaultParseValidationReport(raw: unknown, validatorName: string): ValidationReport {
   if (!isPlainRecord(raw)) {
-    throw new Error(`遠端驗證器 "${validatorName}" 回應必須為 JSON 物件`);
+    throw new Error(`Remote validator "${validatorName}" response must be a JSON object`);
   }
   if (typeof raw.ok !== 'boolean') {
-    throw new Error(`遠端驗證器 "${validatorName}" 回應缺少布林值 ok 欄位`);
+    throw new Error(`Remote validator "${validatorName}" response is missing boolean ok field`);
   }
   if (!Array.isArray(raw.issues)) {
-    throw new Error(`遠端驗證器 "${validatorName}" 回應缺少陣列型別 issues 欄位`);
+    throw new Error(`Remote validator "${validatorName}" response is missing array issues field`);
   }
 
   const issues: ValidationIssue[] = raw.issues.map((item, idx) => {
@@ -598,7 +598,7 @@ function defaultParseValidationReport(raw: unknown, validatorName: string): Vali
     const message =
       typeof item.message === 'string' && item.message.trim()
         ? item.message.trim()
-        : `遠端驗證未通過（${code}）`;
+        : `Remote validation failed (${code})`;
     const severity = item.severity === 'warning' ? 'warning' : 'error';
     const normalized: ValidationIssue = { code, message, severity };
     if (typeof item.path === 'string' && item.path.trim()) {
@@ -624,10 +624,10 @@ function defaultParseValidationReport(raw: unknown, validatorName: string): Vali
 }
 
 /**
- * 建立零依賴的遠端領域確定性驗證器（RemoteDomainValidator）：
- * 讓 StateKernel 執行完轉換與 A-Lang 規格檢查後，可無縫委派外部異質語言引擎
- * （例如數值求解器、量綱檢查或既有核心驗證服務）執行確定性檢核，
- * 並將結構化 issues / hint 回饋給自癒迴圈與 VeteranLesson 提煉器。
+ * Create a zero-dependency remote domain deterministic validator (RemoteDomainValidator):
+ * Delegates deterministic checks to external heterogeneous engines (e.g. numerical solvers,
+ * dimensional checkers, or existing core validation services) after StateKernel transform and A-Lang checks,
+ * feeding structured issues/hints back to self-healing and VeteranLesson distillation.
  */
 export function createRemoteDomainValidator<TState = unknown>(
   options: RemoteDomainValidatorOptions,
@@ -654,11 +654,11 @@ export function createRemoteDomainValidator<TState = unknown>(
         defaultTimeoutMs: DEFAULT_REMOTE_VALIDATOR_TIMEOUT_MS,
       });
 
-      // 同時接受 200 OK 與 422 Unprocessable Entity（常見確定性規則驗證回傳慣例）
+      // Accept both 200 OK and 422 Unprocessable Entity (common deterministic validation convention)
       if (res.status !== 200 && res.status !== 422) {
         throw new RemoteTransportError(
           'REMOTE_VALIDATOR_HTTP_ERROR',
-          `遠端驗證器 "${validatorName}" 回傳異常狀態碼 HTTP ${res.status}`,
+          `Remote validator "${validatorName}" returned unexpected HTTP ${res.status}`,
           { endpoint: path, statusCode: res.status, responseBody: res.json ?? res.text },
         );
       }
@@ -676,9 +676,9 @@ export function createRemoteDomainValidator<TState = unknown>(
         issues: [
           {
             code,
-            message: `遠端驗證器 "${validatorName}" 無法完成驗證（fail-closed）：${message}`,
+            message: `Remote validator "${validatorName}" could not complete validation (fail-closed): ${message}`,
             severity: 'error',
-            hint: '請檢查遠端驗證服務連線狀態或回應格式後重試',
+            hint: 'Check remote validation service connectivity or response format and retry',
           },
         ],
       };

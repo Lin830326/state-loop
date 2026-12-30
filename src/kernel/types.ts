@@ -26,23 +26,23 @@ import type {
   WasmOutputBindingSpec,
 } from './runtime.ts';
 
-/** 內嵌軟體的治理模式：direct_tx 即時提交；approval_gate 單關人工核准；alang_flow 由自訂 .alang 狀態機驅動 */
+/** Embedded governance mode: direct_tx commits immediately; approval_gate requires single-step human approval; alang_flow is driven by a custom .alang state machine */
 export type KernelGovernanceMode = 'direct_tx' | 'approval_gate' | 'alang_flow';
 
-/** 雙循環結晶模式：suggest 為產生候選等人工確認；auto 為回歸全過後自動固化為 0-Token Action */
+/** Dual-loop crystallization mode: suggest creates candidates awaiting human confirmation; auto crystallizes into 0-token Actions once regression passes */
 export type CrystallizationMode = 'suggest' | 'auto';
 
-/** 事務提交中繼資料 */
+/** Transaction commit metadata */
 export interface StateCommitMeta {
   version: number;
   actor: ActorContext;
   summary: string;
   approvedBy?: string;
-  /** 選配：提交前預期的基底修訂標籤（供遠端 System of Record 執行 ETag / Hash 樂觀鎖） */
+  /** Optional: expected base revision tag before commit (for ETag / hash optimistic locking on a remote System of Record) */
   expectedRevisionTag?: string;
 }
 
-/** 具版本號與選配修訂標籤（ETag / Git Hash / RowVersion）的狀態快照 */
+/** State snapshot with version number and optional revision tag (ETag / Git hash / RowVersion) */
 export interface StateSnapshot<TState = unknown> {
   state: TState;
   version: number;
@@ -50,8 +50,8 @@ export interface StateSnapshot<TState = unknown> {
 }
 
 /**
- * 遠端狀態驅動器偵測到樂觀鎖衝突（例如 HTTP 409、ETag 或版本雜湊不符）時拋出。
- * StateKernel 會自動轉譯為 StaleTransactionError，以銜接 rebaseTransaction() 流程。
+ * Thrown when a remote state driver detects an optimistic locking conflict (e.g. HTTP 409, ETag, or version hash mismatch).
+ * StateKernel translates this automatically into StaleTransactionError for the rebaseTransaction() flow.
  */
 export class RemoteVersionConflictError extends Error {
   readonly code = 'REMOTE_VERSION_CONFLICT';
@@ -79,31 +79,33 @@ export class RemoteVersionConflictError extends Error {
 }
 
 /**
- * 宿主軟體內嵌狀態驅動介面（StateDriver）。
- * 軟體不需要把資料搬出系統搭橋，只需實作這組最小介面，即可讓 Agent 在安全邊界內直接演化任意形態的 State。
+ * Embedded host state driver interface (StateDriver).
+ * Host applications do not need to export data across bridges; implementing this minimal interface
+ * lets an agent safely evolve arbitrary state within governance boundaries.
  */
 export interface StateDriver<TState = unknown> {
   readonly domain: string;
   /**
-   * 選配：這位操作者讀寫的是哪一份資料。還原時只會動到同一份資料的交易與外部動作。
-   * - 函式：一個驅動器服務多份資料、各有自己的版本號時使用。同一份資料必須永遠回傳同一個代號；
-   *   不同租戶一律視為不同份資料。
-   * - 字串：整個領域只有一份資料、共用同一串版本號。
-   * 未設定時，自己保存歷史版本的驅動器視為只有一份資料；其他（遠端）驅動器以 actor.rlsScope 區分，
-   * 分不清楚時 undo() 與 rollbackTo() 會拒絕（E_ROLLBACK_ENTITY_AMBIGUOUS）。
-   * 若遠端依 rlsScope 以外的資訊（例如 userId）決定資料，必須設定。
+   * Optional: identifies which entity/document this actor reads and writes. Rollbacks only affect
+   * transactions and outbox effects belonging to the same entity.
+   * - Function: use when one driver serves multiple entities with independent version numbers. The same
+   *   entity must always return the same identifier; different tenants are always treated as distinct entities.
+   * - String: use when the entire domain has a single entity sharing one version sequence.
+   * When unset, drivers that store their own version history are treated as single-entity; other (remote)
+   * drivers partition by actor.rlsScope and reject undo()/rollbackTo() with E_ROLLBACK_ENTITY_AMBIGUOUS
+   * when ambiguous. Must be set if the remote routes entities by anything other than rlsScope (e.g. userId).
    */
   readonly entityId?: string | ((actor: ActorContext) => string);
   getCurrentVersion(): number;
   readState(actor: ActorContext): Promise<TState>;
   /**
-   * 選配：單次非同步同時讀取當前狀態、遠端版本號與修訂標籤（ETag / Hash）。
-   * 供遠端異質系統（如 HttpStateDriver）避免同步快取過期並支援依 actor 作用域路由多實體。
+   * Optional: reads the current state, remote version, and revision tag (ETag / hash) in a single async call.
+   * Used by remote heterogeneous systems (such as HttpStateDriver) to avoid stale sync caches and route multi-entity scopes.
    */
   readSnapshot?(actor: ActorContext): Promise<StateSnapshot<TState>>;
   /**
-   * 選配：向遠端系統查詢指定操作者作用域的目前版本與修訂標籤。
-   * 未實作時，StateKernel 會退回 readSnapshot() 或同步 getCurrentVersion()。
+   * Optional: queries the remote system for the current version and revision tag of the actor's scope.
+   * When omitted, StateKernel falls back to readSnapshot() or synchronous getCurrentVersion().
    */
   resolveCurrentVersion?(actor: ActorContext): Promise<{ version: number; revisionTag?: string }>;
   cloneState(state: TState): TState;
@@ -115,20 +117,20 @@ export interface StateDriver<TState = unknown> {
     expectedCurrentVersion?: number,
   ): Promise<TState>;
   getVersionState(version: number): TState | undefined;
-  /** 由持久化儲存還原歷史版本鏈（重啟恢復記憶用） */
+  /** Restore historical version chain from persistent storage (for crash/restart recovery) */
   restoreVersions?(versions: Array<{ version: number; state: TState }>): void;
 }
 
 export interface InMemoryStateDriverOptions<TState> {
   domain: string;
   initialState: TState;
-  /** 依操作者權限（RLS）過濾可見 State */
+  /** Filter visible state according to the actor's permissions (RLS) */
   scopeFilter?: (fullState: TState, actor: ActorContext) => TState;
-  /** 將操作者修改後的授權範圍 State 合併回完整 State */
+  /** Merge the actor's modified scoped state back into the full state */
   mergeScoped?: (fullState: TState, nextScopedState: TState, actor: ActorContext) => TState;
 }
 
-/** 開箱即用的通用記憶體版本化狀態驅動器 */
+/** Out-of-the-box in-memory versioned state driver */
 export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState> {
   readonly domain: string;
   private currentVersion = 0;
@@ -154,7 +156,7 @@ export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState
   getFullState(): TState {
     const state = this.versions.get(this.currentVersion);
     if (state === undefined) {
-      throw new Error(`遺失版本 v${this.currentVersion} 的狀態`);
+      throw new Error(`Missing state for version v${this.currentVersion}`);
     }
     return structuredClone(state);
   }
@@ -171,7 +173,7 @@ export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState
   async commitState(nextState: TState, meta: StateCommitMeta): Promise<void> {
     if (meta.version !== this.currentVersion + 1) {
       throw new Error(
-        `樂觀版本衝突：預期寫入 v${this.currentVersion + 1}，但請求版本為 v${meta.version}`,
+        `Optimistic version conflict: expected write v${this.currentVersion + 1}, got v${meta.version}`,
       );
     }
     const currentFull = this.getFullState();
@@ -190,18 +192,18 @@ export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState
   ): Promise<TState> {
     if (expectedCurrentVersion !== undefined && this.currentVersion !== expectedCurrentVersion) {
       throw new RemoteVersionConflictError(
-        `回滾樂觀鎖衝突：預期目前版本 v${expectedCurrentVersion}，實際最新為 v${this.currentVersion}`,
+        `Rollback optimistic lock conflict: expected current version v${expectedCurrentVersion}, actual latest is v${this.currentVersion}`,
         { expectedVersion: expectedCurrentVersion, actualVersion: this.currentVersion },
       );
     }
     if (targetVersion < 0 || targetVersion >= this.currentVersion) {
-      throw new Error(`無效的回滾目標版本：v${targetVersion}`);
+      throw new Error(`Invalid rollback target version: v${targetVersion}`);
     }
     const target = this.versions.get(targetVersion);
     if (target === undefined) {
-      throw new Error(`找不到版本 v${targetVersion} 的歷史快照`);
+      throw new Error(`Historical snapshot not found for version v${targetVersion}`);
     }
-    // 單調遞增 Append-Only 回滾（不刪除歷史快照、不重用版本號，防 ABA 過期覆寫）
+    // Monotonic append-only rollback (preserves history and never reuses version numbers to prevent ABA overwrites)
     const nextVersion = this.currentVersion + 1;
     this.versions.set(nextVersion, structuredClone(target));
     this.currentVersion = nextVersion;
@@ -213,7 +215,7 @@ export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState
     return state === undefined ? undefined : structuredClone(state);
   }
 
-  /** 供 StateKernel 在提交後續步驟失敗時撤回剛寫入的版本（僅限仍為最新版時） */
+  /** Used by StateKernel to revert a just-written version if a subsequent commit step fails (only while still latest) */
   revertUncommitted(version: number): void {
     if (version !== this.currentVersion) return;
     this.versions.delete(version);
@@ -232,7 +234,7 @@ export class InMemoryStateDriver<TState = unknown> implements StateDriver<TState
   }
 }
 
-/** 確定性狀態校驗器 */
+/** Deterministic state validator */
 export type StateValidator<TState = unknown> = (ctx: {
   before: TState;
   after: TState;
@@ -240,21 +242,21 @@ export type StateValidator<TState = unknown> = (ctx: {
   actor: ActorContext;
 }) => Promise<ValidationReport> | ValidationReport;
 
-/** 第 5 道執行隔離圍欄的資源限制 */
+/** Resource limits for the 5th-layer execution isolation fence */
 export interface RuntimeLimits {
   timeoutMs?: number;
   maxMemoryMb?: number;
-  /** 轉換結果 JSON 字串的 UTF-8 位元組上限（預設 10 MiB） */
+  /** Maximum UTF-8 byte size for serialized transform output JSON (default 10 MiB) */
   maxOutputBytes?: number;
   /**
-   * 雙 Sandbox 共存降級策略：
-   * - `'fail_closed'`（預設）：外層沙盒封鎖 Node Worker 時直接拒絕並回報明確診斷碼
-   * - `'vm_isolated_fallback'`：僅在已處於外層 OS/容器沙盒且明示允許時，退回同行程鎖死 VM 執行
+   * Dual-sandbox coexistence fallback mode:
+   * - `'fail_closed'` (default): reject with an explicit diagnostic code when an outer sandbox blocks Node Workers
+   * - `'vm_isolated_fallback'`: fall back to an in-process locked VM only when already inside an outer OS/container sandbox and explicitly opted in
    */
   fallbackMode?: SandboxFallbackMode;
 }
 
-/** 觀察到重複模式並通過歷史回歸後，固化而成的 0-Token 原生 Action */
+/** 0-token native Action crystallized after observing repeated patterns and passing historical regression */
 export interface CrystallizedAction {
   actionId: string;
   name: string;
@@ -262,12 +264,12 @@ export interface CrystallizedAction {
   domain: string;
   tenantId: string;
   sourceCode: string;
-  /** 原始 sourceCode 的 SHA-256，供 SQLite 載入時驗證未被竄改 */
+  /** SHA-256 of the original sourceCode, verified against tampering when loaded from SQLite */
   codeDigest: string;
   normalizedHash: string;
   diffSignature: string;
   paramKeys: string[];
-  /** 結晶時依據的歷史觀察 ID，供日後 .alang 規則升級時自動回歸健檢 */
+  /** Historical observation IDs used during crystallization, replayed when .alang rules evolve */
   observationIds: string[];
   status: 'active' | 'invalidated';
   validatedRuleDigest?: string;
@@ -278,7 +280,7 @@ export interface CrystallizedAction {
   autoCrystallized: boolean;
   usageCount: number;
   regressionCount: number;
-  /** 結晶層級：tier0_wasm 走預熱 W3C WASM 反射；tier1_isolate 走零能力 Isolate 池（預設） */
+  /** Crystallization tier: tier0_wasm uses a prewarmed W3C WASM reflex; tier1_isolate uses the zero-capability isolate pool (default) */
   tier?: 'tier0_wasm' | 'tier1_isolate';
   wasmBase64?: string;
   wasmSha256?: string;
@@ -293,7 +295,7 @@ export interface CrystallizedAction {
   signerPubKeyHex?: string;
 }
 
-/** 租戶級單調圍欄水位與規格／CAS 錨定紀錄 */
+/** Tenant-level monotonic fencing watermark and spec/CAS anchor record */
 export interface FencingWatermarkRecord {
   domain: string;
   tenantId: string;
@@ -304,39 +306,39 @@ export interface FencingWatermarkRecord {
   updatedAt: string;
 }
 
-/** 一次規則核准：核准過的那份才是規則。只能新增，不能修改或刪除 */
+/** A rule approval entry: only the approved snapshot is enforced as active rules. Append-only (no edits or deletes). */
 export interface RuleApprovalRecord {
-  /** 哪一組規則（例如 MCP 工作區）；各自編號 */
+  /** Rule group identifier (e.g. MCP workspace); each scope has its own sequence */
   scope: string;
-  /** 從 1 開始往上加 */
+  /** Monotonic sequence starting from 1 */
   seq: number;
-  /** first_load：第一次載入時收下；update：比對過、沒有未授權的放寬；human：人看過差異後核准 */
+  /** first_load: accepted on initial load; update: compared with no unauthorized loosening; human: approved by a human after reviewing the diff */
   via: 'first_load' | 'update' | 'human';
   approvedBy: string;
   approvedAt: string;
-  /** payload 的 SHA-256 */
+  /** SHA-256 of payload */
   digest: string;
-  /** 規則與設定的完整內容（JSON 文字） */
+  /** Full serialized rules and configuration (JSON string) */
   payload: string;
 }
 
-/** 內嵌核心五階認知安全格策略 */
+/** Embedded kernel five-tier epistemic security lattice policy */
 export interface KernelEpistemicPolicy {
-  /** 是否嚴格阻斷未經晉升的 untrusted / claim 輸入（預設 true） */
+  /** Whether to strictly block unpromoted untrusted/claim inputs (default true) */
   rejectUnpromotedTaint?: boolean;
-  /** claim 晉升所需的最低主觀信度（ppm，預設 800,000） */
+  /** Minimum subjective belief (ppm) required to promote a claim (default 800,000) */
   minBeliefPpm?: number;
-  /** claim 晉升允許的最高不確定度（ppm，預設 150,000） */
+  /** Maximum uncertainty (ppm) allowed to promote a claim (default 150,000) */
   maxUncertaintyPpm?: number;
 }
 
-/** 外部輸入附帶的認知等級與主觀邏輯意見 */
+/** Epistemic level and subjective logic opinion attached to external input */
 export interface EpistemicInputEnvelope {
   level: EpistemicLevel;
   opinion?: SubjectiveOpinion;
 }
 
-/** 註冊 Tier-0 WASM 結晶反射 Action 的設定 */
+/** Options for registering a Tier-0 WASM crystallized reflex Action */
 export interface WasmReflexRegistrationOptions {
   name: string;
   description: string;
@@ -345,30 +347,30 @@ export interface WasmReflexRegistrationOptions {
   transformName: string;
   inputSchema: WasmInputBindingSpec[];
   outputSchema: WasmOutputBindingSpec[];
-  /** 若提供 128-hex Ed25519 私鑰，同時對二進位產物執行分離簽章保護 */
+  /** If a 128-hex Ed25519 private key is provided, also sign the binary artifact with a detached signature */
   signPrivKeyHex?: string;
 }
 
-/** 四腦區規則演化熱升級報告 */
+/** Four-brain rule evolution hot-upgrade report */
 export interface EvolveRulePacksReport {
   evolutionReports: AlangMemoryEvolutionReport[];
-  /** 跨代語意世界 `(world ...)` 連續性演化檢核報告 */
+  /** Cross-generation semantic `(world ...)` continuity evolution check reports */
   worldEvolutionReports?: AlangWorldEvolutionReport[];
   casMerkleRoot?: string;
-  /** 分層契約雜湊（排除純 world 敘事變動，供 probation 與 Action 重驗比對） */
+  /** Layered contract hash (excludes pure world narrative edits; used for probation and Action revalidation) */
   activeSpecHash: string;
-  /** 完整規格雜湊（含 world 與所有單元） */
+  /** Full spec hash (including world and all units) */
   fullSpecHash?: string;
   revalidation: RevalidationReport;
-  /** 規則熱升級後自動進入 probation 重驗之唯讀工具 ID 清單 */
+  /** IDs of read-only tools automatically moved to probation after rule evolution */
   probationToolIds?: string[];
-  /** 規則熱升級後自動進入 probation 重驗之職業技能包 ID 清單 */
+  /** IDs of skill packs automatically moved to probation after rule evolution */
   probationSkillIds?: string[];
-  /** 規則熱升級後自動歸檔之舊規格老員工踩坑經驗 ID 清單 */
+  /** IDs of stale veteran lessons automatically archived after rule evolution */
   archivedLessonIds?: string[];
 }
 
-/** 每次成功提交的轉換觀察紀錄 */
+/** Observation record for each successfully committed transform */
 export interface ExecutionObservation<TState = unknown> {
   observationId: string;
   domain: string;
@@ -385,7 +387,7 @@ export interface ExecutionObservation<TState = unknown> {
   committedAt: string;
 }
 
-/** 偵測到重複編寫後產生的待確認／已固化結晶候選 */
+/** Pending or crystallized candidate detected from repeated transform patterns */
 export interface CrystallizationCandidate {
   candidateId: string;
   domain: string;
@@ -401,7 +403,7 @@ export interface CrystallizationCandidate {
   detectedAt: string;
 }
 
-/** 內嵌事務狀態紀錄 */
+/** Embedded kernel transaction record */
 export interface KernelTransaction<TState = unknown> {
   txId: string;
   domain: string;
@@ -413,7 +415,7 @@ export interface KernelTransaction<TState = unknown> {
   sourceCode: string;
   params: Record<string, unknown>;
   baseVersion: number;
-  /** 若驅動器支援外部修訂標籤（如 ETag / Git Hash），紀錄建立或 Rebase 時的基底標籤 */
+  /** Base revision tag recorded at stage/rebase time if the driver supports external revision tags (e.g. ETag / Git hash) */
   baseRevisionTag?: string;
   nextVersion: number;
   rebasedFromVersion?: number;
@@ -424,7 +426,7 @@ export interface KernelTransaction<TState = unknown> {
   flowContext?: AlangFlowContextShape;
   validation: ValidationReport;
   beforeState: TState;
-  /** 暫存當下基底版本完整狀態（不經 RLS 過濾）的摘要，提交前比對內容用 */
+  /** Digest of the unfiltered full base state at staging time, compared before commit */
   baseStateDigest?: string;
   afterState?: TState;
   diffPaths: string[];
@@ -432,23 +434,23 @@ export interface KernelTransaction<TState = unknown> {
   createdAt: string;
   updatedAt: string;
   error?: string;
-  /** 嚴格單調遞增之圍欄序號（防殭屍延遲覆寫與 ABA 重放） */
+  /** Strictly monotonic fencing token (prevents zombie delayed overwrites and ABA replays) */
   fencingToken?: number;
-  /** 本事務之認知安全等級 */
+  /** Epistemic security level of this transaction */
   epistemicLevel?: EpistemicLevel;
-  /** 跨越 human / verifier 閘門時驗證通過之 Ed25519 能力憑證 */
+  /** Verified Ed25519 capability token used when crossing human / verifier gates */
   capabilityToken?: CapabilityToken;
-  /** 錨定至 .alang-cas RFC-6962 透明稽核樹之 Merkle Root */
+  /** Merkle root anchored to the .alang-cas RFC-6962 transparency audit tree */
   casMerkleRoot?: string;
-  /** 非共享儲存的驅動器提交期間的佔用標記；到期視為持有者已中斷 */
+  /** Commit lease marker for non-shared-store drivers; expiration indicates the holder crashed */
   commitClaim?: { holder: string; expiresAt: number };
-  /** 提交或還原寫進哪一份資料；整個領域只有一份資料時不填，0.10.0 以前的紀錄也沒有 */
+  /** Target entity key written by commit or rollback; omitted for single-entity domains and pre-0.10.0 records */
   entityKey?: string;
 }
 
 export type VeteranLessonKind = 'self_heal' | 'action_fallback' | 'manual_note' | 'apprenticeship';
 
-/** 老員工踩坑經驗紀錄（由撞牆自癒、結晶退回或人工口述筆記沉澱而成，全領域無關） */
+/** Domain-agnostic veteran lesson distilled from self-healing, action fallbacks, or manual notes */
 export interface VeteranLesson {
   lessonId: string;
   domain: string;
@@ -467,7 +469,7 @@ export interface VeteranLesson {
   updatedAt: string;
 }
 
-/** 注入至 AgentKernelContext 的極簡經驗摘要項目 */
+/** Compact veteran lesson summary injected into AgentKernelContext */
 export interface VeteranLessonContextItem {
   lessonId: string;
   kind: VeteranLessonKind;
@@ -484,18 +486,18 @@ export interface RecordLessonOptions {
   paramKeys?: string[];
 }
 
-/** 注入至 AgentKernelContext 之唯讀診斷工具摘要 */
+/** Read-only diagnostic tool summary injected into AgentKernelContext */
 export interface ReadOnlyToolContextItem {
   toolId: string;
   name: string;
   description: string;
   integrityLevel: EpistemicLevel;
   rlsScopeTag: string;
-  /** 資產生命週期狀態（供金絲雀分流辨識） */
+  /** Asset lifecycle state (for canary traffic routing) */
   lifecycleState?: 'active' | 'canary_active';
 }
 
-/** 注入至 AgentKernelContext 之現役職業技能包摘要 */
+/** Active skill pack summary injected into AgentKernelContext */
 export interface SkillPackContextItem {
   skillId: string;
   name: string;
@@ -503,37 +505,37 @@ export interface SkillPackContextItem {
   boundActionIds: string[];
   boundToolIds: string[];
   boundLessonFingerprints: string[];
-  /** 資產生命週期狀態（供金絲雀分流辨識） */
+  /** Asset lifecycle state (for canary traffic routing) */
   lifecycleState?: 'active' | 'canary_active';
 }
 
-/** 提供給活在軟體裡的 Agent 的上下文視圖 */
+/** Context view provided to an embedded agent */
 export interface AgentKernelContext<TState = unknown> {
   domain: string;
   actor: ActorContext;
   state: TState;
-  /** 與 state 出自同一次讀取的版本號（寫入時作為 expected 版本） */
+  /** Version number from the same read as state (used as expectedVersion on write) */
   stateVersion: number;
-  /** 開發者用 A-Lang 編寫的原始規則規格（直接暴露給 AI 讀，無須猜測） */
+  /** Raw A-Lang rule specifications authored by developers (exposed directly to AI so it does not have to guess) */
   rulesSource: Array<{ name: string; source: string }>;
-  /** 目前軟體已沉澱出的 0-Token 原生 Action，可被新程式直接組合呼叫 */
+  /** Crystallized 0-token native Actions available for composition by new transform code */
   availableActions: Array<{ name: string; description: string; paramKeys: string[] }>;
-  /** 依當前任務排序的精簡老員工踩坑經驗（跨重啟持久化，防範重蹈覆轍） */
+  /** Compact veteran lessons ranked for the current task (persisted across restarts to avoid repeating mistakes) */
   veteranLessons: VeteranLessonContextItem[];
   recentObservationsCount: number;
-  /** 目前已晉升（或金絲雀抽樣命中）之零能力唯讀診斷工具清單（受 RLS 權限過濾） */
+  /** Promoted (or canary-sampled) zero-capability read-only diagnostic tools, filtered by RLS permissions */
   availableReadOnlyTools?: ReadOnlyToolContextItem[];
-  /** 依當前任務意圖與互斥約束選出之現役／金絲雀職業技能包清單 */
+  /** Active or canary skill packs selected for the current intent under mutual-exclusion constraints */
   activeSkills?: SkillPackContextItem[];
-  /** 若存在金絲雀資產抽樣命中，標示本次上下文屬於實驗組（treatment）或對照組（control） */
+  /** When canary assets are sampled, indicates whether this context belongs to the treatment or control cohort */
   canaryCohort?: 'treatment' | 'control';
-  /** CaMeL 雙域淨化所抽離之未信任欄位不透明參照清單（原始位元組絕不暴露在 state 中） */
+  /** Opaque references to untrusted fields extracted by CaMeL dual-domain sanitization (raw bytes are never exposed in state) */
   untrustedRefs?: OpaqueUntrustedRef[];
-  /** 與 untrustedRefs 配對之隔離原始資料保險庫（僅供 Q-LLM 搭配去汙點閘口安全萃取） */
+  /** Isolated raw payload vault paired with untrustedRefs (for safe Q-LLM extraction via declassification gates) */
   untrustedVault?: UntrustedPayloadVault;
 }
 
-/** 單次自癒嘗試撞到規則後的錯誤回饋 */
+/** Failure feedback from a single self-healing attempt that hit a rule violation */
 export interface PlannerFailureFeedback {
   attempt: number;
   transformCode: string;
@@ -541,7 +543,7 @@ export interface PlannerFailureFeedback {
   issues: ValidationIssue[];
 }
 
-/** 傳遞給 Planner 的自癒迴圈上下文 */
+/** Self-healing loop context passed to the Planner */
 export interface PlannerAttemptContext<TState = unknown> {
   attempt: number;
   maxAttempts: number;
@@ -551,24 +553,24 @@ export interface PlannerAttemptContext<TState = unknown> {
   previousErrors: PlannerFailureFeedback[];
 }
 
-/** 抽象化的轉換產生器介面（可接模擬器、本機 Ollama 或任意雲端 LLM） */
+/** Abstract transform generator interface (connects to a mock, local Ollama, or any cloud LLM) */
 export type KernelPlanner<TState = unknown> = (
   ctx: PlannerAttemptContext<TState>,
 ) => Promise<{
   transformCode: string;
   tokensUsed?: number;
   epistemicLevel?: EpistemicLevel;
-  /** 選配：明確回報本次實際呼叫之唯讀工具 ID，供自動因果歸因與 CUSUM/e-Process 追蹤 */
+  /** Optional: explicitly report read-only tool IDs invoked during this attempt for causal attribution and CUSUM/e-Process tracking */
   usedToolIds?: string[];
-  /** 選配：明確回報本次實際採納之技能包 ID（未填時預設歸因於上下文注入之 activeSkills） */
+  /** Optional: explicitly report skill pack IDs adopted (defaults to activeSkills injected in context) */
   usedSkillIds?: string[];
-  /** 選配：明確回報本次參考之老員工經驗指紋 */
+  /** Optional: explicitly report veteran lesson fingerprints consulted */
   usedLessonFingerprints?: string[];
 }>;
 
 export type FulfillRoute = 'crystallized_action' | 'agent_emergent' | 'agent_fallback';
 
-/** fulfill() 自動遙測掛鉤之產出摘要 */
+/** Summary produced by the fulfill() automatic telemetry hook */
 export interface FulfillTelemetryReport {
   traceId: string;
   sessionId: string;
@@ -577,7 +579,7 @@ export interface FulfillTelemetryReport {
   toolTransitions: Array<{ toolId: string; transitionedTo: AssetLifecycleState }>;
 }
 
-/** fulfill() 統一入口的執行結果 */
+/** Unified execution result from fulfill() */
 export interface FulfillResult<TState = unknown> {
   tx: KernelTransaction<TState>;
   route: FulfillRoute;
@@ -585,24 +587,24 @@ export interface FulfillResult<TState = unknown> {
   totalTokensUsed: number;
   fallbackReason?: string;
   previousErrors: PlannerFailureFeedback[];
-  /** 若所有驗證錯誤皆屬不可自癒之輸入紅線（nonRetryableErrorCodes），標記為 true 並免重試秒拒 */
+  /** True when all validation errors are non-retryable input violations (nonRetryableErrorCodes) and rejected immediately without retries */
   fastFailed?: boolean;
-  /** 觸發 Fast-Fail 短路拒單的確定性錯誤碼清單 */
+  /** Deterministic error codes that triggered fast-fail short-circuiting */
   fastFailCodes?: string[];
-  /** 若開啟 autoSupersedeOnFallback 且新程式碼通過全歷史舊樣本＋新樣本回歸驗證，附帶原地熱升級摘要 */
+  /** In-place hot-upgrade summary when autoSupersedeOnFallback is enabled and new code passes full historical + new sample regression */
   supersededAction?: {
     previousActionId: string;
     newActionId: string;
     name: string;
     regressionPassedCount: number;
   };
-  /** 若本次執行歷經撞牆自癒或 Action 退回而成功，附帶本次沉澱或強化之老員工經驗 */
+  /** Veteran lesson distilled or reinforced when execution succeeded after self-healing or action fallback */
   distilledLesson?: VeteranLesson;
-  /** 若啟用 autoTelemetry，附帶本次自動寫入之執行軌跡與資產狀態轉移摘要 */
+  /** Automatically recorded execution trace and asset lifecycle transitions when autoTelemetry is enabled */
   telemetry?: FulfillTelemetryReport;
 }
 
-/** 反事實消融重測單一樣本對照結果（用於 resolveProbation 自動判定保留或淘汰） */
+/** Single counterfactual ablation comparison sample (used by resolveProbation to keep or retire an asset) */
 export interface ProbationAblationCase {
   caseId?: string;
   withAssetPassed: boolean;
@@ -610,7 +612,7 @@ export interface ProbationAblationCase {
   ruleViolation?: boolean;
 }
 
-/** 反事實消融重測總結報告 */
+/** Summary report for counterfactual probation ablation */
 export interface ProbationAblationReport {
   assetKind: 'tool' | 'skill';
   assetId: string;
@@ -624,7 +626,7 @@ export interface ProbationAblationReport {
   modelEpoch?: string;
 }
 
-/** .alang 規則升級後執行全面健檢的報告 */
+/** Report from full action revalidation after .alang rule upgrades */
 export interface RevalidationReport {
   rulePackDigest: string;
   checkedCount: number;
@@ -634,11 +636,11 @@ export interface RevalidationReport {
     name: string;
     reason: string;
   }>;
-  /** 當啟用 archiveStaleLessons 時，列出本次自動歸檔的舊規格踩坑經驗 ID */
+  /** IDs of stale veteran lessons archived when archiveStaleLessons is enabled */
   archivedLessonIds?: string[];
 }
 
-/** A-Lang (flow ...) 執行期狀態快照形狀 */
+/** Runtime state snapshot shape for A-Lang (flow ...) */
 export interface AlangFlowContextShape {
   state: string;
   passedGates: string[];
@@ -652,26 +654,26 @@ export interface AlangFlowContextShape {
   }>;
 }
 
-/** 可插拔 A-Lang 多關卡流程治理策略 */
+/** Pluggable A-Lang multi-gate flow governance policy */
 export interface AlangFlowPolicy<TState = unknown> {
   pack: AlangRulePack;
   flowName: string;
-  /** 當 flow edge 發出此 effect 名稱時，代表可正式寫入主狀態 */
+  /** Effect name emitted by a flow edge indicating the state can be formally committed */
   commitEffect: string;
-  /** 各流程動作對應的 RBAC 權限（未列出者預設檢查 state:approve 或 state:commit） */
+  /** RBAC permissions per flow action (unlisted actions default to checking state:approve or state:commit) */
   actionPermissions?: Record<string, string>;
-  /** 從當前事務與狀態提取給 flow edge 所需的 ruleInputs */
+  /** Extracts ruleInputs required by a flow edge from the current transaction and state */
   ruleInputsExtractor?: (ctx: {
     tx: KernelTransaction<TState>;
     action: string;
     actor: ActorContext;
     currentVersion: number;
   }) => Record<string, unknown>;
-  /** 視為駁回終態的 state 名稱列表（預設 ['rejected']） */
+  /** Terminal state names treated as rejected (default ['rejected']) */
   rejectedStates?: string[];
-  /** 是否強制對宣告為 human / verifier 的閘門執行 Ed25519 CapabilityToken 密碼學驗簽 */
+  /** Whether to enforce Ed25519 CapabilityToken signature verification on human / verifier gates */
   enforceCapabilityTokens?: boolean;
-  /** 受信任公鑰與主體類別映射表（選配白名單：pubKeyHex -> PrincipalKind） */
+  /** Allowlist mapping trusted public keys to principal kinds (pubKeyHex -> PrincipalKind) */
   trustedPublicKeys?: Record<string, PrincipalKind>;
 }
 
@@ -685,7 +687,7 @@ export type OutboxStatus =
   | 'compensating'
   | 'compensated';
 
-/** Transactional Outbox 領域無關出站事件紀錄 */
+/** Domain-agnostic transactional outbox event record */
 export interface OutboxEffectRecord {
   effectId: string;
   idempotencyKey: string;
@@ -702,18 +704,18 @@ export interface OutboxEffectRecord {
   lastError?: string;
   createdAt: string;
   updatedAt: string;
-  /** 綁定之單調圍欄序號（供下游執行序號屏障補償） */
+  /** Bound monotonic fencing token (for downstream sequence-barrier compensation) */
   fencingToken?: number;
-  /** 若為跨系統聯邦協商觸發之副作用，記錄 AL2A 會話 ID 與 Merkle 稽核根 */
+  /** AL2A session ID and Merkle audit root when triggered by cross-system federated negotiation */
   al2aSessionId?: string;
   transcriptMerkleRoot?: string;
-  /** 目前正在執行、對帳或補償此副作用的持有者；結束或釋放後清空 */
+  /** Current lease holder executing, reconciling, or compensating this effect; cleared on release */
   leaseHolder?: string;
-  /** 租約到期時間（epoch 毫秒）。到期前其他行程不得接手，到期代表持有者已中斷 */
+  /** Lease expiration timestamp (epoch ms); other processes must not take over until expiry */
   leaseExpiresAt?: number;
-  /** 補償已嘗試的次數；用來辨認晚到的補償完成回報屬於哪一次 */
+  /** Number of compensation attempts; distinguishes late completion callbacks */
   compensationAttempts?: number;
-  /** 人工解鎖紀錄（誰、何時、依據什麼判定結果） */
+  /** Manual resolution audit records (who, when, and on what basis) */
   resolutions?: OutboxManualResolution[];
 }
 
@@ -726,23 +728,23 @@ export interface OutboxManualResolution {
     | 'assign_key'
     | 'separate_request'
     | 'retire_legacy';
-  /** assign_key 與 separate_request 指定的單號 */
+  /** Idempotency key specified by assign_key and separate_request */
   idempotencyKey?: string;
-  /** separate_request 比對過的舊紀錄 */
+  /** Previous transaction ID compared by separate_request */
   comparedWithTxId?: string;
   resolvedBy: string;
   reason: string;
   resolvedAt: string;
 }
 
-/** 查詢 Outbox 事件的過濾條件 */
+/** Filter options for querying outbox events */
 export interface OutboxFilter {
   tenantId?: string;
   status?: OutboxStatus;
   txId?: string;
 }
 
-/** 從已 Commit 事務萃取出要排入 Outbox 的外部副作用清單 */
+/** Extracts external side effects to enqueue into the outbox from a committed transaction */
 export type EffectExtractor<TState = unknown> = (ctx: {
   tx: KernelTransaction<TState>;
   actor: ActorContext;
@@ -753,28 +755,28 @@ export type EffectExtractor<TState = unknown> = (ctx: {
   maxAttempts?: number;
 }>;
 
-/** 外部副作用執行器與可選的回滾補償器 */
+/** External side-effect handler with optional rollback compensator */
 export interface EffectHandler {
   execute: (effect: OutboxEffectRecord) => Promise<void> | void;
   compensate?: (effect: OutboxEffectRecord) => Promise<void> | void;
 }
 
-/** 版本化外部副作用執行器註冊設定（支援 Canary 分流、e-Process 自動轉正與 CUSUM 漂移熔斷回退） */
+/** Versioned external side-effect handler registration (supports canary routing, e-Process promotion, and CUSUM drift circuit breaking) */
 export interface VersionedEffectHandlerRegistration extends EffectHandler {
   handlerId: string;
   version: string;
   lifecycleState: 'active' | 'canary_active';
-  /** 選配：綁定經 SHA-256 驗真之外部副作用 CLI 橋接規格 */
+  /** Optional: SHA-256-attested external CLI bridge spec for side effects */
   bridgeSpec?: AttestedExternalBridgeSpec;
-  /** 選配：覆寫 e-Process 轉正參數（預設 promotionThreshold = 1000, alpha = 0.001） */
+  /** Optional: override e-Process promotion parameters (default promotionThreshold = 1000, alpha = 0.001) */
   eProcessOptions?: { promotionThreshold?: number; alpha?: number };
-  /** 選配：覆寫重置式 CUSUM 熔斷參數（預設 baselineRate = 0.95, degradedRate = 0.5, alarmThreshold = 4.6） */
+  /** Optional: override resetting CUSUM circuit-breaker parameters (default baselineRate = 0.95, degradedRate = 0.5, alarmThreshold = 4.6) */
   cusumOptions?: { baselineRate?: number; degradedRate?: number; alarmThreshold?: number };
-  /** 選配：強制重置此版本在持久化儲存中的 e-Process / CUSUM 與生命週期狀態（預設 false，重啟時自動延續歷史遙測） */
+  /** Optional: force-reset persisted e-Process/CUSUM and lifecycle state for this version (default false; resumes persisted telemetry on restart) */
   resetEvolutionState?: boolean;
 }
 
-/** 版本化外部副作用執行器之即時演化遙測狀態 */
+/** Live evolution telemetry state of a versioned external side-effect handler */
 export interface EffectHandlerEvolutionState {
   effectName: string;
   handlerId: string;
@@ -791,14 +793,14 @@ export interface EffectHandlerEvolutionState {
   updatedAt: string;
 }
 
-/** 單次派發 Outbox 的結果報告 */
+/** Result report from a single outbox dispatch pass */
 export interface EffectDispatchReport {
   processed: number;
   delivered: string[];
   retryable: string[];
   deadLettered: string[];
   skippedNoHandler: string[];
-  /** 若涉及版本化處理器，記錄每筆事件的路由與成敗明細 */
+  /** Per-effect routing and outcome details when versioned handlers are involved */
   handlerRouting?: Array<{
     effectId: string;
     effectName: string;
@@ -807,7 +809,7 @@ export interface EffectDispatchReport {
     route: 'active' | 'canary_active' | 'legacy';
     succeeded: boolean;
   }>;
-  /** 若本次派發觸發版本晉升、取代或熔斷隔離，列出所有狀態轉移 */
+  /** Lifecycle transitions triggered during this dispatch (promotion, supersession, or circuit-breaker quarantine) */
   handlerTransitions?: Array<{
     effectName: string;
     handlerId: string;

@@ -7,9 +7,9 @@ import type { DeclassifierSchema } from './aesa-types.ts';
 import { declassifyExtractedValue } from './dual-llm.ts';
 
 // ============================================================================
-// Tier-2 雜湊驗真外部確定性 CLI 橋接器（Attested External Bridge）
-// 零 Shell 注入（shell: false + stdin JSON）、執行前 SHA-256 驗真、
-// 逾時強制終止防殭屍行程、輸出上限防護與選配 CaMeL 去汙點閘口。
+// Tier-2 Hash-Attested External Deterministic CLI Bridge
+// Zero shell injection (shell: false + stdin JSON), pre-exec SHA-256 attestation,
+// forced process-tree termination on timeout, output size cap, and optional CaMeL declassifier.
 // ============================================================================
 
 export type ExternalBridgeErrorCode =
@@ -37,19 +37,19 @@ export class ExternalBridgeError extends Error {
 export interface AttestedExternalBridgeSpec {
   bridgeId: string;
   version: string;
-  /** 允許執行的主程式（由宿主白名單控制，絕不使用 shell: true） */
+  /** Allowed executable (controlled by host allowlist; never uses shell: true). */
   executable: string;
-  /** 選配：腳本檔路徑與預期 SHA-256；若提供則每次執行前強制核對防竄改 */
+  /** Optional script path and expected SHA-256; verified before every execution against tampering. */
   scriptPath?: string;
   expectedScriptSha256?: string;
-  /** 固定旗標參數；動態業務輸入一律透過 stdin JSON 傳遞防注入 */
+  /** Fixed flag arguments; dynamic inputs are always passed via stdin JSON to prevent injection. */
   fixedArgs: string[];
   capabilityMode: 'read_only_inspector' | 'outbox_effect';
   timeoutMs: number;
   maxOutputBytes?: number;
-  /** 選配：子行程工作目錄 */
+  /** Optional child process working directory. */
   cwd?: string;
-  /** 選配：對回傳標量強制過 CaMeL 去汙點結構檢查 */
+  /** Optional CaMeL declassifier schema enforced on returned scalar output. */
   outputDeclassifier?: DeclassifierSchema;
 }
 
@@ -79,15 +79,15 @@ function isExecutableAllowed(executable: string, allowedExecutables: string[]): 
   return allowedExecutables.some((allowed) => normalizeExecPath(allowed) === target);
 }
 
-/** 計算指定檔案之 SHA-256（小寫 64-hex），供外部腳本執行前防竄改驗真 */
+/** Compute lowercase 64-hex SHA-256 of a file for pre-execution tamper attestation. */
 export async function computeFileSha256(filePath: string): Promise<string> {
   const bytes = await readFile(filePath);
   return createHash('sha256').update(bytes).digest('hex');
 }
 
 /**
- * 執行前腳本雜湊驗真（Pre-Exec Attestation）：
- * 若提供 `expectedSha256`，任何 1-bit 異動或檔案無法讀取皆立即拋出 `BRIDGE_DIGEST_MISMATCH`。
+ * Pre-execution script hash attestation:
+ * If `expectedScriptSha256` is specified, any 1-bit change or unreadable file throws `BRIDGE_DIGEST_MISMATCH`.
  */
 export async function verifyBridgeScriptAttestation(
   bridgeId: string,
@@ -98,7 +98,7 @@ export async function verifyBridgeScriptAttestation(
     throw new ExternalBridgeError(
       'BRIDGE_DIGEST_MISMATCH',
       bridgeId,
-      '已指定 expectedScriptSha256，但未提供 scriptPath，拒絕執行',
+      'expectedScriptSha256 was specified without scriptPath; execution denied',
     );
   }
   if (!scriptPath) {
@@ -112,7 +112,7 @@ export async function verifyBridgeScriptAttestation(
     throw new ExternalBridgeError(
       'BRIDGE_DIGEST_MISMATCH',
       bridgeId,
-      `無法讀取待驗真腳本 "${scriptPath}"：${err instanceof Error ? err.message : String(err)}`,
+      `Unable to read script "${scriptPath}" for attestation: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 
@@ -122,7 +122,7 @@ export async function verifyBridgeScriptAttestation(
       throw new ExternalBridgeError(
         'BRIDGE_DIGEST_MISMATCH',
         bridgeId,
-        `腳本 "${scriptPath}" SHA-256 驗真失敗（預期 ${expected}，實際 ${actualSha256}），疑似遭外部修改或毀損`,
+        `Script "${scriptPath}" SHA-256 attestation failed (expected ${expected}, got ${actualSha256}); possible tampering or corruption`,
       );
     }
   }
@@ -189,11 +189,11 @@ function buildBridgeArgs(
       continue;
     }
     if (!sawScriptPosition && !trimmed.startsWith('-')) {
-      // 嚴禁在受驗腳本之前塞入未驗雜湊之位置腳本路徑（防 fixedArgs[0] 頂替執行）
+      // Forbid positional script paths before the attested script (prevents fixedArgs[0] substitution).
       throw new ExternalBridgeError(
         'BRIDGE_EXECUTABLE_DENIED',
         spec.bridgeId,
-        `禁止於已驗真腳本之前傳入非旗標位置參數 "${arg}"（請將額外業務參數放在腳本路徑之後或透過 stdinPayload 傳入）`,
+        `Non-flag positional argument "${arg}" before the attested script is forbidden (place extra arguments after scriptPath or pass via stdinPayload)`,
       );
     }
     if (sawScriptPosition) {
@@ -230,12 +230,12 @@ function killProcessTree(pid: number | undefined): void {
 }
 
 /**
- * 執行經雜湊驗真之外部確定性 CLI 子行程：
- *   1. 若指定 `options.allowedExecutables`（包含空陣列 fail-closed）或 `requireAllowedExecutables`，先過宿主可執行檔白名單
- *   2. 執行前解析實體路徑（防 symlink 逃逸）並重算 `scriptPath` SHA-256 核對防竄改（不符即拋 `BRIDGE_DIGEST_MISMATCH`）
- *   3. 強制 `shell: false`、`windowsHide: true` 與最小化環境變數白名單，動態輸入僅透過 `stdin` JSON 傳入防命令注入
- *   4. 逾時與超出 `maxOutputBytes` 立即強制終止子行程，防範殭屍行程與記憶體膨脹
- *   5. 若設定 `outputDeclassifier`，強制通過 CaMeL 確定性去汙點閘口
+ * Invoke a hash-attested external deterministic CLI subprocess:
+ *   1. Enforces host executable allowlist when `options.allowedExecutables` or `requireAllowedExecutables` is set (fail-closed)
+ *   2. Resolves realpath (blocks symlink escape) and verifies `scriptPath` SHA-256 before execution (`BRIDGE_DIGEST_MISMATCH`)
+ *   3. Forces `shell: false`, `windowsHide: true`, minimal env allowlist, and stdin JSON payload delivery
+ *   4. Kills the process tree immediately on timeout or `maxOutputBytes` overflow
+ *   5. Runs optional `outputDeclassifier` through the CaMeL deterministic gate
  */
 export async function invokeAttestedBridge(
   spec: AttestedExternalBridgeSpec,
@@ -254,7 +254,7 @@ export async function invokeAttestedBridge(
     throw new ExternalBridgeError(
       'BRIDGE_EXECUTABLE_DENIED',
       spec.bridgeId,
-      '宿主未配置允許之外部橋接可執行檔白名單（fail-closed）',
+      'Host did not configure an external bridge executable allowlist (fail-closed)',
     );
   }
   if (
@@ -264,7 +264,7 @@ export async function invokeAttestedBridge(
     throw new ExternalBridgeError(
       'BRIDGE_EXECUTABLE_DENIED',
       spec.bridgeId,
-      `可執行檔 "${spec.executable}" 不在宿主允許白名單內`,
+      `Executable "${spec.executable}" is not in the host allowlist`,
     );
   }
 
@@ -272,7 +272,7 @@ export async function invokeAttestedBridge(
     throw new ExternalBridgeError(
       'BRIDGE_DIGEST_MISMATCH',
       spec.bridgeId,
-      '此呼叫強制要求提供 scriptPath 與 expectedScriptSha256 進行雜湊釘選驗真',
+      'This call requires both scriptPath and expectedScriptSha256 for hash-pinned attestation',
     );
   }
 
@@ -282,19 +282,19 @@ export async function invokeAttestedBridge(
       canonicalScriptPath = await realpath(resolve(spec.scriptPath));
       const info = await stat(canonicalScriptPath);
       if (!info.isFile()) {
-        throw new Error('目標不是一般檔案');
+        throw new Error('Target is not a regular file');
       }
     } catch (err) {
       throw new ExternalBridgeError(
         'BRIDGE_DIGEST_MISMATCH',
         spec.bridgeId,
-        `無法解析待驗真腳本 "${spec.scriptPath}"：${err instanceof Error ? err.message : String(err)}`,
+        `Unable to resolve script "${spec.scriptPath}" for attestation: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
 
-  // TOCTOU 防護：讀取驗真位元組後立即以原子受控快照（同目錄唯讀隨機檔）交付子行程執行，
-  // 確保執行前磁碟原路徑遭替換絕無法篡改實際執行的程式碼，並於執行後自動清理並二次核對摘要
+  // TOCTOU defense: after verifying bytes, write an immutable read-only snapshot in the same directory
+  // for child execution so disk swaps before spawn cannot tamper with executed code, then clean up.
   let verifiedScriptSha256: string | undefined;
   let attestedSnapshotPath: string | undefined;
   if (canonicalScriptPath || spec.expectedScriptSha256) {
@@ -302,7 +302,7 @@ export async function invokeAttestedBridge(
       throw new ExternalBridgeError(
         'BRIDGE_DIGEST_MISMATCH',
         spec.bridgeId,
-        '已指定 expectedScriptSha256，但未提供 scriptPath，拒絕執行',
+        'expectedScriptSha256 was specified without scriptPath; execution denied',
       );
     }
     let scriptBytes: Buffer;
@@ -312,7 +312,7 @@ export async function invokeAttestedBridge(
       throw new ExternalBridgeError(
         'BRIDGE_DIGEST_MISMATCH',
         spec.bridgeId,
-        `無法讀取待驗真腳本 "${canonicalScriptPath}"：${err instanceof Error ? err.message : String(err)}`,
+        `Unable to read script "${canonicalScriptPath}" for attestation: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
     verifiedScriptSha256 = createHash('sha256').update(scriptBytes).digest('hex');
@@ -322,10 +322,10 @@ export async function invokeAttestedBridge(
         throw new ExternalBridgeError(
           'BRIDGE_DIGEST_MISMATCH',
           spec.bridgeId,
-          `腳本 "${canonicalScriptPath}" SHA-256 驗真失敗（預期 ${expected}，實際 ${verifiedScriptSha256}），疑似遭外部修改或毀損`,
+          `Script "${canonicalScriptPath}" SHA-256 attestation failed (expected ${expected}, got ${verifiedScriptSha256}); possible tampering or corruption`,
         );
       }
-      // 寫出僅供本次執行之不可變快照（保留原副檔名與目錄以便相對 import 運作，徹底消除 readFile->spawn TOCTOU）
+      // Write a single-use immutable snapshot (keeping extension & directory for relative imports, eliminating readFile->spawn TOCTOU).
       const ext = extname(canonicalScriptPath) || (isNodeLikeExecutable(spec.executable) ? '.mjs' : '');
       const snapName = `.sl-attested-${process.pid}-${randomBytes(8).toString('hex')}${ext}`;
       const snapCandidate = join(dirname(canonicalScriptPath), snapName);
@@ -333,7 +333,7 @@ export async function invokeAttestedBridge(
         await writeFile(snapCandidate, scriptBytes, { flag: 'wx', mode: 0o400 });
         attestedSnapshotPath = snapCandidate;
       } catch {
-        // 若目錄唯讀無法寫入快照，退回原路徑並於執行結束後二次雜湊核驗
+        // If directory is read-only, fall back to original path and re-verify hash after execution.
         attestedSnapshotPath = undefined;
       }
     }
@@ -395,7 +395,7 @@ export async function invokeAttestedBridge(
         } catch {
           // ignore
         }
-        // 立即銷毀 stdio 管線，防止繼承管線的孫行程把 child.on('close') 永遠卡死
+        // Destroy stdio pipes immediately so grandchild processes holding inherited FDs cannot stall 'close'.
         try { child.stdout?.destroy(); } catch { /* ignore */ }
         try { child.stderr?.destroy(); } catch { /* ignore */ }
         try { child.stdin?.destroy(); } catch { /* ignore */ }
@@ -437,13 +437,13 @@ export async function invokeAttestedBridge(
       });
 
       child.stdin.on('error', () => {
-        // 子行程提前結束或被中止時可能觸發 EPIPE，交由 close 事件統一處理
+        // EPIPE may occur if child exits early; handled uniformly by the close event.
       });
 
       try {
         child.stdin.end(JSON.stringify(stdinPayload), 'utf8');
       } catch {
-        // 若寫入時子行程已關閉，交由 close/error 事件處理
+        // If child already closed during write, let close/error events handle it.
       }
     });
   } finally {
@@ -461,14 +461,14 @@ export async function invokeAttestedBridge(
     }
   }
 
-  // 若因目錄唯讀未能使用快照，執行後再核驗一次原檔雜湊防 TOCTOU
+  // If snapshot could not be written (read-only dir), re-verify original file hash after execution against TOCTOU.
   if (!attestedSnapshotPath && canonicalScriptPath && spec.expectedScriptSha256) {
     const postHash = await computeFileSha256(canonicalScriptPath).catch(() => '');
     if (postHash !== spec.expectedScriptSha256.trim().toLowerCase()) {
       throw new ExternalBridgeError(
         'BRIDGE_DIGEST_MISMATCH',
         spec.bridgeId,
-        `腳本 "${canonicalScriptPath}" 在執行期間發生磁碟竄改（TOCTOU），已拒絕採用輸出`,
+        `Script "${canonicalScriptPath}" was modified on disk during execution (TOCTOU); output rejected`,
       );
     }
   }
@@ -491,7 +491,7 @@ export async function invokeAttestedBridge(
     return {
       ok: false,
       exitCode: null,
-      stderr: `BRIDGE_TIMEOUT: 外部橋接 "${spec.bridgeId}" 執行超過 ${timeoutMs}ms 已強制終止${suffix}`,
+      stderr: `BRIDGE_TIMEOUT: External bridge "${spec.bridgeId}" exceeded ${timeoutMs}ms and was terminated${suffix}`,
       durationMs,
       verifiedScriptSha256,
       timedOut: true,
@@ -503,7 +503,7 @@ export async function invokeAttestedBridge(
     return {
       ok: false,
       exitCode: rawRun.exitCode,
-      stderr: `BRIDGE_OUTPUT_TOO_LARGE: 外部橋接 "${spec.bridgeId}" stdout 超過上限 ${maxOutputBytes} bytes 已中止`,
+      stderr: `BRIDGE_OUTPUT_TOO_LARGE: External bridge "${spec.bridgeId}" stdout exceeded limit ${maxOutputBytes} bytes and was aborted`,
       durationMs,
       verifiedScriptSha256,
       errorCode: 'BRIDGE_OUTPUT_TOO_LARGE',
@@ -516,14 +516,14 @@ export async function invokeAttestedBridge(
       exitCode: rawRun.exitCode,
       stderr:
         rawRun.stderrText.trim() ||
-        `BRIDGE_NON_ZERO_EXIT: 外部橋接 "${spec.bridgeId}" 以非零退出碼 ${rawRun.exitCode} 結束`,
+        `BRIDGE_NON_ZERO_EXIT: External bridge "${spec.bridgeId}" exited with non-zero code ${rawRun.exitCode}`,
       durationMs,
       verifiedScriptSha256,
       errorCode: 'BRIDGE_NON_ZERO_EXIT',
     };
   }
 
-  // 嚴格 UTF-8 驗證（fatal: true），杜絕非 UTF-8 二進位輸出被靜默替換為 U+FFFD 汙染業務 JSON
+  // Strict UTF-8 decoding (fatal: true) prevents invalid binary output from silently turning into U+FFFD in JSON.
   let stdoutText: string;
   try {
     stdoutText = new TextDecoder('utf-8', { fatal: true }).decode(rawRun.stdoutBuf);
@@ -531,7 +531,7 @@ export async function invokeAttestedBridge(
     return {
       ok: false,
       exitCode: rawRun.exitCode,
-      stderr: `BRIDGE_INVALID_JSON: 外部橋接 "${spec.bridgeId}" 輸出包含非法 UTF-8 位元組序列：${
+      stderr: `BRIDGE_INVALID_JSON: External bridge "${spec.bridgeId}" emitted invalid UTF-8 bytes: ${
         err instanceof Error ? err.message : String(err)
       }`,
       durationMs,
@@ -545,7 +545,7 @@ export async function invokeAttestedBridge(
     return {
       ok: false,
       exitCode: rawRun.exitCode,
-      stderr: `BRIDGE_INVALID_JSON: 外部橋接 "${spec.bridgeId}" 回傳空白 stdout（預期合法 JSON 輸出）`,
+      stderr: `BRIDGE_INVALID_JSON: External bridge "${spec.bridgeId}" returned empty stdout (expected valid JSON)`,
       durationMs,
       verifiedScriptSha256,
       errorCode: 'BRIDGE_INVALID_JSON',
@@ -559,7 +559,7 @@ export async function invokeAttestedBridge(
     return {
       ok: false,
       exitCode: rawRun.exitCode,
-      stderr: `BRIDGE_INVALID_JSON: 外部橋接 "${spec.bridgeId}" 回傳非合法 JSON：${
+      stderr: `BRIDGE_INVALID_JSON: External bridge "${spec.bridgeId}" returned invalid JSON: ${
         err instanceof Error ? err.message : String(err)
       }`,
       durationMs,

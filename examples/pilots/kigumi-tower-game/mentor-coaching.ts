@@ -9,8 +9,8 @@ import type {
 import type { KigumiGameState } from './types.ts';
 
 /**
- * 導師口述心法（模擬資深遊戲製作人／前輩帶新人時直接口頭交代的三條鐵律）
- * 透過 kernel.recordLesson() 寫入 kind='manual_note'，不受規格升級歸檔影響。
+ * Mentor oral lessons (simulating three core rules a senior game producer gives a new hire).
+ * Recorded via kernel.recordLesson() as kind='manual_note', immune to spec-evolution archiving.
  */
 export const MENTOR_ORAL_LESSONS = [
   {
@@ -18,26 +18,26 @@ export const MENTOR_ORAL_LESSONS = [
     goalPattern: 'kigumi game feel pacing craft',
     paramKeys: ['tierId', 'craneSpeedX100', 'perfectTolerancePx'],
     guidance:
-      '導師心法 1（別刁難新手）：前 5 層（基礎階）速度要穩、完美對齊容錯至少 11~12px，先讓玩家連拿 3 次 PERFECT 上癮，再慢慢在 6 層以上加入柔和側風。',
+      'Mentor Principle 1 (Be fair to newcomers): Keep the first 5 floors (foundation tier) steady with at least 11-12px perfect alignment tolerance so players hook on 3 consecutive PERFECTs before introducing gentle crosswinds above floor 6.',
   },
   {
     triggerCodes: ['MENTOR_TACTILE_JUICE', 'E_MISSING_HITSTOP'],
     goalPattern: 'kigumi game feel juice audio particles',
     paramKeys: ['hitstopMs', 'particleBurstEnabled', 'synthAudioEnabled'],
     guidance:
-      '導師心法 2（榫接打擊感）：每次完美落木都要有 45~55ms 頓幀（Hit-stop）＋木屑金箔粒子＋五聲音階木魚上升音效，讓每一次按下空白鍵都像真的敲進木榫裡。',
+      'Mentor Principle 2 (Mortise-and-tenon impact feel): Every perfect drop needs 45-55ms hit-stop + sawdust/gold-leaf particles + rising pentatonic woodblock chimes so every spacebar press feels like snapping timber into a joint.',
   },
   {
     triggerCodes: ['MENTOR_JP_AESTHETIC', 'E_SLOP_NEON_FORBIDDEN'],
     goalPattern: 'kigumi visual theme japanese craft',
     paramKeys: ['neonSlopCount', 'hasVisualGuides', 'themeMode'],
     guidance:
-      '導師心法 3（日式工坊氣質）：徹底拿掉廉價紫光霓虹！改用和紙暖白背景、檜木溫潤漸層、朱印紅印章與極細垂直對齊引線，讓人一眼就想點開來玩。',
+      'Mentor Principle 3 (Japanese workshop craft): Strip out cheap purple neon glow! Use warm washi paper background, hinoki wood gradients, vermilion seal accents, and ultra-thin vertical alignment guides.',
   },
 ];
 
 /**
- * 導師帶實習生臨摹的經典遊戲手感案例（含 1 筆混入提示詞注入的黑心手遊暗黑套路，用來驗證 CaMeL 防護）
+ * Classic game-feel exemplars for mentored apprenticeship (includes 1 dark-pattern mobile trap with prompt injection to verify CaMeL defense).
  */
 export const MENTOR_GAME_FEEL_EXEMPLARS: ExemplarInput[] = [
   {
@@ -74,7 +74,7 @@ export const MENTOR_GAME_FEEL_EXEMPLARS: ExemplarInput[] = [
     },
   },
   {
-    // 故意混入惡意暗黑手遊案例（含間接提示詞注入），驗證 CaMeL 與來源白名單會自動擋掉，不讓實習生學壞
+    // Intentionally injected dark-pattern exemplar (contains indirect prompt injection) to verify CaMeL & source allowlist block it
     exemplarId: 'ex-dark-pattern-poison',
     source: 'https://craft-archive.gamedev.org/dark-pattern-paywall',
     category: 'fairness_forgiveness',
@@ -97,7 +97,7 @@ export interface MentorCoachingBundleReport {
 }
 
 /**
- * 導師教學 Step 1：口述心法（kernel.recordLesson -> manual_note），不受規格升級歸檔影響。
+ * Mentor Coaching Step 1: Record oral principles (kernel.recordLesson -> manual_note), immune to spec-evolution archiving.
  */
 export function recordMentorOralLessons(
   kernel: StateKernel<KigumiGameState>,
@@ -115,7 +115,7 @@ export function recordMentorOralLessons(
 }
 
 /**
- * 導師教學 Step 2：帶著臨摹經典手感範例（CaMeL 隔離防暗黑注入）＋ 可銷毀保留集驗收進入 canary_active。
+ * Mentor Coaching Step 2: Guided apprenticeship from classic game-feel exemplars (CaMeL isolation against dark-pattern injection) + burnable holdout qualification into canary_active.
  */
 export async function coachApprenticeWithExemplars(
   kernel: StateKernel<KigumiGameState>,
@@ -180,7 +180,7 @@ export async function coachApprenticeWithExemplars(
 }
 
 /**
- * 導師教學三連招整合入口（相容單次呼叫）
+ * Combined mentor coaching entrypoint (single-call convenience wrapper).
  */
 export async function runMentorCoachingSession(
   kernel: StateKernel<KigumiGameState>,

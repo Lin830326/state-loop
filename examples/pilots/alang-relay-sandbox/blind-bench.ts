@@ -26,15 +26,15 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const thisDir = dirname(fileURLToPath(import.meta.url));
 
-  // 輔助模式：輸出單一盲測題目的標準盲測提示詞（不含前棒 .alang 原始碼）
+  // Helper mode: export the standard blind-test prompt for a single hop (without prior .alang source)
   const exportPromptArg = argVal(args, '--export-prompt');
   if (exportPromptArg) {
     const [suiteId, hopStr] = exportPromptArg.split(':');
     const hopNum = Number(hopStr || '1');
     const suite = DEFAULT_BLIND_SUITES.find((s) => s.id === suiteId);
-    if (!suite) throw new Error(`未知 suite: ${suiteId}`);
+    if (!suite) throw new Error(`Unknown suite: ${suiteId}`);
     const hopSpec = suite.hops.find((h) => h.hop === hopNum);
-    if (!hopSpec) throw new Error(`未知 hop: ${hopNum}`);
+    if (!hopSpec) throw new Error(`Unknown hop: ${hopNum}`);
 
     const prevAlangFile = argVal(args, '--prev-alang');
     const prevAlang = prevAlangFile ? await readFile(resolve(prevAlangFile), 'utf8') : suite.seedAlang;
@@ -96,7 +96,7 @@ async function main(): Promise<void> {
       apiKey: process.env.OPENAI_API_KEY,
     });
   } else if (providerArg === 'gemini' || (!providerArg && !transcriptArg && geminiKey)) {
-    if (!geminiKey) throw new Error('使用 --provider gemini 需要設定 GEMINI_API_KEY 或 GOOGLE_API_KEY');
+    if (!geminiKey) throw new Error('Using --provider gemini requires GEMINI_API_KEY or GOOGLE_API_KEY');
     const model = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
     modeLabel = `live-gemini (${model})`;
     responder = createGeminiRestBlindAgent({ apiKey: geminiKey, model });
@@ -104,7 +104,7 @@ async function main(): Promise<void> {
     const tPath = resolve(transcriptArg ?? defaultTranscript);
     if (!existsSync(tPath)) {
       throw new Error(
-        `找不到盲測紀錄檔 ${tPath}；請提供 --transcript <file.json>，或設定 OPENAI_BASE_URL / GEMINI_API_KEY 連線即時 LLM。`,
+        `Blind-test transcript file not found: ${tPath}. Provide --transcript <file.json>, or set OPENAI_BASE_URL / GEMINI_API_KEY for a live LLM.`,
       );
     }
     const raw = JSON.parse(await readFile(tPath, 'utf8')) as
@@ -125,13 +125,13 @@ async function main(): Promise<void> {
     await writeFile(resolve(outArg), JSON.stringify(report, null, 2), 'utf8');
   }
 
-  console.log('=== State-Loop × A-Lang 真實多代理盲測風洞報告 ===');
-  console.log(`模式：${report.mode}`);
+  console.log('=== State-Loop x A-Lang Real Multi-Agent Blind Wind Tunnel Report ===');
+  console.log(`Mode: ${report.mode}`);
   console.log(
-    `總棒次：${report.totalHops} | 一次通過率：${report.firstTryPassCount}/${report.totalHops} (${report.firstTryPassRatePct}%) | 撞牆自癒：${report.selfHealPassCount} | 最終提交率：${report.finalCommittedCount}/${report.totalHops} (${report.finalPassRatePct}%)`,
+    `Total hops: ${report.totalHops} | 1st-try pass: ${report.firstTryPassCount}/${report.totalHops} (${report.firstTryPassRatePct}%) | Self-healed: ${report.selfHealPassCount} | Final commit rate: ${report.finalCommittedCount}/${report.totalHops} (${report.finalPassRatePct}%)`,
   );
   console.log(
-    `漏放漂移：${report.driftsEscaped} | 平均喚醒導航卡體積：${report.avgWakeupBytes} bytes | CAS rejected.jsonl 攔截事件：${report.casRejectedEventsCount}`,
+    `Drifts escaped: ${report.driftsEscaped} | Avg wakeup lens size: ${report.avgWakeupBytes} bytes | CAS rejected.jsonl blocks: ${report.casRejectedEventsCount}`,
   );
 
   for (const s of report.suites) {
@@ -149,13 +149,13 @@ async function main(): Promise<void> {
   }
 
   if (report.frictionHistogram.length > 0) {
-    console.log('\n=== 語法／連續性摩擦排行榜（Friction Mining） ===');
+    console.log('\n=== Syntax / Continuity Friction Histogram (Friction Mining) ===');
     for (const f of report.frictionHistogram) {
-      console.log(`  - [${f.code}] x${f.count}：${f.sampleMessage}`);
-      console.log(`    建議：${f.suggestion}`);
+      console.log(`  - [${f.code}] x${f.count}: ${f.sampleMessage}`);
+      console.log(`    Suggestion: ${f.suggestion}`);
     }
   } else {
-    console.log('\n=== 語法／連續性摩擦排行榜：0 摩擦，全數一次通過！ ===');
+    console.log('\n=== Syntax / Continuity Friction Histogram: 0 friction, all passed on 1st try! ===');
   }
 }
 

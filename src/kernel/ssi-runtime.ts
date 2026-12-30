@@ -40,7 +40,7 @@ import { startSandboxWorker, takeSandboxSlot } from './sandbox-process.ts';
 import type { SandboxWorker } from './sandbox-process.ts';
 
 // ============================================================================
-// 1. 規範化確定性序列化、路徑解析與精確差異計算
+// 1. Canonical deterministic serialization, path parsing, and exact diff calculation
 // ============================================================================
 
 const DANGEROUS_PATH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -62,7 +62,7 @@ const RANK_TO_EPISTEMIC: EpistemicLevel[] = [
 ];
 
 /**
- * 規範化確定性 JSON 序列化：遞迴排序物件鍵，確保不同屬性插入順序產出完全一致的雜湊。
+ * Canonical deterministic JSON serialization: recursively sorts object keys so differing insertion orders yield identical hashes.
  */
 export function canonicalJsonStringify(value: unknown, _depth = 0): string {
   if (_depth === 0) {
@@ -89,22 +89,22 @@ export function canonicalJsonStringify(value: unknown, _depth = 0): string {
   return `{${pairs.join(',')}}`;
 }
 
-/** 對含點號／中括號／反斜線的物件鍵名進行跳脫，避免與路徑分隔符混淆 */
+/** Escapes dots, brackets, and backslashes in object keys to avoid colliding with path separators */
 function escapePathSegment(seg: string): string {
   return seg.replace(/\\/g, '\\\\').replace(/\./g, '\\.').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
 }
 
-/** 計算任意 JSON 值之規範化 SHA-256 十六進位雜湊 */
+/** Computes the canonical SHA-256 hex digest of any JSON value */
 export function computeCanonicalDigest(value: unknown): string {
   return createHash('sha256').update(canonicalJsonStringify(value), 'utf8').digest('hex');
 }
 
-/** 將路徑中的精確陣列索引 `[0]`、`[12]` 正規化為萬用路徑 `[*]` */
+/** Normalizes concrete array indices `[0]`, `[12]` in a path to the wildcard `[*]` */
 export function normalizePathForWildcard(path: string): string {
   return path.replace(/(?<!\\)\[\d+\]/g, '[*]');
 }
 
-/** 將點號與中括號混合路徑（支援 `\.` / `\[` 跳脫鍵名）拆解為安全區段陣列 */
+/** Splits a dot-and-bracket path (supporting `\.` / `\[` escapes) into safe segments */
 function parseCanonicalPath(canonicalPath: string): string[] {
   if (!canonicalPath) return [];
   const segments: string[] = [];
@@ -113,7 +113,7 @@ function parseCanonicalPath(canonicalPath: string): string[] {
   const pushCur = (): void => {
     if (!cur) return;
     if (DANGEROUS_PATH_KEYS.has(cur)) {
-      throw new RuntimeSecurityError('RUNTIME_DANGEROUS_PATH', `禁止存取危險屬性路徑：${cur}`);
+      throw new RuntimeSecurityError('RUNTIME_DANGEROUS_PATH', `Access to dangerous property path is forbidden: ${cur}`);
     }
     segments.push(cur);
     cur = '';
@@ -139,7 +139,7 @@ function parseCanonicalPath(canonicalPath: string): string[] {
       }
       const idxSeg = canonicalPath.slice(i + 1, close);
       if (DANGEROUS_PATH_KEYS.has(idxSeg)) {
-        throw new RuntimeSecurityError('RUNTIME_DANGEROUS_PATH', `禁止存取危險屬性路徑：${idxSeg}`);
+        throw new RuntimeSecurityError('RUNTIME_DANGEROUS_PATH', `Access to dangerous property path is forbidden: ${idxSeg}`);
       }
       if (idxSeg.length > 0) segments.push(idxSeg);
       i = close + 1;
@@ -152,7 +152,7 @@ function parseCanonicalPath(canonicalPath: string): string[] {
   return segments;
 }
 
-/** 依據規範路徑讀取目標物件中的精確值與存在性 */
+/** Reads the exact value and existence at a canonical path in the target object */
 export function readPathAt(root: unknown, canonicalPath: string): { exists: boolean; value: unknown } {
   if (canonicalPath === '') {
     return { exists: root !== undefined, value: root };
@@ -181,7 +181,7 @@ export function readPathAt(root: unknown, canonicalPath: string): { exists: bool
 }
 
 /**
- * 計算兩個狀態物件間的精確差異路徑（保留陣列索引 `[0]`、`[1]`，供 SSI 衝突檢測使用）。
+ * Computes exact diff paths between two state objects (preserving array indices `[0]`, `[1]` for SSI conflict detection).
  */
 export function computeExactDiffPaths(before: unknown, after: unknown): string[] {
   assertMaxJsonDepth(before, DEFAULT_MAX_JSON_DEPTH, 'beforeState');
@@ -237,7 +237,7 @@ function pathsOverlap(pathA: string, pathB: string): boolean {
 }
 
 // ============================================================================
-// 2. 欄位級雙重安全格汙點推導與零常數外洩掃描
+// 2. Field-level dual-security lattice taint propagation & zero-memorization scan
 // ============================================================================
 
 function createDefaultLabel(): DualSecurityLabel {
@@ -277,10 +277,10 @@ function collectPathPrefixes(path: string): string[] {
 }
 
 /**
- * 依據沙盒存取路徑與欄位安全標籤映射，計算雙重安全格上界（Lattice Join）：
- *   - 完整性等級取最大 rank（最低可信度），從執行層根治隱式控制流汙點洗白
- *   - 機密權限取聯集、RLS 範圍取最嚴格交集組合
- *   - 祖先證據 ID 以排序整數陣列合併（無 64-bit 位元遮罩上限）
+ * Computes the dual-security lattice upper bound (Lattice Join) from sandbox access paths and field security labels:
+ *   - Integrity level takes the max rank (lowest trust), preventing implicit control-flow taint laundering at runtime
+ *   - Confidentiality permissions take the union; RLS scope takes the strictest combined intersection
+ *   - Ancestor provenance IDs are merged as a sorted integer array (no 64-bit bitmask limit)
  */
 export function computeDerivedDualLabel(
   accessedPaths: string[],
@@ -364,14 +364,14 @@ export function computeDerivedDualLabel(
 }
 
 /**
- * 零常數記憶外洩靜態掃描器（Zero-Memorization Constant Sanitizer）：
- * 移除註解後檢查候選工具碼是否寫死租戶特定私密字串、實體 ID 或機密常數。
+ * Zero-memorization static leak scanner:
+ * inspects candidate tool code for hardcoded tenant-specific secrets, entity IDs, or sensitive constants.
  */
 export function scanZeroMemorizationLeaks(
   sourceCode: string,
   sensitiveLiterals: string[],
 ): ZeroMemorizationScanResult {
-  // 不可剝除 `//` 或 `/* */` 註解：註解內容與含 `https://` 之 URL 原文均會持久化並匯出至 SKILL.md / lessons.md
+  // Do not strip `//` or `/* */` comments: comments and raw `https://` URLs are persisted and exported to SKILL.md / lessons.md
   const leaked = new Set<string>();
   for (const raw of sensitiveLiterals) {
     const literal = raw.trim();
@@ -388,12 +388,12 @@ export function scanZeroMemorizationLeaks(
 }
 
 // ============================================================================
-// 3. 完整 SSI 衝突檢查器（寫-寫 / 讀-寫偏斜 / 插入幻讀 / 容器鍵集幻讀）
+// 3. Full SSI conflict checker (write-write / read-write skew / insert phantom / keyset phantom)
 // ============================================================================
 
 /**
- * 驗證分支之 `SSIAccessWitness` 在面對主線演進（`mainLineBefore -> mainLineAfter`）時
- * 是否滿足嚴格可序列化（Strict Serializability）無衝突條件。
+ * Verifies whether a branch's `SSIAccessWitness` satisfies strict serializability
+ * without conflicts against mainline evolution (`mainLineBefore -> mainLineAfter`).
  */
 export function checkSSIConflict(
   witness: SSIAccessWitness,
@@ -403,28 +403,28 @@ export function checkSSIConflict(
   const conflicts: SSIConflictDetail[] = [];
   const mainDiffPaths = computeExactDiffPaths(mainLineBefore, mainLineAfter);
 
-  // 1. Write-Write 衝突檢查
+  // 1. Write-Write conflict check
   for (const wPath of witness.writePaths) {
     for (const mPath of mainDiffPaths) {
       if (pathsOverlap(wPath, mPath)) {
         conflicts.push({
           kind: 'write_write',
           path: wPath,
-          reason: `寫入路徑 "${wPath}" 與主線變更路徑 "${mPath}" 重疊`,
+          reason: `Write path "${wPath}" overlaps with mainline modified path "${mPath}"`,
         });
         break;
       }
     }
   }
 
-  // 2. Read-Write Skew 檢查（即使 writePaths 完全不相交，只要讀取前提被主線改動即攔截）
+  // 2. Read-Write Skew check (rejects whenever a read premise changed on mainline even if writePaths are disjoint)
   for (const read of witness.pointReads) {
     const current = readPathAt(mainLineAfter, read.path);
     if (!current.exists) {
       conflicts.push({
         kind: 'read_write_skew',
         path: read.path,
-        reason: `讀取前提路徑 "${read.path}" 已被主線移除`,
+        reason: `Read premise path "${read.path}" was removed on mainline`,
       });
       continue;
     }
@@ -433,31 +433,31 @@ export function checkSSIConflict(
       conflicts.push({
         kind: 'read_write_skew',
         path: read.path,
-        reason: `讀取前提路徑 "${read.path}" 的值已遭主線異動（Write Skew 風險）`,
+        reason: `Value at read premise path "${read.path}" was modified on mainline (write skew risk)`,
       });
     }
   }
 
-  // 3. Absence Phantom 檢查（先前確認不存在的鍵已被主線插入）
+  // 3. Absence Phantom check (a key previously observed absent was inserted on mainline)
   for (const absentPath of witness.absenceReads) {
     const current = readPathAt(mainLineAfter, absentPath);
     if (current.exists && current.value !== undefined) {
       conflicts.push({
         kind: 'phantom_insert',
         path: absentPath,
-        reason: `原不存在之鍵 "${absentPath}" 已被主線新增（插入幻讀）`,
+        reason: `Previously absent key "${absentPath}" was inserted on mainline (insert phantom)`,
       });
     }
   }
 
-  // 4. Container Keyset / Range Phantom 檢查（容器鍵集合或陣列長度已遭主線改變）
+  // 4. Container Keyset / Range Phantom check (container keyset or array length changed on mainline)
   for (const containerRead of witness.containerKeysetReads) {
     const current = readPathAt(mainLineAfter, containerRead.path);
     if (!current.exists || current.value === null || typeof current.value !== 'object') {
       conflicts.push({
         kind: 'phantom_keyset',
         path: containerRead.path,
-        reason: `已掃描容器 "${containerRead.path || '<root>'}" 已不存在或型別改變`,
+        reason: `Scanned container "${containerRead.path || '<root>'}" no longer exists or changed type`,
       });
       continue;
     }
@@ -470,7 +470,7 @@ export function checkSSIConflict(
         conflicts.push({
           kind: 'phantom_keyset',
           path: containerRead.path,
-          reason: `已掃描陣列 "${containerRead.path || '<root>'}" 長度或索引鍵集已變動（區間幻讀）`,
+          reason: `Scanned array "${containerRead.path || '<root>'}" length or index keyset changed (range phantom)`,
         });
       }
     } else {
@@ -481,7 +481,7 @@ export function checkSSIConflict(
         conflicts.push({
           kind: 'phantom_keyset',
           path: containerRead.path,
-          reason: `已掃描物件 "${containerRead.path || '<root>'}" 鍵集合已變動（枚舉幻讀）`,
+          reason: `Scanned object "${containerRead.path || '<root>'}" keyset changed (enumeration phantom)`,
         });
       }
     }
@@ -497,7 +497,7 @@ export function checkSSIConflict(
 }
 
 // ============================================================================
-// 4. 零能力 SSI Worker 執行緒池（含 Read/Write/Absence/Keyset Proxy）
+// 4. Zero-capability SSI Worker pool (with Read/Write/Absence/Keyset Proxy)
 // ============================================================================
 
 const SSI_HARNESS_SCRIPT = `(function() {
@@ -577,7 +577,7 @@ const SSI_HARNESS_SCRIPT = `(function() {
     return base ? base + "." + seg : seg;
   }
   function throwReadOnlyError(op, path) {
-    const e = new _Error("唯讀工具禁止對狀態執行 " + op + " 操作：" + (path || "<root>"));
+    const e = new _Error("Read-only tool cannot perform " + op + " on state: " + (path || "<root>"));
     e.name = "ReadOnlyMutationError";
     e.code = "RUNTIME_READONLY_MUTATION_VIOLATION";
     throw e;
@@ -771,18 +771,18 @@ const SSI_HARNESS_SCRIPT = `(function() {
       const stateProxy = wrapProxy(__rawState, "", readOnly);
       armedJob = function() {
         if (typeof fn !== "function") {
-          throw new _TypeError(readOnly ? "唯讀工具必須是一個函式 (state, params, env) => result" : "轉換程式必須是一個函式 (state, params, actions, env) => nextState");
+          throw new _TypeError(readOnly ? "Read-only tool must be a function (state, params, env) => result" : "Transform code must be a function (state, params, actions, env) => nextState");
         }
         const out = readOnly ? fn(stateProxy, __params, __env) : fn(stateProxy, __params, __actions, __env);
         __trackingEnabled = false;
         let resultJson;
         if (readOnly) {
           resultJson = out === undefined ? "null" : _boundedStringify(out, maxBytes);
-          if (typeof resultJson !== "string") { throw new _TypeError("唯讀工具回傳值無法序列化為 JSON"); }
+          if (typeof resultJson !== "string") { throw new _TypeError("Read-only tool return value cannot be serialized to JSON"); }
         } else {
-          if (out === undefined || out === null || typeof out !== "object") { throw new _TypeError("轉換函式必須回傳新狀態物件"); }
+          if (out === undefined || out === null || typeof out !== "object") { throw new _TypeError("Transform function must return a new state object"); }
           resultJson = _boundedStringify(out, maxBytes);
-          if (typeof resultJson !== "string") { throw new _TypeError("轉換函式回傳值無法序列化為 JSON"); }
+          if (typeof resultJson !== "string") { throw new _TypeError("Transform function return value cannot be serialized to JSON"); }
         }
         const pointReads = [];
         _MapForEach.call(__pointReads, function(canonicalVal, p) {
@@ -823,7 +823,7 @@ const { parentPort } = require('node:worker_threads');
 const vm = require('node:vm');
 
 function rejectDynamicImport() {
-  const e = new Error('禁止在 SSI 零能力沙盒中使用動態 import()');
+  const e = new Error('Dynamic import() is forbidden in the zero-capability SSI sandbox');
   e.name = 'DeterministicViolationError';
   e.code = 'RUNTIME_NONDETERMINISTIC_API';
   throw e;
@@ -855,7 +855,7 @@ parentPort.on('message', (req) => {
       process.permission.has('child') ||
       process.permission.has('worker')
     ) {
-      const err = new Error('Worker permission model 未正確啟用或具備非法權限');
+      const err = new Error('Worker permission model is not properly enabled or has forbidden permissions');
       err.code = 'RUNTIME_PERMISSION_NOT_ENFORCED';
       throw err;
     }
@@ -867,11 +867,11 @@ parentPort.on('message', (req) => {
       microtaskMode: 'afterEvaluate',
     });
 
-    // 封鎖非確定性與非同步逃逸 API（Math.random / Date / FinalizationRegistry）
+    // Block non-deterministic and async escape APIs (Math.random / Date / FinalizationRegistry)
     vm.runInContext(
       '(function() {' +
       '  function deny(api) {' +
-      '    const e = new Error("禁止在確定性沙盒中使用 " + api + "，請改用注入之 env.logicalTimestamp 或 env.deterministicSeed");' +
+      '    const e = new Error("Forbidden API " + api + " in deterministic sandbox; use injected env.logicalTimestamp or env.deterministicSeed instead");' +
       '    e.name = "DeterministicViolationError";' +
       '    e.code = "RUNTIME_NONDETERMINISTIC_API";' +
       '    throw e;' +
@@ -914,7 +914,7 @@ parentPort.on('message', (req) => {
       { timeout: timeoutMs },
     );
 
-    // 注入完整安全結構化深拷貝（structuredClone：保留 RegExp / Map / Set / ArrayBuffer / TypedArray）
+    // Inject safe structuredClone implementation (preserving RegExp / Map / Set / ArrayBuffer / TypedArray)
     vm.runInContext(
       '(function() {' +
       '  function cloneValue(val, seen) {' +
@@ -979,10 +979,10 @@ parentPort.on('message', (req) => {
       { timeout: timeoutMs },
     );
 
-    // 在不受 guest 觸及的可信閉包內建置 SSI Proxy 與見證收集器（單一事實來源 SSI_HARNESS_SCRIPT）
+    // Construct SSI Proxy and witness collector inside a trusted closure unreachable by guest code (single source of truth: SSI_HARNESS_SCRIPT)
     const harness = vm.runInContext(${JSON.stringify(SSI_HARNESS_SCRIPT)}, ctx, { timeout: timeoutMs });
 
-    // 凍結核心原型，徹底杜絕 guest 透過 Object.prototype getter / 偽鍵洩漏裸物件或繞過 absenceReads 幻讀檢測
+    // Freeze core prototypes to prevent guest code from leaking raw objects via Object.prototype getters or bypassing absenceReads phantom checks
     vm.runInContext(
       '(function() {' +
       '  Object.freeze(Object.prototype);' +
@@ -1051,7 +1051,7 @@ parentPort.on('message', (req) => {
     const outputBytes = Buffer.byteLength(resultJson, 'utf8');
     if (outputBytes > maxOutputBytes) {
       const err = new Error(
-        '沙盒執行結果大小 (' + outputBytes + ' bytes) 超過上限 (' + maxOutputBytes + ' bytes)',
+        'Sandbox execution output size (' + outputBytes + ' bytes) exceeds limit (' + maxOutputBytes + ' bytes)',
       );
       err.code = 'RUNTIME_OUTPUT_LIMIT_EXCEEDED';
       throw err;
@@ -1128,8 +1128,8 @@ interface PooledSSIWorkerEntry {
 }
 
 /**
- * 專用於 SL-AESA v3 之零能力 SSI Worker 池：
- * 強制啟用 Node `--permission`、支援唯讀硬屏障與完整 Read/Write/Absence/Keyset Witness 捕獲。
+ * Zero-capability SSI Worker pool dedicated to SL-AESA v3:
+ * enforces Node `--permission`, read-only hard barriers, and full Read/Write/Absence/Keyset witness capture.
  */
 export class SSIZeroCapabilityWorkerPool {
   private readonly maxIdlePerBucket: number;
@@ -1236,13 +1236,13 @@ export class SSIZeroCapabilityWorkerPool {
   }): Promise<VerifiedExecutionEnvelope<TResult>> {
     const { timeoutMs, maxMemoryMb, maxOutputBytes } = input;
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'timeoutMs 必須為正數');
+      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'timeoutMs must be a positive number');
     }
     if (!Number.isFinite(maxMemoryMb) || maxMemoryMb <= 0) {
-      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxMemoryMb 必須為正數');
+      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxMemoryMb must be a positive number');
     }
     if (!Number.isFinite(maxOutputBytes) || maxOutputBytes <= 0) {
-      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes 必須為正數');
+      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes must be a positive number');
     }
 
     const env: DeterministicExecutionEnv = input.env ?? {
@@ -1257,7 +1257,7 @@ export class SSIZeroCapabilityWorkerPool {
       maxOutputBytes,
     });
     const { stateJson, paramsJson, inputHeapMb } = prepared;
-    // 見證收集（Proxy 與逐一讀取的路徑）比一般轉換多占記憶體
+    // Witness collection (Proxy + per-read path tracking) requires more heap than standard transforms
     const heapMb = prepared.heapMb + inputHeapMb * 4;
     const envJson = JSON.stringify(env);
     const reqId = ++this.reqSeq;
@@ -1289,7 +1289,7 @@ export class SSIZeroCapabilityWorkerPool {
         const detail = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
         throw new RuntimeSecurityError(
           'RUNTIME_OUTER_SANDBOX_CONFLICT',
-          `外層沙盒封鎖了 State-Loop SSI 隔離 Worker 建立（${detail}）。請設定 fallbackMode="vm_isolated_fallback" 或環境變數 SL_SANDBOX_FALLBACK=vm_isolated_fallback。`,
+          `Outer sandbox blocked State-Loop SSI worker creation (${detail}). Set fallbackMode="vm_isolated_fallback" or env SL_SANDBOX_FALLBACK=vm_isolated_fallback.`,
         );
       }
       throw spawnErr;
@@ -1327,8 +1327,8 @@ export class SSIZeroCapabilityWorkerPool {
             new RuntimeSecurityError(
               isOom ? 'RUNTIME_MEMORY_LIMIT_EXCEEDED' : 'RUNTIME_WORKER_ERROR',
               isOom
-                ? `隔離執行超出記憶體上限（${maxMemoryMb}MB）：${err.message}`
-                : `隔離執行緒錯誤：${err.message}`,
+                ? `Isolated execution exceeded memory limit (${maxMemoryMb}MB): ${err.message}`
+                : `Isolated worker error: ${err.message}`,
             ),
           );
         };
@@ -1341,7 +1341,7 @@ export class SSIZeroCapabilityWorkerPool {
           rejectPromise(
             new RuntimeSecurityError(
               'RUNTIME_EXITED_UNEXPECTEDLY',
-              `隔離執行環境異常結束（exitCode=${code}）`,
+              `Isolated execution environment exited unexpectedly (exitCode=${code})`,
             ),
           );
         };
@@ -1355,7 +1355,7 @@ export class SSIZeroCapabilityWorkerPool {
           rejectPromise(
             new RuntimeSecurityError(
               'RUNTIME_TIMEOUT',
-              `SSI 隔離執行超時（超過 ${timeoutMs}ms），已強制終止隔離執行緒`,
+              `SSI isolated execution timed out (exceeded ${timeoutMs}ms); worker terminated`,
             ),
           );
         }, timeoutMs + 150 + inputHeapMb * 4);
@@ -1378,12 +1378,12 @@ export class SSIZeroCapabilityWorkerPool {
       });
 
       if (!payload.ok) {
-        const msg = payload.errorMessage ?? 'SSI 隔離執行失敗';
+        const msg = payload.errorMessage ?? 'SSI isolated execution failed';
         if (payload.errorCode === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || msg.includes('timed out')) {
           poison = true;
           throw new RuntimeSecurityError(
             'RUNTIME_TIMEOUT',
-            `程式超過執行上限 ${timeoutMs}ms，已由隔離沙盒強制中斷`,
+            `Script exceeded execution limit ${timeoutMs}ms and was terminated by the sandbox`,
           );
         }
         throw new RuntimeSecurityError(
@@ -1487,12 +1487,12 @@ function parseSsiResult<TResult>(
     const parsed = parseSandboxResult(rawResult, maxOutputBytes);
     return { value: parsed.value as TResult, outputBytes: parsed.outputBytes };
   }
-  // 唯讀工具的回傳值不會寫回狀態，只限大小
+  // Read-only tool outputs are not written back to state; enforce size limit only
   const outputBytes = Buffer.byteLength(rawResult, 'utf8');
   if (outputBytes > maxOutputBytes) {
     throw new RuntimeSecurityError(
       'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
-      `沙盒輸出大小 (${outputBytes} bytes) 超過上限 (${maxOutputBytes} bytes)`,
+      `Sandbox output size (${outputBytes} bytes) exceeds limit (${maxOutputBytes} bytes)`,
     );
   }
   return { value: JSON.parse(rawResult) as TResult, outputBytes };
@@ -1516,7 +1516,7 @@ function executeSsiInLockedVmFallback<TState, TResult>(input: {
   const rejectDynamicImport = () => {
     throw new RuntimeSecurityError(
       'RUNTIME_NONDETERMINISTIC_API',
-      '禁止在 SSI 零能力降級沙盒中使用動態 import()',
+      'Dynamic import() is forbidden in the zero-capability SSI fallback sandbox',
     );
   };
   try {
@@ -1581,7 +1581,7 @@ function executeSsiInLockedVmFallback<TState, TResult>(input: {
     if (!envelope.ok) {
       throw new RuntimeSecurityError(
         envelope.errorCode ?? 'RUNTIME_EXECUTION_ERROR',
-        `${envelope.errorName ?? 'Error'}: ${envelope.errorMessage ?? 'SSI 降級執行失敗'}`,
+        `${envelope.errorName ?? 'Error'}: ${envelope.errorMessage ?? 'SSI fallback execution failed'}`,
       );
     }
     const rawResult = envelope.resultJson ?? 'null';
@@ -1644,7 +1644,7 @@ function executeSsiInLockedVmFallback<TState, TResult>(input: {
       if ((err as { code?: string }).code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || msg.includes('timed out')) {
         throw new RuntimeSecurityError(
           'RUNTIME_TIMEOUT',
-          `程式超過執行上限 ${input.timeoutMs}ms，已由 SSI 降級沙盒強制中斷`,
+          `Script exceeded execution limit ${input.timeoutMs}ms and was terminated by the SSI fallback sandbox`,
         );
       }
       throw new RuntimeSecurityError('RUNTIME_EXECUTION_ERROR', msg);
@@ -1655,15 +1655,15 @@ function executeSsiInLockedVmFallback<TState, TResult>(input: {
 
 const DEFAULT_SSI_WORKER_POOL = new SSIZeroCapabilityWorkerPool(4, 4);
 
-/** 主動關閉全域 SSI 零能力 Worker 池 */
+/** Actively shuts down the global zero-capability SSI Worker pool */
 export async function shutdownSSIRuntimePool(): Promise<void> {
   await DEFAULT_SSI_WORKER_POOL.shutdown();
 }
 
 /**
- * 執行零能力唯讀診斷／輔助工具（`(state, params, env) => result`）：
- *   - 任何試圖突變 State 的操作皆立即拋出 `RUNTIME_READONLY_MUTATION_VIOLATION`
- *   - 自動捕獲完整 Read/Absence/Keyset Witness 並推導欄位級雙重安全格汙點標籤
+ * Executes a zero-capability read-only diagnostic/helper tool (`(state, params, env) => result`):
+ *   - Any attempt to mutate state immediately throws `RUNTIME_READONLY_MUTATION_VIOLATION`
+ *   - Automatically captures full Read/Absence/Keyset witnesses and derives field-level dual-security taint labels
  */
 export async function executeReadOnlyToolWithWitness<TState = unknown, TResult = unknown>(
   request: SSIReadOnlyToolRequest<TState>,
@@ -1686,8 +1686,8 @@ export async function executeReadOnlyToolWithWitness<TState = unknown, TResult =
 }
 
 /**
- * 執行附帶完整 SSI 存取見證之狀態轉換（`(state, params, actions, env) => nextState`）：
- *   - 捕獲 ReadSet + AbsenceSet + ContainerKeyset + WriteSet，供後續 `checkSSIConflict` 偵測寫偏斜與幻讀
+ * Executes a state transform with full SSI access witness capture (`(state, params, actions, env) => nextState`):
+ *   - Captures ReadSet + AbsenceSet + ContainerKeyset + WriteSet for subsequent `checkSSIConflict` skew and phantom detection
  */
 export async function executeTransformWithSSIWitness<TState = unknown>(
   request: SSITransformRequest<TState>,

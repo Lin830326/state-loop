@@ -7,12 +7,12 @@ import {
 } from './scenarios.ts';
 
 // ============================================================================
-// State-Loop AI 資安攻防實測 CLI（支援預設紅綠戰報 / --step 簡報模式 / --json 驗簽報告）
-// 使用方式：
-//   npm run demo:security                   # 3 秒完整跑完 6 關對照
-//   npm run demo:security -- --step         # 簡報模式：每關暫停按 Enter 推進
-//   npm run demo:security -- --json         # 輸出含 Ed25519 簽章之結構化紅隊 JSON
-//   npm run demo:security -- --no-alang     # 強制驗證無 alang 二進位之純 Node 24 模式
+// State-Loop AI Security Red-Team CLI (supports default report / --step demo mode / --json signed report)
+// Usage:
+//   npm run demo:security                   # Run all 6 cases in ~3 seconds
+//   npm run demo:security -- --step         # Presentation mode: pause for Enter between cases
+//   npm run demo:security -- --json         # Output structured red-team JSON with Ed25519 signature
+//   npm run demo:security -- --no-alang     # Force pure Node 24 mode without alang binary
 // ============================================================================
 
 const USE_COLOR = Boolean(process.stdout.isTTY);
@@ -106,7 +106,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         if (!jsonMode) {
           printCase(result);
           if (rl && result.caseNumber < 6) {
-            await rl.question(`${c.dim}  [按 Enter 繼續下一道攻防關卡...]${c.reset}`);
+            await rl.question(`${c.dim}  [Press Enter to continue to the next security case...]${c.reset}`);
             console.log('');
           }
         }
@@ -129,7 +129,7 @@ const isMainEntry =
 
 if (isMainEntry) {
   main().catch((err) => {
-    console.error('[demo:security] 執行失敗：', err);
+    console.error('[demo:security] failed:', err);
     process.exitCode = 1;
   });
 }

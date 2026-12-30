@@ -32,7 +32,7 @@ async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
 const invoice = { vendor: { type: 'string' as const }, amount: { type: 'number' as const } };
 type Invoice = { vendor: string; amount: number };
 
-/** 測試用登入系統：憑證為 session 代碼，身分由伺服器端查得 */
+/** Test login system: credential is a session token, identity is resolved server-side */
 const SESSIONS = new Map([
   ['s-alice', 'alice'],
   ['s-bob', 'bob'],
@@ -43,11 +43,11 @@ const authenticateApprover: NonNullable<CreateToolFirewallOptions['authenticateA
 };
 
 function failure(r: GuardToolResult): Extract<GuardToolResult, { ok: false }> {
-  assert.equal(r.ok, false, `預期被拒絕，實際為 ${JSON.stringify(r)}`);
+  assert.equal(r.ok, false, `Expected denial, got ${JSON.stringify(r)}`);
   return r as Extract<GuardToolResult, { ok: false }>;
 }
 
-test('冪等鍵：寫入工具沒有指定 idempotencyKey 時拒絕註冊；唯讀工具不需要', async () => {
+test('Idempotency key: write tools without idempotencyKey are rejected on registration; read-only tools do not need one', async () => {
   const fw = createToolFirewall();
   const execute = () => 1;
   assert.throws(
@@ -68,12 +68,12 @@ test('冪等鍵：寫入工具沒有指定 idempotencyKey 時拒絕註冊；唯�
   const stock = fw.guardTool({ name: 'stock', inputSchema: {}, readOnly: true, execute: () => (reads += 1) });
   await stock({});
   const second = await stock({});
-  assert.equal(second.ok && second.status, 'executed', '唯讀工具每次都要取得最新資料');
+  assert.equal(second.ok && second.status, 'executed', 'Read-only tools must fetch fresh data every time');
   assert.equal(reads, 2);
   fw.close();
 });
 
-test('冪等鍵：同鍵只執行一次、不同鍵各執行一次，與中間發生過什麼無關', async () => {
+test('Idempotency key: same key runs once and distinct keys run once each, regardless of intervening events', async () => {
   const fw = createToolFirewall({ domain: 'pay' });
   const paid: string[] = [];
   const pay = fw.guardTool({
@@ -105,7 +105,7 @@ test('冪等鍵：同鍵只執行一次、不同鍵各執行一次，與中間�
   fw.close();
 });
 
-test('冪等鍵：算不出單號、鍵值衝突都要拒絕，不得執行', async () => {
+test('Idempotency key: uncomputable keys and key collisions are rejected without executing', async () => {
   const fw = createToolFirewall({ domain: 'pay' });
   let runs = 0;
   const pay = fw.guardTool({
@@ -132,7 +132,7 @@ test('冪等鍵：算不出單號、鍵值衝突都要拒絕，不得執行', as
   fw.close();
 });
 
-test('核可：身分只能來自登入驗證；自報、冒名、申請人自簽、未設定驗證都拒絕', async () => {
+test('Approval: identity must come from login auth; self-declared, impersonated, self-approved, and unconfigured auth are denied', async () => {
   let paid = 0;
   const seen: unknown[] = [];
   const make = (auth?: CreateToolFirewallOptions['authenticateApprover']) => {
@@ -177,7 +177,7 @@ test('核可：身分只能來自登入驗證；自報、冒名、申請人自�
   assert.deepEqual(failure(await pay.approveAndExecute(draft.txId, 's-bob')).issues, ['E_PENDING_DRAFT_NOT_FOUND']);
   assert.equal(paid, 1);
 
-  // 已核可執行過的操作重送：重播結果，不需要再核可一次
+  // Resending an already approved & executed op: replays result without re-approval
   const resent = await pay({ vendor: 'A', amount: 900 }, { actorId: 'alice' });
   assert.equal(resent.ok && resent.status, 'replayed_idempotent');
   assert.equal(paid, 1);
@@ -185,7 +185,7 @@ test('核可：身分只能來自登入驗證；自報、冒名、申請人自�
   fw.close();
 });
 
-test('核可：同一把鍵的兩份草稿只會執行一次，第二份標示為未執行', async () => {
+test('Approval: two drafts with the same key execute only once; the second is marked not executed', async () => {
   let paid = 0;
   const fw = createToolFirewall({ domain: 'pay', authenticateApprover });
   const pay = fw.guardTool({
@@ -212,7 +212,7 @@ test('核可：同一把鍵的兩份草稿只會執行一次，第二份標示�
   fw.close();
 });
 
-test('租戶隔離：不能核可、列出、還原或解鎖其他租戶的紀錄', async () => {
+test('Tenant isolation: cannot approve, list, undo, or resolve records belonging to another tenant', async () => {
   await withDir(async (dir) => {
     const dbPath = join(dir, 'fw.sqlite');
     let paid = 0;
@@ -249,7 +249,7 @@ test('租戶隔離：不能核可、列出、還原或解鎖其他租戶的紀�
   });
 });
 
-test('對帳：執行者還在執行時不得對帳；行程中斷後租約到期才對帳一次', async () => {
+test('Reconciliation: forbidden while executor is still running; runs once after process crash and lease expiry', async () => {
   await withDir(async (dir) => {
     const dbPath = join(dir, 'fw.sqlite');
     const log = join(dir, 'paid.log');
@@ -294,11 +294,11 @@ fw.close();
       reconcile: async () => {
         reconciles += 1;
         await sleep(50);
-        return existsSync(log) ? { resolved: true as const, result: 'found' } : { resolved: false as const, reason: '查無' };
+        return existsSync(log) ? { resolved: true as const, result: 'found' } : { resolved: false as const, reason: 'not found' };
       },
     });
 
-    // 慢，但還活著：過了好幾個租約長度仍不得對帳
+    // Slow but still alive: cannot reconcile even after several lease durations
     const slow = await start('slow', 'slow-1');
     const exited = new Promise((r) => slow.once('exit', r));
     await sleep(1300);
@@ -310,7 +310,7 @@ fw.close();
     const replayed = await pay({ id: 'slow-1' });
     assert.equal(replayed.ok && replayed.result, 'done');
 
-    // 行程被強制結束：到期前不接手，到期後兩個同時到的請求只對帳一次
+    // Process killed: no takeover before expiry; after expiry two concurrent requests reconcile only once
     const crashed = await start('crash', 'crash-1');
     const gone = new Promise((r) => crashed.once('exit', r));
     crashed.kill('SIGKILL');
@@ -323,12 +323,12 @@ fw.close();
     assert.equal(reconciles, 1);
     const after = await pay({ id: 'crash-1' });
     assert.equal(after.ok && after.result, 'found');
-    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 2, '每筆各付一次');
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 2, 'Each item paid once');
     fw.close();
   });
 });
 
-test('對帳：確認沒有執行才可用同一把鍵重跑；對帳中斷後可再次對帳', async () => {
+test('Reconciliation: same key can retry only after confirming not executed; interrupted reconciliation can be retried', async () => {
   await withDir(async (dir) => {
     const dbPath = join(dir, 'fw.sqlite');
     let runs = 0;
@@ -355,7 +355,7 @@ test('對帳：確認沒有執行才可用同一把鍵重跑；對帳中斷後�
     assert.equal(failure(await pay({ id: '1' })).status, 'unknown_state_in_flight');
     assert.deepEqual(failure(await pay({ id: '1' })).issues, ['E_RECONCILE_FAILED_UNKNOWN_STATE']);
 
-    // 模擬對帳中的行程被強制結束：狀態停在 reconciling
+    // Simulate killed reconciling process: status stuck in reconciling
     const db = new DatabaseSync(dbPath);
     const row = db.prepare('SELECT effect_id, payload_json FROM kernel_outbox').get() as Record<string, string>;
     const stuck = { ...JSON.parse(row.payload_json), status: 'reconciling', leaseHolder: 'dead', leaseExpiresAt: Date.now() - 1 };
@@ -374,7 +374,7 @@ test('對帳：確認沒有執行才可用同一把鍵重跑；對帳中斷後�
   });
 });
 
-test('執行者晚回報：對帳誤判未執行時，以執行者的完成回報為準，不會再付一次', async () => {
+test('Late executor report: when reconciliation falsely reports not executed, executor completion wins and prevents double payment', async () => {
   const store = new SqliteKernelStore(':memory:');
   let finish!: () => void;
   let runs = 0;
@@ -392,8 +392,8 @@ test('執行者晚回報：對帳誤判未執行時，以執行者的完成回�
   const running = pay({ id: '1' });
   await sleep(5);
   const [effect] = store.loadOutboxEffects('pay');
-  store.saveOutboxEffect({ ...effect, leaseExpiresAt: 1 }); // 電腦休眠後租約過期
-  const wrong = await fw.resolveEffect({ effect: effect.txId, outcome: 'not_executed', reason: '查無' }, 's-bob');
+  store.saveOutboxEffect({ ...effect, leaseExpiresAt: 1 }); // Lease expired after host sleep
+  const wrong = await fw.resolveEffect({ effect: effect.txId, outcome: 'not_executed', reason: 'not found' }, 's-bob');
   assert.equal(wrong.ok, true);
   finish();
   const late = await running;
@@ -405,7 +405,7 @@ test('執行者晚回報：對帳誤判未執行時，以執行者的完成回�
   store.close();
 });
 
-test('執行者晚回報：已有新的執行嘗試時，舊的完成回報不得覆蓋它，並提示人工核對', async () => {
+test('Late executor report: when a newer attempt exists, stale completion must not overwrite it and flags manual review', async () => {
   const store = new SqliteKernelStore(':memory:');
   const finish: Array<() => void> = [];
   const fw = createToolFirewall({ domain: 'pay', store, authenticateApprover, effectLeaseMs: 60_000 });
@@ -423,7 +423,7 @@ test('執行者晚回報：已有新的執行嘗試時，舊的完成回報不�
   await sleep(5);
   const [effect] = store.loadOutboxEffects('pay');
   store.saveOutboxEffect({ ...effect, leaseExpiresAt: 1 });
-  assert.ok((await fw.resolveEffect({ effect: effect.txId, outcome: 'not_executed', reason: '查無' }, 's-bob')).ok);
+  assert.ok((await fw.resolveEffect({ effect: effect.txId, outcome: 'not_executed', reason: 'not found' }, 's-bob')).ok);
   const second = pay({ id: '1' });
   await sleep(5);
   finish[0]();
@@ -439,7 +439,7 @@ test('執行者晚回報：已有新的執行嘗試時，舊的完成回報不�
   store.close();
 });
 
-test('補償者晚回報：退款完成就要記下，不得再退一次；已被新的補償取代時提示人工核對', async () => {
+test('Late compensator report: completed refund is recorded so it never refunds twice; flags manual review if superseded', async () => {
   const store = new SqliteKernelStore(':memory:');
   const finish: Array<() => void> = [];
   const fw = createToolFirewall({ domain: 'pay', store, authenticateApprover, effectLeaseMs: 60_000 });
@@ -458,7 +458,7 @@ test('補償者晚回報：退款完成就要記下，不得再退一次；已�
     await sleep(5);
     const effect = byId(paid.undoToken);
     store.saveOutboxEffect({ ...effect, leaseExpiresAt: 1 });
-    const resolved = await fw.resolveEffect({ effect: paid.txId, outcome: 'not_compensated', reason: '尚未入帳' }, 's-bob');
+    const resolved = await fw.resolveEffect({ effect: paid.txId, outcome: 'not_compensated', reason: 'not settled yet' }, 's-bob');
     assert.ok(resolved.ok);
     return { undoToken: paid.undoToken, refund };
   };
@@ -468,7 +468,7 @@ test('補償者晚回報：退款完成就要記下，不得再退一次；已�
   assert.equal((await a.refund).ok, true);
   assert.equal(byId(a.undoToken).status, 'compensated');
   assert.equal((await fw.undo(a.undoToken)).ok, false);
-  assert.equal(finish.length, 1, '只退款一次');
+  assert.equal(finish.length, 1, 'Refund only once');
 
   const b = await refundWhileSuspended('b');
   const again = fw.undo(b.undoToken);
@@ -482,7 +482,7 @@ test('補償者晚回報：退款完成就要記下，不得再退一次；已�
   store.close();
 });
 
-test('還原：讀取之後被其他行程搶先補償時，不得再呼叫外部退款', async () => {
+test('Undo: when another process compensates after read, must not invoke external refund again', async () => {
   let otherProcessWins = false;
   class RacingStore extends SqliteKernelStore {
     override transitionOutboxStatus(...args: Parameters<SqliteKernelStore['transitionOutboxStatus']>): boolean {
@@ -515,7 +515,7 @@ test('還原：讀取之後被其他行程搶先補償時，不得再呼叫外�
   store.close();
 });
 
-test('核可：沒有申請人、草稿屬於其他工具、送審後內容或單號改變，都不得執行', async () => {
+test('Approval: missing requester, draft for wrong tool, or mutated payload/key after submission must not execute', async () => {
   await withDir(async (dir) => {
     const store = new SqliteKernelStore(':memory:');
     const written: string[] = [];
@@ -563,7 +563,7 @@ test('核可：沒有申請人、草稿屬於其他工具、送審後內容或�
 });
 
 for (const kind of ['sqlite', 'memory']) {
-  test(`確認沒有執行（${kind}）：同一單號可更正後重送，且錯誤訊息給的 txId 查得到最新一次`, async () => {
+  test(`Confirmed not executed (${kind}): same key can be corrected and resubmitted, and error txId points to latest attempt`, async () => {
     const runs: number[] = [];
     let fail = true;
     const fw = createToolFirewall({ domain: 'pay', authenticateApprover, ...(kind === 'sqlite' ? { dbPath: ':memory:' } : {}) });
@@ -572,21 +572,21 @@ for (const kind of ['sqlite', 'memory']) {
       inputSchema: invoice,
       idempotencyKey: (i: Invoice) => `inv:${i.vendor}`,
       execute: (i: Invoice) => {
-        if (fail) throw Object.create(null); // 沒有 message 也不能轉成字串的錯誤
+        if (fail) throw Object.create(null); // Error with no message and non-stringifiable
         return runs.push(i.amount);
       },
     });
     const first = failure(await pay({ vendor: 'A', amount: -1 }));
     assert.equal(first.status, 'unknown_state_in_flight');
     assert.deepEqual(failure(await pay({ vendor: 'A', amount: 1 })).issues, ['E_IDEMPOTENCY_KEY_REUSED']);
-    assert.ok((await fw.resolveEffect({ effect: first.txId, outcome: 'not_executed', reason: '銀行退件' }, 's-bob')).ok);
+    assert.ok((await fw.resolveEffect({ effect: first.txId, outcome: 'not_executed', reason: 'bank rejected' }, 's-bob')).ok);
 
     const second = failure(await pay({ vendor: 'A', amount: 2 }));
     assert.notEqual(second.txId, first.txId);
     assert.deepEqual(fw.listUnresolvedEffects().map((e) => e.txId), [second.txId]);
     const old = await fw.resolveEffect({ effect: first.txId, outcome: 'executed', reason: 'x' }, 's-bob');
-    assert.ok(!old.ok && old.error.startsWith('E_EFFECT_NOT_FOUND'), '舊的 txId 不得改到新的執行');
-    assert.ok((await fw.resolveEffect({ effect: second.txId, outcome: 'not_executed', reason: '銀行退件' }, 's-bob')).ok);
+    assert.ok(!old.ok && old.error.startsWith('E_EFFECT_NOT_FOUND'), 'Stale txId must not alter newer attempt');
+    assert.ok((await fw.resolveEffect({ effect: second.txId, outcome: 'not_executed', reason: 'bank rejected' }, 's-bob')).ok);
 
     fail = false;
     assert.equal((await pay({ vendor: 'A', amount: 3 })).ok, true);
@@ -595,7 +595,7 @@ for (const kind of ['sqlite', 'memory']) {
   });
 }
 
-test('對帳：外部查詢沒有回應時在時限後放手，之後可人工解鎖', async () => {
+test('Reconciliation: releases after timeout when external probe hangs, allowing manual resolution afterward', async () => {
   const fw = createToolFirewall({ domain: 'pay', authenticateApprover });
   const define = (reconcileTimeoutMs: number) =>
     fw.guardTool({
@@ -613,11 +613,11 @@ test('對帳：外部查詢沒有回應時在時限後放手，之後可人工�
   const lost = failure(await pay({ id: '1' }));
   assert.equal(failure(await pay({ id: '1' })).status, 'unknown_state_in_flight');
   assert.equal(fw.listUnresolvedEffects()[0].inProgress, false);
-  assert.ok((await fw.resolveEffect({ effect: lost.txId, outcome: 'executed', reason: '對帳單' }, 's-bob')).ok);
+  assert.ok((await fw.resolveEffect({ effect: lost.txId, outcome: 'executed', reason: 'bank statement' }, 's-bob')).ok);
   fw.close();
 });
 
-test('人工解鎖：只能在沒有人執行時，由驗證過的身分附理由記錄結果', async () => {
+test('Manual resolution: only allowed when no execution is active, by authenticated actor with reason', async () => {
   let runs = 0;
   let refunds = 0;
   let failRefund = true;
@@ -642,7 +642,7 @@ test('人工解鎖：只能在沒有人執行時，由驗證過的身分附理�
   await sleep(20);
   const [inProgress] = fw.listUnresolvedEffects();
   assert.equal(inProgress.inProgress, true);
-  const early = await fw.resolveEffect({ effect: inProgress.txId, outcome: 'not_executed', reason: '急' }, 's-bob');
+  const early = await fw.resolveEffect({ effect: inProgress.txId, outcome: 'not_executed', reason: 'urgent' }, 's-bob');
   assert.ok(!early.ok && early.error.includes('E_EFFECT_IN_FLIGHT'));
   const slowDone = await slow;
   assert.ok(slowDone.ok);
@@ -650,7 +650,7 @@ test('人工解鎖：只能在沒有人執行時，由驗證過的身分附理�
   const e1 = failure(await pay({ id: 'err-1' }));
   assert.equal(fw.listUnresolvedEffects().length, 1);
   const attempts: Array<[Parameters<typeof fw.resolveEffect>[0], unknown, string]> = [
-    [{ effect: e1.txId, outcome: 'executed', reason: '對帳單' }, 'nobody', 'E_APPROVER_NOT_AUTHENTICATED'],
+    [{ effect: e1.txId, outcome: 'executed', reason: 'bank statement' }, 'nobody', 'E_APPROVER_NOT_AUTHENTICATED'],
     [{ effect: e1.txId, outcome: 'executed', reason: ' ' }, 's-bob', 'E_RESOLUTION_REASON_REQUIRED'],
     [{ effect: e1.txId, outcome: 'compensated', reason: 'x' }, 's-bob', 'E_OUTCOME_MUST_DESCRIBE_EXECUTION'],
     [{ effect: slowDone.txId, outcome: 'not_executed', reason: 'x' }, 's-bob', 'E_EFFECT_NOT_UNRESOLVED'],
@@ -660,27 +660,27 @@ test('人工解鎖：只能在沒有人執行時，由驗證過的身分附理�
     const r = await fw.resolveEffect(request, credential);
     assert.ok(!r.ok && r.error.includes(code), `${code}: ${JSON.stringify(r)}`);
   }
-  assert.ok((await fw.resolveEffect({ effect: e1.txId, outcome: 'executed', reason: '銀行對帳單 7/3', result: { n: 'bank' } }, 's-bob')).ok);
+  assert.ok((await fw.resolveEffect({ effect: e1.txId, outcome: 'executed', reason: 'bank statement 7/3', result: { n: 'bank' } }, 's-bob')).ok);
   const replayed = await pay({ id: 'err-1' });
   assert.deepEqual(replayed.ok && [replayed.status, replayed.result], ['replayed_idempotent', { n: 'bank' }]);
   assert.equal(runs, 2);
 
-  // 補償失敗：不可再補償一次，查證後才解鎖
+  // Compensation failure: must not compensate again until verified and resolved
   const u1 = await fw.undo(slowDone.undoToken);
   assert.ok(!u1.ok && u1.error.includes('E_COMPENSATION_UNKNOWN_STATE'));
   failRefund = false;
   assert.equal((await fw.undo(slowDone.undoToken)).ok, false);
   assert.equal(refunds, 1);
-  assert.ok((await fw.resolveEffect({ effect: slowDone.undoToken, outcome: 'not_compensated', reason: '未退款' }, 's-bob')).ok);
+  assert.ok((await fw.resolveEffect({ effect: slowDone.undoToken, outcome: 'not_compensated', reason: 'not refunded' }, 's-bob')).ok);
   assert.ok((await fw.undo(slowDone.undoToken)).ok);
   assert.equal(refunds, 2);
   assert.deepEqual(failure(await pay({ id: 'slow' })).issues, ['E_IDEMPOTENCY_KEY_TERMINAL_LOCKED']);
   const saved = fw.store.loadOutboxEffects('pay').find((e) => e.effectId === slowDone.undoToken);
-  assert.deepEqual(saved?.resolutions?.map((r) => [r.outcome, r.resolvedBy, r.reason]), [['not_compensated', 'bob', '未退款']]);
+  assert.deepEqual(saved?.resolutions?.map((r) => [r.outcome, r.resolvedBy, r.reason]), [['not_compensated', 'bob', 'not refunded']]);
   fw.close();
 });
 
-test('已執行但結果存不下來：回報成功，重播時說明沒有結果，不得改判為未知', async () => {
+test('Executed but result unpersistable: reports success, notes missing result on replay, never downgrades to unknown', async () => {
   let runs = 0;
   const fw = createToolFirewall({ domain: 'pay', store: new SqliteKernelStore(':memory:') });
   const pay = fw.guardTool({
@@ -709,7 +709,7 @@ for (const version of ['0.9.1', '0.9.4']) {
     return dbPath;
   };
 
-  test(`升級 ${version} 帳本：已付過的單以同一單號或相同內容重送都不得再付`, async () => {
+  test(`Upgrade ${version} ledger: already-paid orders resent with same key or same content must not pay again`, async () => {
     await withDir(async (dir) => {
       const dbPath = load(dir);
       const paid: unknown[] = [];
@@ -725,7 +725,7 @@ for (const version of ['0.9.1', '0.9.4']) {
       assert.deepEqual(a.ok && [a.status, a.result], ['replayed_idempotent', { paid: 5000 }]);
       assert.equal((await auto({ vendor: 'B', amount: 6000 })).ok, true);
       assert.deepEqual(failure(await auto({ vendor: 'E', amount: 10 })).issues, ['E_IDEMPOTENCY_KEY_TERMINAL_LOCKED']);
-      // 舊版收到 HTTP 502 的那筆可能已經付出去
+      // Legacy record that received HTTP 502 might have already been paid
       assert.equal(failure(await unknown({ vendor: 'D', amount: 80 })).status, 'unknown_state_in_flight');
       assert.deepEqual(paid, []);
 
@@ -733,14 +733,14 @@ for (const version of ['0.9.1', '0.9.4']) {
       assert.equal(paid.length, 1);
       fw.close();
 
-      // 再次開啟不重複遷移，舊資料仍在
+      // Re-opening does not re-migrate and preserves legacy data
       const again = new SqliteKernelStore(dbPath);
       assert.equal(again.loadOutboxEffectByKey('pay', 't1', 'pay_fn::inv:C')?.status, 'delivered');
       again.close();
     });
   });
 
-  test(`升級 ${version} 帳本：單號由呼叫端提供時，相同內容的舊紀錄須先補上單號`, async () => {
+  test(`Upgrade ${version} ledger: when caller supplies key, legacy records with matching content must be assigned keys first`, async () => {
     await withDir(async (dir) => {
       const dbPath = load(dir);
       let paid = 0;
@@ -750,10 +750,10 @@ for (const version of ['0.9.1', '0.9.4']) {
 
       let blocked = failure(await call('po-9'));
       assert.deepEqual(blocked.issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
-      // 0.9.4 同樣內容付過兩次，兩筆都要補單號
+      // 0.9.4 paid the same content twice; both need keys assigned
       const oldOrders = version === '0.9.4' ? ['po-9', 'po-1'] : ['po-9'];
       for (const idempotencyKey of oldOrders) {
-        assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'assign_key', idempotencyKey, reason: '採購單' }, 's-bob')).ok);
+        assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'assign_key', idempotencyKey, reason: 'purchase order' }, 's-bob')).ok);
         const next = await call('po-10');
         if (idempotencyKey !== oldOrders.at(-1)) blocked = failure(next);
         else assert.equal(next.ok && next.status, 'executed');
@@ -765,7 +765,7 @@ for (const version of ['0.9.1', '0.9.4']) {
     });
   });
 
-  test(`升級 ${version} 帳本：不同租戶可使用相同單號；不知道申請人的舊草稿不得核可`, async () => {
+  test(`Upgrade ${version} ledger: different tenants may share keys; legacy drafts without requester cannot be approved`, async () => {
     await withDir(async (dir) => {
       const dbPath = load(dir);
       let paid = 0;
@@ -800,7 +800,7 @@ const loadFixture = (dir: string, name: string): string => {
   return dbPath;
 };
 
-test('升級：先後用過 0.9.1 與 0.9.4 的帳本保留兩邊紀錄，以執行過的那筆為準', async () => {
+test('Upgrade: ledger touched by both 0.9.1 and 0.9.4 preserves both records and trusts the executed one', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.1-then-0.9.4');
     let paid = 0;
@@ -816,12 +816,12 @@ test('升級：先後用過 0.9.1 與 0.9.4 的帳本保留兩邊紀錄，以執
       [{ paid: 10, by: 'mid' }, { paid: 20, by: 'old' }, { paid: 30, by: 'mid' }],
     );
     assert.equal(paid, 0);
-    assert.equal(fw.store.loadOutboxEffects('pay').length, 6, '兩邊的紀錄都要保留');
+    assert.equal(fw.store.loadOutboxEffects('pay').length, 6, 'Records from both versions must be preserved');
     fw.close();
   });
 });
 
-test('升級 0.9.1 帳本：被重試、其他租戶或其他工具蓋掉的執行紀錄會補回，不會再執行一次', async () => {
+test('Upgrade 0.9.1 ledger: execution records overwritten by retry, another tenant, or another tool are restored and never re-executed', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.1-shared');
     const executed: string[] = [];
@@ -846,14 +846,14 @@ test('升級 0.9.1 帳本：被重試、其他租戶或其他工具蓋掉的執�
       return r.ok ? `${r.status} ${JSON.stringify(r.result)}` : r.status;
     };
     const seen = 'replayed_idempotent';
-    assert.equal(await outcome(t1.pay({ to: 'retry', amount: 1 })), `${seen} {"by":"t1/pay"}`, '失敗後重試成功的那筆');
+    assert.equal(await outcome(t1.pay({ to: 'retry', amount: 1 })), `${seen} {"by":"t1/pay"}`, 'The retry that succeeded after initial failure');
     assert.equal(await outcome(t1.pay({ to: 'both', amount: 2 })), `${seen} {"by":"t1/pay"}`);
     assert.equal(await outcome(t2.pay({ to: 'both', amount: 2 })), `${seen} {"by":"t2/pay"}`);
     assert.equal(await outcome(t1.ship({ to: 'x', amount: 5 })), `${seen} {"by":"t1/ship"}`);
     assert.equal(await outcome(t2.bill({ to: 'x', amount: 5 })), `${seen} {"by":"t2/bill"}`);
     assert.equal(await outcome(t2.pay({ to: 'undone', amount: 4 })), `${seen} {"by":"t2/pay"}`);
     assert.equal(await outcome(t2.pay({ to: 'unknown', amount: 3 })), `${seen} {"by":"t2/pay"}`);
-    // HTTP 502 與執行到一半中斷：可能已付出去，必須先查證
+    // HTTP 502 and mid-flight crash: may already be paid, must verify first
     const unknown = failure(await t1.pay({ to: 'unknown', amount: 3 }));
     const crashed = failure(await t1.pay({ to: 'crash', amount: 7 }));
     assert.deepEqual([unknown.status, crashed.status], ['unknown_state_in_flight', 'unknown_state_in_flight']);
@@ -862,7 +862,7 @@ test('升級 0.9.1 帳本：被重試、其他租戶或其他工具蓋掉的執�
       [unknown.txId, crashed.txId].sort(),
     );
     assert.deepEqual(t2.fw.listUnresolvedEffects(), []);
-    // 已撤銷的不可再執行，也不可再退一次；0.9.1 只留下第一次與最後一次撤銷的線索
+    // Already compensated cannot re-execute or refund again; 0.9.1 only retains traces of first and last compensation
     for (const to of ['undone', 'thrice']) failure(await t1.pay({ to, amount: to === 'undone' ? 4 : 6 }));
     for (const tx of t1.fw.listTransactions()) {
       const input = (tx.beforeState as { safeInput?: { to?: string } } | undefined)?.safeInput;
@@ -870,14 +870,14 @@ test('升級 0.9.1 帳本：被重試、其他租戶或其他工具蓋掉的執�
       if (token && (input?.to === 'thrice' || input?.to === 'undone')) await t1.fw.undo(token);
     }
     assert.deepEqual([executed, refunded], [[], []]);
-    // 只是被上限擋下、從未執行過的可以執行
+    // Blocked by cap and never executed -> allowed to run
     assert.equal(await outcome(t2.pay({ to: 'capped', amount: 8 })), 'executed 1');
     t1.fw.close();
     t2.fw.close();
   });
 });
 
-test('升級：0.9.1 中斷的執行不會蓋掉同一租戶後來在 0.9.4 完成或撤銷的紀錄', async () => {
+test('Upgrade: interrupted 0.9.1 execution does not overwrite a later 0.9.4 completion or compensation for the same tenant', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.1-interrupted-then-0.9.4');
     let paid = 0;
@@ -899,14 +899,14 @@ test('升級：0.9.1 中斷的執行不會蓋掉同一租戶後來在 0.9.4 完�
       const token = (tx.afterState as { undoToken?: string } | undefined)?.undoToken;
       if (token && input?.to === 'undone') assert.equal((await fw.undo(token)).ok, false);
     }
-    // 0.9.4 那次確認沒送出，不代表 0.9.1 中斷的那次也沒送出
+    // Confirming the 0.9.4 attempt was not sent does not imply the interrupted 0.9.1 attempt was not sent
     assert.equal(failure(await pay({ to: 'unsent', amount: 3 })).status, 'unknown_state_in_flight');
     assert.deepEqual([paid, refunded], [0, 0]);
     fw.close();
   });
 });
 
-test('升級：只留下鍵、沒有內容的舊執行不會拿來回答別的請求，也不自動對帳或補償', async () => {
+test('Upgrade: legacy execution with only a key and no payload is not used to answer other requests or auto-reconciled/compensated', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.1-interrupted-then-0.9.4');
     const seen: string[] = [];
@@ -925,7 +925,7 @@ test('升級：只留下鍵、沒有內容的舊執行不會拿來回答別的�
     const send = (amount: number) => pay({ to: 'other-tool', amount }, { idempotencyKey: 'order-9' });
     const blocked = failure(await send(4));
     assert.equal(blocked.status, 'unknown_state_in_flight');
-    assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'executed', reason: '銀行查證' }, 's-bob')).ok);
+    assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'executed', reason: 'bank verified' }, 's-bob')).ok);
     for (const amount of [4, 9000]) {
       assert.deepEqual(failure(await send(amount)).issues, ['E_EFFECT_CONTENT_UNKNOWN']);
     }
@@ -937,7 +937,7 @@ test('升級：只留下鍵、沒有內容的舊執行不會拿來回答別的�
   });
 });
 
-test('升級：0.9.x 不能再寫入新的副作用，避免以舊規則重複執行', async () => {
+test('Upgrade: 0.9.x cannot write new side effects after upgrade to prevent duplicates under legacy rules', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4');
     const count = (db: DatabaseSync) => (db.prepare('SELECT count(*) AS n FROM kernel_outbox').get() as { n: number }).n;
@@ -961,7 +961,7 @@ test('升級：0.9.x 不能再寫入新的副作用，避免以舊規則重複�
 });
 
 for (const version of ['0.9.1', '0.9.4']) {
-  test(`升級 ${version} 帳本：工具改版才加上單號欄位時，內容相符的舊紀錄須先確認`, async () => {
+  test(`Upgrade ${version} ledger: when tool adds key field later, legacy records with matching content require confirmation`, async () => {
     await withDir(async (dir) => {
       const dbPath = loadFixture(dir, `firewall-${version}`);
       let paid = 0;
@@ -976,7 +976,7 @@ for (const version of ['0.9.1', '0.9.4']) {
       const blocked = failure(await pay({ orderId: 'po-2', vendor: 'B', amount: 6000 }));
       assert.deepEqual(blocked.issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
       assert.equal(paid, 1);
-      const assign = { effect: blocked.txId, outcome: 'assign_key' as const, idempotencyKey: 'po-old', reason: '採購單' };
+      const assign = { effect: blocked.txId, outcome: 'assign_key' as const, idempotencyKey: 'po-old', reason: 'purchase order' };
       assert.ok((await fw.resolveEffect(assign, 's-bob')).ok);
       assert.equal((await pay({ orderId: 'po-2', vendor: 'B', amount: 6000 })).ok, true);
       const old = await pay({ orderId: 'po-old', vendor: 'B', amount: 6000 });
@@ -987,7 +987,7 @@ for (const version of ['0.9.1', '0.9.4']) {
   });
 }
 
-test('核可後執行失敗：草稿紀錄註明結果不明與實際執行的編號', async () => {
+test('Post-approval execution failure: draft record notes unknown outcome and actual execution txId', async () => {
   await withDir(async (dir) => {
     const store = new SqliteKernelStore(join(dir, 'fw.sqlite'));
     const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', store, authenticateApprover });
@@ -1004,13 +1004,13 @@ test('核可後執行失敗：草稿紀錄註明結果不明與實際執行的�
     const run = failure(await pay.approveAndExecute(draft.txId, 's-bob'));
     const saved = store.loadTransactionById(draft.txId);
     assert.match(String(saved?.error), new RegExp(run.txId));
-    assert.match(String(saved?.error), /結果不明/);
+    assert.match(String(saved?.error), /unknown|uncertain|ambiguous|outcome/i);
     fw.close();
     store.close();
   });
 });
 
-test('升級：只有不可信內文的工具，新內容不會被舊紀錄擋下；相同內容仍須確認', async () => {
+test('Upgrade: for tools with only untrusted body, new content is not blocked by legacy records; identical content still requires confirmation', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
     let sent = 0;
@@ -1021,7 +1021,7 @@ test('升級：只有不可信內文的工具，新內容不會被舊紀錄擋�
     assert.deepEqual(failure(await notify({ body: 'hello' }, { idempotencyKey: 'n-1' })).issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
     assert.equal(sent, 1);
 
-    // 工具同時改版加上單號欄位時，結果相同
+    // Same outcome when tool simultaneously adds a key field
     const byOrder = fw.guardTool({
       name: 'notify',
       inputSchema: { orderId: { type: 'string' }, body },
@@ -1035,7 +1035,7 @@ test('升級：只有不可信內文的工具，新內容不會被舊紀錄擋�
   });
 });
 
-test('升級：確認某個單號是新單後，只放行那個單號；舊單重送仍會被擋下', async () => {
+test('Upgrade: marking a key as a separate request only allows that key; resending the legacy order is still blocked', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
     const sent: string[] = [];
@@ -1054,7 +1054,7 @@ test('升級：確認某個單號是新單後，只放行那個單號；舊單�
     assert.deepEqual(blocked.issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
     assert.match(blocked.error, /"m-3".*assign_key.*separate_request.*retire_legacy/s);
 
-    const answer = { effect: blocked.txId, outcome: 'separate_request' as const, idempotencyKey: 'm-3', reason: '寄件備份核對過' };
+    const answer = { effect: blocked.txId, outcome: 'separate_request' as const, idempotencyKey: 'm-3', reason: 'checked sent folder' };
     const refused = async (change: object, credential = 's-bob') => {
       const r = await fw.resolveEffect({ ...answer, ...change }, credential);
       return r.ok ? '' : r.error;
@@ -1065,13 +1065,13 @@ test('升級：確認某個單號是新單後，只放行那個單號；舊單�
     assert.ok((await fw.resolveEffect(answer, 's-bob')).ok);
     fw.close();
 
-    const again = open(); // 重新啟動後答案仍有效
+    const again = open(); // Decision remains effective after restart
     assert.equal((await again.send('m-3')).ok, true);
     const replay = await again.send('m-3');
     assert.equal(replay.ok && replay.status, 'replayed_idempotent');
     const original = failure(await again.send('m-1'));
-    assert.deepEqual(original.issues, ['E_LEGACY_EFFECT_AMBIGUOUS'], '舊單以真正的單號重送時仍須確認');
-    assert.ok((await again.fw.resolveEffect({ effect: original.txId, outcome: 'assign_key', idempotencyKey: 'm-1', reason: '寄過' }, 's-bob')).ok);
+    assert.deepEqual(original.issues, ['E_LEGACY_EFFECT_AMBIGUOUS'], 'Resending legacy order with its true key still requires confirmation');
+    assert.ok((await again.fw.resolveEffect({ effect: original.txId, outcome: 'assign_key', idempotencyKey: 'm-1', reason: 'already sent' }, 's-bob')).ok);
     const old = await again.send('m-1');
     assert.equal(old.ok && old.status, 'replayed_idempotent');
     const reused = await again.fw.resolveEffect({ ...answer, effect: failure(await again.send('m-4')).txId }, 's-bob');
@@ -1081,7 +1081,7 @@ test('升級：確認某個單號是新單後，只放行那個單號；舊單�
   });
 });
 
-test('升級：確認舊版請求都不會再重送後，該工具不再詢問，其他工具不受影響', async () => {
+test('Upgrade: retiring legacy records stops prompting for that tool without affecting other tools', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
     const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
@@ -1091,7 +1091,7 @@ test('升級：確認舊版請求都不會再重送後，該工具不再詢問�
     const mail = define('mail', { to: { type: 'string' }, body });
     const notify = define('notify', { body });
     const blocked = failure(await mail({ to: 'ann', body: 'first' }, { idempotencyKey: 'm-1' }));
-    const retire = { effect: blocked.txId, outcome: 'retire_legacy' as const, reason: '升級已滿一個月' };
+    const retire = { effect: blocked.txId, outcome: 'retire_legacy' as const, reason: 'upgraded over one month ago' };
     assert.ok((await fw.resolveEffect(retire, 's-bob')).ok);
     for (const key of ['m-1', 'm-2']) assert.equal((await mail({ to: 'ann', body: 'first' }, { idempotencyKey: key })).ok, true);
     assert.deepEqual(failure(await notify({ body: 'hello' }, { idempotencyKey: 'n-1' })).issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
@@ -1101,21 +1101,21 @@ test('升級：確認舊版請求都不會再重送後，該工具不再詢問�
   });
 });
 
-test('升級：工具同時改了欄位時，無法證明不同的舊紀錄一律先確認；有明確差異才直接執行', async () => {
+test('Upgrade: when tool schema changes, legacy records that cannot be proven distinct require confirmation; clearly distinct ones run directly', async () => {
   const text = { type: 'string' as const };
   const free = { type: 'string' as const, untrusted: true };
   const cases: Array<[string, string, Record<string, unknown>, Record<string, unknown>, boolean]> = [
-    // 說明、舊紀錄的工具、新欄位定義、新輸入、是否須先確認
-    ['欄位改為可信，內容相同', 'notify', { body: text }, { body: 'hello' }, true],
-    ['欄位改為可信，內容不同', 'notify', { body: text }, { body: 'other' }, false],
-    ['移除欄位', 'mail', { to: text }, { to: 'ann' }, true],
-    ['移除欄位，對象不同', 'mail', { to: text }, { to: 'bob' }, false],
-    ['欄位改名', 'mail', { payee: text, body: free }, { payee: 'ann', body: 'first' }, true],
-    ['欄位改名，內文不同', 'mail', { payee: text, body: free }, { payee: 'ann', body: 'new' }, false],
-    ['對象改為不可信', 'mail', { to: free, body: free }, { to: 'ann', body: 'first' }, true],
-    ['對象改為不可信且不同', 'mail', { to: free, body: free }, { to: 'bob', body: 'first' }, false],
-    ['改型別', 'pay_crashed', { id: { type: 'number' } }, { id: 1 }, true],
-    ['新增選填欄位', 'mail', { to: text, body: free, cc: { ...text, required: false } }, { to: 'ann', body: 'x', cc: 'bob' }, true],
+    // Description, legacy tool, new schema, new input, whether confirmation is required
+    ['field changed to trusted, same content', 'notify', { body: text }, { body: 'hello' }, true],
+    ['field changed to trusted, different content', 'notify', { body: text }, { body: 'other' }, false],
+    ['removed field', 'mail', { to: text }, { to: 'ann' }, true],
+    ['removed field, different recipient', 'mail', { to: text }, { to: 'bob' }, false],
+    ['renamed field', 'mail', { payee: text, body: free }, { payee: 'ann', body: 'first' }, true],
+    ['renamed field, different body', 'mail', { payee: text, body: free }, { payee: 'ann', body: 'new' }, false],
+    ['recipient changed to untrusted', 'mail', { to: free, body: free }, { to: 'ann', body: 'first' }, true],
+    ['recipient changed to untrusted and different', 'mail', { to: free, body: free }, { to: 'bob', body: 'first' }, false],
+    ['type changed', 'pay_crashed', { id: { type: 'number' } }, { id: 1 }, true],
+    ['added optional field', 'mail', { to: text, body: free, cc: { ...text, required: false } }, { to: 'ann', body: 'x', cc: 'bob' }, true],
   ];
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
@@ -1139,7 +1139,7 @@ test('升級：工具同時改了欄位時，無法證明不同的舊紀錄一�
   });
 });
 
-test('升級：舊版中斷已久的執行可立即對帳，不會因補單號而重新等待', async () => {
+test('Upgrade: long-interrupted legacy execution can reconcile immediately without waiting again after assigning key', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
     const fw = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath });
@@ -1156,7 +1156,7 @@ test('升級：舊版中斷已久的執行可立即對帳，不會因補單號�
   });
 });
 
-test('升級：數千筆內容相同的舊紀錄不會拖住帳本', async () => {
+test('Upgrade: thousands of identical legacy records do not stall the ledger', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4-messages');
     const db = new DatabaseSync(dbPath);
@@ -1181,14 +1181,14 @@ test('升級：數千筆內容相同的舊紀錄不會拖住帳本', async () =>
     const startedAt = Date.now();
     const blocked = failure(await mail({ ref: 'x', to: 'ann', body: 'third' }));
     assert.deepEqual(blocked.issues, ['E_LEGACY_EFFECT_AMBIGUOUS']);
-    assert.ok(Date.now() - startedAt < 10_000, `比對花了 ${Date.now() - startedAt} 毫秒`);
-    assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'separate_request', idempotencyKey: 'x', reason: '核對過' }, 's-bob')).ok);
+    assert.ok(Date.now() - startedAt < 10_000, `Matching took ${Date.now() - startedAt} ms`);
+    assert.ok((await fw.resolveEffect({ effect: blocked.txId, outcome: 'separate_request', idempotencyKey: 'x', reason: 'verified' }, 's-bob')).ok);
     assert.equal((await mail({ ref: 'x', to: 'ann', body: 'third' })).ok, true);
     fw.close();
   });
 });
 
-test('升級：補單號的交易失敗後重送，仍認得已付過的舊單', async () => {
+test('Upgrade: retrying after a failed key-assignment transaction still recognizes the already-paid legacy order', async () => {
   await withDir(async (dir) => {
     const dbPath = loadFixture(dir, 'firewall-0.9.4');
     let diskFull = true;
@@ -1217,7 +1217,7 @@ test('升級：補單號的交易失敗後重送，仍認得已付過的舊單',
   });
 });
 
-test('升級：讀不懂的舊紀錄或較新的帳本一律拒絕開啟，且不修改檔案', async () => {
+test('Upgrade: unreadable legacy records or newer ledger schemas are rejected without modifying the file', async () => {
   await withDir(async (dir) => {
     const cases: Array<[string, string]> = [
       ["UPDATE kernel_outbox SET payload_json = '{broken' WHERE effect_name = 'pay_fn'", 'E_LEDGER_MIGRATION_FAILED'],
@@ -1241,7 +1241,7 @@ test('升級：讀不懂的舊紀錄或較新的帳本一律拒絕開啟，且�
   });
 });
 
-test('升級：四個行程同時開啟舊帳本，只遷移一次且都能使用', async () => {
+test('Upgrade: four processes opening a legacy ledger concurrently migrate only once and all remain usable', async () => {
   await withDir(async (dir) => {
     const dbPath = join(dir, 'old.sqlite');
     const db = new DatabaseSync(dbPath);

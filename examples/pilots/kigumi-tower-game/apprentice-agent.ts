@@ -2,10 +2,10 @@ import type { KernelPlanner } from '../../../src/index.ts';
 import type { KigumiGameState } from './types.ts';
 
 /**
- * 內部實習生 Agent（Apprentice Planner）：
- * 它的決策完全真實依賴 `ctx.kernelContext` 裡是否收到了導師指導（manual_note / apprenticeship / activeSkills）：
- *   - 【未受指導的菜鳥期】：憑直覺把速度調超快、容錯超窄、亂塞霓虹紫光、沒頓幀沒音效 → 先撞 Z3 規則牆，再自癒成「勉強過關但很無聊」的 v1 菜鳥版。
- *   - 【受導師指導後的成長期】：讀到導師口述心法與臨摹技能包後，第一發就直接寫出溫潤手感、48ms 頓幀、五聲音階音效、零霓虹紫光與順滑階梯難度。
+ * Internal Apprentice Agent (Apprentice Planner):
+ * Its decisions genuinely depend on whether `ctx.kernelContext` contains mentor guidance (manual_note / apprenticeship / activeSkills):
+ *   - [Unmentored rookie phase]: sets speed too fast, tolerance too tight, adds neon purple slop, no hit-stop or audio -> hits the Z3 rule wall, then self-heals into a bare-minimum v1 rookie build.
+ *   - [Mentored growth phase]: after reading mentor oral lessons and the apprenticeship skill pack, produces crisp game feel, 48ms hit-stop, pentatonic audio, zero neon slop, and smooth tiered difficulty on the first attempt.
  */
 export function createApprenticeFeelPlanner(): KernelPlanner<KigumiGameState> {
   return async (ctx) => {
@@ -17,7 +17,7 @@ export function createApprenticeFeelPlanner(): KernelPlanner<KigumiGameState> {
     const hasCraftSkill = skills.some((s) => s.name === 'kigumi_craft_mentor_pack');
     const isMentored = hasMentorOral && (hasApprenticeship || hasCraftSkill);
 
-    // 階段 A：受導師指導後的老員工直覺（零撞牆一次到位！）
+    // Phase A: Post-mentoring veteran instinct (zero-wall first-try hit)
     if (isMentored) {
       return {
         tokensUsed: 90,
@@ -38,7 +38,7 @@ export function createApprenticeFeelPlanner(): KernelPlanner<KigumiGameState> {
       };
     }
 
-    // 階段 B：菜鳥期 Attempt 1 — 典型的未受指導新手錯誤（速度太快、容錯太苛、廉價霓虹紫光）
+    // Phase B: Rookie Attempt 1 -- classic unmentored rookie mistakes (too fast, stingy hitbox, cheap neon purple glow)
     if (ctx.attempt === 1) {
       return {
         tokensUsed: 145,
@@ -65,7 +65,7 @@ export function createApprenticeFeelPlanner(): KernelPlanner<KigumiGameState> {
       };
     }
 
-    // 階段 C：菜鳥撞到 Z3 牆壁後的自癒修補（勉強壓在 v1 及格邊緣，但完全沒手感、沒音效、沒粒子）
+    // Phase C: Rookie self-heal after hitting the Z3 wall (barely clears v1 floor, but lacks feel, audio, and particles)
     return {
       tokensUsed: 130,
       transformCode: `(state) => ({
@@ -94,7 +94,7 @@ export function createApprenticeFeelPlanner(): KernelPlanner<KigumiGameState> {
 }
 
 /**
- * 建築樓層難度微調純轉換（固定結構、可被 StateKernel 自動觀察重複 3 次後結晶成 0-Token Action！）
+ * Pure tier difficulty tuning transform (fixed structure; StateKernel auto-crystallizes it into a 0-Token Action after 3 repetitions).
  */
 export const TUNE_TIER_TRANSFORM_CODE = `(state, params) => ({
   ...state,

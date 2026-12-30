@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { SandboxIntegrityError, SandboxRunner } from '../src/core/sandbox.ts';
 import type { SnapshotBundle, ValidationReport } from '../src/core/types.ts';
 
-test('SandboxRunner：/input 與 /context 唯讀保護，並透過 verify-output 子行程形成閉環驗證', async () => {
+test('SandboxRunner: read-only /input and /context protection with verify-output subprocess loop', async () => {
   const baseDir = await mkdtemp(join(tmpdir(), 'state-loop-sbx-'));
   let sandbox: SandboxRunner | undefined;
 
@@ -41,28 +41,28 @@ test('SandboxRunner：/input 與 /context 唯讀保護，並透過 verify-output
           issues: [
             {
               code: 'VALUE_MISMATCH',
-              message: 'result.txt 必須等於 42',
+              message: 'result.txt must equal 42',
               severity: 'error',
-              hint: '請寫入 42',
+              hint: 'Write 42',
             },
           ],
         };
       },
     });
 
-    // 確認 /input 與 /context 已建立且內容正確
+    // Verify /input and /context were created with expected contents
     const rawSnap = await readFile(join(sandbox.inputDir, 'snapshot.json'), 'utf8');
     assert.equal(JSON.parse(rawSnap).data.value, 42);
     const skillText = await readFile(join(sandbox.contextDir, 'SKILL.md'), 'utf8');
     assert.equal(skillText, '# Test SKILL\n');
 
-    // 直接寫入唯讀檔應失敗（EACCES / EPERM）
+    // Direct write to a read-only file must fail (EACCES / EPERM)
     await assert.rejects(
       writeFile(join(sandbox.inputDir, 'snapshot.json'), '{}', 'utf8'),
       (err: NodeJS.ErrnoException) => err.code === 'EACCES' || err.code === 'EPERM',
     );
 
-    // 1. 先在 /output 寫入錯誤產物並執行真實 verify-output CLI（應回傳 exitCode 1）
+    // 1. Write invalid output in /output and run real verify-output CLI (must return exitCode 1)
     await writeFile(join(sandbox.outputDir, 'result.txt'), '99', 'utf8');
     const firstVerify = await sandbox.runCommand('verify-output');
     assert.equal(firstVerify.exitCode, 1);
@@ -70,7 +70,7 @@ test('SandboxRunner：/input 與 /context 唯讀保護，並透過 verify-output
     assert.equal(firstReport.ok, false);
     assert.equal(firstReport.issues[0]?.code, 'VALUE_MISMATCH');
 
-    // 2. 在 /work 撰寫並執行腳本產出正確值後再跑 verify-output（應回傳 exitCode 0）
+    // 2. Write and run script in /work to produce valid value, then run verify-output (must return exitCode 0)
     const scriptRes = await sandbox.runNodeScript(`
       import { readFileSync, writeFileSync } from 'node:fs';
       import { join } from 'node:path';
@@ -84,7 +84,7 @@ test('SandboxRunner：/input 與 /context 唯讀保護，並透過 verify-output
     const secondReport = JSON.parse(secondVerify.stdout) as ValidationReport;
     assert.equal(secondReport.ok, true);
 
-    // 3. 若惡意解除唯讀並竄改 /context/SKILL.md，assertReadOnlyIntegrity 必須抓到
+    // 3. If read-only mode is bypassed to tamper with /context/SKILL.md, assertReadOnlyIntegrity must catch it
     await chmod(join(sandbox.contextDir, 'SKILL.md'), 0o644);
     await writeFile(join(sandbox.contextDir, 'SKILL.md'), '# Tampered', 'utf8');
     await assert.rejects(sandbox.assertReadOnlyIntegrity(), SandboxIntegrityError);

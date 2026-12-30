@@ -10,16 +10,16 @@ import { canonicalJson, sha256Hex } from '../kernel/effect-content.ts';
 import type { RuleApprovalRecord } from '../kernel/types.ts';
 import type { PersistedMcpProjectConfig } from './server.ts';
 
-/** 工作區規則在帳本裡的編號範圍；一個工作區只有一組規則，與 project.json 寫的 domain 無關 */
+/** Scope identifier for workspace rules in the ledger; one workspace has one rule set regardless of domain in project.json */
 export const MCP_RULE_SCOPE = 'mcp-workspace';
 
-/** project.json 裡的記號：指出帳本應該拿得出哪一次核准 */
+/** Marker in project.json pointing to the expected approval entry in the ledger */
 export interface RuleApprovalMarker {
   seq: number;
   digest: string;
 }
 
-/** project.json 裡會影響規則與保護的設定；dbPath 改存相對路徑，工作區搬家後仍可用 */
+/** Settings in project.json that affect rules and protection; dbPath is stored as a relative path so the workspace remains portable */
 export type GovernanceConfig = Omit<
   PersistedMcpProjectConfig,
   'schemaVersion' | 'createdAt' | 'updatedAt' | 'ruleApproval'
@@ -30,29 +30,29 @@ export interface ApprovedSpec {
   content: AlangSpecContent;
 }
 
-/** 核准的完整內容；specs 與 config.alangSpecs 一一對應 */
+/** Complete approved content; specs correspond 1:1 with config.alangSpecs */
 export interface ApprovedRules {
   config: GovernanceConfig;
   specs: ApprovedSpec[];
 }
 
-/** 磁碟上的檔案和核准過的規則有哪些不同；有差異時仍以核准過的為準 */
+/** Differences between files on disk and the approved rules; when drift exists, the approved rules still take precedence */
 export interface RulesDrift {
   changedFiles: Array<{ path: string; change: 'changed' | 'missing' | 'added' }>;
   changedSettings: string[];
   hint: string;
 }
 
-/** 給人核准前看的內容 */
+/** Summary shown to a human before approving rules */
 export interface RulesReview {
   workspaceDir: string;
-  /** 帳本最新的核准序號，沒有為 0 */
+  /** Latest approval sequence number in the ledger, or 0 if none */
   latestSeq: number;
   markerSeq: number;
   approved?: { record: RuleApprovalRecord; rules: ApprovedRules };
-  /** 帳本的核准紀錄不能用的原因 */
+  /** Reason why the ledger's approval record cannot be used */
   problem?: string;
-  /** 磁碟上目前的規則；沒有通過 A-Lang 檢查時改填 proposedError */
+  /** Current rules on disk; if A-Lang checks fail, proposedError is set instead */
   proposed?: ApprovedRules;
   proposedError?: string;
 }
@@ -67,16 +67,16 @@ export class RuleApprovalError extends Error {
   }
 }
 
-const HUMAN_STEP = '請由人在終端機執行 state-loop rules approve，看過差異後重新核准';
+const HUMAN_STEP = 'Have a human run `state-loop rules approve` in the terminal to review the diff and re-approve';
 
 const LOAD_ERRORS: Record<string, string> = {
-  E_RULE_APPROVAL_MISSING: 'project.json 記載規則已核准，帳本裡卻沒有核准紀錄（kernel.sqlite 可能被刪除或換掉）',
-  E_RULE_APPROVAL_CORRUPT: '帳本裡的規則核准紀錄與指紋不符，內容可能被改過',
-  E_RULE_APPROVAL_OUTDATED: '帳本裡的規則核准紀錄比 project.json 記載的舊（kernel.sqlite 可能被換成舊的備份）',
-  E_RULE_APPROVAL_MISMATCH: '帳本裡的規則核准紀錄和 project.json 記載的不是同一份',
+  E_RULE_APPROVAL_MISSING: 'project.json records that rules were approved, but no approval record exists in the ledger (kernel.sqlite may have been deleted or replaced)',
+  E_RULE_APPROVAL_CORRUPT: 'The rule approval record in the ledger does not match its digest; its contents may have been tampered with',
+  E_RULE_APPROVAL_OUTDATED: 'The rule approval record in the ledger is older than recorded in project.json (kernel.sqlite may have been replaced with an older backup)',
+  E_RULE_APPROVAL_MISMATCH: 'The rule approval record in the ledger does not match the one recorded in project.json',
 };
 
-/** 帳本拿不出 project.json 所說的那次核准時拒絕，不退回去相信磁碟上的檔案 */
+/** Reject if the ledger cannot produce the approval referenced by project.json, rather than falling back to trusting files on disk */
 export function assertApprovedRulesLoadable(
   record: RuleApprovalRecord | undefined,
   marker: RuleApprovalMarker | undefined,
@@ -91,7 +91,7 @@ export function assertApprovedRulesLoadable(
   const code = gate.errors.find((e) => e in LOAD_ERRORS);
   throw new RuleApprovalError(
     code ?? 'E_RULE_APPROVAL_MARKER_INVALID',
-    `${code ? LOAD_ERRORS[code] : 'project.json 的 ruleApproval 格式不正確'}。${HUMAN_STEP}`,
+    `${code ? LOAD_ERRORS[code] : 'Invalid ruleApproval format in project.json'}. ${HUMAN_STEP}`,
   );
 }
 
@@ -99,7 +99,7 @@ export function buildRuleApproval(input: {
   via: RuleApprovalRecord['via'];
   approvedBy: string;
   latestSeq: number;
-  /** project.json 記號上的序號；帳本遺失後重新核准時，新的序號要比它大 */
+  /** Sequence number from the project.json marker; when re-approving after ledger loss, the new seq must exceed this */
   markerSeq?: number;
   rules: ApprovedRules;
   comparedWithApproved?: boolean;
@@ -113,7 +113,7 @@ export function buildRuleApproval(input: {
     compared_with_approved: input.comparedWithApproved === true,
     confirmed_by_human: input.confirmedByHuman === true,
   });
-  if (!gate.ok) throw new RuleApprovalError(gate.errors[0]!, '不符合新增規則核准的條件');
+  if (!gate.ok) throw new RuleApprovalError(gate.errors[0]!, 'Conditions for appending a rule approval were not met');
   const payload = JSON.stringify(input.rules);
   return {
     scope: MCP_RULE_SCOPE,
@@ -139,7 +139,7 @@ function changedSettings(approved: GovernanceConfig, current: GovernanceConfig):
   return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => text(a[k]) !== text(b[k])).sort();
 }
 
-/** 只差在換行或檔頭 BOM 不算有改（git 在不同系統上會自動轉換） */
+/** Differences only in line endings or leading BOM do not count as changes (git converts them across platforms) */
 function comparable(file: AlangSpecContent['files'][number]): string {
   return 'text' in file ? file.text.replace(/^\uFEFF/, '').replaceAll('\r\n', '\n') : file.base64;
 }
@@ -158,7 +158,7 @@ function changedFiles(approved: AlangSpecContent, current: AlangSpecContent | un
   return out;
 }
 
-/** 比較核准過的規則和磁碟上目前的檔案；沒有差異回 undefined */
+/** Compare approved rules against the current files on disk; returns undefined if there is no drift */
 export async function findRulesDrift(
   workspaceDir: string,
   approved: ApprovedRules,
@@ -177,6 +177,6 @@ export async function findRulesDrift(
   return {
     changedFiles: [...files.values()],
     changedSettings: settings,
-    hint: '規則檔或 project.json 和核准過的不同，目前仍照核准過的規則執行。收緊規格請用 sl_evolve_rules；放寬或改其他設定，請由人在終端機執行 state-loop rules approve',
+    hint: 'Rule files or project.json differ from the approved version; execution continues under the approved rules. Use sl_evolve_rules to tighten specs, or have a human run `state-loop rules approve` in the terminal to loosen specs or change other settings',
   };
 }

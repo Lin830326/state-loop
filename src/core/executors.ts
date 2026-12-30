@@ -6,7 +6,7 @@ import type { AgentExecutionContext, AgentExecutor, SandboxHandle } from './type
 export type SandboxArea = 'input' | 'context' | 'work' | 'output';
 
 /**
- * 解析並鎖定沙盒內的相對路徑，防止 `..` 或絕對路徑跳脫目標資料夾。
+ * Resolve and confine a relative path inside the sandbox, blocking `..` or absolute path escapes.
  */
 export function resolveSandboxSafePath(baseDir: string, relPath: string): string {
   const cleaned = relPath.trim();
@@ -14,13 +14,13 @@ export function resolveSandboxSafePath(baseDir: string, relPath: string): string
     return resolve(baseDir);
   }
   if (isAbsolute(cleaned) || /^[a-zA-Z]:/.test(cleaned)) {
-    throw new Error(`不允許使用絕對路徑：${relPath}`);
+    throw new Error(`Absolute paths are not allowed: ${relPath}`);
   }
   const absBase = resolve(baseDir);
   const target = resolve(absBase, cleaned);
   const rel = relative(absBase, target);
   if (rel.startsWith('..') || isAbsolute(rel)) {
-    throw new Error(`路徑超出允許的沙盒邊界：${relPath}`);
+    throw new Error(`Path escapes allowed sandbox boundary: ${relPath}`);
   }
   return target;
 }
@@ -58,16 +58,16 @@ async function listRelativeFiles(baseDir: string): Promise<string[]> {
 }
 
 export interface CliBridgeExecutorOptions {
-  /** 要呼叫的外部指令名稱或執行檔路徑 */
+  /** External command name or executable path to invoke. */
   command: string;
-  /** 傳遞給外部指令的參數，支援 {{goal}} / {{runId}} / {{domain}} / {{inputDir}} / {{contextDir}} / {{workDir}} / {{outputDir}} */
+  /** Arguments passed to the external command; supports {{goal}} / {{runId}} / {{domain}} / {{inputDir}} / {{contextDir}} / {{workDir}} / {{outputDir}}. */
   args?: string[];
   timeoutMs?: number;
 }
 
 /**
- * CLI 外部 Agent 橋接執行器（零 API Key）。
- * 將已準備好唯讀 `/input`、`/context` 與 `verify-output` 的沙盒交給外部本機 CLI 工具執行。
+ * External CLI Agent bridge executor (zero API keys).
+ * Hands off the prepared sandbox (read-only `/input`, `/context`, and `verify-output`) to an external local CLI tool.
  */
 export function createCliBridgeExecutor(options: CliBridgeExecutorOptions): AgentExecutor {
   return async (ctx: AgentExecutionContext): Promise<void> => {
@@ -90,23 +90,23 @@ export function createCliBridgeExecutor(options: CliBridgeExecutorOptions): Agen
     });
 
     if (res.exitCode !== 0) {
-      const stderrSummary = res.stderr.trim() || res.stdout.trim() || '(無輸出)';
+      const stderrSummary = res.stderr.trim() || res.stdout.trim() || '(no output)';
       throw new Error(
-        `外部 CLI 執行失敗（exitCode=${res.exitCode}）：${stderrSummary.slice(0, 600)}`,
+        `External CLI failed (exitCode=${res.exitCode}): ${stderrSummary.slice(0, 600)}`,
       );
     }
   };
 }
 
 export interface OpenAICompatibleExecutorOptions {
-  /** 相容 OpenAI `/v1/chat/completions` 的端點基底 URL（例如本機 Ollama `http://127.0.0.1:11434/v1`） */
+  /** OpenAI-compatible `/v1/chat/completions` base URL (e.g. local Ollama `http://127.0.0.1:11434/v1`). */
   baseUrl: string;
   model: string;
   apiKey?: string;
   maxTurns?: number;
   temperature?: number;
   systemPrompt?: string;
-  /** 可注入測試用的 fetch 實作，預設為全域 fetch */
+  /** Injectable fetch implementation for testing; defaults to global fetch. */
   fetchImpl?: typeof fetch;
 }
 
@@ -145,7 +145,7 @@ const DEFAULT_TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'list_files',
-      description: '列出沙盒指定區域（input / context / work / output）內的檔案清單。',
+      description: 'List files inside a sandbox area (input / context / work / output).',
       parameters: {
         type: 'object',
         properties: {
@@ -159,7 +159,7 @@ const DEFAULT_TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: '讀取沙盒指定區域內的檔案內容。',
+      description: 'Read a file from a sandbox area.',
       parameters: {
         type: 'object',
         properties: {
@@ -174,7 +174,7 @@ const DEFAULT_TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: '將內容寫入可讀寫區域（僅限 work 或 output）。',
+      description: 'Write content to a writable sandbox area (work or output only).',
       parameters: {
         type: 'object',
         properties: {
@@ -190,7 +190,7 @@ const DEFAULT_TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'run_node',
-      description: '執行位於 /work 內的 Node.js 腳本（.mjs 或 .js）。',
+      description: 'Run a Node.js script (.mjs or .js) located under /work.',
       parameters: {
         type: 'object',
         properties: {
@@ -204,7 +204,7 @@ const DEFAULT_TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'verify_output',
-      description: '執行宿主確定性驗證並回傳 ValidationReport JSON。',
+      description: 'Run host deterministic verification and return the ValidationReport JSON.',
       parameters: {
         type: 'object',
         properties: {},
@@ -223,7 +223,7 @@ async function executeSandboxTool(
     args = rawArgs ? (JSON.parse(rawArgs) as Record<string, unknown>) : {};
   } catch {
     return {
-      result: { ok: false, error: 'INVALID_TOOL_ARGUMENTS', message: '工具參數不是合法 JSON' },
+      result: { ok: false, error: 'INVALID_TOOL_ARGUMENTS', message: 'Tool arguments are not valid JSON' },
       verifyPassed: false,
     };
   }
@@ -257,7 +257,7 @@ async function executeSandboxTool(
             result: {
               ok: false,
               error: 'READ_ONLY_AREA',
-              message: `禁止寫入唯讀區域 "${area}"，僅允許寫入 work 或 output`,
+              message: `Writing to read-only area "${area}" is forbidden; only work or output is writable`,
             },
             verifyPassed: false,
           };
@@ -275,7 +275,7 @@ async function executeSandboxTool(
         const fullPath = resolveSandboxSafePath(ctx.sandbox.workDir, rel);
         if (!fullPath.endsWith('.mjs') && !fullPath.endsWith('.js')) {
           return {
-            result: { ok: false, error: 'INVALID_SCRIPT_EXTENSION', message: '只允許執行 .mjs 或 .js' },
+            result: { ok: false, error: 'INVALID_SCRIPT_EXTENSION', message: 'Only .mjs or .js scripts are allowed' },
             verifyPassed: false,
           };
         }
@@ -313,7 +313,7 @@ async function executeSandboxTool(
 
       default:
         return {
-          result: { ok: false, error: 'UNKNOWN_TOOL', message: `未知工具：${name}` },
+          result: { ok: false, error: 'UNKNOWN_TOOL', message: `Unknown tool: ${name}` },
           verifyPassed: false,
         };
     }
@@ -330,8 +330,8 @@ async function executeSandboxTool(
 }
 
 /**
- * 零外部依賴的 OpenAI-Compatible Tool-Calling 執行器。
- * 可連接本機免費模型（如 Ollama / LM Studio），或未來任意標準 `/v1/chat/completions` API。
+ * Zero-dependency OpenAI-Compatible Tool-Calling executor.
+ * Connects to local models (e.g. Ollama / LM Studio) or any standard `/v1/chat/completions` API.
  */
 export function createOpenAICompatibleExecutor(
   options: OpenAICompatibleExecutorOptions,
@@ -347,11 +347,11 @@ export function createOpenAICompatibleExecutor(
         role: 'system',
         content:
           options.systemPrompt ??
-          `你是執行於 State-Loop 受控沙盒內的工程代理。\n\n${skillText}\n\n請先檢視 /context 與 /input，撰寫可重跑腳本至 /work/generate.mjs 並產出最終結果至 /output，最後務必呼叫 verify_output 直到 ok=true。`,
+          `You are an engineering agent running inside a controlled State-Loop sandbox.\n\n${skillText}\n\nInspect /context and /input first, write a replayable script to /work/generate.mjs to produce the final output in /output, and call verify_output until ok=true.`,
       },
       {
         role: 'user',
-        content: `任務領域：${ctx.snapshot.domain}\n目標：${ctx.goal}\n操作者：${ctx.actor.userId}（租戶：${ctx.actor.tenantId}）`,
+        content: `Domain: ${ctx.snapshot.domain}\nGoal: ${ctx.goal}\nActor: ${ctx.actor.userId} (tenant: ${ctx.actor.tenantId})`,
       },
     ];
 
@@ -378,7 +378,7 @@ export function createOpenAICompatibleExecutor(
 
       if (!response.ok) {
         const text = await response.text();
-        throw new Error(`模型端點呼叫失敗（HTTP ${response.status}）：${text.slice(0, 400)}`);
+        throw new Error(`Model endpoint request failed (HTTP ${response.status}): ${text.slice(0, 400)}`);
       }
 
       const data = (await response.json()) as ChatCompletionResponse;
@@ -388,7 +388,7 @@ export function createOpenAICompatibleExecutor(
 
       const msg = data.choices?.[0]?.message;
       if (!msg) {
-        throw new Error('模型回應缺少 choices[0].message');
+        throw new Error('Model response is missing choices[0].message');
       }
 
       const toolCalls = msg.tool_calls ?? [];
@@ -400,10 +400,10 @@ export function createOpenAICompatibleExecutor(
 
       if (toolCalls.length === 0) {
         if (lastVerifyPassed) return;
-        // 若尚未通過驗證就結束發言，提醒模型補跑驗證（最後仍受 maxTurns 上限保護）
+        // If the model stops before verification passes, remind it to run verify_output (bounded by maxTurns).
         messages.push({
           role: 'user',
-          content: '尚未完成 verify_output 通過確認，請檢查 /output 並呼叫 verify_output。',
+          content: 'verify_output has not passed yet; inspect /output and call verify_output.',
         });
         continue;
       }

@@ -25,12 +25,12 @@ import type {
   VeteranLesson,
 } from './types.ts';
 
-/** 計算程式碼原文的 SHA-256 雜湊值，供持久化防竄改驗簽使用 */
+/** Computes the SHA-256 hex digest of source code for tamper-evident persistence checks */
 export function computeCodeDigest(sourceCode: string): string {
   return createHash('sha256').update(sourceCode, 'utf8').digest('hex');
 }
 
-/** 從持久化儲存載入已結晶 Action 時，若發現程式碼雜湊與驗簽不符則拋出此錯誤 */
+/** Thrown when a crystallized Action loaded from storage fails code digest or signature verification */
 export class ActionIntegrityError extends Error {
   readonly code = 'ACTION_CODE_INTEGRITY_VIOLATION';
   readonly actionId: string;
@@ -39,7 +39,7 @@ export class ActionIntegrityError extends Error {
   constructor(actionId: string, actionName: string, message?: string) {
     super(
       message ??
-        `已結晶 Action "${actionName}" (${actionId}) 的程式碼雜湊驗簽失敗，疑似遭外部竄改`,
+        `Code digest verification failed for crystallized Action "${actionName}" (${actionId}); possible external tampering`,
     );
     this.name = 'ActionIntegrityError';
     this.actionId = actionId;
@@ -47,7 +47,7 @@ export class ActionIntegrityError extends Error {
   }
 }
 
-/** 從持久化儲存載入唯讀工具時，若發現程式碼雜湊與驗簽不符則拋出此錯誤 */
+/** Thrown when a read-only tool loaded from storage fails code digest verification */
 export class ToolIntegrityError extends Error {
   readonly code = 'TOOL_CODE_INTEGRITY_VIOLATION';
   readonly toolId: string;
@@ -56,7 +56,7 @@ export class ToolIntegrityError extends Error {
   constructor(toolId: string, toolName: string, message?: string) {
     super(
       message ??
-        `唯讀工具 "${toolName}" (${toolId}) 的程式碼雜湊驗簽失敗，疑似遭外部竄改`,
+        `Code digest verification failed for read-only tool "${toolName}" (${toolId}); possible external tampering`,
     );
     this.name = 'ToolIntegrityError';
     this.toolId = toolId;
@@ -65,14 +65,14 @@ export class ToolIntegrityError extends Error {
 }
 
 /**
- * 內嵌核心的領域無關持久化介面（KernelStore）。
- * 保存版本鏈、事務紀錄、行為觀察、結晶候選與已結晶的 0-Token Action。
+ * Domain-agnostic persistence interface for StateKernel (KernelStore).
+ * Stores version chains, transaction records, observations, crystallization candidates, and crystallized 0-token Actions.
  */
 export interface KernelStore {
-  /** 選配：在原子交易（如 SQLite BEGIN IMMEDIATE）中執行批次操作 */
+  /** Optional: executes a batch of operations atomically (e.g. SQLite BEGIN IMMEDIATE) */
   runAtomic?<T>(fn: () => T): T;
   saveVersion<TState>(domain: string, version: number, state: TState): void;
-  /** 選配：原子比對目前最新版本並寫入下一版（防多進程 TOCTOU） */
+  /** Optional: atomically compares the current latest version and writes the next version (prevents cross-process TOCTOU) */
   saveVersionCas?<TState>(
     domain: string,
     expectedVersion: number,
@@ -106,9 +106,9 @@ export interface KernelStore {
     expectedStatuses: readonly OutboxStatus[],
     nextRecord: OutboxEffectRecord,
   ): boolean;
-  /** 選配：替 0.9.x 自動產生鍵值的副作用換上真正的單號，並解除舊紀錄標記；單號已被使用則回傳 false */
+  /** Optional: replaces a 0.9.x auto-generated key on an outbox effect with an explicit key and clears the legacy marker; returns false if key is already taken */
   rekeyOutboxEffect?(effectId: string, nextRecord: OutboxEffectRecord): boolean;
-  /** 選配：列出尚未補上單號的 0.9.x 副作用；matchValue 指定時只回傳內容相同者 */
+  /** Optional: lists 0.9.x outbox effects missing an explicit key; when matchValue is provided, returns only matching content */
   loadLegacyOutboxEffects?(
     domain: string,
     tenantId: string,
@@ -138,18 +138,18 @@ export interface KernelStore {
   loadEffectHandlerStates?(domain: string): EffectHandlerEvolutionState[];
   saveRevocation?(domain: string, record: PersistedRevocationRecord): void;
   loadRevocations?(domain: string): PersistedRevocationRecord[];
-  /** 選配：新增一筆規則核准；帳本最新序號不是 expectedLatestSeq 時不寫入，回傳 false */
+  /** Optional: appends a rule approval entry; returns false without writing if the ledger's latest seq does not match expectedLatestSeq */
   appendRuleApproval?(record: RuleApprovalRecord, expectedLatestSeq: number): boolean;
-  /** 選配：最新一次的規則核准 */
+  /** Optional: loads the most recent rule approval entry */
   loadLatestRuleApproval?(scope: string): RuleApprovalRecord | undefined;
-  /** 選配：最新核准的序號，沒有紀錄為 0 */
+  /** Optional: returns the latest approval sequence number, or 0 if none */
   latestRuleApprovalSeq?(scope: string): number;
-  /** 選配：列出目前帳本中所有已知 domain */
+  /** Optional: lists all known domains in the ledger */
   listDomains?(): string[];
   close(): void;
 }
 
-/** 預設記憶體儲存實作 */
+/** Default in-memory store implementation */
 export class InMemoryKernelStore implements KernelStore {
   private readonly versions = new Map<string, Map<number, unknown>>();
   private readonly txs = new Map<string, KernelTransaction>();
@@ -271,7 +271,7 @@ export class InMemoryKernelStore implements KernelStore {
   }
 
   saveAction(action: CrystallizedAction): void {
-    // 依 (domain, tenantId, name) 唯一鍵去重，與 SQLite UNIQUE(domain, tenant_id, name) 一致
+    // Deduplicate by (domain, tenantId, name) to match SQLite UNIQUE(domain, tenant_id, name)
     for (const [id, existing] of this.actions.entries()) {
       if (
         existing.domain === action.domain &&
@@ -485,7 +485,7 @@ export class InMemoryKernelStore implements KernelStore {
   }
 
   close(): void {
-    // 記憶體實作無需釋放外部資源
+    // In-memory store holds no external resources
   }
 }
 
@@ -507,20 +507,20 @@ export type KernelTableName =
   | 'kernel_rule_approvals';
 
 /**
- * 基於 Node 24 內建 `node:sqlite` 的 StateKernel 持久記憶儲存：
- *   - 5 張表全數領域無關，任意軟體 State 皆可無縫持久化與跨重啟恢復
- *   - `loadActions()` 內建 SHA-256 防竄改驗簽，杜絕外部修改 SQLite 檔注入惡意程式碼
+ * Persistent StateKernel store built on Node 24's built-in `node:sqlite`:
+ *   - All tables are domain-agnostic, supporting seamless persistence and restart recovery for any state
+ *   - `loadActions()` verifies SHA-256 code digests to prevent tampered SQLite code injection
  */
 /**
- * 帳本結構版本（PRAGMA user_version）。版本 1：
- *   - 冪等鍵一律以「工具名::」開頭，唯一性以 domain + tenant 為範圍
- *   - requires_state_loop_0_10 沒有預設值：0.9.x 不認得這一欄，寫入新副作用時會失敗，
- *     因此不會用舊規則在已升級的帳本上重複執行
- *   - legacy_match 標記尚未補上單號的 0.9.x 紀錄
+ * Ledger schema version (PRAGMA user_version). Version 1:
+ *   - Idempotency keys are prefixed with "<toolName>::" and scoped to (domain, tenant_id)
+ *   - requires_state_loop_0_10 has no default: 0.9.x does not know this column and will fail on insert,
+ *     preventing old versions from double-executing against an upgraded ledger
+ *   - legacy_match marks 0.9.x records that have not yet been assigned an explicit idempotency key
  */
 export const KERNEL_LEDGER_SCHEMA_VERSION = 1;
 
-/** 帳本無法安全開啟（版本過新，或舊資料無法判讀）。絕不把讀不懂的舊紀錄當成「沒執行過」 */
+/** Ledger cannot be safely opened (schema too new or unreadable legacy rows). Never treats unreadable rows as unexecuted. */
 export class LedgerMigrationError extends Error {
   readonly code: 'E_LEDGER_SCHEMA_TOO_NEW' | 'E_LEDGER_MIGRATION_FAILED';
   constructor(code: LedgerMigrationError['code'], message: string) {
@@ -549,7 +549,7 @@ interface LegacyOutboxRow {
   payload_json: string;
 }
 
-/** 升級時由交易紀錄或殘留欄位補回的執行；沒有 input 代表當時的內容無從得知 */
+/** Effect restored from transaction records or leftover columns during upgrade; omitted input means original payload is unknown */
 interface RestoredEffect {
   effectId: string;
   txId: string;
@@ -565,7 +565,7 @@ interface RestoredEffect {
   updatedAt: string;
 }
 
-/** 同一操作有多筆舊紀錄時，以最能證明「外部動作發生過」的那筆為準 */
+/** When multiple legacy rows exist for the same operation, prefer the strongest evidence that the external action occurred */
 export function legacyEvidenceRank(status: string): number {
   if (status === 'delivered' || status === 'dispatched') return 3;
   if (status === 'compensated') return 1;
@@ -607,7 +607,7 @@ export class SqliteKernelStore implements KernelStore {
     }
     this.db = new DatabaseSync(this.dbPath);
     try {
-      // 必須先設 busy_timeout 再切換 WAL 與建表 DDL，避免多進程冷啟動瞬間觸發 SQLITE_BUSY
+      // Set busy_timeout before enabling WAL and running DDL to avoid SQLITE_BUSY on cold multi-process startup
       if (this.dbPath !== ':memory:') {
         this.db.exec('PRAGMA busy_timeout = 5000;');
       }
@@ -820,12 +820,13 @@ export class SqliteKernelStore implements KernelStore {
     if (version <= KERNEL_LEDGER_SCHEMA_VERSION) return;
     throw new LedgerMigrationError(
       'E_LEDGER_SCHEMA_TOO_NEW',
-      `帳本結構版本為 ${version}，此版本只支援到 ${KERNEL_LEDGER_SCHEMA_VERSION}。請改用較新的 state-loop 開啟`,
+      `Ledger schema version is ${version}, but this version supports up to ${KERNEL_LEDGER_SCHEMA_VERSION}. Open it with a newer version of state-loop`,
     );
   }
 
   /**
-   * 將 0.9.x 帳本轉成目前格式。整個過程在同一筆交易內：不是全部完成，就是維持原狀並拒絕開啟。
+   * Migrates a 0.9.x ledger to the current schema inside a single atomic transaction:
+   * either succeeds completely or leaves the ledger untouched and refuses to open.
    */
   private migrateLedger(): void {
     if (this.readUserVersion() === KERNEL_LEDGER_SCHEMA_VERSION) return;
@@ -833,7 +834,7 @@ export class SqliteKernelStore implements KernelStore {
     this.runAtomic(() => {
       const locked = this.readUserVersion();
       this.assertSupportedSchema(locked);
-      if (locked === KERNEL_LEDGER_SCHEMA_VERSION) return; // 另一個行程剛完成遷移
+      if (locked === KERNEL_LEDGER_SCHEMA_VERSION) return; // Another process just finished migrating
       const keysWereGlobal = this.rebuildOutbox();
       const { unprefixedKeys, interrupted } = this.alignOutboxIdentity();
       this.normalizeLegacyOutboxRows();
@@ -845,14 +846,14 @@ export class SqliteKernelStore implements KernelStore {
   }
 
   /**
-   * SQLite 不能直接移除 0.9.1 的全域 UNIQUE，也不能加入沒有預設值的必填欄位，因此重建資料表。
-   * 回傳原表的冪等鍵是否為全域唯一（0.9.1 建立的帳本）。
+   * SQLite cannot drop the 0.9.1 global UNIQUE constraint or add a NOT NULL column without a default, so rebuild the table.
+   * Returns true if the original table had a globally unique idempotency_key (created by 0.9.1).
    */
   private rebuildOutbox(): boolean {
     const columns = `effect_id, idempotency_key, tx_id, domain, tenant_id, version, effect_name,
       is_compensation, status, attempts, max_attempts, last_error, created_at, updated_at, payload_json`;
     const existing = this.getTableColumns('kernel_outbox');
-    if (existing.includes('requires_state_loop_0_10')) return false; // 新建立的帳本
+    if (existing.includes('requires_state_loop_0_10')) return false; // Newly created ledger
     const { sql } = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'kernel_outbox'").get() as {
       sql: string;
     };
@@ -870,9 +871,9 @@ export class SqliteKernelStore implements KernelStore {
   }
 
   /**
-   * 0.9.x 以同一把鍵再次寫入時只換掉內容，編號、工具、租戶等欄位仍是第一次的。
-   * 內容才是最後一次執行的事實，因此以它改正欄位。
-   * 回傳還沒有工具名前綴的鍵，以及執行到一半中斷、又被別的租戶或工具蓋掉的執行（結果不明）。
+   * In 0.9.x, overwriting the same key updated payload_json while leaving effect_id/tool/tenant columns from the first write.
+   * Realign the columns to payload_json (the latest execution), and return unprefixed keys plus interrupted executions
+   * that were overwritten by another tenant or tool (outcome unknown).
    */
   private alignOutboxIdentity(): { unprefixedKeys: Set<string>; interrupted: RestoredEffect[] } {
     const rows = this.db
@@ -894,14 +895,14 @@ export class SqliteKernelStore implements KernelStore {
       if (actual.some((v) => typeof v !== 'string' || !v) || !record.effectId.startsWith('undo-')) {
         throw new LedgerMigrationError(
           'E_LEDGER_MIGRATION_FAILED',
-          `副作用紀錄 ${row.effect_id} 的內容缺少識別欄位，無法確認是否執行過，因此拒絕開啟。帳本未被修改`,
+          `Outbox record ${row.effect_id} is missing identifying fields; cannot confirm execution status, refusing to open. Ledger was not modified`,
         );
       }
       const stored = [row.effect_id, row.tx_id, row.domain, row.tenant_id, row.effect_name];
       if (actual.every((v, i) => v === stored[i])) continue;
       update.run(...actual, row.effect_id);
 
-      // 欄位所指的第一次執行沒有交易紀錄，代表它執行到一半就中斷
+      // Missing transaction record for the initial write means it was interrupted mid-flight
       const otherOwner = [2, 3, 4].some((i) => actual[i] !== stored[i]);
       if (!needsPrefix || !otherOwner || findTx.get(row.tx_id)) continue;
       const input = (record.payload as { input?: unknown }).input;
@@ -923,8 +924,8 @@ export class SqliteKernelStore implements KernelStore {
   }
 
   /**
-   * 0.9.1 的鍵不分租戶、領域與工具，後寫的執行會蓋掉先前的。交易紀錄仍保有每一次執行，
-   * 由它補回被蓋掉的部分，否則那些租戶重送時會再執行一次。
+   * 0.9.1 keys were global across tenants, domains, and tools, so later writes overwrote earlier ones.
+   * Restore overwritten effects from kernel_transactions so retries will not double-execute.
    */
   private restoreOverwrittenEffects(unprefixedKeys: Set<string>, interrupted: RestoredEffect[]): void {
     interface LegacyToolTx extends KernelTransaction<Record<string, unknown>> {
@@ -937,7 +938,7 @@ export class SqliteKernelStore implements KernelStore {
     }>) {
       recorded.add(r.effect_id).add(r.tx_id);
     }
-    // 由新到舊，且先處理已完成的執行：同一把鍵以最近一次執行過的為準
+    // Newest first, prioritizing committed executions: the most recent execution wins per key
     const txs = (
       this.db
         .prepare(
@@ -951,13 +952,13 @@ export class SqliteKernelStore implements KernelStore {
       } catch {
         throw new LedgerMigrationError(
           'E_LEDGER_MIGRATION_FAILED',
-          `交易紀錄 ${r.tx_id} 的內容不是有效 JSON，無法確認是否執行過，因此拒絕開啟。帳本未被修改`,
+          `Transaction record ${r.tx_id} does not contain valid JSON; cannot confirm execution status, refusing to open. Ledger was not modified`,
         );
       }
     });
     const ageByToken = new Map(txs.map((tx, i) => [tx.afterState?.undoToken, i]));
 
-    // 0.9.1 每把鍵只留一筆補償紀錄：欄位是第一次撤銷的，內容是最後一次撤銷的，中間的無從得知
+    // 0.9.1 kept only one compensation row per key: columns reflect the first undo, payload reflects the last
     const undone = new Map<string, { first: string; last: string }>();
     const compensated = new Set<string>();
     for (const r of this.db
@@ -984,7 +985,7 @@ export class SqliteKernelStore implements KernelStore {
     txs.forEach((tx, age) => {
       if (recorded.has(tx.txId) || recorded.has(tx.afterState?.undoToken)) return;
       if (!String(tx.goal).startsWith('tool:')) return;
-      if (tx.validation?.ok === false) return; // 被規則擋下，沒有執行
+      if (tx.validation?.ok === false) return; // Blocked by rules; never executed
       const toolName = tx.goal.slice('tool:'.length);
       const input = (tx.beforeState as { safeInput?: unknown } | undefined)?.safeInput ?? {};
       const after = tx.afterState;
@@ -993,7 +994,7 @@ export class SqliteKernelStore implements KernelStore {
           ? { undoToken: after.undoToken, key: after.idempotencyKey }
           : undefined;
       if (!executed && tx.status === 'committed') return;
-      // 失敗的交易沒有記下鍵，只能認出自動產生的鍵
+      // Failed transactions did not record explicit keys; only auto-generated content keys can be matched
       const userKey = executed?.key ?? legacyContentHashKey(toolName, input);
       if (!unprefixedKeys.has(userKey)) return;
 
@@ -1001,7 +1002,7 @@ export class SqliteKernelStore implements KernelStore {
       const key = `${toolName}::${userKey}`;
       const holder = findByKey.get(tx.domain, tx.tenantId, key) as { effect_id: string; status: string } | undefined;
       if (holder) {
-        // 現有紀錄較新；只有它結果不明、而這筆確定執行過時才換手
+        // Existing record is newer; only displace it if its outcome is uncertain while this one definitely executed
         const replaces = executed && status !== 'compensated' && ['pending', 'reconciling', 'failed_retryable'].includes(holder.status);
         if (!replaces) return;
         this.parkOutboxKey(holder.effect_id, `${key}#0.9.1-${holder.effect_id}`);
@@ -1021,7 +1022,7 @@ export class SqliteKernelStore implements KernelStore {
         updatedAt: tx.updatedAt,
       });
     });
-    // 同一租戶、同一工具之後若有其他紀錄，以後來的為準；但「後來那次確認沒執行」不代表中斷的這次也沒執行
+    // For the same tenant+tool, a later record takes precedence unless the later record merely confirmed non-execution
     for (const e of interrupted) {
       const key = `${e.toolName}::${e.userKey}`;
       const later = findByKey.get(e.domain, e.tenantId, key) as { effect_id: string; status: string } | undefined;
@@ -1035,7 +1036,7 @@ export class SqliteKernelStore implements KernelStore {
     if (this.db.prepare('SELECT 1 FROM kernel_outbox WHERE effect_id = ?').get(e.effectId)) {
       throw new LedgerMigrationError(
         'E_LEDGER_MIGRATION_FAILED',
-        `副作用紀錄 ${e.effectId} 重複，無法確認是否執行過，因此拒絕開啟。帳本未被修改`,
+        `Duplicate outbox record ${e.effectId}; cannot confirm execution status, refusing to open. Ledger was not modified`,
       );
     }
     this.saveOutboxEffect({
@@ -1082,7 +1083,7 @@ export class SqliteKernelStore implements KernelStore {
       .run(parkedKey, parkedKey, effectId);
   }
 
-  /** 補上工具名前綴、統一舊狀態名，並標記自動產生的鍵；任何一列讀不懂就整批放棄 */
+  /** Adds tool-name prefix, normalizes legacy status names, and marks auto-generated keys; aborts entire batch if any row is unreadable */
   private normalizeLegacyOutboxRows(): void {
     const rows = this.db
       .prepare(
@@ -1107,8 +1108,8 @@ export class SqliteKernelStore implements KernelStore {
           legacyMatch = legacyMatchValue(row.effect_name, input);
         }
         if (needsPrefix) {
-          // 先後用過 0.9.1 與 0.9.4 時，同一把鍵可能各執行過一次。兩筆都要保留：
-          // 由「執行過」的那筆持有單號，另一筆改用後綴鍵
+          // If both 0.9.1 and 0.9.4 executed the same key, preserve both:
+          // the stronger-evidence row keeps the primary key, and the other gets a suffixed key
           const scoped = `${row.effect_name}::${userKey}`;
           key = scoped;
           const holder = findByKey.get(row.domain, row.tenant_id, scoped) as
@@ -1151,39 +1152,39 @@ export class SqliteKernelStore implements KernelStore {
     const fail = (why: string): never => {
       throw new LedgerMigrationError(
         'E_LEDGER_MIGRATION_FAILED',
-        `副作用紀錄 ${row.effect_id} ${why}，無法確認是否執行過，因此拒絕開啟。帳本未被修改`,
+        `Outbox record ${row.effect_id} ${why}; cannot confirm execution status, refusing to open. Ledger was not modified`,
       );
     };
     let record: OutboxEffectRecord;
     try {
       record = JSON.parse(row.payload_json) as OutboxEffectRecord;
     } catch {
-      return fail('的內容不是有效 JSON');
+      return fail('does not contain valid JSON');
     }
     const status = (row.status === 'dispatched' ? 'delivered' : row.status) as OutboxStatus;
-    // 工具防火牆寫入的紀錄以 undo- 開頭；其餘由 StateKernel 產生，鍵格式沒有變過
+    // Tool firewall records start with undo-; other records come from StateKernel and keep their original key format
     if (!row.effect_id.startsWith('undo-')) return { record, status, needsPrefix: false };
 
     const userKey = (record?.payload as { idempotencyKey?: unknown } | undefined)?.idempotencyKey;
-    if (typeof userKey !== 'string' || !userKey) return fail('缺少原始冪等鍵');
+    if (typeof userKey !== 'string' || !userKey) return fail('is missing its original idempotency key');
     const scoped = `${row.effect_name}::${userKey}`;
     if (row.idempotency_key === userKey) {
-      // 0.9.1 把 HTTP 502 這類「可能已送達」的錯誤也標成失敗；一律改為結果不明，交由對帳或人工確認
+      // 0.9.1 marked uncertain errors like HTTP 502 as failed; treat as pending for reconciliation or manual review
       const known = row.status === 'failed' || status === 'failed_retryable' ? 'pending' : status;
-      if (!FIREWALL_EFFECT_STATUSES.has(known)) return fail(`的狀態 "${row.status}" 無法辨識`);
+      if (!FIREWALL_EFFECT_STATUSES.has(known)) return fail(`has unrecognized status "${row.status}"`);
       return { record, status: known, userKey, needsPrefix: true };
     }
-    // 後綴為 0.9.4 的重複執行世代（#g2…）或上面剛改用的後綴鍵
+    // Suffix may be a 0.9.4 retry generation (#g2...) or a parked suffix from above
     if (row.idempotency_key !== scoped && !row.idempotency_key.startsWith(`${scoped}#`)) {
-      return fail('的冪等鍵格式無法辨識');
+      return fail('has unrecognized idempotency key format');
     }
-    if (!FIREWALL_EFFECT_STATUSES.has(status)) return fail(`的狀態 "${row.status}" 無法辨識`);
+    if (!FIREWALL_EFFECT_STATUSES.has(status)) return fail(`has unrecognized status "${row.status}"`);
     return { record, status, userKey, needsPrefix: false };
   }
 
   /**
-   * 於 BEGIN IMMEDIATE 寫入交易中執行原子操作（支援巢狀 SAVEPOINT 與 SQLITE_BUSY 有限退避重試）。
-   * 杜絕多進程／多視窗寫入交錯造成半套狀態或資料庫鎖定失敗。
+   * Executes an atomic operation inside BEGIN IMMEDIATE (supports nested SAVEPOINTs and bounded SQLITE_BUSY backoff).
+   * Prevents partial state or lock failures under multi-process / multi-window concurrent writes.
    */
   runAtomic<T>(fn: () => T, maxBusyRetries = 12): T {
     if (this.txDepth > 0) {
@@ -1229,7 +1230,7 @@ export class SqliteKernelStore implements KernelStore {
         const isBusy =
           /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(msg);
         if (isBusy && attempt < maxBusyRetries) {
-          // 同步短暫退避（僅在罕見多進程寫鎖爭用時觸發，單次 <= 25ms）
+          // Short synchronous backoff (only triggered under rare multi-process write lock contention, <= 25ms)
           const delayMs = Math.min(25, 3 + attempt * 2);
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
           continue;
@@ -1241,7 +1242,7 @@ export class SqliteKernelStore implements KernelStore {
   }
 
   /**
-   * 多進程安全 CAS 寫入：於 BEGIN IMMEDIATE 內核驗目前最新版本確實等於 expectedVersion 後才寫入 nextVersion。
+   * Multi-process-safe CAS write: verifies inside BEGIN IMMEDIATE that latest version === expectedVersion before inserting nextVersion.
    */
   saveVersionCas<TState>(
     domain: string,
@@ -1267,7 +1268,7 @@ export class SqliteKernelStore implements KernelStore {
     });
   }
 
-  /** 僅在尚無任何版本紀錄時以原子交易建立 v0 種子狀態 */
+  /** Atomically seeds v0 initial state only if no version records exist yet */
   ensureInitialVersion<TState>(domain: string, initialState: TState): number {
     return this.runAtomic(() => {
       const row = this.db
@@ -1442,7 +1443,7 @@ export class SqliteKernelStore implements KernelStore {
   saveAction(action: CrystallizedAction): void {
     const digest = computeCodeDigest(action.sourceCode);
     const signed: CrystallizedAction = { ...action, codeDigest: digest };
-    // 同時相容 action_id 主鍵與 UNIQUE(domain, tenant_id, name)，徹底杜絕跨進程或自癒升級時撞鍵崩潰
+    // Handle both action_id primary key and UNIQUE(domain, tenant_id, name) to avoid collisions on cross-process or self-heal upgrades
     this.runAtomic(() => {
       const existingByName = this.db
         .prepare(
@@ -1498,7 +1499,7 @@ export class SqliteKernelStore implements KernelStore {
       if (actualDigest !== row.code_digest || actualDigest !== action.codeDigest) {
         throw new ActionIntegrityError(row.action_id, row.name);
       }
-      // Tier-0 二進位產物（.wasm / .albc）與 Ed25519 分離簽章完整性驗證（防 1-bit 翻轉注入）
+      // Integrity verification for Tier-0 binary artifacts (.wasm / .albc) and detached Ed25519 signature (blocks 1-bit tampering)
       if (action.wasmBase64) {
         const wasmSha = createHash('sha256')
           .update(Buffer.from(action.wasmBase64, 'base64'))
@@ -1507,7 +1508,7 @@ export class SqliteKernelStore implements KernelStore {
           throw new ActionIntegrityError(
             row.action_id,
             row.name,
-            `已結晶 Action "${row.name}" 的 WASM 二進位雜湊驗簽失敗（疑似 1-bit 翻轉竄改）`,
+            `WASM binary digest verification failed for crystallized Action "${row.name}" (possible bit-flip tampering)`,
           );
         }
       }
@@ -1519,7 +1520,7 @@ export class SqliteKernelStore implements KernelStore {
           throw new ActionIntegrityError(
             row.action_id,
             row.name,
-            `已結晶 Action "${row.name}" 的 ALBC 位元組碼雜湊驗簽失敗（疑似竄改）`,
+            `ALBC bytecode digest verification failed for crystallized Action "${row.name}" (possible tampering)`,
           );
         }
       }
@@ -1529,7 +1530,7 @@ export class SqliteKernelStore implements KernelStore {
           throw new ActionIntegrityError(
             row.action_id,
             row.name,
-            `已結晶 Action "${row.name}" 的 Ed25519 數位簽章驗證失敗`,
+            `Ed25519 signature verification failed for crystallized Action "${row.name}"`,
           );
         }
       }
@@ -1711,7 +1712,7 @@ export class SqliteKernelStore implements KernelStore {
     toolName: string,
     matchValue?: string,
   ): OutboxEffectRecord[] {
-    // legacy_match 為「工具名 + 換行 + 內容雜湊」；\v 是換行的下一個字元，兩者之間即為該工具的所有紀錄
+    // legacy_match is "<toolName>\n<contentHash>"; \v is the next code point after \n, bounding all records for this tool
     const [from, to] = matchValue === undefined ? [`${toolName}\n`, `${toolName}\v`] : [matchValue, matchValue];
     const rows = this.db
       .prepare(
@@ -1898,7 +1899,7 @@ export class SqliteKernelStore implements KernelStore {
         throw new ToolIntegrityError(
           row.tool_id,
           row.name,
-          `唯讀工具 "${row.name}" (${row.tool_id}) 程式碼雜湊不符（預期 ${row.code_digest}，實際 ${recomputed}）`,
+          `Read-only tool "${row.name}" (${row.tool_id}) code digest mismatch (expected ${row.code_digest}, got ${recomputed})`,
         );
       }
       return parsed;
@@ -2126,7 +2127,7 @@ export class SqliteKernelStore implements KernelStore {
     return Number(row.seq ?? 0);
   }
 
-  /** 列出帳本中所有出現過的 domain（重用既有連線，避免請求期反覆開啟 SQLite Handle） */
+  /** Lists all domains present in the ledger (reuses existing connection to avoid repeatedly opening SQLite handles) */
   listDomains(): string[] {
     const seen = new Set<string>();
     for (const sql of [
@@ -2146,7 +2147,7 @@ export class SqliteKernelStore implements KernelStore {
     return Array.from(seen).sort();
   }
 
-  /** 檢視資料表欄位清單（供架構純淨度測試檢查） */
+  /** Inspects table column names (used by architecture purity tests) */
   getTableColumns(tableName: KernelTableName): string[] {
     const rows = this.db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
       name: string;

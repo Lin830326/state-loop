@@ -10,9 +10,11 @@ import {
 import type { ActorContext } from '../core/types.ts';
 
 // ============================================================================
-// StateKernel 內部交易持久化引擎（自 kernel.ts 拆出之高內聚模組）
-// 職責：於單一 SQLite BEGIN IMMEDIATE 原子交易內同步提交版本快照、交易紀錄、
-//       圍欄水位與 Outbox 副作用，並於 SqliteStateDriver 情境避免重複寫入版本。
+// StateKernel internal transaction persistence engine (extracted from kernel.ts)
+// Responsibilities: atomically commit version snapshots, transaction records,
+//                   fencing watermarks, and outbox effects inside a single SQLite
+//                   BEGIN IMMEDIATE transaction, avoiding duplicate version writes
+//                   when backed by SqliteStateDriver.
 // ============================================================================
 
 export interface AtomicCommitPersistInput<TState> {
@@ -36,7 +38,7 @@ export function persistCommittedTransactionAtomically<TState>(
     (input.driver as { storeBackedVersions?: boolean }).storeBackedVersions === true;
 
   runAtomic(() => {
-    // 交易紀錄先寫：不支援回滾的儲存在此失敗時，版本與水位尚未落地
+    // Persist transaction record first: if a non-rollback store fails here, version and watermark are not yet committed.
     input.persistTx(input.tx);
     if (!alreadyVersionedInStore) {
       const committedFull = input.driver.getVersionState(input.targetVersion);
@@ -50,49 +52,49 @@ export function persistCommittedTransactionAtomically<TState>(
 }
 
 // ============================================================================
-// 事務決策與 Outbox 租約的純判定規則
+// Pure decision rules for transactions and outbox leases
 // ============================================================================
 
 export type TxAction = 'approve' | 'reject' | 'advance' | 'rebase' | 'commit';
 
-/** 事務能否接受這個動作（唯一判定點）；可以時回傳 undefined */
+/** Single source of truth for whether a transaction can accept an action; returns undefined if allowed. */
 export function decisionRefusal(
   tx: KernelTransaction<unknown>,
   action: TxAction,
   principalKind?: ActorContext['principalKind'],
 ): { code: string; message: string } | undefined {
-  const verb = { approve: '核准', reject: '駁回', advance: '推進流程', rebase: 'Rebase', commit: 'Commit' }[action];
+  const verb = { approve: 'approve', reject: 'reject', advance: 'advance', rebase: 'rebase', commit: 'commit' }[action];
   if (tx.status !== 'staged') {
-    return { code: 'TX_NOT_STAGED', message: `事務 ${tx.txId} 目前狀態為 ${tx.status}，無法${verb}` };
+    return { code: 'TX_NOT_STAGED', message: `Transaction ${tx.txId} is in status ${tx.status} and cannot ${verb}` };
   }
   if (tx.commitClaim && tx.commitClaim.expiresAt > Date.now()) {
-    return { code: 'TX_COMMIT_IN_PROGRESS', message: `事務 ${tx.txId} 正在提交中，無法${verb}` };
+    return { code: 'TX_COMMIT_IN_PROGRESS', message: `Transaction ${tx.txId} has a commit in progress and cannot ${verb}` };
   }
   if (action === 'approve' && principalKind === 'agent') {
     return {
       code: 'E_AGENT_APPROVAL_FORBIDDEN',
-      message: `agent 主體不可核准事務 ${tx.txId}：請由人類（principalKind: 'human'）核准`,
+      message: `Agent principal cannot approve transaction ${tx.txId}: human approval (principalKind: 'human') is required`,
     };
   }
-  // 尚未提交前仍可駁回已核准的事務；重複核准則不可蓋掉原核准人
+  // An approved transaction may still be rejected before commit; duplicate approval must not overwrite the original approver.
   if (action === 'approve' && tx.approval) {
     return {
       code: 'TX_ALREADY_DECIDED',
-      message: `事務 ${tx.txId} 已由 ${tx.approval.approvedBy} 核准，無法再${verb}`,
+      message: `Transaction ${tx.txId} was already approved by ${tx.approval.approvedBy} and cannot ${verb} again`,
     };
   }
   return undefined;
 }
 
 export const commitOutcomeUnknown = (tx: KernelTransaction<unknown>, headVersion: number): string =>
-  `TX_COMMIT_OUTCOME_UNKNOWN: 事務 ${tx.txId} 曾開始提交但沒有留下結果，` +
+  `TX_COMMIT_OUTCOME_UNKNOWN: Transaction ${tx.txId} started committing without recording an outcome; ` +
   (headVersion === tx.baseVersion
-    ? `狀態目前仍是 v${headVersion}，但那次提交可能稍後才生效。請先向外部系統確認，再決定要不要重新提出`
-    : `狀態已由 v${tx.baseVersion} 前進到 v${headVersion}，可能已包含這筆變更。請核對目前狀態；若沒有包含，請重新提出一筆`);
+    ? `state is still at v${headVersion}, though the commit may take effect later. Verify with the external system before resubmitting`
+    : `state has advanced from v${tx.baseVersion} to v${headVersion} and may already include this change. Inspect current state before resubmitting`);
 
 const DECLARED_ENTITY = 'id:';
 
-/** 這位操作者讀寫的是哪一份資料；undefined 代表整個領域共用同一串版本號 */
+/** Identifies which entity this actor reads/writes; undefined means the entire domain shares one version sequence. */
 export function entityKeyFor(driver: StateDriver<unknown>, actor: ActorContext): string | undefined {
   const { entityId } = driver;
   if (typeof entityId === 'string') return undefined;
@@ -102,19 +104,19 @@ export function entityKeyFor(driver: StateDriver<unknown>, actor: ActorContext):
   } else if (
     (driver as { storeBackedVersions?: boolean }).storeBackedVersions === true ||
     driver instanceof InMemoryStateDriver ||
-    // getVersionState 只認版本號：查得到就代表整個領域只有一串版本
+    // getVersionState only takes a version number: a hit means the domain has a single version stream.
     driver.getVersionState(driver.getCurrentVersion()) !== undefined
   ) {
     return undefined;
   }
-  // 先轉成 JSON：遠端收到的 actor 也是這個樣子
+  // Round-trip through JSON to match how the remote side receives actor.rlsScope.
   return `scope:${computeCanonicalDigest(JSON.parse(JSON.stringify(actor.rlsScope ?? {})))}`;
 }
 
 /**
- * 要還原的版本範圍（target, current] 內，找出無法判斷是否屬於這份資料的交易：
- * 0.10.0 以前的紀錄，或以不同 rlsScope 寫入而宿主沒有設定 entityId。
- * 該版本已有自己的紀錄時不算；雙方都有宿主給的代號且不同時，確定是別份資料。
+ * Within the rollback range (target, current], find any transaction whose ownership of this entity is ambiguous:
+ * pre-0.10.0 records, or writes under a different rlsScope when the host did not configure entityId.
+ * Versions that already have a record for this entity are skipped; distinct host-declared entity IDs are known to belong to another entity.
  */
 export function findUnclearRollbackTx(
   txs: readonly KernelTransaction<unknown>[],
@@ -138,7 +140,7 @@ export function findUnclearRollbackTx(
   );
 }
 
-/** 讀取當下的決策相關欄位指紋；寫回前比對，避免蓋掉併發的決策 */
+/** Fingerprint of decision-relevant fields; compared before write-back to prevent overwriting concurrent decisions. */
 export function txRevision(tx: KernelTransaction<unknown>): string {
   return JSON.stringify([
     tx.status,
@@ -150,7 +152,7 @@ export function txRevision(tx: KernelTransaction<unknown>): string {
   ]);
 }
 
-/** 同一筆正向副作用（事務 + 副作用名稱）的補償紀錄，不論冪等鍵是新舊哪種格式 */
+/** Compensation records for a forward effect (txId + effectName), regardless of legacy or current idempotency key format. */
 export function compensationsOf(
   effects: OutboxEffectRecord[],
   of: Pick<OutboxEffectRecord, 'txId' | 'effectName'>,
@@ -159,10 +161,10 @@ export function compensationsOf(
 }
 
 export const DISPATCH_LEASE_EXPIRED = 'E_DISPATCH_LEASE_EXPIRED';
-/** 0.9.x 的派發中紀錄沒有租約：超過此時間才視為中斷 */
+/** Legacy 0.9.x dispatching records have no lease; consider abandoned only after this grace period. */
 const LEGACY_DISPATCH_GRACE_MS = 5 * 60_000;
 
-/** 只認 StateKernel 自己派發的紀錄；ToolFirewall 的租約由它自己處理 */
+/** Only recognizes records dispatched by StateKernel itself; ToolFirewall manages its own leases. */
 export function isAbandonedDispatch(e: OutboxEffectRecord, now: number): boolean {
   if (e.status !== 'dispatching') return false;
   if (e.leaseExpiresAt !== undefined) {
@@ -173,13 +175,13 @@ export function isAbandonedDispatch(e: OutboxEffectRecord, now: number): boolean
   return kernelKey && Date.parse(e.updatedAt) + LEGACY_DISPATCH_GRACE_MS <= now;
 }
 
-/** 長時間工作期間定期續租；renew 回傳 false 代表已失去租約。回傳停止函式 */
+/** Periodically renews a lease during long-running work; renew returning false signals lease loss. Returns a stop function. */
 export function keepRenewing(renew: () => boolean, leaseMs: number): () => void {
   const timer = setInterval(() => {
     try {
       if (!renew()) clearInterval(timer);
     } catch {
-      // 資料庫暫時忙碌：下一輪再續；一直續不到就讓租約自然到期
+      // Database temporarily busy: retry next tick; if renewal keeps failing, let the lease expire naturally.
     }
   }, Math.floor(leaseMs / 3));
   timer.unref();

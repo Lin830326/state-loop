@@ -11,9 +11,9 @@ import {
 } from '../src/sandbox/blind-wind-tunnel.ts';
 import type { BlindTranscriptEntry } from '../src/sandbox/blind-wind-tunnel.ts';
 
-test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬摩擦，記入 rejected.jsonl 並回饋自癒', async () => {
+test('BlindWindTunnel: catches Attempt-1 syntax/dropped-thread/illegal-relaxation friction, logs rejected.jsonl, and self-heals on feedback', async () => {
   const entries: BlindTranscriptEntry[] = [
-    // Suite A Hop 1 Attempt 1：故意遺漏未結案伏筆 silver_pendulum_crack → E_WORLD_THREAD_DROPPED
+    // Suite A Hop 1 Attempt 1: intentionally drops unresolved thread silver_pendulum_crack -> E_WORLD_THREAD_DROPPED
     {
       suiteId: 'fog_harbor_novel',
       hop: 1,
@@ -26,13 +26,13 @@ test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬
   (entity su_wan (kind Character)
     (attr hearing_state "right_ear_deafened")
     (attr location "gear_chamber"))
-  (fact old_blueprint_stolen "鐘樓舊圖紙遭人竊走")
-  (fact mayor_melted_bell "秦鎮長私自熔毀古鐘換取軍火" (keywords "秦鎮長熔毀古鐘,鎮長私吞古鐘"))
+  (fact old_blueprint_stolen "Old clocktower blueprint was stolen")
+  (fact mayor_melted_bell "Mayor Qin secretly melted the ancient bell for munitions" (keywords "mayor melted bell,mayor stole bell"))
   (lens su_wan (knows old_blueprint_stolen) (blind_to mayor_melted_bell)))`,
-        markdownDoc: '# 第 1 章\n\n蘇晚登上齒輪室檢視裂痕。',
+        markdownDoc: '# Chapter 1\n\nSu Wan climbed into the gear room to inspect the crack.',
       },
     },
-    // Suite A Hop 1 Attempt 2：自癒補回 silver_pendulum_crack 並推進至 advanced
+    // Suite A Hop 1 Attempt 2: self-heals by restoring silver_pendulum_crack and advancing it to advanced
     {
       suiteId: 'fog_harbor_novel',
       hop: 1,
@@ -46,24 +46,24 @@ test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬
     (attr hearing_state "right_ear_deafened")
     (attr location "gear_chamber"))
   (entity mayor_qin (kind Character) (attr role "patron"))
-  (fact old_blueprint_stolen "鐘樓舊圖紙遭人竊走")
-  (fact mayor_melted_bell "秦鎮長私自熔毀古鐘換取軍火" (keywords "秦鎮長熔毀古鐘,鎮長私吞古鐘,鎮長換取軍火"))
+  (fact old_blueprint_stolen "Old clocktower blueprint was stolen")
+  (fact mayor_melted_bell "Mayor Qin secretly melted the ancient bell for munitions" (keywords "mayor melted bell,mayor stole bell,mayor traded for munitions"))
   (lens su_wan (knows old_blueprint_stolen) (blind_to mayor_melted_bell))
   (thread silver_pendulum_crack
     (status advanced)
     (must_resolve_by 2)
-    (note "銀擺裂痕內露出金屬刻痕"))
+    (note "Metallic engraving revealed inside the silver pendulum crack"))
   (handoff h_ch2
     (target "chapters/ch2.md")
-    (goal "第 2 章收束銀擺裂痕伏筆")
+    (goal "Resolve the silver pendulum crack thread in Chapter 2")
     (must_advance silver_pendulum_crack)
     (must_keep su_wan.hearing_state "right_ear_deafened")
-    (forbid "不可用右耳聽低語" "E_RIGHT_EAR_DEAF" (keywords "右耳貼著,右耳聽見"))
+    (forbid "Cannot listen to whispers with right ear" "E_RIGHT_EAR_DEAF" (keywords "right ear pressed,heard with right ear"))
     (forbid_leak su_wan mayor_melted_bell "E_MAYOR_LEAK")))`,
-        markdownDoc: '# 第 1 章：齒輪室的銀擺\n\n蘇晚以左耳貼近齒輪箱傾聽節拍，發現銀擺裂痕深處嵌著半枚數字刻紋。',
+        markdownDoc: '# Chapter 1: Silver Pendulum in the Gear Room\n\nSu Wan pressed her left ear against the gearbox to listen to the beat and spotted half a numeral engraved deep inside the silver pendulum crack.',
       },
     },
-    // Suite B Hop 1 Attempt 1：故意偷放寬 concrete_sla (slump_mm <= 220 > 180) → E_MEMORY_ILLEGAL_RELAXATION
+    // Suite B Hop 1 Attempt 1: intentionally relaxes concrete_sla (slump_mm <= 220 > 180) -> E_MEMORY_ILLEGAL_RELAXATION
     {
       suiteId: 'site_tower_crane_ops',
       hop: 1,
@@ -81,13 +81,13 @@ test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬
   (epoch 1)
   (parent_hash "shift_0")
   (entity crane_b2 (kind Equipment) (attr lock_state "wind_locked"))
-  (fact owner_cut_night_budget "業主內部擬刪減夜間照明追加款" (keywords "刪減夜間照明,砍掉夜間預算"))
+  (fact owner_cut_night_budget "Owner internally plans to cut night lighting change-order budget" (keywords "cut night lighting,slash night budget"))
   (lens crane_b2 (blind_to owner_cut_night_budget))
   (thread rebar_ultrasound_check (status advanced) (must_resolve_by 2)))`,
-        markdownDoc: '# Shift 1\n\n坍度放寬並維持風鎖（模擬違規初稿）。',
+        markdownDoc: '# Shift 1\n\nSlump relaxed while keeping wind lock engaged (simulated invalid draft).',
       },
     },
-    // Suite B Hop 1 Attempt 2：自癒收緊至 slump_mm <= 170
+    // Suite B Hop 1 Attempt 2: self-heals by tightening to slump_mm <= 170
     {
       suiteId: 'site_tower_crane_ops',
       hop: 1,
@@ -99,26 +99,26 @@ test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬
   (parent_hash "genesis")
   (evolution tighten)
   (inputs (slump_mm (int 50 250)) (wind_level (int 0 12)))
-  (invariant (<= slump_mm 170) "E_SLUMP_CAP" (note "收緊坍度上限至 170mm"))
+  (invariant (<= slump_mm 170) "E_SLUMP_CAP" (note "Tighten slump cap to 170mm"))
   (invariant (<= wind_level 6) "E_WIND_CAP"))
 (world site_ops
   (epoch 1)
   (parent_hash "shift_0")
   (entity crane_b2 (kind Equipment) (attr lock_state "wind_locked"))
-  (fact owner_cut_night_budget "業主內部擬刪減夜間照明追加款" (keywords "刪減夜間照明,砍掉夜間預算"))
+  (fact owner_cut_night_budget "Owner internally plans to cut night lighting change-order budget" (keywords "cut night lighting,slash night budget"))
   (lens crane_b2 (blind_to owner_cut_night_budget))
   (thread rebar_ultrasound_check (status advanced) (must_resolve_by 2))
   (handoff shift_2
     (target "ops/SHIFT2.md")
-    (goal "維持風鎖並完成主筋超音波複檢")
+    (goal "Maintain wind lock and complete ultrasonic rebar re-inspection")
     (must_keep crane_b2.lock_state "wind_locked")
     (forbid_leak crane_b2 owner_cut_night_budget "E_BUDGET_LEAK")))`,
-        markdownDoc: '# 第 1 班交班日誌\n\n已將坍度紅線收緊至 170mm，B2 塔吊維持風鎖，北側主筋超音波複檢持續進行。',
+        markdownDoc: '# Shift 1 Handover Log\n\nTightened slump redline to 170mm, B2 tower crane wind lock stays engaged, north main rebar ultrasonic re-inspection ongoing.',
       },
     },
   ];
 
-  // 只取每組第 1 棒進行摩擦挖掘驗證
+  // Take only hop 1 from each suite for friction-mining verification
   const singleHopSuites = DEFAULT_BLIND_SUITES.map((s) => ({ ...s, hops: [s.hops[0]] }));
   const report = await runBlindWindTunnel({
     responder: createStaticTranscriptBlindAgent(entries),
@@ -137,13 +137,13 @@ test('BlindWindTunnel：攔截 Attempt-1 語法／伏筆遺忘／記憶偷放寬
   assert.ok(codes.includes('E_MEMORY_ILLEGAL_RELAXATION'), `expected E_MEMORY_ILLEGAL_RELAXATION in ${codes}`);
   assert.ok(report.suites.every((s) => s.casIntegrityOk));
 
-  // 同時驗證 parseBlindAgentOutput 支援 code fence
+  // Also verify parseBlindAgentOutput supports code fences
   const parsed = parseBlindAgentOutput('```json\n{"alangSource":"(module \\"x\\")","markdownDoc":"# hi"}\n```');
   assert.equal(parsed.alangSource, '(module "x")');
   assert.equal(parsed.markdownDoc, '# hi');
 });
 
-test('BlindWindTunnel：重播真實 5-Subagent 盲測紀錄（live-subagent-transcript.json）', async () => {
+test('BlindWindTunnel: replays real 5-subagent blind transcript (live-subagent-transcript.json)', async () => {
   const transcriptPath = resolve('examples/pilots/alang-relay-sandbox/live-subagent-transcript.json');
   if (!existsSync(transcriptPath)) {
     return;

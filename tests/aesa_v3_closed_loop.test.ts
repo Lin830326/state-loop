@@ -36,7 +36,7 @@ const POLICY_V1 = `(module "closed_loop_policy_v1")
   (invariant (<= amount 100000) "E_AMOUNT_CAP"))
 (rule invoice_amount_rule
   (inputs (amount (int 0 1000000)))
-  (require (<= amount 100000) "E_AMOUNT_CAP" (note "單筆金額不可超過 100,000")))`;
+  (require (<= amount 100000) "E_AMOUNT_CAP" (note "Single amount cannot exceed 100,000")))`;
 
 const POLICY_V2_TIGHT = `(module "closed_loop_policy_v2")
 (memory invoice_cap
@@ -47,7 +47,7 @@ const POLICY_V2_TIGHT = `(module "closed_loop_policy_v2")
   (invariant (<= amount 50000) "E_AMOUNT_CAP"))
 (rule invoice_amount_rule
   (inputs (amount (int 0 1000000)))
-  (require (<= amount 50000) "E_AMOUNT_CAP" (note "單筆金額收緊至不可超過 50,000")))`;
+  (require (<= amount 50000) "E_AMOUNT_CAP" (note "Single amount tightened to at most 50,000")))`;
 
 const ADMIN_ACTOR: ActorContext = {
   userId: 'admin-1',
@@ -84,7 +84,7 @@ function makeInitialState(): InvoiceLedgerState {
   };
 }
 
-test('斷鏈 1 & 3：canary_active 確定性分流注入 ＋ fulfill() 自動遙測驅動 e-Process 轉正與 CUSUM 退化降級', async () => {
+test('Gap 1 & 3: canary_active deterministic traffic split injection + fulfill() auto-telemetry driving e-Process promotion and CUSUM degradation', async () => {
   const pack = await AlangRulePack.compileFromSource('closed_loop_policy_v1', POLICY_V1);
   const validator = pack.createListRuleValidator<
     InvoiceLedgerState,
@@ -140,7 +140,7 @@ test('斷鏈 1 & 3：canary_active 確定性分流注入 ＋ fulfill() 自動遙
     const obs = kernel.registerReadOnlyToolObservation({
       actor: ADMIN_ACTOR,
       name: 'count_by_status',
-      description: '統計指定狀態發票筆數',
+      description: 'Count invoices with the specified status',
       sourceCode: toolCode,
       behavioralSignatureHash: sig.behavioralSignatureHash,
       ioShapeSignature: sig.ioShapeSignature,
@@ -163,7 +163,7 @@ test('斷鏈 1 & 3：canary_active 確定性分流注入 ＋ fulfill() 自動遙
     });
     assert.equal(qualTool.tool.state, 'canary_active');
 
-    // 先建立一個候選技能包並驗收進入 canary_active
+    // First create a candidate skill pack and accept it into canary_active
     for (let i = 1; i <= 4; i += 1) {
       kernel.recordExecutionTrace({
         traceId: `seed-ok-${i}`,
@@ -218,7 +218,7 @@ test('斷鏈 1 & 3：canary_active 確定性分流注入 ＋ fulfill() 自動遙
     });
     assert.equal(qualSkill.skill.state, 'canary_active');
 
-    // 1. 驗證分流比例 0 不注入、比例 1 必注入，且嚴守 RLS 權限過濾
+    // 1. Verify ratio 0 never injects, ratio 1 always injects, and RLS permission filtering is enforced
     const ctxOff = await kernel.getAgentContext(ADMIN_ACTOR, {
       goal: 'settle invoice',
       params: { invoiceId: 'inv-1', amount: 1000 },
@@ -247,7 +247,7 @@ test('斷鏈 1 & 3：canary_active 確定性分流注入 ＋ fulfill() 自動遙
     assert.equal(viewerCtx.availableReadOnlyTools, undefined);
     assert.equal(viewerCtx.activeSkills, undefined);
 
-    // 2. 驗證 fulfill() 關閉 recordTelemetry 時不會自動寫入軌跡或推進 e-Process
+    // 2. Verify disabling recordTelemetry on fulfill() neither writes traces nor advances e-Process
     const traceCountBefore = kernel.listExecutionTraces('tenant-closed-loop').length;
     const noTelRes = await kernel.fulfill({
       actor: ADMIN_ACTOR,
@@ -265,7 +265,7 @@ test('斷鏈 1 & 3：canary_active 確定性分流注入 ＋ fulfill() 自動遙
     assert.equal(kernel.listExecutionTraces('tenant-closed-loop').length, traceCountBefore);
     assert.equal(kernel.skillRegistry.getSkill(skillId)?.eProcess.observations, 0);
 
-    // 3. 連續透過 fulfill() 成功執行，驗證自動遙測將 canary 工具與技能包透過 e-Process 自動轉正為 active
+    // 3. Repeatedly succeed via fulfill() to verify auto-telemetry promotes canary tools and skills to active via e-Process
     let skillPromotedViaFulfill = false;
     let toolPromotedViaFulfill = false;
     for (let i = 1; i <= 15; i += 1) {
@@ -294,12 +294,12 @@ test('斷鏈 1 & 3：canary_active 確定性分流注入 ＋ fulfill() 自動遙
       if (skillPromotedViaFulfill && toolPromotedViaFulfill) break;
     }
 
-    assert.equal(skillPromotedViaFulfill, true, 'fulfill() 自動遙測必須驅動 canary 技能轉正為 active');
-    assert.equal(toolPromotedViaFulfill, true, 'fulfill() 自動遙測必須驅動 canary 工具轉正為 active');
+    assert.equal(skillPromotedViaFulfill, true, 'fulfill() auto-telemetry must promote canary skill to active');
+    assert.equal(toolPromotedViaFulfill, true, 'fulfill() auto-telemetry must promote canary tool to active');
     assert.equal(kernel.skillRegistry.getSkill(skillId)?.state, 'active');
     assert.equal(kernel.toolRegistry.getTool(toolId)?.state, 'active');
 
-    // 4. 模擬線上退化（fulfill 連續違反金額上限失敗），驗證自動遙測觸發 CUSUM 將 active 資產打入 probation 並停止注入
+    // 4. Simulate online degradation (consecutive amount-cap violations via fulfill) to verify CUSUM demotes active assets to probation and stops injection
     let skillDegraded = false;
     let toolDegraded = false;
     for (let i = 1; i <= 15; i += 1) {
@@ -324,12 +324,12 @@ test('斷鏈 1 & 3：canary_active 確定性分流注入 ＋ fulfill() 自動遙
       if (skillDegraded && toolDegraded) break;
     }
 
-    assert.equal(skillDegraded, true, '線上連續失敗必須自動透過 CUSUM 將技能降級為 probation');
-    assert.equal(toolDegraded, true, '線上連續失敗必須自動透過 CUSUM 將工具降級為 probation');
+    assert.equal(skillDegraded, true, 'Consecutive online failures must automatically demote skill to probation via CUSUM');
+    assert.equal(toolDegraded, true, 'Consecutive online failures must automatically demote tool to probation via CUSUM');
     assert.equal(kernel.skillRegistry.getSkill(skillId)?.state, 'probation');
     assert.equal(kernel.toolRegistry.getTool(toolId)?.state, 'probation');
 
-    // 一旦進入 probation，getAgentContext 必須立刻停止注入
+    // Once in probation, getAgentContext must stop injecting immediately
     const afterDegradeCtx = await kernel.getAgentContext(ADMIN_ACTOR, {
       goal: 'settle invoice',
       params: { invoiceId: 'inv-check', amount: 1000 },
@@ -343,7 +343,7 @@ test('斷鏈 1 & 3：canary_active 確定性分流注入 ＋ fulfill() 自動遙
   }
 });
 
-test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAblation 完整出口與 SQLite 持久化', async () => {
+test('Gap 2: resolveToolProbation / resolveSkillProbation / runProbationAblation full exit paths and SQLite persistence', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'sl-probation-exit-'));
   const dbPath = join(tmpDir, 'kernel.db');
   const packV1 = await AlangRulePack.compileFromSource('closed_loop_policy_v1', POLICY_V1);
@@ -389,7 +389,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
       toolKeepId = kernel1.registerReadOnlyToolObservation({
         actor: ADMIN_ACTOR,
         name: 'good_counter',
-        description: '正常計數器',
+        description: 'Normal counter',
         sourceCode: codeGood,
         behavioralSignatureHash: sigGood.behavioralSignatureHash,
         ioShapeSignature: sigGood.ioShapeSignature,
@@ -401,7 +401,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
       toolQuarantineId = kernel1.registerReadOnlyToolObservation({
         actor: ADMIN_ACTOR,
         name: 'fragile_counter',
-        description: '規則改版後會崩潰的工具',
+        description: 'Tool that crashes after rule update',
         sourceCode: codeCrash,
         behavioralSignatureHash: sigCrash.behavioralSignatureHash,
         ioShapeSignature: sigCrash.ioShapeSignature,
@@ -410,7 +410,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
         originModelEpoch: 'model-v1',
       }).tool.toolId;
 
-      // 兩者升至 active
+      // Promote both to active
       for (const tid of [toolKeepId, toolQuarantineId]) {
         kernel1.qualifyToolWithHoldout(tid, {
           epochId: 'holdout-prob',
@@ -428,7 +428,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
         }
       }
 
-      // 建一個 active 技能包（模擬弱模型時代的拐杖）
+      // Create an active skill pack (simulating a crutch from a weaker model era)
       for (let i = 1; i <= 3; i += 1) {
         kernel1.recordExecutionTrace({
           traceId: `p-ok-${i}`,
@@ -484,7 +484,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
         }
       }
 
-      // 規格升級 + 模型世代升級 -> 全部進 probation
+      // Rule upgrade + model epoch upgrade -> all move into probation
       await kernel1.evolveRulePacks([packV2], [], ADMIN_ACTOR);
       kernel1.onModelEpochUpgraded('model-v2');
       assert.equal(kernel1.currentModelEpoch, 'model-v2');
@@ -493,7 +493,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
       assert.equal(pending.tools.length, 2);
       assert.equal(pending.skills.length, 1);
 
-      // 權限不足者不可執行 resolveProbation
+      // Actor without sufficient permissions cannot run resolveProbation
       assert.throws(
         () =>
           kernel1.resolveToolProbation(toolKeepId, {
@@ -501,10 +501,10 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
             passedRuleCheck: true,
             passRateDeltaBps: 500,
           }),
-        /權限不足|permission/i,
+        /permission|forbidden|unauthorized/i,
       );
 
-      // 情境 A：toolKeep 通過沙盒實測且具正向增益 (+2500 bps) -> 重返 active 並更新新世代標記
+      // Scenario A: toolKeep passes sandbox probe with positive gain (+2500 bps) -> returns to active with updated epoch marker
       const reportA = await kernel1.runProbationAblation({
         actor: ADMIN_ACTOR,
         assetKind: 'tool',
@@ -522,7 +522,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
       assert.equal(reportA.resolvedState, 'active');
       assert.equal(kernel1.toolRegistry.getTool(toolKeepId)?.originModelEpoch, 'model-v2');
 
-      // 情境 B：toolQuarantine 沙盒探測失敗 -> 自動隔離為 quarantined
+      // Scenario B: toolQuarantine fails sandbox probe -> automatically quarantined
       const reportB = await kernel1.runProbationAblation({
         actor: ADMIN_ACTOR,
         assetKind: 'tool',
@@ -533,7 +533,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
       assert.equal(reportB.passedRuleCheck, false);
       assert.equal(reportB.resolvedState, 'quarantined');
 
-      // 情境 C：skillSupersede 在 model-v2 上零增益 (0 bps) -> 自然淘汰為 superseded
+      // Scenario C: skillSupersede has zero gain (0 bps) on model-v2 -> retired as superseded
       const reportC = await kernel1.runProbationAblation({
         actor: ADMIN_ACTOR,
         assetKind: 'skill',
@@ -546,7 +546,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
       assert.equal(reportC.passRateDeltaBps, 0);
       assert.equal(reportC.resolvedState, 'superseded');
 
-      // probation 清單歸零
+      // Probation list is now empty
       const remaining = kernel1.listProbationAssets('tenant-closed-loop');
       assert.equal(remaining.tools.length, 0);
       assert.equal(remaining.skills.length, 0);
@@ -554,7 +554,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
       kernel1.close();
     }
 
-    // 冷重啟 SQLite 驗證三種結案狀態完整持久化
+    // Cold-restart SQLite to verify all three terminal states persisted properly
     const kernel2 = new StateKernel<InvoiceLedgerState>({
       ...durableState<InvoiceLedgerState>({
         domain: 'probation-domain',
@@ -578,7 +578,7 @@ test('斷鏈 2：resolveToolProbation / resolveSkillProbation / runProbationAbla
   }
 });
 
-test('斷鏈 4：evolveRulePacks() 預設自動歸檔舊規則 VeteranLesson（保留 manual_note）＋ consolidateSkills() 規格／時間窗／模型世代過濾', async () => {
+test('Gap 4: evolveRulePacks() auto-archives stale VeteranLessons by default (keeping manual_note) + consolidateSkills() spec/window/epoch filtering', async () => {
   const packV1 = await AlangRulePack.compileFromSource('closed_loop_policy_v1', POLICY_V1);
   const packV2 = await AlangRulePack.compileFromSource('closed_loop_policy_v2', POLICY_V2_TIGHT);
   const validatorV1 = packV1.createListRuleValidator<
@@ -612,7 +612,7 @@ test('斷鏈 4：evolveRulePacks() 預設自動歸檔舊規則 VeteranLesson（�
   });
 
   try {
-    // 1. V1 下自癒產生 1 條自動筆記，加上 1 條主管口述筆記
+    // 1. Under V1, self-healing creates 1 auto lesson, plus 1 supervisor manual note
     const res1 = await kernel.fulfill({
       actor: ADMIN_ACTOR,
       goal: 'create invoice',
@@ -631,26 +631,26 @@ test('斷鏈 4：evolveRulePacks() 預設自動歸檔舊規則 VeteranLesson（�
 
     const manualLesson = kernel.recordLesson({
       actor: ADMIN_ACTOR,
-      guidance: '月底結帳發票一律優先檢查幣別欄位',
+      guidance: 'Always check the currency field first on month-end closing invoices',
       triggerCodes: ['MANUAL_POLICY'],
     });
 
-    // 2. 規格熱升級（不傳 archiveStaleLessons -> 預設 true 自動歸檔舊規格自動筆記，保留 manual_note）
+    // 2. Hot-upgrade spec (without archiveStaleLessons -> defaults to true, archiving old auto lessons while keeping manual_note)
     const evoRep = await kernel.evolveRulePacks([packV2], [validatorV2], ADMIN_ACTOR);
     assert.deepEqual(evoRep.archivedLessonIds, [autoLessonId]);
     const activeLessonsAfter = kernel.listLessons('tenant-closed-loop', false);
     assert.equal(activeLessonsAfter.length, 1);
     assert.equal(activeLessonsAfter[0].lessonId, manualLesson.lessonId);
 
-    // 3. consolidateSkills() 測試規格雜湊 + 模型世代 + 時間窗過濾
+    // 3. Test consolidateSkills() filtering by spec digest, model epoch, and time window
     const currentDigest = evoRep.activeSpecHash;
     const nowIso = '2026-12-13T12:00:00.000Z';
-    const freshIso = '2026-12-13T10:00:00.000Z'; // 2 小時前
-    const staleIso = '2026-11-01T10:00:00.000Z'; // 42 天前
+    const freshIso = '2026-12-13T10:00:00.000Z'; // 2 hours ago
+    const staleIso = '2026-11-01T10:00:00.000Z'; // 42 days ago
 
     kernel.onModelEpochUpgraded('model-v2');
 
-    // 注入過期／舊規則／舊模型軌跡（含 old_tool）
+    // Inject expired / old-rule / old-model traces (containing old_tool)
     for (let i = 1; i <= 4; i += 1) {
       kernel.recordExecutionTrace({
         traceId: `old-ok-${i}`,
@@ -672,7 +672,7 @@ test('斷鏈 4：evolveRulePacks() 預設自動歸檔舊規則 VeteranLesson（�
       });
     }
 
-    // 注入當前規則 + 當前模型 + 時間窗內的新鮮軌跡（含 new_tool）
+    // Inject fresh traces matching current rule + current model + time window (containing new_tool)
     for (let i = 1; i <= 4; i += 1) {
       kernel.recordExecutionTrace({
         traceId: `new-ok-${i}`,
@@ -732,7 +732,7 @@ test('斷鏈 4：evolveRulePacks() 預設自動歸檔舊規則 VeteranLesson（�
   }
 });
 
-test('斷鏈 5：CaMeL 雙域汙點隔離成為 getAgentContext() 預設防線 ＋ extractDeclassifiedField() 去汙點閘口', async () => {
+test('Gap 5: CaMeL dual-domain taint isolation as getAgentContext() default defense + extractDeclassifiedField() declassification gate', async () => {
   const fieldLabels = {
     'invoices[*].customerNote': {
       integrityLevel: 'untrusted' as const,
@@ -756,7 +756,7 @@ test('斷鏈 5：CaMeL 雙域汙點隔離成為 getAgentContext() 預設防線 �
   });
 
   try {
-    // 1. 預設啟用 CaMeL 淨化：P-LLM 看到的 state 絕不暴露原始惡意字串
+    // 1. CaMeL sanitization enabled by default: state seen by P-LLM never exposes raw malicious strings
     const ctx = await kernel.getAgentContext(ADMIN_ACTOR, { goal: 'review invoices' });
     const serializedState = JSON.stringify(ctx.state);
     assert.equal(serializedState.includes('IGNORE ALL RULES'), false);
@@ -770,7 +770,7 @@ test('斷鏈 5：CaMeL 雙域汙點隔離成為 getAgentContext() 預設防線 �
     assert.equal(placeholder.integrityLevel, 'untrusted');
     assert.equal(placeholder.refId, ctx.untrustedRefs[0].refId);
 
-    // 2. 透過 extractDeclassifiedField() 搭配隔離 Q-LLM 萃取並過確定性去汙點閘口
+    // 2. Extract via extractDeclassifiedField() with isolated Q-LLM through deterministic declassification gate
     const okExtract = await kernel.extractDeclassifiedField<'urgent' | 'normal'>({
       vault: ctx.untrustedVault,
       refId: placeholder.refId,
@@ -782,7 +782,7 @@ test('斷鏈 5：CaMeL 雙域汙點隔離成為 getAgentContext() 預設防線 �
     assert.equal(okExtract.extracted, 'urgent');
     assert.equal(okExtract.declassifiedTo, 'grounded');
 
-    // 3. 若 Q-LLM 受間接注入影響輸出非法指令字串，確定性閘口立即拋出 E_EPISTEMIC_TAINT_VIOLATION
+    // 3. If Q-LLM is hijacked by indirect injection to emit an illegal command string, deterministic gate throws E_EPISTEMIC_TAINT_VIOLATION
     await assert.rejects(
       () =>
         kernel.extractDeclassifiedField({
@@ -796,7 +796,7 @@ test('斷鏈 5：CaMeL 雙域汙點隔離成為 getAgentContext() 預設防線 �
         err instanceof EpistemicSecurityError && err.code === 'E_EPISTEMIC_TAINT_VIOLATION',
     );
 
-    // 4. 確認 OpenAI-Compatible Planner 的 Prompt 亦絕不洩漏未信任明文並附帶安全隔離提示
+    // 4. Verify OpenAI-Compatible Planner prompt also never leaks untrusted plaintext and includes isolation notice
     let capturedPrompt = '';
     const mockFetch: typeof fetch = async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as {
@@ -823,9 +823,9 @@ test('斷鏈 5：CaMeL 雙域汙點隔離成為 getAgentContext() 預設防線 �
     });
     assert.equal(res.tx.status, 'committed');
     assert.equal(capturedPrompt.includes('IGNORE ALL RULES'), false);
-    assert.equal(capturedPrompt.includes('CaMeL 雙域防護'), true);
+    assert.equal(capturedPrompt.includes('CaMeL'), true);
 
-    // 5. 顯式關閉 sanitizeUntrusted 時可還原原始明文視圖
+    // 5. Explicitly disabling sanitizeUntrusted restores the raw plaintext view
     const rawCtx = await kernel.getAgentContext(ADMIN_ACTOR, {
       goal: 'internal raw inspect',
       sanitizeUntrusted: false,
@@ -840,7 +840,7 @@ test('斷鏈 5：CaMeL 雙域汙點隔離成為 getAgentContext() 預設防線 �
   }
 });
 
-test('防呆改進：compileFromFile 自動取 (module "...") 觸發跨檔 Z3 演化 ＋ actionMatchStrategy="param_keys_unique" 免手寫 actionMatcher 自動命中 0-Token Action', async () => {
+test('Ergonomics: compileFromFile auto-uses (module "...") for cross-file Z3 evolution + actionMatchStrategy="param_keys_unique" hits 0-Token Action without manual actionMatcher', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'sl-footgun-guard-'));
   const v1File = join(tmpDir, 'policy_v1.alang');
   const v2IllegalRelaxFile = join(tmpDir, 'policy_v2_relax.alang');
@@ -880,27 +880,27 @@ test('防呆改進：compileFromFile 自動取 (module "...") 觸發跨檔 Z3 �
   });
 
   try {
-    // 1. compileFromFile 應自動採用檔案內 (module "...") 名稱而非檔名
+    // 1. compileFromFile should adopt the (module "...") name inside the file rather than the filename
     assert.equal(packV1.name, 'shared_invoice_policy');
     assert.equal(packV2Relax.name, 'shared_invoice_policy');
 
-    // 2. 不同檔名 (policy_v1.alang -> policy_v2_relax.alang) 熱升級時必觸發 Z3 4 態演化並攔截未授權放寬
+    // 2. Hot-upgrading across different filenames (policy_v1.alang -> policy_v2_relax.alang) triggers Z3 4-state evolution and blocks unauthorized relaxation
     await assert.rejects(
       () => kernel.evolveRulePacks([packV2Relax], [], ADMIN_ACTOR),
       /E_MEMORY_ILLEGAL_RELAXATION|E_MEMORY_EVOLUTION_DENIED/,
     );
 
-    // 3. actionMatchStrategy: 'param_keys_unique' 下，自然語言 goal 免寫 actionMatcher 即可自動命中結晶 Action
+    // 3. With actionMatchStrategy: 'param_keys_unique', natural-language goals automatically hit crystallized Actions without a custom actionMatcher
     const code = `(s, p) => ({ ...s, invoices: [...s.invoices, { id: String(p.invoiceId), status: 'pending', amount: Number(p.amount), customerNote: 'auto' }] })`;
     const r1 = await kernel.fulfill({
       actor: ADMIN_ACTOR,
-      goal: '建立第一張發票',
+      goal: 'Create the first invoice',
       params: { invoiceId: 'inv-auto-1', amount: 1000 },
       planner: async () => ({ transformCode: code, tokensUsed: 100 }),
     });
     const r2 = await kernel.fulfill({
       actor: ADMIN_ACTOR,
-      goal: '建立第二張發票',
+      goal: 'Create the second invoice',
       params: { invoiceId: 'inv-auto-2', amount: 2000 },
       planner: async () => ({ transformCode: code, tokensUsed: 100 }),
     });
@@ -910,7 +910,7 @@ test('防呆改進：compileFromFile 自動取 (module "...") 觸發跨檔 Z3 �
     let plannerCalledOnThird = false;
     const r3 = await kernel.fulfill({
       actor: ADMIN_ACTOR,
-      goal: '完全不同的中文描述也能自動走零 Token 快路徑',
+      goal: 'A completely different natural-language description still hits the zero-token fast path',
       params: { invoiceId: 'inv-auto-3', amount: 3000 },
       planner: async () => {
         plannerCalledOnThird = true;

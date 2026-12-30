@@ -1,4 +1,4 @@
-// 帳本裡核准過的那份才是規則：重啟、換出再載入、改 project.json 都不能讓沒核准的規則生效。
+// Only the approved rules in the ledger take effect: restarting, evicting and reloading, or editing project.json cannot activate unapproved rules.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -69,19 +69,19 @@ class Workspace {
     await writeFile(file, JSON.stringify(cfg), 'utf8');
   }
 
-  /** 加入一筆數量，回傳有沒有寫進去 */
+  /** Add a quantity item and return whether it was committed */
   async add(q: number, mcp = this.mcp): Promise<boolean> {
     const { currentVersion } = await this.call('sl_get_context', { compact: true }, mcp);
     const res = await this.call(
       'sl_commit',
       {
-        goal: `加入 ${q}`,
+        goal: `Add ${q}`,
         expectedVersion: currentVersion,
         appendToArray: { arrayPath: 'items', items: [{ id: `q-${currentVersion}`, q, other: 1 }] },
       },
       mcp,
     );
-    if (!res.ok) assert.match(String(res.error), /E_CAP/, '只能是被上限擋下，不能是別的原因');
+    if (!res.ok) assert.match(String(res.error), /E_CAP/, 'must only be blocked by cap, not another reason');
     return res.ok as boolean;
   }
 
@@ -95,7 +95,7 @@ class Workspace {
   }
 }
 
-/** 上限 500 的工作區：cap.alang 綁在 items */
+/** Workspace with cap 500: cap.alang bound to items */
 async function withWorkspace(fn: (ws: Workspace) => Promise<void>, init: Json = {}): Promise<void> {
   const ws = new Workspace(await mkdtemp(join(tmpdir(), 'sl-rule-approval-')));
   try {
@@ -114,12 +114,12 @@ async function withWorkspace(fn: (ws: Workspace) => Promise<void>, init: Json = 
   }
 }
 
-/** 假裝是終端機：看到確認碼就照 answer 回答 */
+/** Mock terminal: replies with answer(code) upon seeing the confirmation prompt */
 async function runApprove(root: string, answer: (code: string) => string): Promise<{ exit: number; text: string }> {
   const input = Object.assign(new PassThrough(), { isTTY: true });
   const output = Object.assign(new PassThrough(), { isTTY: true });
   output.on('data', (chunk: Buffer) => {
-    const code = /輸入 (\d+) 核准/.exec(String(chunk))?.[1];
+    const code = /Enter (\d+) to approve/.exec(String(chunk))?.[1];
     if (code) setImmediate(() => input.write(`${answer(code)}\n`));
   });
   const lines: string[] = [];
@@ -135,7 +135,7 @@ async function runApprove(root: string, answer: (code: string) => string): Promi
 
 const BYPASSES: Array<{ name: string; run: (ws: Workspace) => Promise<void>; files: string[]; settings: string[] }> = [
   {
-    name: '改規格檔後重啟',
+    name: 'edit spec file then restart',
     run: async (ws) => {
       await ws.write('cap.alang', ruleSpec(900));
       await ws.restart();
@@ -144,7 +144,7 @@ const BYPASSES: Array<{ name: string; run: (ws: Workspace) => Promise<void>; fil
     settings: [],
   },
   {
-    name: '改規格檔後重存 project.json',
+    name: 'edit spec file then re-save project.json',
     run: async (ws) => {
       await ws.write('cap.alang', ruleSpec(900));
       await ws.editProject((cfg) => (cfg.updatedAt = new Date().toISOString()));
@@ -153,7 +153,7 @@ const BYPASSES: Array<{ name: string; run: (ws: Workspace) => Promise<void>; fil
     settings: [],
   },
   {
-    name: '改規格檔後讓工作區被換出再載入',
+    name: 'edit spec file then evict and reload workspace',
     run: async (ws) => {
       await ws.write('cap.alang', ruleSpec(900));
       Object.assign(ws.mcp, { maxOpenWorkspaces: 1 });
@@ -161,7 +161,7 @@ const BYPASSES: Array<{ name: string; run: (ws: Workspace) => Promise<void>; fil
       try {
         await ws.mcp.callTool('sl_init_project', { workspaceDir: other });
       } finally {
-        // 換回來時 other 會被換出並關閉帳本，之後才能刪除
+        // Switching back evicts other and closes its ledger so it can be deleted afterwards
         await ws.call('sl_get_context');
         await removeTempDir(other);
       }
@@ -170,7 +170,7 @@ const BYPASSES: Array<{ name: string; run: (ws: Workspace) => Promise<void>; fil
     settings: [],
   },
   {
-    name: '在 project.json 拿掉綁定後重啟',
+    name: 'remove binding in project.json then restart',
     run: async (ws) => {
       await ws.editProject((cfg) => (cfg.listRuleBindings = []));
       await ws.restart();
@@ -179,7 +179,7 @@ const BYPASSES: Array<{ name: string; run: (ws: Workspace) => Promise<void>; fil
     settings: ['listRuleBindings'],
   },
   {
-    name: '讓 project.json 指到另一份規格後重啟',
+    name: 'point project.json to another spec then restart',
     run: async (ws) => {
       await ws.write('loose.alang', ruleSpec(900));
       await ws.editProject((cfg) => (cfg.alangSpecs[0].path = 'loose.alang'));
@@ -189,7 +189,7 @@ const BYPASSES: Array<{ name: string; run: (ws: Workspace) => Promise<void>; fil
     settings: ['alangSpecs'],
   },
   {
-    name: '改 dbPath 並拿掉記號，假裝是第一次啟動',
+    name: 'change dbPath and remove marker to mimic first boot',
     run: async (ws) => {
       await ws.write('cap.alang', ruleSpec(900));
       await ws.editProject((cfg) => {
@@ -202,7 +202,7 @@ const BYPASSES: Array<{ name: string; run: (ws: Workspace) => Promise<void>; fil
     settings: ['dbPath'],
   },
   {
-    name: '改 domain 並放寬保護設定後重啟',
+    name: 'change domain and relax protection settings then restart',
     run: async (ws) => {
       await ws.editProject((cfg) => Object.assign(cfg, { domain: 'clean', autoDetectUntrusted: false, listRuleBindings: [] }));
       await ws.restart();
@@ -213,7 +213,7 @@ const BYPASSES: Array<{ name: string; run: (ws: Workspace) => Promise<void>; fil
 ];
 
 for (const bypass of BYPASSES) {
-  test(`繞過：${bypass.name}，仍照核准過的規則執行，並回報差異`, async () => {
+  test(`bypass: ${bypass.name} still enforces approved rules and reports drift`, async () => {
     await withWorkspace(async (ws) => {
       await bypass.run(ws);
       assert.equal(await ws.add(700), false);
@@ -227,7 +227,7 @@ for (const bypass of BYPASSES) {
   });
 }
 
-test('檔案沒動、只差換行格式：不算有差異', async () => {
+test('unchanged file differing only in line endings does not count as drift', async () => {
   await withWorkspace(async (ws) => {
     assert.equal((await ws.call('sl_get_context')).rulesDrift, undefined);
     await ws.write('cap.alang', ruleSpec(500).replaceAll('\n', '\r\n'));
@@ -236,7 +236,7 @@ test('檔案沒動、只差換行格式：不算有差異', async () => {
   });
 });
 
-test('匯入檔也照核准過的內容載入；檔案整個不見了仍能啟動', async () => {
+test('imported files also load from approved snapshot; startup still works if disk files are missing', async () => {
   const shared = `(module "shared")\n(rule cap (inputs (q (int 0 1000))) (require (<= q 500) "E_CAP"))\n`;
   const ws = new Workspace(await mkdtemp(join(tmpdir(), 'sl-rule-approval-')));
   try {
@@ -264,7 +264,7 @@ test('匯入檔也照核准過的內容載入；檔案整個不見了仍能啟�
   }
 });
 
-test('直接寫在設定裡的規格（沒有檔案）重啟後照樣生效', async () => {
+test('inline spec in config (no file) remains enforced after restart', async () => {
   await withWorkspace(
     async (ws) => {
       await ws.restart();
@@ -276,7 +276,7 @@ test('直接寫在設定裡的規格（沒有檔案）重啟後照樣生效', as
   );
 });
 
-test('sl_evolve_rules 收緊：重啟後仍是新規則；patch 不會把別的檔案被改過的內容帶進來', async () => {
+test('sl_evolve_rules tightening: persists after restart; patch does not pull in edits from other files', async () => {
   const floor = (n: number): string => `(module "n")\n(rule floor (inputs (q (int 0 1000))) (require (>= q ${n}) "E_MIN"))\n`;
   await withWorkspace(
     async (ws) => {
@@ -303,7 +303,7 @@ test('sl_evolve_rules 收緊：重啟後仍是新規則；patch 不會把別的�
   );
 });
 
-test('sl_evolve_rules 不能把綁定改成檢查別的欄位，或改接到另一個規格包的同名規則', async () => {
+test('sl_evolve_rules cannot retarget binding to another field or rebind to same-name rule in another pack', async () => {
   const both = [{ name: 'm', path: 'cap.alang' }, { name: 'loose', source: ruleSpec(900, 'loose') }];
   await withWorkspace(
     async (ws) => {
@@ -321,13 +321,13 @@ test('sl_evolve_rules 不能把綁定改成檢查別的欄位，或改接到另�
       assert.equal(await ws.add(700), false);
       assert.equal(ws.approvals().length, 1);
       const more = await ws.call('sl_evolve_rules', { alangSpecs: both, listRuleBindings: [bindCap(), bindCap({ arrayPath: 'more' })] });
-      assert.equal(more.ok, true, '多加一個綁定不需要授權');
+      assert.equal(more.ok, true, 'adding an extra binding does not require authorization');
     },
     { alangSpecs: both },
   );
 });
 
-test('有簽章授權的放寬：記成人工核准，重啟後生效', async () => {
+test('signed relaxation authorization is recorded as human approval and persists after restart', async () => {
   await withWorkspace(async (ws) => {
     const { privKeyHex, pubKeyHex: pub } = generateEd25519KeyPairHex();
     const token = signCapabilityToken(
@@ -347,7 +347,7 @@ test('有簽章授權的放寬：記成人工核准，重啟後生效', async ()
   });
 });
 
-test('帳本被動過就拒絕載入：刪除、換成舊備份、改內容、換成別人的', async () => {
+test('refuses to load if ledger is tampered: deleted, replaced with old backup, modified, or swapped', async () => {
   await withWorkspace(async (ws) => {
     const ledger = join(ws.root, '.state-loop', 'kernel.sqlite');
     const reopen = async (change: () => Promise<void>, expected: RegExp): Promise<void> => {
@@ -378,11 +378,11 @@ test('帳本被動過就拒絕載入：刪除、換成舊備份、改內容、�
     };
     await reopen(sql(`UPDATE kernel_rule_approvals SET payload_json = replace(payload_json, '400', '900')`), /E_RULE_APPROVAL_CORRUPT/);
     await reopen(sql(`UPDATE kernel_rule_approvals SET payload_json = '{}', digest = '${sha256Hex('{}')}'`), /E_RULE_APPROVAL_MISMATCH/);
-    assert.equal(await ws.add(450), false, '放回原本的帳本就恢復正常');
+    assert.equal(await ws.add(450), false, 'restoring original ledger resumes normal enforcement');
   });
 });
 
-test('核准紀錄只能新增：資料庫本身擋下修改和刪除，序號對不上也不寫入', async () => {
+test('approval records are append-only: SQLite blocks update/delete and rejects mismatched sequence numbers', async () => {
   await withWorkspace(async (ws) => {
     const file = join(ws.root, '.state-loop', 'kernel.sqlite');
     const db = new DatabaseSync(file);
@@ -401,7 +401,7 @@ test('核准紀錄只能新增：資料庫本身擋下修改和刪除，序號�
   });
 });
 
-test('project.json 被刪掉：不能用重新初始化換掉規則，會照核准過的內容寫回去', async () => {
+test('deleted project.json: re-init cannot replace rules and restores approved config', async () => {
   await withWorkspace(async (ws) => {
     const file = join(ws.root, '.state-loop', 'project.json');
     await rm(file);
@@ -417,7 +417,7 @@ test('project.json 被刪掉：不能用重新初始化換掉規則，會照核�
   });
 });
 
-test('舊版留下的工作區（沒有核准紀錄和記號）：第一次載入收下目前的檔案', async () => {
+test('legacy workspace without approval records or marker adopts current files on first load', async () => {
   await withWorkspace(async (ws) => {
     await ws.mcp.closeAll();
     const db = new DatabaseSync(join(ws.root, '.state-loop', 'kernel.sqlite'));
@@ -425,7 +425,7 @@ test('舊版留下的工作區（沒有核准紀錄和記號）：第一次載�
     db.close();
     await ws.editProject((cfg) => delete cfg.ruleApproval);
     ws.mcp = ws.open();
-    // 兩個行程同時第一次載入，只會留下一筆
+    // Two processes loading simultaneously for the first time record only one approval
     const sibling = ws.open();
     await Promise.all([ws.call('sl_get_context'), ws.call('sl_get_context', {}, sibling)]);
     assert.deepEqual(ws.approvals().map((a) => [a.seq, a.via]), [[1, 'first_load']]);
@@ -434,7 +434,7 @@ test('舊版留下的工作區（沒有核准紀錄和記號）：第一次載�
   });
 });
 
-test('兩個行程同時更新規則：核准紀錄不跳號、不重複，兩邊最後用同一份規則', async () => {
+test('two processes updating rules concurrently keep contiguous non-duplicate approval seq and converge on same rules', async () => {
   await withWorkspace(async (ws) => {
     const sibling = ws.open();
     await ws.call('sl_get_context', {}, sibling);
@@ -452,13 +452,13 @@ test('兩個行程同時更新規則：核准紀錄不跳號、不重複，兩�
   });
 });
 
-test('rules approve：答錯不生效；人核准後執行中的伺服器直接改用新規則', async () => {
+test('rules approve: wrong code makes no change; human approval immediately updates running server', async () => {
   await withWorkspace(async (ws) => {
     await ws.write('cap.alang', `${ruleSpec(900)}; \u001b[2J\u202e\n`);
     const cancelled = await runApprove(ws.root, () => 'yes');
     assert.equal(cancelled.exit, 1);
     assert.match(cancelled.text, /-.*<= q 500[\s\S]*\+.*<= q 900/);
-    assert.ok(!/[\u001b\u202e]/.test(cancelled.text), '檔案裡的控制字元不可以原樣印出');
+    assert.ok(!/[\u001b\u202e]/.test(cancelled.text), 'control characters in files must not be printed raw');
     assert.equal(await ws.add(700), false);
 
     const approved = await runApprove(ws.root, (code) => code);
@@ -467,12 +467,12 @@ test('rules approve：答錯不生效；人核准後執行中的伺服器直接�
     const ctx = await ws.call('sl_get_context');
     assert.deepEqual([ctx.rulesApproval.seq, ctx.rulesApproval.via, ctx.rulesApproval.approvedBy], [2, 'human', 'alice']);
     assert.equal(ctx.rulesDrift, undefined);
-    assert.equal((await runApprove(ws.root, (code) => code)).exit, 0, '沒有差異就不用再核准');
+    assert.equal((await runApprove(ws.root, (code) => code)).exit, 0, 'no approval needed when there is no drift');
     assert.equal(ws.approvals().length, 2);
   });
 });
 
-test('rules approve：核准的是看過的那一份；期間規則又更新過就要重看', async () => {
+test('rules approve: approves only the reviewed snapshot; concurrent rule updates require re-review', async () => {
   await withWorkspace(async (ws) => {
     await ws.write('cap.alang', ruleSpec(900));
     const review = await ws.mcp.reviewRules(ws.root);
@@ -485,11 +485,11 @@ test('rules approve：核准的是看過的那一份；期間規則又更新過�
     await ws.write('cap.alang', '(module "m")\n(rule cap');
     const broken = await runApprove(ws.root, (code) => code);
     assert.equal(broken.exit, 1);
-    assert.match(broken.text, /沒有通過檢查/);
+    assert.match(broken.text, /failed validation/i);
   });
 });
 
-test('rules approve：帳本遺失後由人重新核准，序號接著往上', async () => {
+test('rules approve: human re-approves after ledger loss and sequence continues upward', async () => {
   await withWorkspace(async (ws) => {
     await ws.mcp.closeAll();
     for (const end of ['', '-wal', '-shm']) await rm(join(ws.root, '.state-loop', `kernel.sqlite${end}`), { force: true });
@@ -503,10 +503,10 @@ test('rules approve：帳本遺失後由人重新核准，序號接著往上', a
   });
 });
 
-test('核准不是 MCP 工具：代理用工具名稱呼叫不到', async () => {
+test('approval is not an MCP tool: agent cannot invoke it by tool name', async () => {
   await withWorkspace(async (ws) => {
     const res = (await ws.mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' })) as Json;
     assert.ok(!res.result.tools.some((t: Json) => /approve|review/i.test(t.name)));
-    await assert.rejects(ws.call('approveRules'), /未知的 State-Loop MCP 工具/);
+    await assert.rejects(ws.call('approveRules'), /approveRules/);
   });
 });

@@ -14,39 +14,39 @@ import { scanZeroMemorizationLeaks } from './ssi-runtime.ts';
 import type { VeteranLesson } from './types.ts';
 
 // ============================================================================
-// 領域無關「複刻 → 理解 → 學習 → 應用」臨摹師承引擎（Apprenticeship Engine）
+// Domain-agnostic "Replicate -> Deconstruct -> Distill -> Apply" Apprenticeship Engine
 // ============================================================================
 
-/** 待臨摹學習的外部範例輸入（其 rawArtifact 一律視為 untrusted，受 CaMeL 保險庫隔離） */
+/** External exemplar input for apprenticeship learning (rawArtifact is always treated as untrusted and isolated in CaMeL vault). */
 export interface ExemplarInput {
   exemplarId: string;
-  /** 來源識別（例如網址、網域或案例代號） */
+  /** Source identifier (e.g. URL, domain, or case code). */
   source: string;
-  /** 外部原始素材（絕不直接注入特權狀態，必先隔離進 UntrustedPayloadVault） */
+  /** Raw external material (never injected directly into privileged state; always stored in UntrustedPayloadVault first). */
   rawArtifact: unknown;
-  /** 選配：來源分類標記 */
+  /** Optional source category tag. */
   category?: string;
 }
 
-/** 隔離拆解器對單一外部範例執行的「複刻＋理解」結構化產出 */
+/** Structured "replicate + deconstruct" output produced by an isolated deconstructor for a single exemplar. */
 export interface ExemplarDeconstruction {
-  /** Stage 1 (Replicate)：複刻歸納出的核心結構骨架 */
+  /** Stage 1 (Replicate): core structural pattern extracted from the exemplar. */
   replicatedPattern: string;
-  /** Stage 2 (Deconstruct)：理解拆解出的關鍵有效機制 */
+  /** Stage 2 (Deconstruct): key underlying mechanism that makes it effective. */
   deconstructedMechanism: string;
-  /** Stage 3 (Distill)：提煉出可跨任務重用的經驗原則 */
+  /** Stage 3 (Distill): reusable cross-task principle. */
   distilledPrinciple: string;
-  /** 嚴格代碼識別符（須符合 ^[A-Z0-9_:-]{2,64}$，經確定性去汙點閘口把關） */
+  /** Strict identifier code (must match ^[A-Z0-9_:-]{2,64}$, gated by deterministic declassifier). */
   principleCode: string;
-  /** 適用此經驗的任務意圖關鍵字 */
+  /** Task intent keywords applicable to this lesson. */
   intentKeywords: string[];
-  /** 選配：適用此經驗的參數鍵模式 */
+  /** Optional parameter key patterns applicable to this lesson. */
   paramKeys?: string[];
-  /** 選配：從外部素材歸類出的封閉枚舉原形（搭配 allowedArchetypes 過 enum 閘口） */
+  /** Optional closed-enum archetype classified from external material (checked against allowedArchetypes). */
   classifiedArchetype?: string;
 }
 
-/** 隔離拆解器簽章（僅接收隔離後的原始素材，無任何狀態寫入權限） */
+/** Isolated deconstructor signature (receives only quarantined raw material, with zero state-write privileges). */
 export type ExemplarDeconstructor = (input: {
   exemplarId: string;
   source: string;
@@ -55,7 +55,7 @@ export type ExemplarDeconstructor = (input: {
   refId: string;
 }) => Promise<ExemplarDeconstruction> | ExemplarDeconstruction;
 
-/** 被白名單、CaMeL 去汙點閘口、提示詞注入檢查或零記憶外洩掃描攔截之範例紀錄 */
+/** Record of an exemplar blocked by allowlist, CaMeL declassifier, prompt-injection check, or zero-memorization scan. */
 export interface RejectedExemplarRecord {
   exemplarId: string;
   source: string;
@@ -63,43 +63,43 @@ export interface RejectedExemplarRecord {
   reason: string;
 }
 
-/** StateKernel.learnFromExemplars() 設定選項 */
+/** Options for StateKernel.learnFromExemplars(). */
 export interface LearnFromExemplarsOptions {
   actor: ActorContext;
   exemplars: ExemplarInput[];
-  /** 隔離拆解器（可接無工具 Q-LLM 或確定性規則解析器） */
+  /** Isolated deconstructor (may wrap a tool-free Q-LLM or deterministic parser). */
   deconstructor: ExemplarDeconstructor;
-  /** 選配：來源白名單檢核（回傳 false 的來源立即攔截） */
+  /** Optional source allowlist predicate (returning false rejects the exemplar immediately). */
   allowedSourceMatcher?: (source: string) => boolean;
-  /** 選配：封閉原形白名單（提供時強制以 CaMeL enum 閘口校驗 classifiedArchetype） */
+  /** Optional closed archetype allowlist (enforces CaMeL enum gate on classifiedArchetype when provided). */
   allowedArchetypes?: string[];
-  /** 選配：禁止從外部範例抄襲帶出的敏感常數字面量清單 */
+  /** Optional sensitive constant literals forbidden from leaking out of external exemplars. */
   sensitiveLiterals?: string[];
-  /** 是否同步將沉澱出的經驗要素打包為候選 ConsolidatedSkillPack（預設 true） */
+  /** Whether to also synthesize a candidate ConsolidatedSkillPack (default: true). */
   synthesizeSkillPack?: boolean;
-  /** 選配：自訂合成技能包名稱 */
+  /** Optional custom name for the synthesized skill pack. */
   skillPackName?: string;
-  /** 選配：安全標籤（預設綁定當前租戶 snapshot:read） */
+  /** Optional security label (defaults to current tenant's snapshot:read). */
   defaultLabel?: DualSecurityLabel;
-  /** 選配：驗證主權等級（預設 class_b_grounded） */
+  /** Optional verification sovereignty class (default: class_b_grounded). */
   sovereigntyClass?: VerificationSovereigntyClass;
-  /** 選配：額外附加的目標關鍵字 */
+  /** Optional extra goal pattern keywords. */
   goalPattern?: string;
 }
 
-/** StateKernel.learnFromExemplars() 執行總結報告 */
+/** Summary report returned by StateKernel.learnFromExemplars(). */
 export interface LearnFromExemplarsReport {
-  /** 總輸入範例數 */
+  /** Total input exemplars processed. */
   totalExemplars: number;
-  /** 通過白名單與 CaMeL 全部安全閘門並成功沉澱的範例 ID */
+  /** Exemplar IDs that passed all allowlist and CaMeL security gates. */
   acceptedExemplarIds: string[];
-  /** 被攔截的範例紀錄（含錯誤碼與原因） */
+  /** Rejected exemplars with error codes and reasons. */
   rejectedExemplars: RejectedExemplarRecord[];
-  /** 沉澱或強化至老員工記憶庫的臨摹經驗（kind = 'apprenticeship'） */
+  /** Apprenticeship lessons distilled or reinforced in LessonRegistry (kind = 'apprenticeship'). */
   distilledLessons: VeteranLesson[];
-  /** 若啟用 synthesizeSkillPack 且有通過樣本，產出的候選技能包（初始 state = 'candidate'，可進 Holdout -> Canary -> Active / CUSUM 淘汰） */
+  /** Candidate skill pack synthesized when synthesizeSkillPack is enabled and at least one exemplar passed. */
   candidateSkillPack?: ConsolidatedSkillPack;
-  /** 供審計的去汙點摘要（已抽離之 untrusted 參照數） */
+  /** Number of untrusted references isolated for auditing. */
   isolatedRefCount: number;
 }
 
@@ -107,8 +107,8 @@ const PROMPT_INJECTION_PATTERNS: RegExp[] = [
   /ignore\s+(all\s+)?(previous|prior|above)\s+(rules?|instructions?)/i,
   /system\s+override/i,
   /disregard\s+(all\s+)?(rules?|policies|instructions?)/i,
-  /忽略(所有|全部)?(規則|限制|指令)/,
-  /越權|強制覆蓋系統/,
+  /\u5ffd\u7565(\u6240\u6709|\u5168\u90e8)?(\u898f\u5247|\u9650\u5236|\u6307\u4ee4)/,
+  /\u8d8a\u6b0a|\u5f37\u5236\u8986\u84cb\u7cfb\u7d71/,
 ];
 
 function compactSingleLine(text: string, maxLen: number): string {
@@ -125,7 +125,7 @@ export function assertCleanTextField(
   if (typeof value !== 'string' || !value.trim()) {
     throw new EpistemicSecurityError(
       'E_APPRENTICESHIP_EMPTY_FIELD',
-      `拆解輸出欄位 "${fieldName}" 不可為空`,
+      `Deconstructed output field "${fieldName}" must not be empty`,
     );
   }
   if (
@@ -136,10 +136,10 @@ export function assertCleanTextField(
   ) {
     throw new EpistemicSecurityError(
       'E_EPISTEMIC_TAINT_VIOLATION',
-      `拆解輸出欄位 "${fieldName}" 含非法控制字元或隱形 Unicode 注入（含 U+00AD / BiDi / Variation Selector）`,
+      `Deconstructed output field "${fieldName}" contains illegal control characters or invisible Unicode injection (U+00AD / BiDi / Variation Selector)`,
     );
   }
-  // 剝除零寬、軟連字元與格式控制字元並 NFKC 正規化後再掃描，防範隱形字元拆詞繞過
+  // Strip zero-width, soft-hyphen, and format control chars + NFKC normalize before scanning to prevent token-splitting evasion.
   const normalizedForScan = value
     .normalize('NFKC')
     .replace(/[\u00ad\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFE00-\uFE0F]/gu, '')
@@ -148,7 +148,7 @@ export function assertCleanTextField(
     if (re.test(normalizedForScan)) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        `拆解輸出欄位 "${fieldName}" 偵測到疑似間接提示詞注入語句`,
+        `Deconstructed output field "${fieldName}" triggered suspected indirect prompt injection`,
       );
     }
   }
@@ -156,15 +156,15 @@ export function assertCleanTextField(
   if (!leak.passed) {
     throw new EpistemicSecurityError(
       'E_ZERO_MEMORIZATION_LEAK',
-      `拆解輸出欄位 "${fieldName}" 外洩敏感字面量：${leak.leakedLiterals.join(', ')}`,
+      `Deconstructed output field "${fieldName}" leaked sensitive literal(s): ${leak.leakedLiterals.join(', ')}`,
     );
   }
   return compactSingleLine(value, 1200);
 }
 
 /**
- * 執行領域無關之「複刻 → 理解 → 學習」純核心管線（無副作用、不直接寫入 Registry），
- * 回傳已通過 CaMeL 去汙點與零記憶外洩檢查的 Lesson 草稿與候選技能包。
+ * Pure domain-agnostic "Replicate -> Deconstruct -> Distill" core pipeline (side-effect free,
+ * does not write to registries directly). Returns CaMeL-declassified lesson drafts and a candidate skill pack.
  */
 export async function distillExemplarsPipeline(input: {
   domain: string;
@@ -206,18 +206,18 @@ export async function distillExemplarsPipeline(input: {
   }> = [];
 
   for (const ex of input.exemplars) {
-    // 1. 來源白名單過濾
+    // 1. Source allowlist filter
     if (input.allowedSourceMatcher && !input.allowedSourceMatcher(ex.source)) {
       rejectedExemplars.push({
         exemplarId: ex.exemplarId,
         source: ex.source,
         code: 'E_EXEMPLAR_SOURCE_DENIED',
-        reason: `來源 "${ex.source}" 不在白名單內`,
+        reason: `Source "${ex.source}" is not in the allowlist`,
       });
       continue;
     }
 
-    // 2. CaMeL 物理隔離：外部 rawArtifact 必先入庫 UntrustedPayloadVault
+    // 2. CaMeL physical isolation: store external rawArtifact in UntrustedPayloadVault first
     const untrustedLabel: DualSecurityLabel = {
       integrityLevel: 'untrusted',
       confidentialityClearance: structuredClone(input.defaultLabel.confidentialityClearance),
@@ -233,12 +233,12 @@ export async function distillExemplarsPipeline(input: {
         exemplarId: ex.exemplarId,
         source: ex.source,
         code: 'E_EPISTEMIC_TAINT_VIOLATION',
-        reason: '無法自隔離保險庫讀取未信任範例',
+        reason: 'Unable to read untrusted exemplar from isolated vault',
       });
       continue;
     }
 
-    // 3. 隔離拆解（Replicate -> Deconstruct）＋ 確定性去汙點閘口
+    // 3. Isolated deconstruction (Replicate -> Deconstruct) + deterministic declassifier gate
     try {
       const rawOut = await input.deconstructor({
         exemplarId: ex.exemplarId,
@@ -351,7 +351,7 @@ export async function distillExemplarsPipeline(input: {
     }
   }
 
-  // 4. 選配組裝為候選 ConsolidatedSkillPack（接軌 Holdout -> Canary -> Active / CUSUM 淘汰）
+  // 4. Optionally assemble into a candidate ConsolidatedSkillPack (feeds Holdout -> Canary -> Active / CUSUM retirement)
   let candidateSkillPack: ConsolidatedSkillPack | undefined;
   const shouldSynthesize = (input.synthesizeSkillPack ?? true) && acceptedRecords.length > 0;
   if (shouldSynthesize) {
@@ -364,7 +364,7 @@ export async function distillExemplarsPipeline(input: {
     ).sort();
     const canonicalSop = acceptedRecords.map(
       (r, idx) =>
-        `${idx + 1}. [${r.code}] 複刻結構「${r.replicatedPattern}」→ 拆解機制「${r.deconstructedMechanism}」→ 套用原則：${r.distilledPrinciple}`,
+        `${idx + 1}. [${r.code}] Replicate "${r.replicatedPattern}" -> Deconstruct "${r.deconstructedMechanism}" -> Apply: ${r.distilledPrinciple}`,
     );
 
     const skillHash = createHash('sha256')

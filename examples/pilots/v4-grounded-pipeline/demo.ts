@@ -23,9 +23,10 @@ import type {
 import { durableState } from '../../shared/durable-state.ts';
 
 // ============================================================================
-// State-Loop v4 端到端整合 Pilot：
-// 串連 PR 1（批次接觸表實證驗收）＋ PR 2（Tier-2 外部驗真 CLI 與版本化 Outbox
-// Canary 跨重啟晉升）＋ PR 3（ConsolidatedSkillPack ⇄ SKILL.md 跨領域遷移）
+// State-Loop v4 End-to-End Integration Pilot:
+// Connects PR 1 (Batch Contact-Sheet Grounded Validation) + PR 2 (Tier-2 Attested
+// External CLI & Versioned Outbox Canary Cross-Restart Promotion) + PR 3
+// (ConsolidatedSkillPack <-> SKILL.md Cross-Domain Portability)
 // ============================================================================
 
 interface AssetItem {
@@ -44,7 +45,7 @@ interface PipelineState {
 const PIPELINE_ALANG = `(module "v4_pipeline_policy")
 (rule asset_score_rule
   (inputs (score (int 0 100)))
-  (require (>= score 60) "E_LOW_QUALITY_SCORE" (note "產物品質分數須達 60 以上")))`;
+  (require (>= score 60) "E_LOW_QUALITY_SCORE" (note "Artifact quality score must be at least 60")))`;
 
 const CURATOR: ActorContext = {
   userId: 'curator-v4',
@@ -121,7 +122,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
               passed: false,
               severity: 'error' as const,
               code: 'OVERLAP_DRIFT',
-              message: `標的 ${item.itemId} 偏移 ${offsetPx}px 超出安全邊界`,
+              message: `Asset ${item.itemId} offset ${offsetPx}px exceeds safety boundary`,
             };
           }
           return {
@@ -129,7 +130,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
             passed: true,
             severity: 'error' as const,
             code: 'OK',
-            message: '對齊合格',
+            message: 'Alignment passed',
           };
         }),
       onAllBatchesPassed: (summary) => {
@@ -162,7 +163,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
       });
 
     // ------------------------------------------------------------------------
-    // 階段 1：PR 1 批次接觸表實證驗收（15 件切 3 批：6/6/3）＋ 自癒沉澱 Lesson
+    // Stage 1: PR 1 Batch Contact-Sheet Grounded Validation (15 items split into 6/6/3) + Self-Heal Lesson Distillation
     // ------------------------------------------------------------------------
     const k1 = buildKernel();
     let groundedAttempts = 0;
@@ -173,7 +174,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
     try {
       const fulfillRes = await k1.fulfill({
         actor: CURATOR,
-        goal: '產出 15 件標準化數位產物並通過批次接觸表審核',
+        goal: 'Produce 15 standardized digital assets and pass batch contact-sheet inspection',
         params: { count: 15 },
         maxAttempts: 3,
         planner: async ({ attempt }) => {
@@ -201,12 +202,12 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
       distilledLessonCode = fulfillRes.distilledLesson?.triggerCodes[0];
 
       // ----------------------------------------------------------------------
-      // 階段 2A：PR 2 Tier-2 雜湊驗真外部唯讀 CLI 工具註冊、過 Holdout 與呼叫
+      // Stage 2A: PR 2 Tier-2 Hash-Attested External Read-Only CLI Registration, Holdout Qualification & Invocation
       // ----------------------------------------------------------------------
       const toolReg = k1.registerAttestedExternalTool({
         actor: CURATOR,
         name: 'quality_sum_cli',
-        description: '外部確定性品質分數加總檢查器',
+        description: 'External deterministic quality score sum inspector',
         taskGoalDigest: 'audit-quality-sum',
         sessionId: 'sess-v4-1',
         externalBridge: {
@@ -247,7 +248,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
       toolForExport = k1.toolRegistry.getTool(toolReg.tool.toolId);
 
       // ----------------------------------------------------------------------
-      // 階段 2B：PR 2 版本化 Outbox Canary（先跑 6 筆成功後冷重啟）
+      // Stage 2B: PR 2 Versioned Outbox Canary (run 6 successes then cold restart)
       // ----------------------------------------------------------------------
       k1.registerVersionedEffectHandler('publish_release', {
         handlerId: 'pub-v1',
@@ -262,7 +263,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
         execute: async () => {},
       });
 
-      // 第 1 筆已由 fulfillRes 排入 Outbox，先派發，再補 5 筆共 6 筆
+      // 1st effect was already queued by fulfillRes; dispatch it, then run 5 more for 6 total
       await k1.dispatchPendingEffects(CURATOR.tenantId);
       for (let i = 2; i <= 6; i += 1) {
         await k1.evolveState({
@@ -276,7 +277,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
       k1.close();
     }
 
-    // 冷重啟後延續 e-Process，再跑 6 筆成功（累計 12 筆）自動晉升 v2 為 active
+    // Resume e-Process after cold restart; run 6 more successes (12 total) to auto-promote v2 to active
     const k2 = buildKernel();
     let outboxV1FinalState = '';
     let outboxV2FinalState = '';
@@ -313,7 +314,7 @@ export async function runV4GroundedPipelineDemo(): Promise<V4PilotReport> {
     }
 
     // ------------------------------------------------------------------------
-    // 階段 3：PR 3 匯出 active 技能包為 SKILL.md 並跨領域降格匯入全新 Domain
+    // Stage 3: PR 3 Export active skill pack to SKILL.md and import into a new domain as apprenticeship candidate
     // ------------------------------------------------------------------------
     const eProcess = createInitialEProcess();
     eProcess.wealth = 1156.83;
@@ -407,7 +408,7 @@ const isDirectRun =
 if (isDirectRun) {
   runV4GroundedPipelineDemo()
     .then(async (report) => {
-      console.log('=== State-Loop v4 端到端整合 Pilot 報告 ===');
+      console.log('=== State-Loop v4 End-to-End Integration Pilot Report ===');
       console.log(JSON.stringify(report, null, 2));
       await shutdownSSIRuntimePool();
     })

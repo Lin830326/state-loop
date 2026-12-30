@@ -37,12 +37,12 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   try {
     await fn(dir);
   } finally {
-    // Windows 上 SQLite（WAL）關閉後檔案可能短暫處於待刪除狀態，rmdir 會偶發 ENOTEMPTY；比照 kernel_maturation.test.ts 重試
+    // On Windows, SQLite (WAL) files may briefly remain pending deletion after close, causing ENOTEMPTY on rmdir; retry like kernel_maturation.test.ts
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 
-test('PR2-1：tier2_attested_cli 唯讀工具透過 SHA-256 驗真並回傳 JSON；竄改 1 位元組立即觸發 BRIDGE_DIGEST_MISMATCH', async () => {
+test('PR2-1: tier2_attested_cli read-only tool verifies SHA-256 and returns JSON; tampering 1 byte triggers BRIDGE_DIGEST_MISMATCH', async () => {
   await withTempDir(async (dir) => {
     const scriptPath = join(dir, 'sum_inspector.mjs');
     const originalScript = `
@@ -78,7 +78,7 @@ test('PR2-1：tier2_attested_cli 唯讀工具透過 SHA-256 驗真並回傳 JSON
       const reg = kernel.registerAttestedExternalTool({
         actor: EDITOR,
         name: 'external_sum_inspector',
-        description: '外部確定性加總檢查器',
+        description: 'External deterministic sum checker',
         taskGoalDigest: 'goal-1',
         sessionId: 'sess-1',
         externalBridge: {
@@ -117,7 +117,7 @@ test('PR2-1：tier2_attested_cli 唯讀工具透過 SHA-256 驗真並回傳 JSON
       assert.equal(qualified.verdict.passed, true);
       assert.equal(qualified.tool.state, 'canary_active');
 
-      // 透過 invokeReadOnlyTool 正常執行並驗真
+      // Execute normally and verify via invokeReadOnlyTool
       const env = await kernel.invokeReadOnlyTool<{ total: number; count: number }>({
         actor: EDITOR,
         toolIdOrName: 'external_sum_inspector',
@@ -126,7 +126,7 @@ test('PR2-1：tier2_attested_cli 唯讀工具透過 SHA-256 驗真並回傳 JSON
       assert.deepEqual(env.output, { total: 70, count: 2 });
       assert.equal(env.witness.pointReads[0].valueDigest, sha256);
 
-      // 關閉並以 SQLite 冷重啟，驗證 tier2_attested_cli 與 externalBridge 完整持久化
+      // Close and cold-restart SQLite to verify tier2_attested_cli and externalBridge persisted cleanly
       kernel.close();
       const restored = new StateKernel<JobState>({
         ...durableState<JobState>({
@@ -144,7 +144,7 @@ test('PR2-1：tier2_attested_cli 唯讀工具透過 SHA-256 驗真並回傳 JSON
         });
         assert.deepEqual(envAfterRestart.output, { total: 105, count: 2 });
 
-        // 竄改腳本 1 個字元，再次呼叫必須立即被 BRIDGE_DIGEST_MISMATCH 攔截
+        // Tampering 1 character in the script must immediately trigger BRIDGE_DIGEST_MISMATCH on next call
         await writeFile(scriptPath, `${originalScript} `, 'utf8');
         await assert.rejects(
           () =>
@@ -165,7 +165,7 @@ test('PR2-1：tier2_attested_cli 唯讀工具透過 SHA-256 驗真並回傳 JSON
   });
 });
 
-test('PR2-2：逾時腳本確實中止不殘留殭屍行程，且支援白名單、maxOutputBytes 與 CaMeL 去汙點閘口', async () => {
+test('PR2-2: timed-out script terminates without zombie processes, with executable allowlist, maxOutputBytes, and CaMeL declassification gate', async () => {
   await withTempDir(async (dir) => {
     const slowScript = join(dir, 'slow_worker.mjs');
     await writeFile(
@@ -195,9 +195,9 @@ test('PR2-2：逾時腳本確實中止不殘留殭屍行程，且支援白名單
     assert.equal(timeoutRes.timedOut, true);
     assert.equal(timeoutRes.errorCode, 'BRIDGE_TIMEOUT');
     assert.ok(timeoutRes.stderr?.includes('BRIDGE_TIMEOUT'));
-    assert.ok(elapsed < 4000, `逾時中止耗時過長：${elapsed}ms`);
+    assert.ok(elapsed < 4000, `timeout termination took too long: ${elapsed}ms`);
 
-    // 測試主程式白名單攔截
+    // Test executable allowlist blocking
     await assert.rejects(
       () =>
         invokeAttestedBridge(
@@ -217,7 +217,7 @@ test('PR2-2：逾時腳本確實中止不殘留殭屍行程，且支援白名單
       (err: unknown) => err instanceof ExternalBridgeError && err.code === 'BRIDGE_EXECUTABLE_DENIED',
     );
 
-    // 測試輸出上限與 CaMeL 去汙點閘口
+    // Test output cap and CaMeL declassification gate
     const scalarScript = join(dir, 'scalar_out.mjs');
     await writeFile(
       scalarScript,
@@ -286,7 +286,7 @@ test('PR2-2：逾時腳本確實中止不殘留殭屍行程，且支援白名單
   });
 });
 
-test('PR2-3：版本化 Outbox Canary 分流連續 12 筆成功透過 e-Process 自動晉升 v2 為 active 並將 v1 標為 superseded', async () => {
+test('PR2-3: versioned Outbox Canary promotes v2 to active and marks v1 superseded via e-Process after 12 consecutive successes', async () => {
   let v1Calls = 0;
   let v2Calls = 0;
 
@@ -321,7 +321,7 @@ test('PR2-3：版本化 Outbox Canary 分流連續 12 筆成功透過 e-Process 
       },
     });
 
-    // 連續提交 12 筆並派發：1.8^12 ≈ 1156.8 >= 1000 觸發自動晉升
+    // Commit and dispatch 12 items: 1.8^12 ~= 1156.8 >= 1000 triggers auto-promotion
     let promotedEventSeen = false;
     for (let i = 1; i <= 12; i += 1) {
       const tx = await kernel.evolveState({
@@ -348,7 +348,7 @@ test('PR2-3：版本化 Outbox Canary 分流連續 12 筆成功透過 e-Process 
     assert.equal(v2?.lifecycleState, 'active');
     assert.ok((v2?.eProcess.wealth ?? 0) >= 1000);
 
-    // 晉升後第 13 筆直接走新 active (v2)
+    // 13th item routes directly to newly promoted active (v2)
     await kernel.evolveState({
       actor: EDITOR,
       goal: 'step-13',
@@ -364,7 +364,7 @@ test('PR2-3：版本化 Outbox Canary 分流連續 12 筆成功透過 e-Process 
   }
 });
 
-test('PR2-4：版本化 Outbox 金絲雀拋錯觸發 CUSUM 隔離為 quarantined，重試自動切回 active 舊版完成投遞與回滾補償', async () => {
+test('PR2-4: failing versioned Outbox Canary triggers CUSUM quarantine, retry falls back to active v1, and rollback compensation uses active v1', async () => {
   const deliveredBy: Array<{ handler: string; counter: number }> = [];
   const compensatedBy: Array<{ handler: string; counter: number }> = [];
 
@@ -406,10 +406,10 @@ test('PR2-4：版本化 Outbox 金絲雀拋錯觸發 CUSUM 隔離為 quarantined
       },
     });
 
-    // 寫入 1 筆事件並連續派發：
-    // 第 1 次：v3 失敗（CUSUM ≈ 2.30），Outbox 標記 failed_retryable
-    // 第 2 次：v3 再失敗（CUSUM ≈ 4.61 >= 4.6），v3 自動打入 quarantined，Outbox 仍為 failed_retryable
-    // 第 3 次：自動切回 v1 active 成功投遞！
+    // Write 1 event and dispatch repeatedly:
+    // Attempt 1: v3 fails (CUSUM ~= 2.30), Outbox marked failed_retryable
+    // Attempt 2: v3 fails again (CUSUM ~= 4.61 >= 4.6), v3 quarantined, Outbox stays failed_retryable
+    // Attempt 3: automatically falls back to active v1 and delivers cleanly
     await kernel.evolveState({
       actor: EDITOR,
       goal: 'commit-1',
@@ -440,8 +440,8 @@ test('PR2-4：版本化 Outbox 金絲雀拋錯觸發 CUSUM 隔離為 quarantined
     assert.equal(round3.deadLettered.length, 0);
     assert.deepEqual(deliveredBy, [{ handler: 'v1', counter: 1 }]);
 
-    // 驗證回滾補償亦由健康之 active v1 完成（且不觸發 quarantined v3）
-    await kernel.undo(EDITOR, '測試版本化補償');
+    // Verify rollback compensation is also handled by healthy active v1 (never quarantined v3)
+    await kernel.undo(EDITOR, 'Test versioned compensation');
     const compReport = await kernel.dispatchPendingEffects(EDITOR.tenantId);
     assert.equal(compReport.delivered.length, 1);
     assert.deepEqual(compensatedBy, [{ handler: 'v1', counter: 1 }]);
@@ -450,7 +450,7 @@ test('PR2-4：版本化 Outbox 金絲雀拋錯觸發 CUSUM 隔離為 quarantined
   }
 });
 
-test('PR2-5：既有 registerEffectHandler() 與版本化處理器共存完全向後相容', async () => {
+test('PR2-5: legacy registerEffectHandler() coexists with versioned handlers with full backward compatibility', async () => {
   const legacyDelivered: number[] = [];
   const versionedDelivered: number[] = [];
 
@@ -498,7 +498,7 @@ test('PR2-5：既有 registerEffectHandler() 與版本化處理器共存完全�
   }
 });
 
-test('PR2-6：版本化 Outbox 演化遙測跨 SQLite 冷重啟持久化（6+6 延續 e-Process 轉正，且 quarantined 不復活）', async () => {
+test('PR2-6: versioned Outbox evolution telemetry persists across SQLite cold restarts (6+6 e-Process promotion, quarantined stays quarantined)', async () => {
   await withTempDir(async (dir) => {
     const dbPath = join(dir, 'outbox-evolution.sqlite');
 
@@ -516,7 +516,7 @@ test('PR2-6：版本化 Outbox 演化遙測跨 SQLite 冷重啟持久化（6+6 �
             : [],
       });
 
-    // 第一階段：跑 6 筆 Canary 成功後關閉（尚未達 1000 門檻）
+    // Phase 1: run 6 Canary successes then close (not yet at 1000 threshold)
     const k1 = createKernel();
     try {
       k1.registerVersionedEffectHandler('publish_bundle', {
@@ -550,7 +550,7 @@ test('PR2-6：版本化 Outbox 演化遙測跨 SQLite 冷重啟持久化（6+6 �
       k1.close();
     }
 
-    // 第二階段：冷重啟重新註冊，延續進度再跑 6 筆即達 12 筆自動轉正
+    // Phase 2: cold-restart and re-register, continue with 6 more successes to reach 12 and auto-promote
     const k2 = createKernel();
     try {
       k2.registerVersionedEffectHandler('publish_bundle', {
@@ -580,7 +580,7 @@ test('PR2-6：版本化 Outbox 演化遙測跨 SQLite 冷重啟持久化（6+6 �
       assert.equal(statuses.find((s) => s.handlerId === 'pub-v1')?.lifecycleState, 'superseded');
       assert.equal(statuses.find((s) => s.handlerId === 'pub-v2')?.lifecycleState, 'active');
 
-      // 再掛一個會失敗的 v3 canary，觸發 CUSUM 打入 quarantined
+      // Attach a failing v3 canary to trigger CUSUM quarantine
       k2.registerVersionedEffectHandler('publish_bundle', {
         handlerId: 'pub-v3',
         version: '3.0.0-bad',
@@ -605,7 +605,7 @@ test('PR2-6：版本化 Outbox 演化遙測跨 SQLite 冷重啟持久化（6+6 �
       k2.close();
     }
 
-    // 第三階段：再次冷重啟，確認 v2 保持 active、v1 保持 superseded、v3 保持 quarantined 不復活
+    // Phase 3: cold-restart again and confirm v2 stays active, v1 stays superseded, and v3 stays quarantined
     const k3 = createKernel();
     try {
       const r1 = k3.registerVersionedEffectHandler('publish_bundle', {

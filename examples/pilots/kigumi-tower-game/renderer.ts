@@ -14,22 +14,22 @@ function safeJsonForScript(data: unknown): string {
 }
 
 /**
- * 產出零外部依賴、可立即開玩的 2.5D 日式木構疊塔小遊戲《木構疊塔 KIGUMI TOWER》：
- *   - 內建「導師調教版（老員工 v2）」與「菜鳥實習生版（未指導 v1）」一鍵即時切換對比手感
- *   - Web Audio API 五聲音階木魚／榫接合奏音效（零音檔、零 CDN）
- *   - 48ms 頓幀（Hit-stop）、木屑／金箔粒子、削邊翻滾物理、側風風向標與垂直對齊準線
- *   - 右側完整呈現 State-Loop 師徒指導實錄（Z3 驗證、CaMeL 防學壞、e-Process 轉正、0-Token 結晶）
+ * Renders the zero-dependency playable 2.5D Japanese timber-stacking game "KIGUMI TOWER":
+ *   - One-click live toggle between "Mentor-Tuned (Veteran v2)" and "Rookie Baseline (Uncoached v1)"
+ *   - Web Audio API pentatonic woodblock/joinery synth (zero audio assets, zero CDN)
+ *   - 48ms hit-stop, sawdust/gold-leaf particles, tumbling offcuts, crosswind indicator, and vertical alignment guides
+ *   - Right panel displays the full State-Loop mentorship log (Z3 verification, CaMeL anti-poisoning, e-Process promotion, 0-token crystallization)
  */
 export function renderKigumiTowerHtml(state: KigumiGameState, version: number): string {
   const payload = safeJsonForScript({
     version,
     veteran: {
-      label: '導師調教版（老員工 v2）',
+      label: 'Mentor-Tuned (Veteran v2)',
       tiers: state.tiers,
       feel: state.feel,
     },
     rookie: state.rookieBaselineSnapshot ?? {
-      label: '菜鳥實習生版（未指導 v1）',
+      label: 'Rookie Baseline (Uncoached v1)',
       tiers: state.tiers.map((t) => ({
         ...t,
         craneSpeedX100: 295,
@@ -56,10 +56,10 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
     .map((entry) => {
       const speakerLabel =
         entry.speaker === 'mentor'
-          ? '導師指導'
+          ? 'Mentor Guidance'
           : entry.speaker === 'apprentice'
-            ? '實習生 Agent'
-            : 'Z3 / Kernel 裁判';
+            ? 'Apprentice Agent'
+            : 'Z3 / Kernel Judge';
       return `<article class="log-card" data-speaker="${escapeHtml(entry.speaker)}" data-phase="${escapeHtml(entry.phase)}">
         <div class="log-meta">
           <span class="speaker-tag speaker-${escapeHtml(entry.speaker)}">${escapeHtml(speakerLabel)}</span>
@@ -72,11 +72,11 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
     .join('\n');
 
   return `<!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>木構疊塔 KIGUMI TOWER — State-Loop 師徒育成實測小遊戲</title>
+  <title>KIGUMI TOWER — State-Loop Mentorship &amp; Evolution Playtest</title>
   <style>
     :root {
       --washi: #f6f1e7;
@@ -483,102 +483,102 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
   <div class="page-shell">
     <header class="site-header">
       <div class="brand-block">
-        <div class="hanko-seal" aria-hidden="true">木構<br />疊塔</div>
+        <div class="hanko-seal" aria-hidden="true">KI<br />GU</div>
         <div class="brand-text">
-          <h1>木構疊塔 KIGUMI TOWER</h1>
-          <p>State-Loop 師徒育成實測：切換「菜鳥未指導 v1」與「導師調教老員工 v2」，親手試玩手感落差</p>
+          <h1>KIGUMI TOWER</h1>
+          <p>State-Loop Mentorship Playtest: toggle between Uncoached Rookie v1 and Mentor-Tuned Veteran v2 to feel the difference</p>
         </div>
       </div>
-      <div class="mode-switcher" role="group" aria-label="遊戲版本對比切換">
-        <button id="btn-mode-veteran" type="button" class="btn btn-active">導師調教版（老員工 v2）</button>
-        <button id="btn-mode-rookie" type="button" class="btn">菜鳥實習生版（未指導 v1）</button>
+      <div class="mode-switcher" role="group" aria-label="Game version comparison switch">
+        <button id="btn-mode-veteran" type="button" class="btn btn-active">Mentor-Tuned (Veteran v2)</button>
+        <button id="btn-mode-rookie" type="button" class="btn">Rookie Baseline (Uncoached v1)</button>
       </div>
     </header>
 
     <main class="workspace-grid">
-      <section class="stage-panel" aria-label="互動疊塔舞台">
+      <section class="stage-panel" aria-label="Interactive tower stacking stage">
         <div class="hud-strip">
           <div class="hud-box">
-            <span class="hud-label">樓層高度</span>
+            <span class="hud-label">Floors</span>
             <span id="hud-floor" class="hud-value">0 F</span>
           </div>
           <div class="hud-box">
-            <span class="hud-label">總分</span>
+            <span class="hud-label">Score</span>
             <span id="hud-score" class="hud-value">0</span>
           </div>
           <div class="hud-box">
-            <span class="hud-label">完美連擊</span>
+            <span class="hud-label">Perfect Streak</span>
             <span id="hud-combo" class="hud-value">0 x</span>
           </div>
           <div class="hud-box">
-            <span class="hud-label">最高紀錄</span>
+            <span class="hud-label">Best Score</span>
             <span id="hud-best" class="hud-value">0</span>
           </div>
         </div>
 
         <div class="canvas-frame">
-          <canvas id="kigumi-canvas" width="640" height="520" aria-label="木構疊塔遊戲畫布"></canvas>
+          <canvas id="kigumi-canvas" width="640" height="520" aria-label="Kigumi Tower game canvas"></canvas>
         </div>
 
         <div class="action-bar">
           <div class="action-left">
-            <button id="btn-drop" type="button" class="btn btn-primary">落木榫接 [SPACE]</button>
-            <button id="btn-restart" type="button" class="btn">再建一塔</button>
-            <button id="btn-audio" type="button" class="btn">音效：開啟</button>
+            <button id="btn-drop" type="button" class="btn btn-primary">Drop Beam [SPACE]</button>
+            <button id="btn-restart" type="button" class="btn">Rebuild Tower</button>
+            <button id="btn-audio" type="button" class="btn">Audio: ON</button>
           </div>
-          <span id="tier-indicator" class="version-chip">第一階・石造基礎</span>
+          <span id="tier-indicator" class="version-chip">Tier 1 · Stone Base</span>
         </div>
 
         <div id="status-banner" class="status-banner" role="status" aria-live="polite">
-          目前載入【導師調教版 v2】：按空白鍵或點擊畫布放下第一根樑木，連拿 4 次 PERFECT 可修復木樑寬度！
+          Loaded [Mentor-Tuned v2]: press Space or click the canvas to drop the first beam. Land 4 PERFECTs in a row to restore beam width!
         </div>
 
         <div class="feel-compare-strip">
           <div class="feel-pill">
-            完美容錯窗口
+            Perfect Window
             <strong id="spec-tolerance">12 px</strong>
           </div>
           <div class="feel-pill">
-            榫接頓幀 / 粒子
-            <strong id="spec-hitstop">48 ms / 開啟</strong>
+            Hit-stop / Particles
+            <strong id="spec-hitstop">48 ms / ON</strong>
           </div>
           <div class="feel-pill">
-            五聲音階音效 / 引線
-            <strong id="spec-audio">開啟 / 顯示</strong>
+            Pentatonic Audio / Guides
+            <strong id="spec-audio">ON / Visible</strong>
           </div>
         </div>
       </section>
 
-      <aside class="mentor-panel" aria-label="State-Loop 師徒指導實錄">
+      <aside class="mentor-panel" aria-label="State-Loop Mentorship Log">
         <div class="panel-title-row">
-          <h2>師徒指導與內核演化實錄</h2>
+          <h2>Mentorship &amp; Kernel Evolution Log</h2>
           <span class="version-chip">StateKernel v${version}</span>
         </div>
 
         <div class="stats-grid">
           <div class="stat-tile">
-            <span>導師口述心法（manual_note）</span>
-            <strong>${stats.oralLessonsRecorded} 條</strong>
+            <span>Mentor Notes (manual_note)</span>
+            <strong>${stats.oralLessonsRecorded} notes</strong>
           </div>
           <div class="stat-tile">
-            <span>CaMeL 臨摹學成 / 擋壞</span>
-            <strong>${stats.exemplarsAccepted} 通過 / ${stats.exemplarsBlockedByCamel} 攔截</strong>
+            <span>CaMeL Exemplars Accepted / Blocked</span>
+            <strong>${stats.exemplarsAccepted} pass / ${stats.exemplarsBlockedByCamel} blocked</strong>
           </div>
           <div class="stat-tile">
-            <span>技能包統計檢定狀態</span>
+            <span>Skill Pack Statistical Gate</span>
             <strong>${escapeHtml(stats.skillLifecycleState)}</strong>
           </div>
           <div class="stat-tile">
-            <span>0-Token 結晶命中</span>
-            <strong>${stats.crystallizedZeroTokenHits} 次（0 tok）</strong>
+            <span>0-Token Crystallization Hits</span>
+            <strong>${stats.crystallizedZeroTokenHits} hits (0 tok)</strong>
           </div>
         </div>
 
-        <div class="filter-row" role="group" aria-label="篩選指導日誌">
-          <button type="button" class="btn filter-btn btn-active" data-filter="all">全部歷程</button>
-          <button type="button" class="btn filter-btn" data-filter="mentor">只看導師指導</button>
-          <button type="button" class="btn filter-btn" data-filter="apprentice">只看實習生反應</button>
-          <button type="button" class="btn filter-btn" data-filter="kernel_z3">只看 Z3 裁判</button>
+        <div class="filter-row" role="group" aria-label="Filter coaching log">
+          <button type="button" class="btn filter-btn btn-active" data-filter="all">All Events</button>
+          <button type="button" class="btn filter-btn" data-filter="mentor">Mentor Only</button>
+          <button type="button" class="btn filter-btn" data-filter="apprentice">Apprentice Only</button>
+          <button type="button" class="btn filter-btn" data-filter="kernel_z3">Z3 Judge Only</button>
         </div>
 
         <div id="coaching-log-list" class="log-list">
@@ -665,7 +665,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       return picked;
     }
 
-    // 日式五聲音階 Web Audio 合成器（零外部音檔）
+    // Japanese pentatonic Web Audio synthesizer (zero external audio files)
     const PENTATONIC_HZ = [261.63, 293.66, 329.63, 392.0, 440.0, 523.25, 587.33, 659.25, 783.99];
     function playWoodSound(kind, streak) {
       const feel = getActiveProfile().feel;
@@ -742,10 +742,10 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       const tier = getTierForFloor(floor);
       const feel = profile.feel;
       specTolerance.textContent = tier.perfectTolerancePx + ' px';
-      specHitstop.textContent = feel.hitstopMs + ' ms / ' + (feel.particleBurstEnabled ? '開啟' : '關閉');
+      specHitstop.textContent = feel.hitstopMs + ' ms / ' + (feel.particleBurstEnabled ? 'ON' : 'OFF');
       specAudio.textContent =
-        (feel.synthAudioEnabled ? '開啟' : '關閉') + ' / ' + (feel.hasVisualGuides ? '顯示' : '隱藏');
-      tierIndicator.textContent = tier.titleZh + '（' + tier.subtitleJp + '）';
+        (feel.synthAudioEnabled ? 'ON' : 'OFF') + ' / ' + (feel.hasVisualGuides ? 'Visible' : 'Hidden');
+      tierIndicator.textContent = tier.titleZh + ' (' + tier.subtitleJp + ')';
     }
 
     function updateHud() {
@@ -806,13 +806,13 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       statusBanner.textContent =
         customBanner ||
         (activeMode === 'veteran'
-          ? '目前載入【導師調教版 v2】：按空白鍵或點擊畫布放下第一根樑木，連拿 4 次 PERFECT 可修復木樑寬度！'
-          : '目前載入【菜鳥實習生版 v1】：沒有頓幀、沒有音效與準線，且容錯僅 4px、速度偏快，親身感受未指導前的落差！');
+          ? 'Loaded [Mentor-Tuned v2]: press Space or click the canvas to drop the first beam. Land 4 PERFECTs in a row to restore beam width!'
+          : 'Loaded [Rookie Baseline v1]: no hit-stop, no audio or alignment guides, tight 4px tolerance, and fast crane speed — experience the uncoached baseline!');
     }
 
     function dropCurrentBlock() {
       if (gameOver) {
-        resetGame('重新開工！再挑戰一次更高樓層。');
+        resetGame('Fresh foundation! Try to build even higher.');
         return;
       }
       if (!current) return;
@@ -823,7 +823,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       const delta = current.x - prev.x;
       const absDelta = Math.abs(delta);
 
-      // 完全偏離：倒塌結束
+      // Complete miss: collapse and game over
       if (absDelta >= prev.w) {
         offcuts.push({
           x: current.x,
@@ -840,16 +840,16 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
         shakePower = 8;
         playWoodSound('fail', 0);
         statusBanner.textContent =
-          '木樑脫榫落空！本次築起 ' +
+          'Beam missed the joint! Reached ' +
           (stack.length - 1) +
-          ' 層、總分 ' +
+          ' floors with score ' +
           score +
-          ' 分。按下「再建一塔」或空白鍵馬上重來！';
+          '. Press "Rebuild Tower" or Space to play again!';
         updateHud();
         return;
       }
 
-      // PERFECT 判定（受 .alang Z3 perfect_tolerance_px 保護）
+      // PERFECT check (protected by .alang Z3 perfect_tolerance_px)
       if (absDelta <= tier.perfectTolerancePx) {
         combo += 1;
         let nextW = prev.w;
@@ -872,15 +872,15 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
         shakePower = feel.hitstopMs > 0 ? 4.2 : 0;
         spawnParticles(snappedX + nextW / 2, current.y + BLOCK_H, nextW, true, tier.woodPalette);
         addFloater(
-          healed ? 'PERFECT 榫合！樑寬修復 +14px' : 'PERFECT 榫合 +' + bonus,
+          healed ? 'PERFECT JOINT! Width +14px' : 'PERFECT +' + bonus,
           snappedX + nextW / 2,
           current.y - 8,
           '#c23b2b',
         );
         playWoodSound('perfect', combo);
         statusBanner.textContent = healed
-          ? '連擊 ' + combo + ' 次！木樑寬度已修復 +14px，保持這個節奏！'
-          : '漂亮榫合！目前 ' + combo + ' 連擊（容錯窗口 ' + tier.perfectTolerancePx + 'px）。';
+          ? 'Combo x' + combo + '! Beam width restored by +14px — keep the rhythm!'
+          : 'Clean mortise lock! Current streak: ' + combo + 'x (tolerance ' + tier.perfectTolerancePx + 'px).';
       } else {
         combo = 0;
         const overlapStart = Math.max(prev.x, current.x);
@@ -912,10 +912,10 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
         const gained = 40;
         score += gained;
         spawnParticles(overlapStart + overlapW / 2, current.y + BLOCK_H, overlapW, false, tier.woodPalette);
-        addFloater('削邊 -' + Math.round(cutW) + 'px', overlapStart + overlapW / 2, current.y - 8, '#5d5347');
+        addFloater('Trim -' + Math.round(cutW) + 'px', overlapStart + overlapW / 2, current.y - 8, '#5d5347');
         playWoodSound('land', 0);
         statusBanner.textContent =
-          '切齊落木（削去 ' + Math.round(cutW) + 'px），剩餘樑寬 ' + Math.round(overlapW) + 'px。';
+          'Beam trimmed by ' + Math.round(cutW) + 'px; remaining width: ' + Math.round(overlapW) + 'px.';
       }
 
       spawnNextBlock();
@@ -924,7 +924,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
     function drawTimberBlock(x, y, w, h, palette, isRookie, isPerfect) {
       const depth = 9;
       if (isRookie) {
-        // 菜鳥未指導模式：冷冰冰紫黑賽博方塊（呈現 AI Slop 對比）
+        // Uncoached rookie mode: cold purple-black cyber blocks (AI Slop contrast)
         ctx.fillStyle = '#3b1d5e';
         ctx.fillRect(x, y, w, h);
         ctx.strokeStyle = '#a855f7';
@@ -933,7 +933,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
         return;
       }
 
-      // 2.5D 日式木構頂面斜切（透視厚實感）
+      // 2.5D Japanese timber top bevel (perspective thickness)
       ctx.fillStyle = palette.top;
       ctx.beginPath();
       ctx.moveTo(x, y);
@@ -943,7 +943,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       ctx.closePath();
       ctx.fill();
 
-      // 右側面厚度
+      // Right side depth face
       ctx.fillStyle = palette.side;
       ctx.beginPath();
       ctx.moveTo(x + w, y);
@@ -953,11 +953,11 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       ctx.closePath();
       ctx.fill();
 
-      // 正面檜木面
+      // Front hinoki face
       ctx.fillStyle = palette.front;
       ctx.fillRect(x, y, w, h);
 
-      // 細緻木紋線條
+      // Subtle wood grain lines
       ctx.strokeStyle = 'rgba(72, 48, 24, 0.16)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -967,7 +967,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       ctx.lineTo(x + w - 10, y + h * 0.68);
       ctx.stroke();
 
-      // 榫卯裝飾小印記
+      // Decorative mortise-and-tenon mark
       ctx.fillStyle = palette.accent;
       ctx.fillRect(x + w / 2 - 4, y + h / 2 - 3, 8, 6);
 
@@ -1028,7 +1028,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       const feel = profile.feel;
       const isRookie = feel.themeMode === 'rookie_slop';
 
-      // 背景天色隨高度漸變
+      // Background sky gradient shifts with altitude
       if (isRookie) {
         const g = ctx.createLinearGradient(0, 0, 0, H);
         g.addColorStop(0, '#130c24');
@@ -1043,7 +1043,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
         ctx.fillStyle = g;
         ctx.fillRect(0, 0, W, H);
 
-        // 和紙建築製圖細線格
+        // Washi architectural drafting grid
         ctx.strokeStyle = 'rgba(130, 112, 88, 0.11)';
         ctx.lineWidth = 1;
         for (let gx = 40; gx < W; gx += 40) {
@@ -1059,7 +1059,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
           ctx.stroke();
         }
 
-        // 遠景日式紅日
+        // Distant crimson sun motif
         ctx.fillStyle = 'rgba(194, 59, 43, 0.12)';
         ctx.beginPath();
         ctx.arc(W - 110, 108, 48, 0, Math.PI * 2);
@@ -1071,11 +1071,11 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       const sy = (Math.random() - 0.5) * shakePower;
       ctx.translate(sx, cameraY + sy);
 
-      // 地面石基
+      // Ground stone base
       ctx.fillStyle = isRookie ? '#2f1a4d' : '#c9bda8';
       ctx.fillRect(0, BASE_Y + BLOCK_H, W, 120);
 
-      // 導師紅線：垂直細線對齊準線
+      // Mentor redline: vertical hairline alignment guides
       if (feel.hasVisualGuides && stack.length > 0 && current && !gameOver) {
         const top = stack[stack.length - 1];
         ctx.save();
@@ -1091,12 +1091,12 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
         ctx.restore();
       }
 
-      // 繪製已疊木塔
+      // Draw stacked timber tower
       for (const b of stack) {
         drawTimberBlock(b.x, b.y, b.w, BLOCK_H, b.tier.woodPalette, isRookie, b.perfect);
       }
 
-      // 繪製吊車鋼索與當前擺動木樑
+      // Draw crane cable and swinging beam
       if (current && !gameOver) {
         const cx = current.x + current.w / 2;
         ctx.strokeStyle = isRookie ? '#c084fc' : '#5d5347';
@@ -1108,7 +1108,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
         drawTimberBlock(current.x, current.y, current.w, BLOCK_H, current.tier.woodPalette, isRookie, false);
       }
 
-      // 削邊翻滾木塊
+      // Tumbling offcut pieces
       for (const cut of offcuts) {
         ctx.save();
         ctx.translate(cut.x + cut.w / 2, cut.y + BLOCK_H / 2);
@@ -1117,7 +1117,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
         ctx.restore();
       }
 
-      // 木屑／金箔粒子
+      // Sawdust and gold-leaf particles
       for (const p of particles) {
         ctx.globalAlpha = Math.max(0, p.life);
         ctx.fillStyle = p.color;
@@ -1125,8 +1125,8 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       }
       ctx.globalAlpha = 1;
 
-      // 浮動評價印章文字
-      ctx.font = '700 15px system-ui, "Microsoft JhengHei", sans-serif';
+      // Floating judgment text
+      ctx.font = '700 15px system-ui, sans-serif';
       ctx.textAlign = 'center';
       for (const f of floaters) {
         ctx.globalAlpha = Math.max(0, f.life);
@@ -1137,52 +1137,52 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
 
       ctx.restore();
 
-      // 右上角側風指示（僅導師版開啟視覺輔助時顯示）
+      // Top-right crosswind indicator (shown when visual guides are enabled)
       if (feel.hasVisualGuides && current && current.tier.windGustX100 > 0) {
         const windVal = Math.sin(windPhase) * (current.tier.windGustX100 / 100);
         ctx.fillStyle = 'rgba(31, 27, 22, 0.78)';
-        ctx.font = '600 12px system-ui, "Microsoft JhengHei", sans-serif';
+        ctx.font = '600 12px system-ui, sans-serif';
         ctx.textAlign = 'right';
         ctx.fillText(
-          '高空側風 ' + (windVal >= 0 ? '→ ' : '← ') + Math.abs(windVal).toFixed(2) + 'x',
+          'Crosswind ' + (windVal >= 0 ? '-> ' : '<- ') + Math.abs(windVal).toFixed(2) + 'x',
           W - 18,
           28,
         );
       }
 
-      // 左上角模式浮水印
+      // Top-left mode watermark
       ctx.textAlign = 'left';
-      ctx.font = '700 12px system-ui, "Microsoft JhengHei", sans-serif';
+      ctx.font = '700 12px system-ui, sans-serif';
       ctx.fillStyle = isRookie ? '#d8b4fe' : '#5d5347';
       ctx.fillText(profile.label, 16, 28);
 
       requestAnimationFrame(renderFrame);
     }
 
-    // 互動事件綁定
+    // Event bindings
     canvas.addEventListener('pointerdown', () => dropCurrentBlock());
     btnDrop.addEventListener('click', () => dropCurrentBlock());
-    btnRestart.addEventListener('click', () => resetGame('已重新整地，隨時落木！'));
+    btnRestart.addEventListener('click', () => resetGame('Foundation reset. Drop whenever ready!'));
     btnAudio.addEventListener('click', () => {
       userAudioEnabled = !userAudioEnabled;
-      btnAudio.textContent = userAudioEnabled ? '音效：開啟' : '音效：靜音';
+      btnAudio.textContent = userAudioEnabled ? 'Audio: ON' : 'Audio: Muted';
       statusBanner.textContent = userAudioEnabled
-        ? '已開啟五聲音階木構音效。'
-        : '已切為靜音模式。';
+        ? 'Pentatonic woodblock audio enabled.'
+        : 'Audio muted.';
     });
 
     btnVeteran.addEventListener('click', () => {
       activeMode = 'veteran';
       btnVeteran.className = 'btn btn-active';
       btnRookie.className = 'btn';
-      resetGame('已切換為【導師調教版 v2】：感受 48ms 頓幀、五聲音階音效、木屑金箔與 12px 寬容榫合手感！');
+      resetGame('Switched to [Mentor-Tuned v2]: enjoy 48ms hit-stop, pentatonic audio, sawdust particles, and a forgiving 12px joinery window!');
     });
 
     btnRookie.addEventListener('click', () => {
       activeMode = 'rookie';
       btnRookie.className = 'btn btn-active-rookie';
       btnVeteran.className = 'btn';
-      resetGame('已切換為【菜鳥實習生版 v1】：沒有導師指導前的作品——紫黑方塊、無音效、無頓幀、容錯僅 4px！');
+      resetGame('Switched to [Rookie Baseline v1]: uncoached build with purple blocks, no audio, no hit-stop, and a harsh 4px window!');
     });
 
     window.addEventListener('keydown', (e) => {
@@ -1193,7 +1193,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
       }
     });
 
-    // 師徒日誌篩選按鈕
+    // Mentorship log filter buttons
     const filterButtons = Array.from(document.querySelectorAll('.filter-btn'));
     const logCards = Array.from(document.querySelectorAll('.log-card'));
     for (const fb of filterButtons) {
@@ -1209,7 +1209,7 @@ export function renderKigumiTowerHtml(state: KigumiGameState, version: number): 
           if (show) visibleCount += 1;
         }
         statusBanner.textContent =
-          '師徒指導實錄已篩選為「' + fb.textContent + '」（顯示 ' + visibleCount + ' 筆歷程）。';
+          'Filtered mentorship log to "' + fb.textContent + '" (' + visibleCount + ' entries shown).';
       });
     }
 

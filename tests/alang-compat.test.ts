@@ -1,6 +1,6 @@
 /**
- * alang 2.4.1 相容性與主體來源回歸：
- *   版本下限、flow 閘門主體只能來自宿主 ActorContext。需要 alang 執行檔的案例在 alang-compat-binary.test.ts。
+ * alang 2.4.1 compatibility and principal-source regressions:
+ *   minimum version enforcement, flow gate principal must come from host ActorContext. Cases requiring the alang binary live in alang-compat-binary.test.ts.
  */
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile } from 'node:fs/promises';
@@ -49,7 +49,7 @@ const payload = {
   anomalies: [
     {
       entryId: feeEntry.entryId,
-      reason: '銀行手續費尚未於 ERP 帳簿入帳',
+      reason: 'Bank fee not yet posted in ERP ledger',
       expectedCents: 0,
       actualCents: netVarianceCents,
       deltaCents: netVarianceCents,
@@ -58,13 +58,13 @@ const payload = {
   adjustments: [
     {
       accountCode: '6120',
-      memo: '認列銀行手續費',
+      memo: 'Recognize bank fee',
       debitCents: absVariance,
       creditCents: 0,
     },
     {
       accountCode: '1102',
-      memo: '扣減銀行存款',
+      memo: 'Credit bank deposit',
       debitCents: 0,
       creditCents: absVariance,
     },
@@ -81,8 +81,8 @@ const AGENT: ActorContext = {
   rlsScope: {},
 };
 
-test('alang 版本低於下限時給出含版本號與升級指引的錯誤', async () => {
-  // node --version 不是 alang 版本字串，代表「版本無法辨識」同樣必須 fail-closed
+test('returns an error with version and upgrade guidance when alang is below minimum version', async () => {
+  // node --version is not an alang version string; unrecognized versions must also fail closed
   await assert.rejects(
     AlangRulePack.compileFromSource('old', '(module "old")', { alangBinary: process.execPath }),
     (err: Error & { code?: string }) =>
@@ -90,7 +90,7 @@ test('alang 版本低於下限時給出含版本號與升級指引的錯誤', as
   );
 });
 
-test('legacy Engine：需人工核准的草稿，不接受非 human 主體的核准', async () => {
+test('legacy Engine: drafts requiring human approval reject non-human principals', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sl-compat-engine-'));
   try {
     const engine = new StateLoopEngine({
@@ -103,7 +103,7 @@ test('legacy Engine：需人工核准的草稿，不接受非 human 主體的核
     const run = await engine.runTask({
       adapter,
       actor,
-      goal: '對帳 2026-12 TW-HQ',
+      goal: 'Reconcile 2026-12 TW-HQ',
       params: { period: '2026-12', entityId: 'TW-HQ' },
       executor: async ({ sandbox }) => {
         await writeFile(join(sandbox.workDir, 'generate.mjs'), RECON_SCRIPT, 'utf8');
@@ -113,7 +113,7 @@ test('legacy Engine：需人工核准的草稿，不接受非 human 主體的核
     assert.equal(run.lifecycle.state, 'staged_draft', run.error);
     assert.equal(run.draft?.requiresHumanApproval, true);
 
-    await engine.approveDraft(run.runId, actor, 'agent 自己核准自己');
+    await engine.approveDraft(run.runId, actor, 'agent self-approval');
     await assert.rejects(
       engine.commitRun(run.runId, adapter, actor),
       (err: unknown) =>
@@ -121,7 +121,7 @@ test('legacy Engine：需人工核准的草稿，不接受非 human 主體的核
         err.message.includes('principal_forbidden:approval_gate:requires_human'),
     );
 
-    await engine.approveDraft(run.runId, { ...actor, principalKind: 'human' }, '人工核准');
+    await engine.approveDraft(run.runId, { ...actor, principalKind: 'human' }, 'human approval');
     const commit = await engine.commitRun(run.runId, adapter, actor);
     assert.equal(commit.version, 1);
   } finally {

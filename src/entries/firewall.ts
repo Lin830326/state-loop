@@ -1,4 +1,4 @@
-// Subpath: "state-loop/firewall" — 應用端 5 行工具防火牆、Agent Hook 引擎、Skill 掃描器與 Z3 證明閘門
+// Subpath: "state-loop/firewall" — 5-line application tool firewall, agent hook engine, skill scanner, and Z3 proof gates
 export * from '../firewall/tool-firewall.ts';
 export {
   evaluatePreToolHook,

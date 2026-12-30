@@ -13,7 +13,7 @@ function readIntEnv(name: string, fallback: number): number {
   if (!raw || !raw.trim()) return fallback;
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new Error(`環境變數 ${name} 必須為正整數，目前為 "${raw}"`);
+    throw new Error(`Environment variable ${name} must be a positive integer, got "${raw}"`);
   }
   return parsed;
 }
@@ -27,7 +27,7 @@ const extraHosts = (process.env.SL_RUNNER_ALLOWED_HOSTS ?? '')
   .split(',')
   .map((h) => h.trim())
   .filter(Boolean);
-// 迴環名稱一併保留，否則容器 HEALTHCHECK（Host: 127.0.0.1）會被擋下
+// Keep loopback hostnames so container HEALTHCHECK (Host: 127.0.0.1) is not blocked.
 const allowedHosts = extraHosts.length
   ? [...extraHosts, 'localhost', '127.0.0.1', '::1']
   : undefined;

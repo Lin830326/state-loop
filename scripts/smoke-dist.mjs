@@ -1,5 +1,5 @@
-// 建置產物冒煙測試（純 JavaScript，最低支援的 Node 版本也能直接執行）：
-// 匯入 package.json 的每個子路徑、跑一次零能力沙盒、CLI --version 與 MCP initialize。
+// Built artifact smoke test (plain JavaScript, runnable on the lowest supported Node version):
+// imports every package.json subpath, runs a zero-capability sandbox transform, CLI --version, and MCP initialize.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -15,7 +15,7 @@ for (const subpath of Object.keys(pkg.exports)) {
   if (subpath === './package.json') continue;
   const specifier = pkg.name + subpath.slice(1);
   const mod = await import(specifier);
-  assert.ok(Object.keys(mod).length > 0, `${specifier} 沒有任何匯出`);
+  assert.ok(Object.keys(mod).length > 0, `${specifier} has no exports`);
   console.log(`import ${specifier}: ok`);
 }
 
@@ -39,7 +39,7 @@ try {
       timeout: 30_000,
     });
   const version = run('state-loop', ['--version']);
-  assert.ok(version.includes(pkg.version), `--version 輸出不含 ${pkg.version}: ${version}`);
+  assert.ok(version.includes(pkg.version), `--version output does not include ${pkg.version}: ${version}`);
   console.log('cli --version: ok');
 
   const request = {
@@ -49,7 +49,7 @@ try {
     params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } },
   };
   const reply = JSON.parse(run('state-loop-mcp', [], `${JSON.stringify(request)}\n`).split('\n')[0]);
-  assert.ok(reply.result?.serverInfo, `MCP initialize 失敗: ${JSON.stringify(reply)}`);
+  assert.ok(reply.result?.serverInfo, `MCP initialize failed: ${JSON.stringify(reply)}`);
   console.log('mcp initialize: ok');
 } finally {
   rmSync(workdir, { recursive: true, force: true });

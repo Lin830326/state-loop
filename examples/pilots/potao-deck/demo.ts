@@ -36,8 +36,8 @@ async function main(): Promise<void> {
     rlsScope: {},
   };
 
-  console.log('=== [Potao Deck Real-World Pilot] 零侵入掛載 StateKernel ===');
-  console.log(`  輸出目標目錄：${renderDir}`);
+  console.log('=== [Potao Deck Real-World Pilot] Zero-Invasion StateKernel Integration ===');
+  console.log(`  Output target directory: ${renderDir}`);
 
   try {
     const app = await createPotaoDeckKernel(undefined, {
@@ -51,9 +51,9 @@ async function main(): Promise<void> {
 
     try {
       const ctx = await app.kernel.getAgentContext(editor);
-      console.log(`  已掛載 A-Lang 規格：${ctx.rulesSource.map((r) => r.name).join(', ')}（共 ${ctx.state.pages.length} 頁）`);
+      console.log(`  Attached A-Lang specs: ${ctx.rulesSource.map((r) => r.name).join(', ')} (${ctx.state.pages.length} slides)`);
 
-      // 1. fulfill() 自癒示範：第 1 次寫入過長標題被雙層規則攔下，第 2 次自動精簡至 12 字內
+      // 1. fulfill() self-healing demo: 1st attempt writes an overlong title rejected by dual-layer rules; 2nd attempt trims it within 12 chars
       const selfHealPlanner: KernelPlanner<PotaoStoryState> = async ({ attempt }) => {
         if (attempt === 1) {
           return {
@@ -69,50 +69,50 @@ async function main(): Promise<void> {
 
       const healRes = await app.kernel.fulfill({
         actor: editor,
-        goal: '精簡第 2 頁標題為 12 字內核心痛點',
-        params: { pageIndex: 1, title: '這個標題故意超過十二個字看看會不會被雙層規格擋下' },
+        goal: 'Shorten slide 2 title to a core pain point within 12 chars',
+        params: { pageIndex: 1, title: 'This title intentionally exceeds twelve chars to test dual-layer rejection' },
         maxAttempts: 3,
         planner: async (planCtx) => {
           if (planCtx.attempt === 1) {
-            // 第 1 次刻意使用超長字數觸發 A-Lang + validateStory 雙重報錯
+            // 1st attempt intentionally exceeds length limit to trigger both A-Lang and validateStory errors
             return {
               tokensUsed: 210,
               transformCode: `(state) => ({
                 ...state,
                 pages: state.pages.map((p, i) =>
-                  i === 1 ? { ...p, title: '這個標題故意超過十二個字看看會不會被擋下' } : p
+                  i === 1 ? { ...p, title: 'This title intentionally exceeds twelve chars to test rejection' } : p
                 ),
               })`,
             };
           }
-          // 第 2 次根據回饋自動精簡成參數化轉換（同時累積自動結晶樣本 #1）
+          // 2nd attempt self-heals into a concise parameterized transform (also accumulating crystallization sample #1)
           return selfHealPlanner({
             ...planCtx,
-            goal: '精簡第 2 頁標題',
-            params: { pageIndex: 1, title: '三分鐘完成簡報核校' },
+            goal: 'Shorten slide 2 title',
+            params: { pageIndex: 1, title: 'Fast Deck QA' },
           }).then(() => ({
             tokensUsed: 160,
             transformCode: `(state) => {
               const target = 1;
-              return (${UPDATE_SLIDE_TITLE_CODE})(state, { pageIndex: target, title: '三分鐘完成簡報核校' });
+              return (${UPDATE_SLIDE_TITLE_CODE})(state, { pageIndex: target, title: 'Fast Deck QA' });
             }`,
           }));
         },
       });
       console.log(
-        `  1) fulfill() 自癒完成：route=${healRes.route}, attempts=${healRes.attempts}, 攔截次數=${healRes.previousErrors.length}, tokens=${healRes.totalTokensUsed}, v${healRes.tx.nextVersion}`,
+        `  1) fulfill() self-heal complete: route=${healRes.route}, attempts=${healRes.attempts}, intercepted=${healRes.previousErrors.length}, tokens=${healRes.totalTokensUsed}, v${healRes.tx.nextVersion}`,
       );
 
-      // 2. 執行 3 次相同參數化轉換以自動結晶為 0-Token Action
+      // 2. Run 3 identical parameterized transforms to auto-crystallize into a 0-Token Action
       const edits = [
-        { pageIndex: 2, title: '三層狀態閉環' },
-        { pageIndex: 3, title: '人工修訂vs治本' },
-        { pageIndex: 4, title: '三週落地路線圖' },
+        { pageIndex: 2, title: '3-Layer Loop' },
+        { pageIndex: 3, title: 'Fix vs Patch' },
+        { pageIndex: 4, title: '3-Week Plan' },
       ];
       for (const edit of edits) {
         await app.kernel.evolveState({
           actor: editor,
-          goal: `更新第 ${edit.pageIndex + 1} 頁標題為「${edit.title}」`,
+          goal: `Update slide ${edit.pageIndex + 1} title to "${edit.title}"`,
           transformCode: UPDATE_SLIDE_TITLE_CODE,
           params: edit,
           tokensUsed: 180,
@@ -120,34 +120,34 @@ async function main(): Promise<void> {
       }
 
       const actions = app.kernel.listActions(editor.tenantId);
-      console.log(`  2) PatternObserver 自動結晶完成：Action 數量=${actions.length}（${actions[0]?.name}）`);
+      console.log(`  2) PatternObserver auto-crystallization done: actionCount=${actions.length} (${actions[0]?.name})`);
 
-      // 3. 再次透過 fulfill() 命中 0-Token Action
+      // 3. Hit the 0-Token Action via fulfill()
       const fastRes = await app.kernel.fulfill({
         actor: editor,
-        goal: '更新第 6 頁標題',
+        goal: 'Update slide 6 title',
         preferredAction: actions[0]?.name,
-        params: { pageIndex: 5, title: '團隊效率實測數據' },
+        params: { pageIndex: 5, title: 'Team Metrics' },
       });
       console.log(
-        `  3) 0-Token Action 命中：route=${fastRes.route}, tokens=${fastRes.totalTokensUsed}, v${fastRes.tx.nextVersion}`,
+        `  3) 0-Token Action hit: route=${fastRes.route}, tokens=${fastRes.totalTokensUsed}, v${fastRes.tx.nextVersion}`,
       );
 
-      // 4. 派發 Transactional Outbox，呼叫真實 potao-deck buildStory() 產出 .pptx / manifest.json / story.json
+      // 4. Dispatch Transactional Outbox to run real potao-deck buildStory() producing .pptx / manifest.json / story.json
       const dispatch1 = await app.kernel.dispatchPendingEffects(editor.tenantId);
       const pptxName = `${app.driver.getFullState().fileName}.pptx`;
       const pptxInfo = await stat(join(renderDir, pptxName));
       const manifestRaw = await readFile(join(renderDir, 'manifest.json'), 'utf8');
       console.log(
-        `  4) Outbox 實體算繪完成：delivered=${dispatch1.delivered.length}, ${pptxName}=${pptxInfo.size} bytes, manifest=${manifestRaw.length} chars`,
+        `  4) Outbox disk render complete: delivered=${dispatch1.delivered.length}, ${pptxName}=${pptxInfo.size} bytes, manifest=${manifestRaw.length} chars`,
       );
 
-      // 5. 一鍵 Undo v5 -> v4，派發 Outbox 補償重建磁碟檔案
-      await app.kernel.undo(editor, '撤回第 6 頁標題調整並補償重建');
+      // 5. One-click Undo v5 -> v4 and dispatch Outbox compensation to rebuild disk files
+      await app.kernel.undo(editor, 'Revert slide 6 title change and rebuild via compensation');
       const compDispatch = await app.kernel.dispatchPendingEffects(editor.tenantId);
       const storyAfterUndo = JSON.parse(await readFile(join(renderDir, 'story.json'), 'utf8')) as PotaoStoryState;
       console.log(
-        `  5) Undo + 補償算繪完成：version=v${app.driver.getCurrentVersion()}, compDelivered=${compDispatch.delivered.length}, 第 6 頁標題還原為「${storyAfterUndo.pages[5]?.title}」`,
+        `  5) Undo + compensation render complete: version=v${app.driver.getCurrentVersion()}, compDelivered=${compDispatch.delivered.length}, slide 6 title restored to "${storyAfterUndo.pages[5]?.title}"`,
       );
     } finally {
       await app.dispose();

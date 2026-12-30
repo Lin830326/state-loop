@@ -45,11 +45,11 @@ export interface KigumiGameState {
   stage: 'rookie_draft' | 'mentored_veteran';
   tiers: KigumiTierConfig[];
   feel: KigumiFeelConfig;
-  /** 保留菜鳥實習生時期的 v1 快照，讓玩家在網頁上可即時切換「菜鳥版 vs 導師調教版」親手試玩對比 */
+  /** Retain the rookie-phase v1 snapshot so players can toggle "Rookie vs. Mentored" side by side in the browser */
   rookieBaselineSnapshot?: KigumiGameSnapshot;
-  /** 完整的師徒互動指導日誌（顯示在遊戲側邊／下方抽屜供回顧） */
+  /** Complete mentor-apprentice coaching dialogue log (shown in the side/bottom drawer for review) */
   coachingLog: CoachingDialogueEntry[];
-  /** 內部演化指標（0-Token 結晶、e-Process 轉正、CaMeL 攔截數等） */
+  /** Internal evolution metrics (0-Token crystallization, e-Process promotion, CaMeL blocks, etc.) */
   evolutionStats: {
     z3RejectionsHealed: number;
     oralLessonsRecorded: number;
@@ -62,14 +62,14 @@ export interface KigumiGameState {
 
 export function createInitialKigumiState(): KigumiGameState {
   return {
-    title: '木構疊塔 KIGUMI TOWER',
+    title: 'KIGUMI TOWER',
     versionTag: 'v0.1-init',
     stage: 'rookie_draft',
     tiers: [
       {
         id: 'foundation',
-        titleZh: '第一階・石造基礎',
-        subtitleJp: '基礎 Ishigaki',
+        titleZh: 'Tier 1 - Stone Foundation',
+        subtitleJp: 'Ishigaki Foundation',
         startFloor: 1,
         craneSpeedX100: 150,
         perfectTolerancePx: 8,
@@ -85,8 +85,8 @@ export function createInitialKigumiState(): KigumiGameState {
       },
       {
         id: 'hinoki_frame',
-        titleZh: '第二階・檜木主構',
-        subtitleJp: '木構 Hinoki',
+        titleZh: 'Tier 2 - Hinoki Frame',
+        subtitleJp: 'Hinoki Joinery',
         startFloor: 6,
         craneSpeedX100: 175,
         perfectTolerancePx: 8,
@@ -102,8 +102,8 @@ export function createInitialKigumiState(): KigumiGameState {
       },
       {
         id: 'eaves_cantilever',
-        titleZh: '第三階・斗拱飛簷',
-        subtitleJp: '飛簷 Nokisaki',
+        titleZh: 'Tier 3 - Cantilevered Eaves',
+        subtitleJp: 'Nokisaki Eaves',
         startFloor: 12,
         craneSpeedX100: 205,
         perfectTolerancePx: 8,
@@ -119,8 +119,8 @@ export function createInitialKigumiState(): KigumiGameState {
       },
       {
         id: 'pagoda_crown',
-        titleZh: '第四階・金頂五重',
-        subtitleJp: '金頂 Sorin',
+        titleZh: 'Tier 4 - Golden Pagoda Crown',
+        subtitleJp: 'Sorin Spire',
         startFloor: 19,
         craneSpeedX100: 230,
         perfectTolerancePx: 8,

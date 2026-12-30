@@ -19,40 +19,40 @@ import type { RuntimePermissionProbe } from '../kernel/runtime.ts';
 import { computeCodeDigest } from '../kernel/store.ts';
 import type { RuntimeLimits } from '../kernel/types.ts';
 
-// 要能原樣收回自己回傳的最大狀態：Python 的 json.dumps 預設把非 ASCII 寫成 \uXXXX，體積約兩倍
+// Must accept back the largest state it can emit: Python json.dumps escapes non-ASCII as \uXXXX (~2x size).
 export const DEFAULT_RUNNER_MAX_BODY_BYTES = 24 * 1024 * 1024; // 24 MiB
 export const DEFAULT_RUNNER_MAX_CONCURRENCY = 4;
 export const DEFAULT_RUNNER_MAX_TIMEOUT_MS = 5000;
 export const DEFAULT_RUNNER_MAX_MEMORY_MB = 128;
 export const DEFAULT_RUNNER_MAX_REGRESSION_CASES = 50;
 
-// fallbackMode 不由請求決定，沿用 Runner 行程的 SL_SANDBOX_FALLBACK
+// fallbackMode is not request-controlled; it inherits the Runner process SL_SANDBOX_FALLBACK setting.
 type RunnerLimits = Required<Omit<RuntimeLimits, 'fallbackMode'>>;
 
 export interface TransformRunnerOptions {
-  /** TCP 監聽位址（未設定 socketPath 時使用，預設 127.0.0.1） */
+  /** TCP listen host (used when socketPath is unset; default: 127.0.0.1). */
   host?: string;
-  /** TCP 監聽埠（未設定 socketPath 時使用，預設 0 表示隨機埠） */
+  /** TCP listen port (used when socketPath is unset; default: 0 for ephemeral port). */
   port?: number;
-  /** Unix Domain Socket 路徑（設定時優先使用 UDS，可搭配容器 --network none） */
+  /** Unix Domain Socket path (takes precedence over TCP; pairs with container `--network none`). */
   socketPath?: string;
-  /** 單一請求 Body UTF-8 上限（bytes） */
+  /** Max UTF-8 request body size (bytes). */
   maxBodyBytes?: number;
-  /** 同時執行隔離 Worker 的最大併發數 */
+  /** Max concurrent isolated Worker executions. */
   maxConcurrency?: number;
-  /** 伺服器硬性上限：呼叫端要求不得高於此值 */
+  /** Server hard ceilings: caller-requested limits cannot exceed these values. */
   maxTimeoutMs?: number;
   maxMemoryMb?: number;
   maxOutputBytes?: number;
-  /** /v1/regress 單次最多允許的回歸樣本數 */
+  /** Max regression cases allowed per `/v1/regress` call. */
   maxRegressionCases?: number;
-  /** 選配 Bearer Token（非迴環 host 綁定時強制要求，除非 allowInsecureNoAuth=true） */
+  /** Optional Bearer Token (required on non-loopback host bindings unless allowInsecureNoAuth=true). */
   authToken?: string;
-  /** 是否允許非迴環位址在無 authToken 下啟動（預設 false） */
+  /** Allow starting on a non-loopback host without authToken (default: false). */
   allowInsecureNoAuth?: boolean;
-  /** 允許的 HTTP Host 標頭主機名稱白名單（未設時於迴環監聽僅允許 localhost/127.0.0.1/[::1]） */
+  /** Allowed HTTP Host header whitelist (when unset on loopback, allows localhost/127.0.0.1/[::1] only). */
   allowedHosts?: string[];
-  /** /v1/regress 單次請求總耗時預算上限（ms） */
+  /** Total wall-clock budget (ms) for a single `/v1/regress` request. */
   maxRegressDurationMs?: number;
 }
 
@@ -129,7 +129,7 @@ async function readJsonBody(
       throw new RunnerHttpError(
         413,
         'RUNNER_BODY_TOO_LARGE',
-        `請求大小超過上限 (${maxBodyBytes} bytes)`,
+        `Request body exceeds limit (${maxBodyBytes} bytes)`,
       );
     }
     chunks.push(buf);
@@ -137,28 +137,28 @@ async function readJsonBody(
 
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) {
-    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', '請求內容不可為空');
+    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'Request body must not be empty');
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw new RunnerHttpError(400, 'RUNNER_INVALID_JSON', '無法解析請求 JSON 內容');
+    throw new RunnerHttpError(400, 'RUNNER_INVALID_JSON', 'Unable to parse request JSON body');
   }
 
   if (!isPlainRecord(parsed)) {
-    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', '請求主體必須為 JSON 物件');
+    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'Request body must be a JSON object');
   }
 
   try {
-    // state 包在請求主體（regress 再多兩層）內；state 本身的深度由沙盒檢查
+    // state is nested inside request body (regress adds two more levels); state depth itself is checked in the sandbox.
     assertMaxJsonDepth(parsed, DEFAULT_MAX_JSON_DEPTH + 3, 'requestBody');
   } catch (err) {
     throw new RunnerHttpError(
       400,
       'RUNNER_INVALID_REQUEST',
-      err instanceof Error ? err.message : '請求主體巢狀深度超過安全上限',
+      err instanceof Error ? err.message : 'Request body nesting depth exceeds safe limit',
     );
   }
 
@@ -174,7 +174,7 @@ function parseAvailableActions(raw: unknown): Record<string, string> {
     throw new RunnerHttpError(
       400,
       'RUNNER_INVALID_REQUEST',
-      'availableActions 必須為字串對字串的物件映射',
+      'availableActions must be an object mapping strings to strings',
     );
   }
   const entries = Object.entries(raw);
@@ -182,7 +182,7 @@ function parseAvailableActions(raw: unknown): Record<string, string> {
     throw new RunnerHttpError(
       400,
       'RUNNER_INVALID_REQUEST',
-      `availableActions 數量 (${entries.length}) 超過上限 (${MAX_AVAILABLE_ACTIONS})`,
+      `availableActions count (${entries.length}) exceeds limit (${MAX_AVAILABLE_ACTIONS})`,
     );
   }
   const actions: Record<string, string> = {};
@@ -192,7 +192,7 @@ function parseAvailableActions(raw: unknown): Record<string, string> {
       throw new RunnerHttpError(
         400,
         'RUNNER_INVALID_REQUEST',
-        `availableActions["${key}"] 必須為非空字串`,
+        `availableActions["${key}"] must be a non-empty string`,
       );
     }
     totalBytes += Buffer.byteLength(val, 'utf8');
@@ -200,7 +200,7 @@ function parseAvailableActions(raw: unknown): Record<string, string> {
       throw new RunnerHttpError(
         413,
         'RUNNER_BODY_TOO_LARGE',
-        `availableActions 總程式碼大小超過上限 (${MAX_AVAILABLE_ACTIONS_BYTES} bytes)`,
+        `availableActions total code size exceeds limit (${MAX_AVAILABLE_ACTIONS_BYTES} bytes)`,
       );
     }
     actions[key] = val;
@@ -213,7 +213,7 @@ function parseAndClampLimits(
   ceilings: RunnerLimits,
 ): RunnerLimits {
   if (raw !== undefined && !isPlainRecord(raw)) {
-    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'limits 必須為物件');
+    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'limits must be an object');
   }
   const input = (raw ?? {}) as Record<string, unknown>;
 
@@ -225,7 +225,7 @@ function parseAndClampLimits(
     const v = input[name];
     if (v === undefined) return Math.min(defaultVal, ceiling);
     if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
-      throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', `limits.${name} 必須為正數`);
+      throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', `limits.${name} must be a positive number`);
     }
     return Math.min(Math.floor(v), ceiling);
   };
@@ -247,14 +247,14 @@ function parseExecutePayload(
 ): ExecutePayload {
   const sourceCode = body.sourceCode;
   if (typeof sourceCode !== 'string' || !sourceCode.trim()) {
-    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'sourceCode 必須為非空字串');
+    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'sourceCode must be a non-empty string');
   }
   if (!('state' in body) || body.state === null || typeof body.state !== 'object') {
-    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'state 必須為物件或陣列');
+    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'state must be an object or array');
   }
   const paramsRaw = body.params ?? {};
   if (!isPlainRecord(paramsRaw)) {
-    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'params 必須為 JSON 物件');
+    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'params must be a JSON object');
   }
 
   return {
@@ -273,16 +273,16 @@ function parseRegressPayload(
 ): RegressPayload {
   const sourceCode = body.sourceCode;
   if (typeof sourceCode !== 'string' || !sourceCode.trim()) {
-    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'sourceCode 必須為非空字串');
+    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'sourceCode must be a non-empty string');
   }
   if (!Array.isArray(body.cases) || body.cases.length === 0) {
-    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'cases 必須為非空陣列');
+    throw new RunnerHttpError(400, 'RUNNER_INVALID_REQUEST', 'cases must be a non-empty array');
   }
   if (body.cases.length > maxCases) {
     throw new RunnerHttpError(
       400,
       'RUNNER_INVALID_REQUEST',
-      `cases 數量 (${body.cases.length}) 超過上限 (${maxCases})`,
+      `cases count (${body.cases.length}) exceeds limit (${maxCases})`,
     );
   }
 
@@ -291,7 +291,7 @@ function parseRegressPayload(
       throw new RunnerHttpError(
         400,
         'RUNNER_INVALID_REQUEST',
-        `cases[${idx}] 必須為 JSON 物件`,
+        `cases[${idx}] must be a JSON object`,
       );
     }
     const caseId =
@@ -300,7 +300,7 @@ function parseRegressPayload(
       throw new RunnerHttpError(
         400,
         'RUNNER_INVALID_REQUEST',
-        `cases[${idx}].beforeState 必須為物件或陣列`,
+        `cases[${idx}].beforeState must be an object or array`,
       );
     }
     const paramsRaw = item.params ?? {};
@@ -308,7 +308,7 @@ function parseRegressPayload(
       throw new RunnerHttpError(
         400,
         'RUNNER_INVALID_REQUEST',
-        `cases[${idx}].params 必須為 JSON 物件`,
+        `cases[${idx}].params must be a JSON object`,
       );
     }
     const hasExpected = 'expectedAfterState' in item && item.expectedAfterState !== undefined;
@@ -388,8 +388,8 @@ function constantTimeTokenMatch(actual: string, expected: string): boolean {
 }
 
 /**
- * 建立無狀態、零依賴的 State-Loop 隔離執行 Runner（HTTP 或 Unix Domain Socket）。
- * 專供跨語言宿主（Python / Go / Java 等）在獨立容器內安全執行 AI 轉換函式與回歸驗證。
+ * Create a stateless, zero-dependency State-Loop isolated execution runner (HTTP or Unix Domain Socket).
+ * Designed for cross-language hosts (Python / Go / Java, etc.) to safely run AI transforms and regression suites in an isolated container.
  */
 export function createTransformRunnerServer(
   options: TransformRunnerOptions = {},
@@ -437,7 +437,7 @@ export function createTransformRunnerServer(
         got = altHdr;
       }
       if (!got || !constantTimeTokenMatch(got, authToken)) {
-        throw new RunnerHttpError(401, 'RUNNER_UNAUTHORIZED', '缺少或無效的 Runner Bearer Token');
+        throw new RunnerHttpError(401, 'RUNNER_UNAUTHORIZED', 'Missing or invalid Runner Bearer Token');
       }
     }
     if (!socketPath) {
@@ -452,7 +452,7 @@ export function createTransformRunnerServer(
         throw new RunnerHttpError(
           403,
           'RUNNER_FORBIDDEN_HOST',
-          `拒絕未授權的 Host 標頭 "${String(req.headers.host ?? '')}"`,
+          `Rejected unauthorized Host header "${String(req.headers.host ?? '')}"`,
         );
       }
       if (isMutation) {
@@ -463,7 +463,7 @@ export function createTransformRunnerServer(
           throw new RunnerHttpError(
             415,
             'RUNNER_UNSUPPORTED_MEDIA_TYPE',
-            'Content-Type 必須為 application/json（禁止簡單表單／純文字跨站請求）',
+            'Content-Type must be application/json (simple form/text cross-site requests are forbidden)',
           );
         }
       }
@@ -475,7 +475,7 @@ export function createTransformRunnerServer(
       throw new RunnerHttpError(
         429,
         'RUNNER_BUSY',
-        `隔離執行佇列已滿（上限 ${maxConcurrency} 併發），請稍後再試`,
+        `Isolated execution queue is full (limit ${maxConcurrency} concurrent); retry later`,
       );
     }
     activeExecutions += 1;
@@ -589,11 +589,11 @@ export function createTransformRunnerServer(
                 caseId: item.caseId,
                 matched: false,
                 errorCode: 'REGRESSION_BUDGET_EXCEEDED',
-                errorMessage: `回歸批次總耗時超過預算上限 (${maxRegressDurationMs}ms)`,
+                errorMessage: `Regression batch total duration exceeded budget (${maxRegressDurationMs}ms)`,
               });
               failureCaseId = item.caseId;
               failureCode = 'REGRESSION_BUDGET_EXCEEDED';
-              failureReason = `樣本 ${item.caseId} 因總回歸預算 (${maxRegressDurationMs}ms) 耗盡而中止`;
+              failureReason = `Case ${item.caseId} aborted because total regression budget (${maxRegressDurationMs}ms) was exhausted`;
               break;
             }
             const effectiveCaseTimeoutMs = Math.max(
@@ -636,16 +636,16 @@ export function createTransformRunnerServer(
               } else {
                 failureCaseId = item.caseId;
                 failureCode = 'REGRESSION_OUTPUT_MISMATCH';
-                failureReason = `樣本 ${item.caseId} 回歸輸出與預期結果不一致`;
+                failureReason = `Case ${item.caseId} regression output did not match expected state`;
                 break;
               }
             } catch (err) {
               let code = err instanceof RuntimeSecurityError ? err.code : 'RUNTIME_EXECUTION_ERROR';
               let message = err instanceof Error ? err.message : String(err);
-              // 時限是被批次剩餘預算縮短的：用完的是預算，不是這個樣本自己的時限
+              // Timeout was shortened by remaining batch budget: budget ran out, not the per-case limit.
               if (code === 'RUNTIME_TIMEOUT' && effectiveCaseTimeoutMs < payload.limits.timeoutMs) {
                 code = 'REGRESSION_BUDGET_EXCEEDED';
-                message = `回歸批次總耗時超過預算上限 (${maxRegressDurationMs}ms)`;
+                message = `Regression batch total duration exceeded budget (${maxRegressDurationMs}ms)`;
               }
               results.push({
                 caseId: item.caseId,
@@ -655,7 +655,7 @@ export function createTransformRunnerServer(
               });
               failureCaseId = item.caseId;
               failureCode = code;
-              failureReason = `樣本 ${item.caseId} 執行失敗：${message}`;
+              failureReason = `Case ${item.caseId} execution failed: ${message}`;
               break;
             }
           }
@@ -680,7 +680,7 @@ export function createTransformRunnerServer(
         ok: false,
         error: {
           code: 'RUNNER_NOT_FOUND',
-          message: `不支援的路徑：${method} ${url}`,
+          message: `Unsupported route: ${method} ${url}`,
         },
       });
     } catch (err) {
@@ -718,7 +718,7 @@ export function createTransformRunnerServer(
     void handleRequest(req, res);
   });
 
-  // 避免 slowloris / 永久掛起連線
+  // Mitigate slowloris / indefinitely hanging connections.
   server.requestTimeout = Math.max(ceilings.timeoutMs * 4, 30_000);
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
@@ -735,12 +735,12 @@ export function createTransformRunnerServer(
       return socketPath;
     },
     async start(): Promise<void> {
-      // 啟動前預檢 --permission 權限模型（fail-closed）
+      // Pre-flight check Node Worker --permission enforcement (fail-closed).
       const perm = await getPermissionProbe();
       if (!perm.enforced || perm.fsRead || perm.fsWrite || perm.child || perm.worker) {
         throw new RuntimeSecurityError(
           'RUNTIME_PERMISSION_NOT_ENFORCED',
-          '無法啟動 sl-runner：Node Worker --permission 權限模型未生效',
+          'Cannot start sl-runner: Node Worker --permission model is not enforced',
         );
       }
 
@@ -748,7 +748,7 @@ export function createTransformRunnerServer(
         throw new RunnerHttpError(
           403,
           'RUNNER_AUTH_REQUIRED',
-          `拒絕在非迴環位址 (${host}) 無 Bearer Token 啟動 sl-runner（請設定 SL_RUNNER_AUTH_TOKEN / authToken）`,
+          `Refusing to start sl-runner on non-loopback host (${host}) without a Bearer Token (set SL_RUNNER_AUTH_TOKEN / authToken)`,
         );
       }
 

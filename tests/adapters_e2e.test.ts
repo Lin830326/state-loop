@@ -31,7 +31,7 @@ const html = \`<!doctype html>
   <title>\${period} \${department}</title>
 </head>
 <body>
-  <h1>\${period} 營運敘事報表</h1>
+  <h1>\${period} Operations Narrative Report</h1>
   <table><tbody>\${rows}</tbody></table>
 </body>
 </html>\`;
@@ -65,7 +65,7 @@ const payload = {
   anomalies: [
     {
       entryId: feeEntry.entryId,
-      reason: '銀行手續費尚未於 ERP 帳簿入帳',
+      reason: 'Bank fee not yet posted in ERP ledger',
       expectedCents: 0,
       actualCents: netVarianceCents,
       deltaCents: netVarianceCents,
@@ -74,13 +74,13 @@ const payload = {
   adjustments: [
     {
       accountCode: '6120',
-      memo: '認列銀行手續費',
+      memo: 'Recognize bank fee',
       debitCents: absVariance,
       creditCents: 0,
     },
     {
       accountCode: '1102',
-      memo: '扣減銀行存款',
+      memo: 'Credit bank deposit',
       debitCents: 0,
       creditCents: absVariance,
     },
@@ -89,7 +89,7 @@ const payload = {
 writeFileSync(join(process.env.STATE_LOOP_OUTPUT_DIR, 'reconciliation.json'), JSON.stringify(payload, null, 2), 'utf8');
 `;
 
-test('領域 1 E2E（敘事 HTML 報表）：RLS 隔離 + 資安掃描閉環 + Draft/Commit v1/v2 + 一鍵 Rollback + 0-Token Replay', async () => {
+test('Domain 1 E2E (narrative HTML report): RLS isolation + security scan loop + Draft/Commit v1/v2 + 1-click Rollback + 0-token Replay', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-e2e-report-'));
   try {
     const engine = new StateLoopEngine({
@@ -113,21 +113,21 @@ test('領域 1 E2E（敘事 HTML 報表）：RLS 隔離 + 資安掃描閉環 + D
       rlsScope: { department: 'construction' },
     };
 
-    // RLS 檢查：工務部使用者嘗試存取 finance 部門快照必須被拒絕
+    // RLS check: construction user attempting to access finance snapshot must be rejected
     await assert.rejects(
       adapter.exportSnapshot(engActor, { period: '2026-Q4', department: 'finance' }),
-      /RLS 拒絕存取/,
+      /RLS/i,
     );
 
-    // Run 1：模擬第 1 次失敗（含 script 與外連）→ 第 2 次修正並帶腳本通過
+    // Run 1: simulate first attempt failure (contains script and external link) -> second attempt fixes and passes with script
     const run1 = await engine.runTask({
       adapter,
       actor: engActor,
-      goal: '產出 2026-Q4 敘事報表',
+      goal: 'Generate 2026-Q4 narrative report',
       params: { period: '2026-Q4' },
       tokensUsed: 1200,
       executor: async ({ sandbox, snapshot }) => {
-        // 確認 RLS 只拿到 construction 且沒有 tenant-beta 資料
+        // Verify RLS returns only construction and excludes tenant-beta data
         const data = snapshot.data as { metrics: Array<{ metricId: string; tenantId: string }> };
         assert.equal(data.metrics.every((m) => m.tenantId === 'tenant-alpha'), true);
         assert.equal(data.metrics.some((m) => m.metricId === 'KPI-FIN-01'), false);
@@ -161,10 +161,10 @@ test('領域 1 E2E（敘事 HTML 報表）：RLS 隔離 + 資安掃描閉環 + D
     assert.equal(c1.version, 1);
     assert.ok(adapter.getActiveReport().html.includes('2026-Q4'));
 
-    // 升格成配方並對 2027-Q1 執行 0-Token Replay + Commit v2 + 一鍵 Rollback 回 v1
+    // Promote to recipe, run 0-token replay for 2027-Q1, commit v2, and 1-click rollback to v1
     const recipe = await engine.promoteRunToRecipe(run1.runId, engActor, {
       name: 'narrative_report_v1',
-      description: '產出無外連離線沙盒報表',
+      description: 'Generate offline sandbox report with no external links',
     });
 
     const run2 = await engine.replayRecipe({
@@ -180,7 +180,7 @@ test('領域 1 E2E（敘事 HTML 報表）：RLS 隔離 + 資安掃描閉環 + D
     assert.equal(c2.version, 2);
     assert.ok(adapter.getActiveReport().html.includes('2027-Q1'));
 
-    const rb = await engine.rollbackRun(run2.runId, adapter, engActor, 1, '退回 2026-Q4 版本');
+    const rb = await engine.rollbackRun(run2.runId, adapter, engActor, 1, 'Revert to 2026-Q4 version');
     assert.equal(rb.fromVersion, 2);
     assert.equal(rb.toVersion, 1);
     assert.equal(await adapter.getCurrentVersion(engActor), 1);
@@ -191,7 +191,7 @@ test('領域 1 E2E（敘事 HTML 報表）：RLS 隔離 + 資安掃描閉環 + D
   }
 });
 
-test('領域 2 E2E（異常數據對帳 JSON）：數值平衡閉環 + 強制人工核准閘門 + RBAC 擋權 + Rollback + Replay', async () => {
+test('Domain 2 E2E (reconciliation JSON): balance check loop + mandatory human approval gate + RBAC block + Rollback + Replay', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-e2e-recon-'));
   try {
     const engine = new StateLoopEngine({
@@ -226,17 +226,17 @@ test('領域 2 E2E（異常數據對帳 JSON）：數值平衡閉環 + 強制人
       rlsScope: { entityId: 'TW-HQ' },
     };
 
-    // RLS 檢查：TW-HQ 分析師不能存取 JP-SUB 資料
+    // RLS check: TW-HQ analyst cannot access JP-SUB data
     await assert.rejects(
       adapter.exportSnapshot(analyst, { period: '2026-12', entityId: 'JP-SUB' }),
-      /RLS 拒絕存取/,
+      /RLS/i,
     );
 
-    // Run 1：第 1 次交出借貸不平 JSON 被擋下，第 2 次修正通過進入 staged_draft
+    // Run 1: first attempt submits unbalanced debit/credit JSON and is blocked; second attempt fixes and enters staged_draft
     const run1 = await engine.runTask({
       adapter,
       actor: analyst,
-      goal: '對帳 2026-12 TW-HQ',
+      goal: 'Reconcile 2026-12 TW-HQ',
       params: { period: '2026-12', entityId: 'TW-HQ' },
       tokensUsed: 980,
       executor: async ({ sandbox }) => {
@@ -276,7 +276,7 @@ test('領域 2 E2E（異常數據對帳 JSON）：數值平衡閉環 + 強制人
     assert.equal(run1.lifecycle.state, 'staged_draft');
     assert.equal(run1.draft?.requiresHumanApproval, true);
 
-    // 未經人工核准直接 Commit，必被 alang 狀態機擋下（human_approval_required）
+    // Direct commit without human approval must be blocked by alang state machine (human_approval_required)
     await assert.rejects(
       engine.commitRun(run1.runId, adapter, analyst),
       (err: unknown) =>
@@ -285,9 +285,9 @@ test('領域 2 E2E（異常數據對帳 JSON）：數值平衡閉環 + 強制人
     );
     assert.equal(engine.getRun(run1.runId)?.lifecycle.state, 'staged_draft');
 
-    // viewer 嘗試人工核准或 Commit，必被 RBAC 阻擋
+    // viewer attempting to approve or commit must be blocked by RBAC
     await assert.rejects(
-      engine.approveDraft(run1.runId, viewer, '越權核准'),
+      engine.approveDraft(run1.runId, viewer, 'Unauthorized approval'),
       PermissionDeniedError,
     );
     await assert.rejects(
@@ -296,25 +296,25 @@ test('領域 2 E2E（異常數據對帳 JSON）：數值平衡閉環 + 強制人
         err instanceof LifecycleGateError && err.ruleErrors.includes('rbac_write_denied'),
     );
 
-    // 財務主管核准後才能 Commit 成功（v1）
-    await engine.approveDraft(run1.runId, approver, '金額相符，准予過帳');
+    // Commit succeeds (v1) only after finance manager approves
+    await engine.approveDraft(run1.runId, approver, 'Amounts match, approved for posting');
     const commit1 = await engine.commitRun(run1.runId, adapter, approver);
     assert.equal(commit1.version, 1);
     assert.equal(adapter.getActiveLedgerState().postedAdjustments.length, 2);
     assert.equal(adapter.getActiveLedgerState().approvedBy, 'cfo-approver');
 
-    // 升格成 0-Token 配方，再一鍵 Rollback 回 v0
+    // Promote to 0-token recipe, then 1-click rollback to v0
     const recipe = await engine.promoteRunToRecipe(run1.runId, analyst, {
       name: 'tw_hq_bank_recon',
-      description: 'TW-HQ 銀行與 ERP 差異自動對帳配方',
+      description: 'TW-HQ bank vs ERP variance auto-reconciliation recipe',
     });
 
-    const rb = await engine.rollbackRun(run1.runId, adapter, approver, 0, '衝正重算');
+    const rb = await engine.rollbackRun(run1.runId, adapter, approver, 0, 'Reverse and recalculate');
     assert.equal(rb.fromVersion, 1);
     assert.equal(rb.toVersion, 0);
     assert.equal(adapter.getActiveLedgerState().postedAdjustments.length, 0);
 
-    // 用 0-Token Replay 重跑 2027-01：仍然必須先停在 staged_draft 等候人工核准
+    // Re-run 2027-01 via 0-token replay: must still stop at staged_draft awaiting human approval
     const replayRun = await engine.replayRecipe({
       recipeId: recipe.recipeId,
       adapter,

@@ -107,7 +107,7 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   }
 }
 
-test('PR3-1：匯出閘門拒絕非 active 技能包；active 技能包產出合法 SKILL.md、lessons.md、spec.alang、scripts 與 manifest.json', async () => {
+test('PR3-1: export gate rejects non-active skill packs; active pack emits valid SKILL.md, lessons.md, spec.alang, scripts, and manifest.json', async () => {
   await withTempDir(async (dir) => {
     const outBlocked = join(dir, 'blocked');
     for (const badState of ['draft', 'canary_active', 'probation'] as const) {
@@ -118,7 +118,7 @@ test('PR3-1：匯出閘門拒絕非 active 技能包；active 技能包產出合
       );
     }
 
-    // 準備一支附帶之 tier2_attested_cli 外部腳本
+    // Prepare an attached tier2_attested_cli external script
     const srcScriptPath = join(dir, 'helper_check.mjs');
     await writeFile(srcScriptPath, `process.stdout.write(JSON.stringify({ ok: true }));\n`, 'utf8');
     const srcScriptSha = await computeFileSha256(srcScriptPath);
@@ -127,7 +127,7 @@ test('PR3-1：匯出閘門拒絕非 active 技能包；active 技能包產出合
       tenantId: EDITOR.tenantId,
       domain: 'domain-alpha',
       name: 'helper_check',
-      description: '外部確定性檢查器',
+      description: 'External deterministic checker',
       sovereigntyClass: 'class_b_grounded',
       astCanonicalHash: 'ast-1',
       behavioralSignatureHash: 'beh-1',
@@ -186,7 +186,7 @@ test('PR3-1：匯出閘門拒絕非 active 技能包；active 技能包產出合
   });
 });
 
-test('PR3-2：跨領域匯入至全新 StateKernel，強制降格建立 apprenticeship 經驗與 candidate 候選技能包（絕非 active）', async () => {
+test('PR3-2: cross-domain import into fresh StateKernel downgrades to apprenticeship lessons and candidate skill pack (never active)', async () => {
   await withTempDir(async (dir) => {
     const outDir = join(dir, 'portable-pack');
     await exportActiveSkillPackToDir(makeSampleSkillPack('active'), outDir, {
@@ -228,7 +228,7 @@ test('PR3-2：跨領域匯入至全新 StateKernel，強制降格建立 apprenti
   });
 });
 
-test('PR3-3：SKILL.md 植入 sensitiveLiterals 或腳本遭竄改時，防線必須精準攔截', async () => {
+test('PR3-3: SKILL.md containing sensitiveLiterals or tampered script is intercepted cleanly', async () => {
   await withTempDir(async (dir) => {
     const srcScriptPath = join(dir, 'tool.mjs');
     await writeFile(srcScriptPath, `process.stdout.write(JSON.stringify({ v: 1 }));\n`, 'utf8');
@@ -287,7 +287,7 @@ test('PR3-3：SKILL.md 植入 sensitiveLiterals 或腳本遭竄改時，防線�
     });
 
     try {
-      // 1. 敏感常數外洩攔截（learnFromExemplars -> E_ZERO_MEMORIZATION_LEAK）
+      // 1. Sensitive literal leak interception (learnFromExemplars -> E_ZERO_MEMORIZATION_LEAK)
       const leakRes = await importSkillDirAsApprenticeship(targetKernel, EDITOR, outDir, {
         sensitiveLiterals: ['INTERNAL_SECRET_TOKEN_9876'],
       });
@@ -296,7 +296,7 @@ test('PR3-3：SKILL.md 植入 sensitiveLiterals 或腳本遭竄改時，防線�
       assert.equal(leakRes.rejectedExemplars.length, 1);
       assert.equal(leakRes.rejectedExemplars[0].code, 'E_ZERO_MEMORIZATION_LEAK');
 
-      // 2. 竄改匯出目錄內的 scripts/tool.mjs 1 個位元組，匯入前立即被 SHA-256 驗真擋下
+      // 2. Tampering 1 byte of scripts/tool.mjs in export dir is immediately blocked by SHA-256 verification before import
       await writeFile(
         join(outDir, 'scripts', 'tool.mjs'),
         `process.stdout.write(JSON.stringify({ v: 2 }));\n`,

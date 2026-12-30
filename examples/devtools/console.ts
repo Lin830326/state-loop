@@ -58,12 +58,12 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new HttpRequestError(400, 'INVALID_JSON_OBJECT', '請求內容必須是 JSON 物件');
+      throw new HttpRequestError(400, 'INVALID_JSON_OBJECT', 'Request body must be a JSON object');
     }
     return parsed as Record<string, unknown>;
   } catch (err) {
     if (err instanceof HttpRequestError) throw err;
-    throw new HttpRequestError(400, 'INVALID_JSON', '無法解析請求 JSON 內容');
+    throw new HttpRequestError(400, 'INVALID_JSON', 'Failed to parse request JSON body');
   }
 }
 
@@ -73,7 +73,7 @@ function renderConsoleHtml(defaultActorId: string): string {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>State-Loop 通用治理審核控制台</title>
+  <title>State-Loop Governance Review Console</title>
   <style>
     :root {
       --bg: #f6f7f9;
@@ -118,11 +118,11 @@ function renderConsoleHtml(defaultActorId: string): string {
 <body>
   <header>
     <div>
-      <h1>State-Loop 通用治理審核控制台</h1>
-      <div class="muted" style="color:#9ca3af;">選配開發檢視工具（DevTools）</div>
+      <h1>State-Loop Governance Review Console</h1>
+      <div class="muted" style="color:#9ca3af;">Optional Developer Inspection Tool (DevTools)</div>
     </div>
     <div class="actor-bar">
-      <label for="actorSelect">目前操作者：</label>
+      <label for="actorSelect">Current Actor:</label>
       <select id="actorSelect"></select>
       <span id="actorMeta" class="muted" style="color:#d1d5db;"></span>
     </div>
@@ -131,23 +131,23 @@ function renderConsoleHtml(defaultActorId: string): string {
   <main>
     <section style="display:flex;flex-direction:column;gap:16px;">
       <div class="panel">
-        <h2>1. 宿主領域與外部沙盒接力</h2>
+        <h2>1. Host Domains & External Sandbox Relay</h2>
         <div class="row">
           <select id="domainSelect" style="flex:1;"></select>
-          <button id="openSandboxBtn" class="primary">開啟沙盒</button>
+          <button id="openSandboxBtn" class="primary">Open Sandbox</button>
         </div>
-        <input id="goalInput" type="text" placeholder="輸入任務目標" value="產出本期驗證產物">
+        <input id="goalInput" type="text" placeholder="Enter task goal" value="Produce verified output artifacts">
         <div id="openSandboxList" class="list"></div>
       </div>
 
       <div class="panel">
-        <h2>2. 已沉澱 0-Token 配方 & 活範本</h2>
+        <h2>2. Crystallized 0-Token Recipes & Live Samples</h2>
         <div id="recipeList" class="list"></div>
         <div id="sampleList" class="list"></div>
       </div>
 
       <div class="panel">
-        <h2>3. 任務歷史（Runs）</h2>
+        <h2>3. Run History (Runs)</h2>
         <div id="runList" class="list"></div>
       </div>
     </section>
@@ -155,12 +155,12 @@ function renderConsoleHtml(defaultActorId: string): string {
     <section style="display:flex;flex-direction:column;gap:16px;">
       <div id="statusMsg" class="toast" style="display:none;"></div>
       <div class="panel" id="detailPanel">
-        <h2>任務詳情與通用預覽</h2>
-        <div id="detailContent" class="muted">請從左側選擇一筆任務，或開啟一個外部 Agent 沙盒。</div>
+        <h2>Run Details & Universal Preview</h2>
+        <div id="detailContent" class="muted">Select a run from the left or open an external Agent sandbox.</div>
       </div>
 
       <div class="panel">
-        <h2>治理稽核紀錄（Audit Trail）</h2>
+        <h2>Governance Audit Trail</h2>
         <div id="auditList" class="list"></div>
       </div>
     </section>
@@ -194,7 +194,7 @@ function renderConsoleHtml(defaultActorId: string): string {
         const extra = Array.isArray(data.ruleErrors) && data.ruleErrors.length > 0
           ? ' [' + data.ruleErrors.join(', ') + ']'
           : '';
-        throw new Error((data.message || data.error || '請求失敗') + extra);
+        throw new Error((data.message || data.error || 'Request failed') + extra);
       }
       return data;
     }
@@ -212,7 +212,7 @@ function renderConsoleHtml(defaultActorId: string): string {
         '<option value="' + escapeHtml(a.id) + '"' + (a.id === ov.currentActor.id ? ' selected' : '') + '>' +
         escapeHtml(a.id + ' (' + a.roles.join(',') + ')') + '</option>'
       ).join('');
-      document.getElementById('actorMeta').textContent = '租戶: ' + ov.currentActor.tenantId;
+      document.getElementById('actorMeta').textContent = 'Tenant: ' + ov.currentActor.tenantId;
 
       const domainSelect = document.getElementById('domainSelect');
       const prevDomain = domainSelect.value;
@@ -224,7 +224,7 @@ function renderConsoleHtml(defaultActorId: string): string {
       }
 
       document.getElementById('openSandboxList').innerHTML = ov.openSandboxes.length === 0
-        ? '<div class="muted">目前沒有進行中的外部沙盒</div>'
+        ? '<div class="muted">No active external sandboxes</div>'
         : ov.openSandboxes.map((s) =>
             '<div class="item"><div class="row"><strong>' + escapeHtml(s.runId) + '</strong><span class="badge running">' + escapeHtml(s.domain) + '</span></div>' +
             '<div class="muted">output: ' + escapeHtml(s.outputDir) + '</div>' +
@@ -232,21 +232,21 @@ function renderConsoleHtml(defaultActorId: string): string {
           ).join('');
 
       document.getElementById('recipeList').innerHTML = ov.recipes.length === 0
-        ? '<div class="muted">尚無已升格 0-Token 配方（冷啟動）</div>'
+        ? '<div class="muted">No promoted 0-Token recipes yet (cold start)</div>'
         : ov.recipes.map((r) =>
             '<div class="item"><div class="row"><strong>' + escapeHtml(r.name) + '</strong>' +
-            '<button onclick="replayRecipe(' + JSON.stringify(r.recipeId) + ')">0-Token 重跑</button></div>' +
-            '<div class="muted">' + escapeHtml(r.domain + ' ・ 使用 ' + r.usageCount + ' 次') + '</div></div>'
+            '<button onclick="replayRecipe(' + JSON.stringify(r.recipeId) + ')">0-Token Replay</button></div>' +
+            '<div class="muted">' + escapeHtml(r.domain + ' · ' + r.usageCount + ' runs') + '</div></div>'
           ).join('');
 
       document.getElementById('sampleList').innerHTML = ov.samples.length === 0
-        ? '<div class="muted">尚無已沉澱活範本</div>'
+        ? '<div class="muted">No promoted live samples yet</div>'
         : ov.samples.map((s) =>
-            '<div class="item"><strong>範本：' + escapeHtml(s.title) + '</strong><div class="muted">' + escapeHtml(s.domain + ' ・ ' + s.primaryFile) + '</div></div>'
+            '<div class="item"><strong>Sample: ' + escapeHtml(s.title) + '</strong><div class="muted">' + escapeHtml(s.domain + ' · ' + s.primaryFile) + '</div></div>'
           ).join('');
 
       document.getElementById('runList').innerHTML = ov.runs.length === 0
-        ? '<div class="muted">尚無任務紀錄</div>'
+        ? '<div class="muted">No runs recorded yet</div>'
         : ov.runs.map((r) =>
             '<div class="item ' + (r.runId === state.selectedRunId ? 'active' : '') + '" onclick="selectRun(' + JSON.stringify(r.runId) + ')">' +
             '<div class="row"><strong>' + escapeHtml(r.domain) + '</strong><span class="badge ' + escapeHtml(r.lifecycle.state) + '">' + escapeHtml(r.lifecycle.state) + '</span></div>' +
@@ -275,7 +275,7 @@ function renderConsoleHtml(defaultActorId: string): string {
         const primaryContent = primary ? r.draft.candidate.files[primary] : null;
         const isHtml = primary && (primary.endsWith('.html') || primary.endsWith('.htm'));
 
-        let previewHtml = '<div class="muted">尚無已驗證候選產物</div>';
+        let previewHtml = '<div class="muted">No verified candidate artifacts yet</div>';
         if (primaryContent !== null && primaryContent !== undefined) {
           if (isHtml) {
             previewHtml = '<iframe class="preview-frame" sandbox="" src="/api/runs/' +
@@ -291,38 +291,38 @@ function renderConsoleHtml(defaultActorId: string): string {
 
         const issuesHtml = r.lastValidation && r.lastValidation.issues.length > 0
           ? '<pre>' + escapeHtml(JSON.stringify(r.lastValidation.issues, null, 2)) + '</pre>'
-          : '<div class="muted">確定性驗證錯誤數：0</div>';
+          : '<div class="muted">Deterministic verification errors: 0</div>';
 
         const st = r.lifecycle.state;
         const btns = [];
         if (st === 'running') {
-          btns.push('<button onclick="runAction(' + JSON.stringify(r.runId) + ', \'verify\')">觸發驗證</button>');
-          btns.push('<button class="primary" onclick="runAction(' + JSON.stringify(r.runId) + ', \'finalize\')">收卷進 Draft</button>');
+          btns.push('<button onclick="runAction(' + JSON.stringify(r.runId) + ', \'verify\')">Trigger Verify</button>');
+          btns.push('<button class="primary" onclick="runAction(' + JSON.stringify(r.runId) + ', \'finalize\')">Finalize to Draft</button>');
         }
         if (st === 'staged_draft') {
           if (r.draft?.requiresHumanApproval && !r.draft?.approval) {
-            btns.push('<button class="primary" onclick="runAction(' + JSON.stringify(r.runId) + ', \'approve\')">人工核准</button>');
+            btns.push('<button class="primary" onclick="runAction(' + JSON.stringify(r.runId) + ', \'approve\')">Human Approve</button>');
           }
-          btns.push('<button class="primary" onclick="runAction(' + JSON.stringify(r.runId) + ', \'commit\')">正式 Commit</button>');
-          btns.push('<button class="danger" onclick="runAction(' + JSON.stringify(r.runId) + ', \'reject\')">駁回草稿</button>');
+          btns.push('<button class="primary" onclick="runAction(' + JSON.stringify(r.runId) + ', \'commit\')">Commit</button>');
+          btns.push('<button class="danger" onclick="runAction(' + JSON.stringify(r.runId) + ', \'reject\')">Reject Draft</button>');
         }
         if (st === 'committed') {
-          btns.push('<button class="danger" onclick="rollbackRun(' + JSON.stringify(r.runId) + ', ' + Math.max(0, (r.commit?.previousVersion ?? 0)) + ')">一鍵 Rollback 回 v' + Math.max(0, (r.commit?.previousVersion ?? 0)) + '</button>');
-          btns.push('<button onclick="promoteSample(' + JSON.stringify(r.runId) + ')">設為活範本</button>');
+          btns.push('<button class="danger" onclick="rollbackRun(' + JSON.stringify(r.runId) + ', ' + Math.max(0, (r.commit?.previousVersion ?? 0)) + ')">One-Click Rollback to v' + Math.max(0, (r.commit?.previousVersion ?? 0)) + '</button>');
+          btns.push('<button onclick="promoteSample(' + JSON.stringify(r.runId) + ')">Promote as Sample</button>');
           if (r.scriptContent) {
-            btns.push('<button onclick="promoteRecipe(' + JSON.stringify(r.runId) + ')">升格 0-Token 配方</button>');
+            btns.push('<button onclick="promoteRecipe(' + JSON.stringify(r.runId) + ')">Promote 0-Token Recipe</button>');
           }
         }
 
         document.getElementById('detailContent').innerHTML =
           '<div class="row"><strong>' + escapeHtml(r.runId) + '</strong><span class="badge ' + escapeHtml(st) + '">' + escapeHtml(st) + '</span></div>' +
-          '<div class="muted">領域：' + escapeHtml(r.domain) + ' ・ 模式：' + escapeHtml(r.mode) + ' ・ Token：' + r.tokensUsed + '</div>' +
-          (r.draft?.approval ? '<div class="muted">核准人：' + escapeHtml(r.draft.approval.approvedBy) + '</div>' : '') +
+          '<div class="muted">Domain: ' + escapeHtml(r.domain) + ' · Mode: ' + escapeHtml(r.mode) + ' · Tokens: ' + r.tokensUsed + '</div>' +
+          (r.draft?.approval ? '<div class="muted">Approved by: ' + escapeHtml(r.draft.approval.approvedBy) + '</div>' : '') +
           (r.error ? '<div class="toast err">' + escapeHtml(r.error) + '</div>' : '') +
           '<div class="actions">' + btns.join('') + '</div>' +
-          '<div><strong>產物通用預覽（' + escapeHtml(primary || '無') + '）</strong></div>' +
+          '<div><strong>Artifact Preview (' + escapeHtml(primary || 'none') + ')</strong></div>' +
           previewHtml +
-          '<div><strong>確定性驗證結果</strong></div>' +
+          '<div><strong>Deterministic Verification Results</strong></div>' +
           issuesHtml;
       } catch (err) {
         document.getElementById('detailContent').innerHTML = '<div class="toast err">' + escapeHtml(err.message) + '</div>';
@@ -336,9 +336,9 @@ function renderConsoleHtml(defaultActorId: string): string {
 
     window.runAction = async (runId, action) => {
       try {
-        const body = action === 'reject' ? { reason: '控制台駁回' } : action === 'approve' ? { note: '控制台核准' } : {};
+        const body = action === 'reject' ? { reason: 'Rejected from console' } : action === 'approve' ? { note: 'Approved from console' } : {};
         await api('/api/runs/' + encodeURIComponent(runId) + '/' + action, 'POST', body);
-        showToast('操作成功：' + action, false);
+        showToast('Action succeeded: ' + action, false);
         await refresh();
       } catch (err) {
         showToast(err.message, true);
@@ -347,8 +347,8 @@ function renderConsoleHtml(defaultActorId: string): string {
 
     window.rollbackRun = async (runId, targetVersion) => {
       try {
-        await api('/api/runs/' + encodeURIComponent(runId) + '/rollback', 'POST', { targetVersion, reason: '控制台一鍵回滾' });
-        showToast('已回滾至 v' + targetVersion, false);
+        await api('/api/runs/' + encodeURIComponent(runId) + '/rollback', 'POST', { targetVersion, reason: 'Console one-click rollback' });
+        showToast('Rolled back to v' + targetVersion, false);
         await refresh();
       } catch (err) {
         showToast(err.message, true);
@@ -357,8 +357,8 @@ function renderConsoleHtml(defaultActorId: string): string {
 
     window.promoteSample = async (runId) => {
       try {
-        await api('/api/runs/' + encodeURIComponent(runId) + '/promote-sample', 'POST', { title: '控制台沉澱範本' });
-        showToast('已設為活範本', false);
+        await api('/api/runs/' + encodeURIComponent(runId) + '/promote-sample', 'POST', { title: 'Console promoted sample' });
+        showToast('Promoted as live sample', false);
         await refresh();
       } catch (err) {
         showToast(err.message, true);
@@ -367,8 +367,8 @@ function renderConsoleHtml(defaultActorId: string): string {
 
     window.promoteRecipe = async (runId) => {
       try {
-        await api('/api/runs/' + encodeURIComponent(runId) + '/promote-recipe', 'POST', { name: 'console_recipe', description: '由控制台升格之 0-Token 配方' });
-        showToast('已升格為 0-Token 配方', false);
+        await api('/api/runs/' + encodeURIComponent(runId) + '/promote-recipe', 'POST', { name: 'console_recipe', description: '0-Token recipe promoted from console' });
+        showToast('Promoted to 0-Token recipe', false);
         await refresh();
       } catch (err) {
         showToast(err.message, true);
@@ -379,7 +379,7 @@ function renderConsoleHtml(defaultActorId: string): string {
       try {
         const res = await api('/api/recipes/' + encodeURIComponent(recipeId) + '/replay', 'POST', {});
         state.selectedRunId = res.run.runId;
-        showToast('0-Token 重跑完成：' + res.run.lifecycle.state, false);
+        showToast('0-Token replay completed: ' + res.run.lifecycle.state, false);
         await refresh();
       } catch (err) {
         showToast(err.message, true);
@@ -395,10 +395,10 @@ function renderConsoleHtml(defaultActorId: string): string {
     document.getElementById('openSandboxBtn').addEventListener('click', async () => {
       try {
         const domain = document.getElementById('domainSelect').value;
-        const goal = document.getElementById('goalInput').value || '外部沙盒任務';
+        const goal = document.getElementById('goalInput').value || 'External sandbox task';
         const res = await api('/api/runs/open-sandbox', 'POST', { domain, goal });
         state.selectedRunId = res.sandbox.runId;
-        showToast('已開啟外部沙盒：' + res.sandbox.outputDir, false);
+        showToast('Opened external sandbox: ' + res.sandbox.outputDir, false);
         await refresh();
       } catch (err) {
         showToast(err.message, true);
@@ -412,7 +412,7 @@ function renderConsoleHtml(defaultActorId: string): string {
 }
 
 /**
- * 選配開發者檢視控制台（DevTools），位於 examples/devtools，不屬於核心框架。
+ * Optional developer inspection console (DevTools), located in examples/devtools outside the core framework.
  */
 export function createReviewConsoleServer(
   options: ReviewConsoleOptions,
@@ -428,7 +428,7 @@ export function createReviewConsoleServer(
 
   const actorIds = Object.keys(options.actors);
   if (actorIds.length === 0) {
-    throw new Error('createReviewConsoleServer 至少需要設定一個操作者（actors）');
+    throw new Error('createReviewConsoleServer requires at least one configured actor');
   }
   const defaultActorId = options.defaultActorId ?? actorIds[0];
 
@@ -441,7 +441,7 @@ export function createReviewConsoleServer(
       defaultActorId;
     const actor = options.actors[actorId];
     if (!actor) {
-      throw new HttpRequestError(400, 'UNKNOWN_ACTOR', `未知的操作者識別碼：${actorId}`);
+      throw new HttpRequestError(400, 'UNKNOWN_ACTOR', `Unknown actor ID: ${actorId}`);
     }
     return actor;
   };
@@ -449,7 +449,7 @@ export function createReviewConsoleServer(
   const requireAdapter = (domain: string): HostStateAdapter => {
     const adapter = adapterMap.get(domain);
     if (!adapter) {
-      throw new HttpRequestError(400, 'UNKNOWN_DOMAIN', `未註冊的宿主領域：${domain}`);
+      throw new HttpRequestError(400, 'UNKNOWN_DOMAIN', `Unregistered host domain: ${domain}`);
     }
     return adapter;
   };
@@ -541,7 +541,7 @@ export function createReviewConsoleServer(
     if (method === 'POST' && pathname === '/api/runs/open-sandbox') {
       const body = await readJsonBody(req);
       const domain = String(body.domain ?? '');
-      const goal = String(body.goal ?? '外部 Agent 沙盒任務');
+      const goal = String(body.goal ?? 'External Agent sandbox task');
       const params =
         body.params && typeof body.params === 'object' && !Array.isArray(body.params)
           ? (body.params as Record<string, unknown>)
@@ -566,7 +566,7 @@ export function createReviewConsoleServer(
       const recipeId = decodeURIComponent(replayMatch[1]);
       const recipe = await engine.recipeRegistry.getRecipe(recipeId, actor.tenantId);
       if (!recipe) {
-        throw new HttpRequestError(404, 'RECIPE_NOT_FOUND', `找不到配方：${recipeId}`);
+        throw new HttpRequestError(404, 'RECIPE_NOT_FOUND', `Recipe not found: ${recipeId}`);
       }
       const adapter = requireAdapter(recipe.domain);
       const body = await readJsonBody(req);
@@ -591,12 +591,12 @@ export function createReviewConsoleServer(
       const runId = decodeURIComponent(previewMatch[1]);
       const run = requireTenantRun(runId, actor);
       if (!run.draft) {
-        throw new HttpRequestError(404, 'DRAFT_NOT_FOUND', '此任務尚未產生可預覽的草稿產物');
+        throw new HttpRequestError(404, 'DRAFT_NOT_FOUND', 'This run has no previewable draft artifacts yet');
       }
       const primary = run.draft.candidate.primaryFile;
       const content = run.draft.candidate.files[primary];
       if (content === undefined) {
-        throw new HttpRequestError(404, 'PREVIEW_FILE_MISSING', `找不到主產物 ${primary}`);
+        throw new HttpRequestError(404, 'PREVIEW_FILE_MISSING', `Primary artifact not found: ${primary}`);
       }
       const lower = primary.toLowerCase();
       const contentType =
@@ -651,7 +651,7 @@ export function createReviewConsoleServer(
           return;
         }
         case 'reject': {
-          const reason = String(body.reason ?? '審核駁回');
+          const reason = String(body.reason ?? 'Review rejected');
           const updated = await engine.rejectDraft(runId, actor, reason);
           sendJson(res, 200, { ok: true, run: updated });
           return;
@@ -669,10 +669,10 @@ export function createReviewConsoleServer(
             throw new HttpRequestError(
               400,
               'INVALID_TARGET_VERSION',
-              'targetVersion 必須為 >= 0 的整數',
+              'targetVersion must be an integer >= 0',
             );
           }
-          const reason = String(body.reason ?? '控制台一鍵回滾');
+          const reason = String(body.reason ?? 'Console one-click rollback');
           const rollback = await engine.rollbackRun(
             runId,
             adapter,
@@ -684,7 +684,7 @@ export function createReviewConsoleServer(
           return;
         }
         case 'promote-sample': {
-          const title = String(body.title ?? `活範本 (${run.domain})`);
+          const title = String(body.title ?? `Live Sample (${run.domain})`);
           const tags = Array.isArray(body.tags) ? body.tags.map(String) : undefined;
           const note = typeof body.note === 'string' ? body.note : undefined;
           const sample = await engine.promoteRunToSample(runId, actor, {
@@ -710,7 +710,7 @@ export function createReviewConsoleServer(
       }
     }
 
-    throw new HttpRequestError(404, 'ROUTE_NOT_FOUND', `查無路由：${method} ${pathname}`);
+    throw new HttpRequestError(404, 'ROUTE_NOT_FOUND', `Route not found: ${method} ${pathname}`);
   };
 
   const server = createServer((req, res) => {

@@ -12,10 +12,10 @@ import {
 } from './benchmark.ts';
 
 // ============================================================================
-// State-Loop 跨資料集 Holdout 防 Overfitting ＋ 跨模型遷移 A/B 基準 CLI
-// 用法範例：
-//   npm run bench:holdout                                               # 離線確定性 CI 基準（1 秒）
-//   npm run bench:holdout -- --live --model qwen3:30b-a3b               # 真實本機 Ollama 實測
+// State-Loop Cross-Dataset Holdout Anti-Overfitting + Cross-Model Transfer A/B CLI
+// Usage examples:
+//   npm run bench:holdout                                               # Offline deterministic CI benchmark (~1s)
+//   npm run bench:holdout -- --live --model qwen3:30b-a3b               # Live local Ollama benchmark
 //   npm run bench:holdout -- --live --model qwen3:30b-a3b --transfer-model inkling-2-mini:latest
 //   npm run bench:holdout -- --live --model qwen3:30b-a3b --out holdout-report.json
 // ============================================================================
@@ -153,7 +153,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 
     if (!model) {
       throw new Error(
-        '啟用 --live 模式時找不到可用模型，請啟動本機 Ollama 或傳入 --model <name> --base-url <url>。',
+        'No available model found in --live mode. Start local Ollama or pass --model <name> --base-url <url>.',
       );
     }
 
@@ -201,7 +201,7 @@ const isMainEntry =
 
 if (isMainEntry) {
   main().catch((err) => {
-    console.error('[bench:holdout] 執行失敗：', err instanceof Error ? err.message : err);
+    console.error('[bench:holdout] failed:', err instanceof Error ? err.message : err);
     process.exitCode = 1;
   });
 }

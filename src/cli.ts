@@ -13,14 +13,14 @@ import { initWorkspaceConfig, type SupportedAgentClient } from './cli/init.ts';
 import { STATE_LOOP_MCP_SERVER_VERSION } from './mcp/server.ts';
 
 // ============================================================================
-// State-Loop 統一零依賴 CLI（npx state-loop <command>）
-//   init         初始化 .state-loop/ 帳本並輸出 MCP + PreToolUse Hook 設定
-//   mcp          啟動零依賴 12-tool stdio MCP Server（多進程 SQLite 安全）
-//   hook         執行 Coding Agent PreToolUse 確定性安全閘門（JSON stdin/stdout）
-//   rules        看目前生效的規則；rules approve 由人在終端機看過差異後核准
-//   audit-skill  掃描第三方 SKILL.md / 目錄供應鏈投毒指標並產出 SHA-256 清單
-//   ui           啟動 StateKernel 本地 Inspector UI（127.0.0.1，支援 1s Undo）
-//   demo         30 秒免金鑰互動安全機制演示（防注入＋0-Token 結晶＋1s Undo）
+// State-Loop unified zero-dependency CLI (npx state-loop <command>)
+//   init         Initialize .state-loop/ ledger and output MCP + PreToolUse Hook config
+//   mcp          Start zero-dependency 12-tool stdio MCP Server (multi-process SQLite safe)
+//   hook         Run deterministic PreToolUse security gate for Coding Agents (JSON stdin/stdout)
+//   rules        Show active approved rules; `rules approve` lets a human review diff and approve
+//   audit-skill  Scan third-party SKILL.md / directories for supply-chain poisoning & emit SHA-256 manifest
+//   ui           Launch local StateKernel Inspector UI (127.0.0.1, with 1s Undo)
+//   demo         30-second offline interactive guard demo (anti-injection + 0-Token + 1s Undo)
 // ============================================================================
 
 function parseFlag(args: string[], flag: string): string | undefined {
@@ -133,14 +133,14 @@ const HOOK_VALUE_FLAGS = new Set(['--workspace', '--add-dir', '--audit-db', '--f
 const HOOK_BOOL_FLAGS = new Set(['--strict-read-root', '--exit-code-2']);
 const HOOK_FORMATS: readonly string[] = ['auto', 'claude', 'codex', 'gemini', 'cursor', 'antigravity'];
 
-/** --format auto 時由事件形狀判斷是哪個產品 */
+/** Infer the client format from event shape when --format is auto. */
 function detectHookFormat(event: AgentHookEvent): HookOutputFormat {
   if (event.toolCall) return 'antigravity';
   if (event.hook_event_name === 'BeforeTool') return 'gemini';
   return /^(?:beforeShellExecution|beforeMCPExecution|preToolUse)$/.test(String(event.hook_event_name)) ? 'cursor' : 'auto';
 }
 
-/** 解析 hook 旗標；任何看不懂的參數都回報錯誤（呼叫端據此拒絕） */
+/** Parse hook flags; any unrecognized argument reports an error so the caller fails closed. */
 function parseHookArgs(args: string[]): { values: Map<string, string[]>; flags: Set<string>; error?: string } {
   const values = new Map<string, string[]>();
   const flags = new Set<string>();
@@ -154,21 +154,21 @@ function parseHookArgs(args: string[]): { values: Map<string, string[]>; flags: 
     } else if (HOOK_VALUE_FLAGS.has(name)) {
       const value = eq === -1 ? args[i + 1] : a.slice(eq + 1);
       if (!value || (eq === -1 && value.startsWith('--'))) {
-        error ??= `${name} 缺少值`;
+        error ??= `${name} is missing a value`;
         continue;
       }
       if (eq === -1) i += 1;
       values.set(name, [...(values.get(name) ?? []), value]);
     } else {
-      error ??= `未知參數 ${a}`;
+      error ??= `Unknown argument ${a}`;
     }
   }
   const format = values.get('--format')?.at(-1) ?? 'auto';
-  if (!HOOK_FORMATS.includes(format)) error ??= `--format 只接受 ${HOOK_FORMATS.join('|')}，收到 ${format}`;
+  if (!HOOK_FORMATS.includes(format)) error ??= `--format only accepts ${HOOK_FORMATS.join('|')}, got ${format}`;
   return { values, flags, error };
 }
 
-/** 只有拒絕才輸出；任何失敗都拒絕，絕不以 exit 1 結束（多數主程式視為放行） */
+/** Emit output only on deny; fail closed on any error and never exit with code 1 (which most hosts treat as allow). */
 async function runHook(args: string[]): Promise<void> {
   const { values, flags, error } = parseHookArgs(args);
   const rawFormat = values.get('--format')?.at(-1);
@@ -186,7 +186,7 @@ async function runHook(args: string[]): Promise<void> {
     process.stdout.write(`${JSON.stringify(formatHookResponse(decision, format))}\n`);
   };
   const crash = (err: unknown): void => {
-    hardStop(`Hook 失敗（E_HOOK_INTERNAL）：${err instanceof Error ? err.message : String(err)}`);
+    hardStop(`Hook failure (E_HOOK_INTERNAL): ${err instanceof Error ? err.message : String(err)}`);
     process.exit(2);
   };
   process.on('uncaughtException', crash);
@@ -200,11 +200,11 @@ async function runHook(args: string[]): Promise<void> {
     }
     const raw = (await readAllStdin()).trim();
     if (error) {
-      emit(hookDenial('E_HOOK_BAD_ARGUMENT', `Hook 參數錯誤：${error}（Fail-Closed 拒絕放行）`));
+      emit(hookDenial('E_HOOK_BAD_ARGUMENT', `Hook argument error: ${error} (fail-closed deny)`));
       return;
     }
     if (!raw) {
-      emit(hookDenial('E_HOOK_EMPTY_STDIN', 'Hook 未收到任何事件 JSON（Fail-Closed 拒絕放行）'));
+      emit(hookDenial('E_HOOK_EMPTY_STDIN', 'Hook received empty event JSON on stdin (fail-closed deny)'));
       return;
     }
     let parsedRaw: unknown;
@@ -214,13 +214,13 @@ async function runHook(args: string[]): Promise<void> {
       emit(
         hookDenial(
           'E_HOOK_MALFORMED_JSON',
-          `Hook 收到截斷或無效 JSON（Fail-Closed 拒絕放行）：${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+          `Hook received truncated or invalid JSON (fail-closed deny): ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
         ),
       );
       return;
     }
     if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
-      emit(hookDenial('E_HOOK_INVALID_EVENT_OBJECT', 'Hook 事件負載必須為非空 JSON 物件（Fail-Closed 拒絕 null／陣列／純量）'));
+      emit(hookDenial('E_HOOK_INVALID_EVENT_OBJECT', 'Hook event payload must be a non-null JSON object (fail-closed deny for null/array/primitive)'));
       return;
     }
 
@@ -233,12 +233,12 @@ async function runHook(args: string[]): Promise<void> {
         additionalRoots: [...moreWorkspaces, ...(values.get('--add-dir') ?? [])],
         auditDbPath: values.get('--audit-db')?.at(-1),
         allowReadOutsideWorkspace: !flags.has('--strict-read-root'),
-        // Codex 把 shell 工具一律叫 Bash，在 Windows 上實際可能是 PowerShell
+        // Codex calls all shell tools "Bash", which on Windows may actually invoke PowerShell.
         shell: format === 'codex' ? 'unknown' : undefined,
       }),
     );
   } catch (err) {
-    emit(hookDenial('E_HOOK_INTERNAL', `Hook 內部錯誤（Fail-Closed 拒絕放行）：${err instanceof Error ? err.message : String(err)}`));
+    emit(hookDenial('E_HOOK_INTERNAL', `Hook internal error (fail-closed deny): ${err instanceof Error ? err.message : String(err)}`));
   }
 }
 
@@ -352,6 +352,6 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   console.error(`[state-loop] ${err instanceof Error ? err.message : String(err)}`);
-  // hook 的 exit 1 會被主程式當成放行
+  // Exit code 1 on a hook is treated as allow by most host clients.
   process.exit(process.argv[2] === 'hook' ? 2 : 1);
 });

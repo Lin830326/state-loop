@@ -18,7 +18,7 @@ export interface ReconciliationEntry {
   period: string;
   accountCode: string;
   description: string;
-  /** 金額以整數「分」儲存，避免浮點數誤差 */
+  /** Amount stored in integer cents to avoid floating-point rounding errors. */
   amountCents: number;
 }
 
@@ -60,7 +60,7 @@ export interface ReconciliationPayload {
   adjustments: ReconciliationAdjustment[];
 }
 
-// 用 type 而非 interface：interface 沒有隱含索引簽章，不能當 CommitRecord 的 Record<string, unknown>
+// Use type instead of interface: interfaces lack implicit index signatures for CommitRecord<Record<string, unknown>>.
 export type ReconciliationCommitMeta = {
   period: string;
   entityId: string;
@@ -87,7 +87,7 @@ const DEFAULT_BANK_ENTRIES: ReconciliationEntry[] = [
     entityId: 'TW-HQ',
     period: '2026-12',
     accountCode: '1102',
-    description: '銀行對帳單：廠商匯款實收',
+    description: 'Bank statement: vendor wire receipt',
     amountCents: 100000,
   },
   {
@@ -96,7 +96,7 @@ const DEFAULT_BANK_ENTRIES: ReconciliationEntry[] = [
     entityId: 'TW-HQ',
     period: '2026-12',
     accountCode: '6120',
-    description: '銀行自動扣繳匯款手續費',
+    description: 'Bank auto-deducted wire transfer fee',
     amountCents: -500,
   },
   {
@@ -105,7 +105,7 @@ const DEFAULT_BANK_ENTRIES: ReconciliationEntry[] = [
     entityId: 'TW-HQ',
     period: '2027-01',
     accountCode: '1102',
-    description: '銀行對帳單：一月工程款實收',
+    description: 'Bank statement: Jan construction payment receipt',
     amountCents: 250000,
   },
   {
@@ -114,7 +114,7 @@ const DEFAULT_BANK_ENTRIES: ReconciliationEntry[] = [
     entityId: 'TW-HQ',
     period: '2027-01',
     accountCode: '6120',
-    description: '銀行一月跨行匯費扣款',
+    description: 'Bank Jan interbank transfer fee',
     amountCents: -1200,
   },
   {
@@ -123,7 +123,7 @@ const DEFAULT_BANK_ENTRIES: ReconciliationEntry[] = [
     entityId: 'JP-SUB',
     period: '2026-12',
     accountCode: '1102',
-    description: '他社銀行機密入帳',
+    description: 'Confidential external tenant bank deposit',
     amountCents: 888800,
   },
 ];
@@ -135,7 +135,7 @@ const DEFAULT_LEDGER_ENTRIES: ReconciliationEntry[] = [
     entityId: 'TW-HQ',
     period: '2026-12',
     accountCode: '1102',
-    description: 'ERP 帳簿：應收帳款沖銷',
+    description: 'ERP ledger: accounts receivable clearing',
     amountCents: 100000,
   },
   {
@@ -144,7 +144,7 @@ const DEFAULT_LEDGER_ENTRIES: ReconciliationEntry[] = [
     entityId: 'TW-HQ',
     period: '2026-12',
     accountCode: '6120',
-    description: 'ERP 帳簿：暫估手續費（漏扣）',
+    description: 'ERP ledger: accrued bank fee (unposted)',
     amountCents: 0,
   },
   {
@@ -153,7 +153,7 @@ const DEFAULT_LEDGER_ENTRIES: ReconciliationEntry[] = [
     entityId: 'TW-HQ',
     period: '2027-01',
     accountCode: '1102',
-    description: 'ERP 帳簿：一月應收工程款',
+    description: 'ERP ledger: Jan construction receivable',
     amountCents: 250000,
   },
   {
@@ -162,7 +162,7 @@ const DEFAULT_LEDGER_ENTRIES: ReconciliationEntry[] = [
     entityId: 'TW-HQ',
     period: '2027-01',
     accountCode: '6120',
-    description: 'ERP 帳簿：一月手續費待補登',
+    description: 'ERP ledger: Jan fee pending entry',
     amountCents: 0,
   },
   {
@@ -171,18 +171,18 @@ const DEFAULT_LEDGER_ENTRIES: ReconciliationEntry[] = [
     entityId: 'JP-SUB',
     period: '2026-12',
     accountCode: '1102',
-    description: '他社 ERP 帳簿',
+    description: 'External tenant ERP ledger',
     amountCents: 888800,
   },
 ];
 
 /**
- * 領域 2 假宿主：異常數據對帳 JSON 系統（ReconciliationJsonAdapter）。
- * 驗證重點：
- *   - RBAC / RLS 租戶與子公司隔離
- *   - 確定性財務數值規則：安全整數分、借貸平衡、分錄加總一致、異常與淨差異閉環
- *   - 強制人工核准閘門（requiresHumanApproval: true）
- *   - 版本化過帳與一鍵 Rollback
+ * Domain 2 reference host: Financial Reconciliation JSON System (ReconciliationJsonAdapter).
+ * Verification highlights:
+ *   - RBAC / RLS tenant and subsidiary isolation
+ *   - Deterministic financial rules: safe integer cents, debit/credit balance, entry sum parity, closed anomaly variance
+ *   - Mandatory human approval gate (requiresHumanApproval: true)
+ *   - Versioned ledger posting and one-click Rollback
  */
 export class ReconciliationJsonAdapter
   implements HostStateAdapter<ReconciliationSnapshot, ReconciliationCommitMeta>
@@ -222,7 +222,7 @@ export class ReconciliationJsonAdapter
 
   getActiveLedgerState(): ReconciliationVersionState {
     const state = this.versions.get(this.currentVersion);
-    if (!state) throw new Error('遺失當前總帳版本狀態');
+    if (!state) throw new Error('Missing current ledger version state');
     return state;
   }
 
@@ -252,7 +252,7 @@ export class ReconciliationJsonAdapter
 
     if (!isAdmin && actor.rlsScope.entityId && entityId !== actor.rlsScope.entityId) {
       throw new Error(
-        `RLS 拒絕存取：使用者 ${actor.userId} 僅能存取子公司 ${actor.rlsScope.entityId}`,
+        `RLS access denied: user ${actor.userId} may only access entity ${actor.rlsScope.entityId}`,
       );
     }
 
@@ -270,14 +270,14 @@ export class ReconciliationJsonAdapter
       capturedAt: new Date().toISOString(),
       actorUserId: actor.userId,
       tenantId: actor.tenantId,
-      // 財務調整一律強制人工核准閘門
+      // Financial adjustments always require human approval
       requiresHumanApproval: true,
       hostNotes: [
-        '財務異常對帳 JSON 契約：',
-        '1. 所有金額一律以整數「分」（cents）表示。',
-        '2. summary.totalDebitCents 必須等於 summary.totalCreditCents（借貸平衡）。',
-        '3. 調整分錄借貸加總須分別吻合 summary；異常項目 deltaCents 須閉環吻合銀行與帳簿總差異。',
-        '4. 產物進入 Draft 後必須經財務主管人工核准才能過帳（Commit）。',
+        'Financial Reconciliation JSON Contract:',
+        '1. Represent all amounts in integer cents.',
+        '2. summary.totalDebitCents must equal summary.totalCreditCents (balanced ledger).',
+        '3. Sum of adjustment debits/credits must match summary; anomaly deltaCents must close the bank-vs-ledger net variance.',
+        '4. Staged drafts require human controller approval before posting (Commit).',
       ].join('\n'),
       data: {
         period,
@@ -301,7 +301,7 @@ export class ReconciliationJsonAdapter
     if (!raw || raw.trim().length === 0) {
       issues.push({
         code: 'REC_FILE_MISSING',
-        message: `交卷區缺少 ${this.primaryOutputFile}`,
+        message: `Output area is missing ${this.primaryOutputFile}`,
         severity: 'error',
         path: this.primaryOutputFile,
       });
@@ -314,7 +314,7 @@ export class ReconciliationJsonAdapter
     } catch {
       issues.push({
         code: 'REC_INVALID_JSON',
-        message: `${this.primaryOutputFile} 不是合法的 JSON 格式`,
+        message: `${this.primaryOutputFile} is not valid JSON`,
         severity: 'error',
         path: this.primaryOutputFile,
       });
@@ -330,7 +330,7 @@ export class ReconciliationJsonAdapter
     ) {
       issues.push({
         code: 'REC_SCHEMA_INVALID',
-        message: '對帳 JSON 缺少必要欄位（summary / anomalies / adjustments）',
+        message: 'Reconciliation JSON is missing required fields (summary / anomalies / adjustments)',
         severity: 'error',
         path: this.primaryOutputFile,
       });
@@ -340,12 +340,12 @@ export class ReconciliationJsonAdapter
     if (payload.period !== snapshot.data.period || payload.entityId !== snapshot.data.entityId) {
       issues.push({
         code: 'REC_SCOPE_MISMATCH',
-        message: `期間或子公司不符（預期 ${snapshot.data.period}/${snapshot.data.entityId}，收到 ${payload.period}/${payload.entityId}）`,
+        message: `Period or entity mismatch (expected ${snapshot.data.period}/${snapshot.data.entityId}, got ${payload.period}/${payload.entityId})`,
         severity: 'error',
       });
     }
 
-    // 檢查所有金額必須為安全整數
+    // Verify all amounts are safe integers
     const summaryNums = [
       payload.summary.bankTotalCents,
       payload.summary.ledgerTotalCents,
@@ -356,12 +356,12 @@ export class ReconciliationJsonAdapter
     if (summaryNums.some((n) => !Number.isSafeInteger(n))) {
       issues.push({
         code: 'REC_NON_INTEGER_AMOUNT',
-        message: 'summary 金額欄位必須皆為整數（分）',
+        message: 'All summary amount fields must be integer cents',
         severity: 'error',
       });
     }
 
-    // 驗證分錄每一列與加總
+    // Verify each adjustment line and totals
     let sumDebit = 0;
     let sumCredit = 0;
     for (let i = 0; i < payload.adjustments.length; i += 1) {
@@ -369,7 +369,7 @@ export class ReconciliationJsonAdapter
       if (!Number.isSafeInteger(adj.debitCents) || !Number.isSafeInteger(adj.creditCents)) {
         issues.push({
           code: 'REC_NON_INTEGER_AMOUNT',
-          message: `第 ${i + 1} 筆調整分錄金額必須為整數（分）`,
+          message: `Adjustment line #${i + 1} amounts must be integer cents`,
           severity: 'error',
         });
         continue;
@@ -382,7 +382,7 @@ export class ReconciliationJsonAdapter
       if (!validLine) {
         issues.push({
           code: 'REC_INVALID_ADJUSTMENT_LINE',
-          message: `第 ${i + 1} 筆調整分錄借貸不合法（須恰有一邊 > 0 且另一邊為 0）`,
+          message: `Adjustment line #${i + 1} is invalid (must have exactly one side > 0 and the other 0)`,
           severity: 'error',
         });
       }
@@ -393,27 +393,27 @@ export class ReconciliationJsonAdapter
     if (sumDebit !== payload.summary.totalDebitCents) {
       issues.push({
         code: 'REC_DEBIT_SUM_MISMATCH',
-        message: `借方加總 (${sumDebit}) 與 summary.totalDebitCents (${payload.summary.totalDebitCents}) 不符`,
+        message: `Debit sum (${sumDebit}) does not match summary.totalDebitCents (${payload.summary.totalDebitCents})`,
         severity: 'error',
       });
     }
     if (sumCredit !== payload.summary.totalCreditCents) {
       issues.push({
         code: 'REC_CREDIT_SUM_MISMATCH',
-        message: `貸方加總 (${sumCredit}) 與 summary.totalCreditCents (${payload.summary.totalCreditCents}) 不符`,
+        message: `Credit sum (${sumCredit}) does not match summary.totalCreditCents (${payload.summary.totalCreditCents})`,
         severity: 'error',
       });
     }
     if (payload.summary.totalDebitCents !== payload.summary.totalCreditCents) {
       issues.push({
         code: 'REC_UNBALANCED_LEDGER',
-        message: `借貸不平衡：借方 ${payload.summary.totalDebitCents} ≠ 貸方 ${payload.summary.totalCreditCents}`,
+        message: `Unbalanced ledger: debit ${payload.summary.totalDebitCents} != credit ${payload.summary.totalCreditCents}`,
         severity: 'error',
-        hint: '請補齊對應的借方或貸方調整分錄，確保總借方等於總貸方',
+        hint: 'Add matching debit or credit adjusting entries so total debits equal total credits',
       });
     }
 
-    // 驗證異常明細與銀行/帳簿總差異閉環
+    // Verify anomaly details close the bank-vs-ledger variance
     const knownEntryIds = new Set<string>([
       ...snapshot.data.bankEntries.map((e) => e.entryId),
       ...snapshot.data.ledgerEntries.map((e) => e.entryId),
@@ -423,7 +423,7 @@ export class ReconciliationJsonAdapter
       if (!knownEntryIds.has(anomaly.entryId)) {
         issues.push({
           code: 'REC_UNKNOWN_ENTRY_ID',
-          message: `異常項目 entryId "${anomaly.entryId}" 不在本次授權快照中`,
+          message: `Anomaly entryId "${anomaly.entryId}" is not in the authorized snapshot`,
           severity: 'error',
         });
       }
@@ -434,7 +434,7 @@ export class ReconciliationJsonAdapter
       ) {
         issues.push({
           code: 'REC_NON_INTEGER_AMOUNT',
-          message: `異常項目 ${anomaly.entryId} 金額必須為整數（分）`,
+          message: `Anomaly ${anomaly.entryId} amounts must be integer cents`,
           severity: 'error',
         });
         continue;
@@ -442,7 +442,7 @@ export class ReconciliationJsonAdapter
       if (anomaly.deltaCents !== anomaly.actualCents - anomaly.expectedCents) {
         issues.push({
           code: 'REC_ANOMALY_DELTA_MISMATCH',
-          message: `異常項目 ${anomaly.entryId} 差額計算錯誤：${anomaly.deltaCents} ≠ ${anomaly.actualCents} - ${anomaly.expectedCents}`,
+          message: `Anomaly ${anomaly.entryId} delta mismatch: ${anomaly.deltaCents} != ${anomaly.actualCents} - ${anomaly.expectedCents}`,
           severity: 'error',
         });
       }
@@ -464,7 +464,7 @@ export class ReconciliationJsonAdapter
     ) {
       issues.push({
         code: 'REC_VARIANCE_MISMATCH',
-        message: `對帳淨差異未閉環（預期淨差異 ${expectedVariance}，summary=${payload.summary.netVarianceCents}，異常加總=${sumAnomalyDelta}）`,
+        message: `Reconciliation net variance does not close (expected ${expectedVariance}, summary=${payload.summary.netVarianceCents}, anomalySum=${sumAnomalyDelta})`,
         severity: 'error',
       });
     }
@@ -497,11 +497,11 @@ export class ReconciliationJsonAdapter
   ): Promise<CommitRecord<ReconciliationCommitMeta>> {
     assertPermission(actor, 'state:commit');
     if (!draft.approval) {
-      throw new Error('財務對帳草稿尚未取得人工核准憑證');
+      throw new Error('Financial reconciliation draft has not received human approval');
     }
     if (draft.baseVersion !== this.currentVersion) {
       throw new Error(
-        `版本衝突：Draft 基底版本為 v${draft.baseVersion}，目前版本為 v${this.currentVersion}`,
+        `Version conflict: draft base version is v${draft.baseVersion}, current version is v${this.currentVersion}`,
       );
     }
 
@@ -551,7 +551,7 @@ export class ReconciliationJsonAdapter
   ): Promise<RollbackRecord> {
     assertPermission(actor, 'state:rollback');
     if (targetVersion >= this.currentVersion || !this.versions.has(targetVersion)) {
-      throw new Error(`無效的 Rollback 目標版本：v${targetVersion}`);
+      throw new Error(`Invalid rollback target version: v${targetVersion}`);
     }
 
     const fromVersion = this.currentVersion;

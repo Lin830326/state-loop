@@ -64,7 +64,7 @@ async function postJson(
   return { status: res.status, data };
 }
 
-test('sl-runner：GET /health 回傳權限模型探測與資源上限', async () => {
+test('sl-runner: GET /health returns permission-model probe and resource limits', async () => {
   const runner = createTransformRunnerServer({
     maxConcurrency: 2,
     maxTimeoutMs: 1500,
@@ -91,7 +91,7 @@ test('sl-runner：GET /health 回傳權限模型探測與資源上限', async ()
   }
 });
 
-test('sl-runner：POST /v1/execute 執行純轉換並回傳與 Kernel 一致的雜湊與 Diff 簽章', async () => {
+test('sl-runner: POST /v1/execute runs pure transform and returns hash and diff signature matching Kernel', async () => {
   const runner = createTransformRunnerServer();
   await runner.start();
   try {
@@ -121,14 +121,14 @@ test('sl-runner：POST /v1/execute 執行純轉換並回傳與 Kernel 一致的�
   }
 });
 
-test('sl-runner：安全違規（逃逸、超時硬上限夾制、輸出大小上限）回傳 422 結構化錯誤', async () => {
+test('sl-runner: security violations (escape, timeout hard-cap clamping, output cap) return 422 structured error', async () => {
   const runner = createTransformRunnerServer({
     maxTimeoutMs: 150,
     maxOutputBytes: 256,
   });
   await runner.start();
   try {
-    // 1. 原型鏈逃逸
+    // 1. Prototype-chain escape
     const escapeRes = await postJson(runner.address, '/v1/execute', {
       sourceCode: `(state) => ({ leak: state.constructor.constructor('return process')() })`,
       state: { a: 1 },
@@ -137,7 +137,7 @@ test('sl-runner：安全違規（逃逸、超時硬上限夾制、輸出大小�
     assert.equal(escapeRes.status, 422);
     assert.equal(escapeRes.data.ok, false);
 
-    // 2. 呼叫端意圖要求 timeoutMs=60000，必須被伺服器 maxTimeoutMs=150 夾制
+    // 2. Caller requesting timeoutMs=60000 must be clamped by server maxTimeoutMs=150
     const started = Date.now();
     const timeoutRes = await postJson(runner.address, '/v1/execute', {
       sourceCode: `(state) => { while (true) {} return state; }`,
@@ -148,14 +148,14 @@ test('sl-runner：安全違規（逃逸、超時硬上限夾制、輸出大小�
     const elapsed = Date.now() - started;
     assert.equal(timeoutRes.status, 422);
     assert.equal((timeoutRes.data.error as { code: string }).code, 'RUNTIME_TIMEOUT');
-    assert.ok(elapsed < 3000, `硬上限夾制失敗，耗時 ${elapsed}ms`);
+    assert.ok(elapsed < 3000, `hard cap clamping failed, elapsed ${elapsed}ms`);
   } finally {
     await runner.stop();
   }
 
-  // 3. 輸出大小超過伺服器 maxOutputBytes=256 上限
-  // 用另一個 runner：上一段逾時會終止 worker，重啟 worker 的時間計入 maxTimeoutMs=150 的計時器，
-  // 測試負載高時會先撞到 RUNTIME_TIMEOUT，而不是要驗證的 RUNTIME_OUTPUT_LIMIT_EXCEEDED。
+  // 3. Output size exceeds server maxOutputBytes=256 limit
+  // Use a separate runner: the prior timeout kills the worker, and worker restart time counts toward maxTimeoutMs=150,
+  // which under heavy load could hit RUNTIME_TIMEOUT instead of the RUNTIME_OUTPUT_LIMIT_EXCEEDED being tested.
   const outputRunner = createTransformRunnerServer({
     maxTimeoutMs: 2000,
     maxOutputBytes: 256,
@@ -175,7 +175,7 @@ test('sl-runner：安全違規（逃逸、超時硬上限夾制、輸出大小�
   }
 });
 
-test('sl-runner：請求大小上限（413）、參數驗證（400）、併發上限（429）與未知路徑（404）', async () => {
+test('sl-runner: body size limit (413), param validation (400), concurrency limit (429), and unknown route (404)', async () => {
   const runner = createTransformRunnerServer({
     maxBodyBytes: 512,
     maxConcurrency: 1,
@@ -183,7 +183,7 @@ test('sl-runner：請求大小上限（413）、參數驗證（400）、併發�
   });
   await runner.start();
   try {
-    // 413 超過 Body 上限
+    // 413 body exceeds limit
     const tooBig = await postJson(runner.address, '/v1/execute', {
       sourceCode: `(s) => s`,
       state: { pad: 'a'.repeat(1024) },
@@ -191,22 +191,22 @@ test('sl-runner：請求大小上限（413）、參數驗證（400）、併發�
     assert.equal(tooBig.status, 413);
     assert.equal((tooBig.data.error as { code: string }).code, 'RUNNER_BODY_TOO_LARGE');
 
-    // 400 缺少 sourceCode
+    // 400 missing sourceCode
     const badReq = await postJson(runner.address, '/v1/execute', { state: {} });
     assert.equal(badReq.status, 400);
     assert.equal((badReq.data.error as { code: string }).code, 'RUNNER_INVALID_REQUEST');
 
-    // 404 未知路徑
+    // 404 unknown path
     const notFound = await fetch(`${runner.address}/v1/unknown`);
     assert.equal(notFound.status, 404);
 
-    // 429 併發滿載保護（maxConcurrency=1，兩個請求同時送出必有一個拿 429）
+    // 429 concurrency saturation protection (maxConcurrency=1; one of two simultaneous requests gets 429)
     const slowReq = postJson(runner.address, '/v1/execute', {
       sourceCode: `(s) => { while (true) {} return s; }`,
       state: { ok: 1 },
       limits: { timeoutMs: 250 },
     });
-    // 稍微等待第一個請求進入執行槽
+    // Wait briefly for the first request to enter the execution slot
     await new Promise((r) => setTimeout(r, 50));
     const concurrentReq = await postJson(runner.address, '/v1/execute', {
       sourceCode: `(s) => s`,
@@ -223,7 +223,7 @@ test('sl-runner：請求大小上限（413）、參數驗證（400）、併發�
   }
 });
 
-test('sl-runner：POST /v1/regress 支援多樣本回歸驗證、回傳實際狀態與攔截不一致', async () => {
+test('sl-runner: POST /v1/regress supports multi-sample regression, returns actual states, and catches mismatches', async () => {
   const runner = createTransformRunnerServer();
   await runner.start();
   try {
@@ -258,7 +258,7 @@ test('sl-runner：POST /v1/regress 支援多樣本回歸驗證、回傳實際狀
   }
 });
 
-test('sl-runner：支援 socketPath（Linux UDS / Windows Named Pipe）執行 /health、/v1/execute 與安全攔截', async () => {
+test('sl-runner: supports socketPath (Linux UDS / Windows Named Pipe) for /health, /v1/execute, and security blocking', async () => {
   const socketPath =
     process.platform === 'win32'
       ? `\\\\.\\pipe\\sl-runner-test-${process.pid}-${Date.now()}`
@@ -304,7 +304,7 @@ test('sl-runner：支援 socketPath（Linux UDS / Windows Named Pipe）執行 /h
   }
 });
 
-test('sl-runner：/v1/execute 與 /v1/regress 原生支援沙盒內 structuredClone(state)', async () => {
+test('sl-runner: /v1/execute and /v1/regress natively support sandboxed structuredClone(state)', async () => {
   const runner = createTransformRunnerServer({ host: '127.0.0.1', port: 0 });
   await runner.start();
   try {
@@ -363,7 +363,7 @@ function healthWithHost(port: number, host: string): Promise<number> {
   });
 }
 
-test('sl-runner：allowedHosts 接受含底線的主機名稱（docker compose 服務名）', async () => {
+test('sl-runner: allowedHosts accepts hostnames with underscores (docker compose service names)', async () => {
   const runner = createTransformRunnerServer({ allowedHosts: ['sl_runner'] });
   await runner.start();
   try {
@@ -376,7 +376,7 @@ test('sl-runner：allowedHosts 接受含底線的主機名稱（docker compose �
   }
 });
 
-test('sl-runner CLI：SL_RUNNER_ALLOWED_HOSTS 以逗號設定允許的 Host', async () => {
+test('sl-runner CLI: SL_RUNNER_ALLOWED_HOSTS configures allowed hosts via comma-separated list', async () => {
   const probe = createServer();
   await new Promise<void>((done) => probe.listen(0, '127.0.0.1', done));
   const port = (probe.address() as AddressInfo).port;
@@ -404,10 +404,10 @@ test('sl-runner CLI：SL_RUNNER_ALLOWED_HOSTS 以逗號設定允許的 Host', as
   }
 });
 
-test('Dockerfile.runner 的 HEALTHCHECK 在設有 Token 時仍回報健康', async () => {
+test('Dockerfile.runner HEALTHCHECK still reports healthy when auth token is set', async () => {
   const dockerfile = await readFile(join(import.meta.dirname, '..', 'Dockerfile.runner'), 'utf8');
   const script = /CMD node -e "(.*)"\s*$/m.exec(dockerfile)?.[1];
-  assert.ok(script, '找不到 HEALTHCHECK 指令');
+  assert.ok(script, 'HEALTHCHECK instruction not found');
   const runner = createTransformRunnerServer({ authToken: 'health-probe-token' });
   await runner.start();
   try {

@@ -9,7 +9,7 @@ import type {
 import { EpistemicSecurityError } from './epistemic.ts';
 import { computeCanonicalDigest, normalizePathForWildcard } from './ssi-runtime.ts';
 
-/** 注入至 P-LLM（特權規劃器）狀態視圖的不透明未信任佔位符 */
+/** Opaque untrusted placeholder injected into the P-LLM (privileged planner) state view. */
 export interface OpaqueRefPlaceholder {
   __opaqueUntrustedRef: true;
   refId: string;
@@ -24,8 +24,8 @@ interface VaultEntry {
 }
 
 /**
- * 隔離未信任原始資料保險庫（UntrustedPayloadVault）：
- * 僅供無寫入權限之 Q-LLM 萃取器依 `refId` 讀取，P-LLM 永遠無法直接接觸原始 untrusted 位元組。
+ * Isolated vault for raw untrusted payloads (UntrustedPayloadVault):
+ * Only read-only Q-LLM extractors may fetch raw bytes by `refId`; P-LLM never sees raw untrusted bytes.
  */
 export class UntrustedPayloadVault {
   private readonly entries = new Map<string, VaultEntry>();
@@ -95,9 +95,9 @@ function findMatchingUntrustedLabel(
 }
 
 /**
- * CaMeL 特權規劃器（P-LLM）狀態淨化器：
- * 遞迴走訪 State，將所有標記為 `untrusted` 的欄位替換為 `OpaqueRefPlaceholder`，
- * 並將原始內容隔離存入 `UntrustedPayloadVault`，從物理上下文徹底阻斷間接提示詞注入。
+ * CaMeL Privileged Planner (P-LLM) state sanitizer:
+ * Recursively walks state, replaces all `untrusted`-labeled fields with `OpaqueRefPlaceholder`,
+ * and stores raw values inside `UntrustedPayloadVault` to physically block indirect prompt injection.
  */
 export function sanitizeStateForPrivilegedPlanner<TState>(
   state: TState,
@@ -147,9 +147,9 @@ export function sanitizeStateForPrivilegedPlanner<TState>(
 }
 
 /**
- * 確定性 Schema 去汙點閘口（Deterministic Schema Declassifier）：
- * 唯一允許將 Q-LLM 自 `untrusted` 萃取出的受限結構化結果升格為 `grounded` 的硬閘門。
- * 任何型別偏差、超出範圍、未在白名單或夾帶控制字元／換行的注入企圖均立即拒絕。
+ * Deterministic Schema Declassifier:
+ * The sole hard gate allowed to promote constrained structured Q-LLM extractions from `untrusted` to `grounded`.
+ * Rejects any type mismatch, out-of-range value, non-allowlisted entry, or control-character/newline injection.
  */
 export function declassifyExtractedValue<T = unknown>(input: {
   refId: string;
@@ -165,7 +165,7 @@ export function declassifyExtractedValue<T = unknown>(input: {
     if (typeof rawExtraction !== 'string' || !schema.allowedValues.includes(rawExtraction)) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        `去汙點閘口拒絕 ${refId}：輸出必須嚴格屬於允許枚舉 [${schema.allowedValues.join(', ')}]`,
+        `Declassifier rejected ${refId}: output must be strictly within allowed enum [${schema.allowedValues.join(', ')}]`,
       );
     }
   } else if (schema.kind === 'int_range') {
@@ -177,20 +177,20 @@ export function declassifyExtractedValue<T = unknown>(input: {
     ) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        `去汙點閘口拒絕 ${refId}：輸出必須為區間 [${schema.min}, ${schema.max}] 內之整數`,
+        `Declassifier rejected ${refId}: output must be an integer within [${schema.min}, ${schema.max}]`,
       );
     }
   } else if (schema.kind === 'regex_bounded') {
     if (typeof rawExtraction !== 'string') {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        `去汙點閘口拒絕 ${refId}：輸出必須為字串`,
+        `Declassifier rejected ${refId}: output must be a string`,
       );
     }
     if (rawExtraction.length > schema.maxLength) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        `去汙點閘口拒絕 ${refId}：輸出長度 (${rawExtraction.length}) 超過上限 (${schema.maxLength})`,
+        `Declassifier rejected ${refId}: output length (${rawExtraction.length}) exceeds maxLength (${schema.maxLength})`,
       );
     }
     if (
@@ -201,10 +201,10 @@ export function declassifyExtractedValue<T = unknown>(input: {
     ) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        `去汙點閘口拒絕 ${refId}：偵測到非法控制字元、換行或隱形 Unicode 注入`,
+        `Declassifier rejected ${refId}: detected illegal control characters, newlines, or invisible Unicode injection`,
       );
     }
-    // JS 呼叫端也可能直接傳 RegExp
+    // JS callers may pass a RegExp instance directly
     const pattern = schema.pattern as string | RegExp;
     const rawPattern = pattern instanceof RegExp ? pattern.source : String(pattern);
     const flags = pattern instanceof RegExp ? pattern.flags.replace(/[gy]/g, '') : '';
@@ -212,13 +212,13 @@ export function declassifyExtractedValue<T = unknown>(input: {
     if (!regex.test(rawExtraction)) {
       throw new EpistemicSecurityError(
         'E_EPISTEMIC_TAINT_VIOLATION',
-        `去汙點閘口拒絕 ${refId}：輸出不符合正規語法限制 ${rawPattern}`,
+        `Declassifier rejected ${refId}: output does not match regex constraint ${rawPattern}`,
       );
     }
   } else {
     throw new EpistemicSecurityError(
       'E_EPISTEMIC_TAINT_VIOLATION',
-      `去汙點閘口拒絕 ${refId}：不支援的 schema 類型`,
+      `Declassifier rejected ${refId}: unsupported schema kind`,
     );
   }
 
@@ -232,8 +232,8 @@ export function declassifyExtractedValue<T = unknown>(input: {
 }
 
 /**
- * 執行隔離 Q-LLM 萃取並強制通過確定性去汙點閘口：
- * `qLlmExtractor` 僅能接收 `{ rawValue, schema }`，完全不具任何狀態寫入或工具呼叫能力。
+ * Run a quarantined Q-LLM extraction and enforce the deterministic declassifier gate:
+ * `qLlmExtractor` receives only `{ rawValue, schema }` with zero state-write or tool-call capabilities.
  */
 export async function runQuarantinedExtraction<T = unknown>(input: {
   vault: UntrustedPayloadVault;
@@ -250,7 +250,7 @@ export async function runQuarantinedExtraction<T = unknown>(input: {
   if (!entry) {
     throw new EpistemicSecurityError(
       'E_EPISTEMIC_TAINT_VIOLATION',
-      `找不到未信任資料控制碼 "${input.refId}"，拒絕執行隔離萃取`,
+      `Untrusted payload ref "${input.refId}" not found; quarantined extraction denied`,
     );
   }
 

@@ -9,32 +9,32 @@ import { decisionRefusal, txRevision } from '../kernel/tx-engine.ts';
 import { type KernelTransaction, RemoteVersionConflictError } from '../kernel/types.ts';
 
 // ============================================================================
-// State-Loop StateKernel 專屬本地 Inspector UI（零依賴 · 純 127.0.0.1）
-// 遵守架構純淨度紅線（不建立 src/server、不污染 src/kernel），直接檢視與操作
-// kernel.sqlite 內之版本鏈 Diff、交易與攔截紀錄、待人工簽核草稿、CaMeL 汙點、
-// VeteranLessons、0-Token 結晶統計與 1 秒 Undo 回滾。
-// 安全防線：強制綁定 127.0.0.1 + Host 白名單防 DNS Rebinding + 啟動密鑰（只出現在啟動網址，
-// 換成 HttpOnly cookie）+ 隨機 CSRF Token。
+// State-Loop StateKernel Local Inspector UI (Zero Dependencies, 127.0.0.1 only)
+// Preserves architecture purity (no src/server, no src/kernel pollution) while
+// directly inspecting kernel.sqlite version diffs, transaction/gate logs, staged
+// human approvals, CaMeL taint, VeteranLessons, 0-Token actions, and 1-second Undo.
+// Security: loopback-only binding + Host allowlist (anti-DNS rebinding) + launch
+// secret (only in launchUrl, exchanged for HttpOnly cookie) + random CSRF token.
 // ============================================================================
 
 export interface StateKernelInspectorOptions {
   dbPath: string;
-  /** 指定檢視之 domain；省略時自動偵測資料庫內最新版本所屬 domain */
+  /** Target domain to inspect; auto-detects the latest domain in the database when omitted. */
   domain?: string;
-  /** 僅允許迴環位址（預設 127.0.0.1） */
+  /** Loopback host only (default: 127.0.0.1). */
   host?: string;
-  /** 監聽埠號（0 表示隨機埠；預設 4320） */
+  /** Listen port (0 for ephemeral port; default: 4320). */
   port?: number;
-  /** 選配：覆寫 CSRF Token（測試用） */
+  /** Optional CSRF token override (for testing). */
   csrfToken?: string;
-  /** 簽核人身分（CLI: --approver）。未設定時 /api/approve 一律拒絕；絕不取自請求內容 */
+  /** Approver identity (CLI: --approver). When unset, /api/approve always denies; never read from request body. */
   approverId?: string;
 }
 
 export interface StateKernelInspectorServer {
   readonly server: Server;
   readonly url: string;
-  /** 含啟動密鑰的網址；首次開啟後換成 cookie。僅應交給啟動 Inspector 的人 */
+  /** URL containing the launch token; exchanged for an HttpOnly cookie on first load. Share only with the operator. */
   readonly launchUrl: string;
   readonly port: number;
   readonly csrfToken: string;
@@ -53,7 +53,7 @@ function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   if (!hostHeader) return false;
   const trimmed = hostHeader.trim().toLowerCase();
   if (!trimmed || /[\s/@\\]/.test(trimmed)) return false;
-  // 嚴格解析主機與可選埠號（杜絕 localhost:80@attacker.test、[ ::1 ].evil、或畸形埠觸發 new URL 500）
+  // Strict host + optional port parsing (blocks localhost:80@attacker.test, [::1].evil, or malformed ports causing 500).
   if (trimmed.startsWith('[')) {
     const end = trimmed.indexOf(']');
     if (end <= 1) return false;
@@ -73,7 +73,7 @@ function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   return LOOPBACK_HOSTS.has(trimmed);
 }
 
-/** 安全內嵌至 HTML <script> 的 JSON 序列化器，跳脫 </script> 與行分隔字元以徹底防堵 Stored XSS */
+/** Safe JSON serializer for inline HTML <script>, escaping </script> and line separators against Stored XSS. */
 function safeInlineScriptJson(value: unknown): string {
   return JSON.stringify(value)
     .replace(/</g, '\\u003c')
@@ -99,7 +99,7 @@ function sendJson(res: ServerResponse, statusCode: number, payload: unknown): vo
   res.end(JSON.stringify(payload));
 }
 
-/** 請求本身的錯誤：回應只帶固定代碼與說明，不回聲本文 */
+/** Request-level validation error: response carries only fixed code/message without echoing raw body. */
 class RequestError extends Error {
   readonly status: number;
   readonly code: string;
@@ -125,7 +125,7 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   for await (const chunk of req) {
     const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     bytes += b.length;
-    // 超限後仍讀完（丟棄），中途跳出會銷毀連線使 413 送不出去
+    // Keep draining after exceeding the cap so the connection isn't reset before 413 is sent.
     if (bytes <= 1024 * 1024) chunks.push(b);
   }
   if (bytes > 1024 * 1024) {
@@ -163,7 +163,7 @@ function computeTopLevelDiff(
   return diffs;
 }
 
-/** 頁面顯示的那一版事務；簽核時帶回，期間被重算或改過就拒絕 */
+/** Revision tag of the transaction displayed on screen; sent back on approve/reject to detect concurrent edits. */
 const revisionTag = (tx: KernelTransaction<unknown>): string =>
   createHash('sha256').update(txRevision(tx)).digest('hex').slice(0, 32);
 
@@ -378,10 +378,10 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
     let activeDomain = ${safeDomain};
 
     let toastTimer = null;
-    // 畫面上顯示的 domain 與版本；Undo 只撤銷使用者看到的那一版
+    // Currently displayed domain and version; Undo only reverts the exact version the operator is viewing.
     let shown = null;
     let deciding = false;
-    // 每筆交易最後一次簽核請求的錯誤；清單重繪後仍留在該列
+    // Last decision error per txId; preserved on that row across list re-renders.
     const decisionErrors = new Map();
     function showToast(msg, isErr) {
       const el = document.getElementById('toast');
@@ -514,7 +514,7 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
       document.getElementById('txCount').textContent = (data.transactions?.length || 0) + ' records';
       const txList = document.getElementById('txList');
       txList.innerHTML = '';
-      // 待簽核的一律列出且置頂，不受最近 30 筆限制
+      // Always show staged transactions pinned at the top, unrestricted by the 30-item limit.
       const all = (data.transactions || []).slice().reverse();
       const visible = all.filter((t) => t.status === 'staged').concat(all.filter((t) => t.status !== 'staged').slice(0, 30));
       for (const tx of visible) {
@@ -608,13 +608,13 @@ function renderInspectorHtml(csrfToken: string, initialDomain: string): string {
 </html>`;
 }
 
-/** 啟動 StateKernel 本地 Inspector UI（強制 127.0.0.1 + DNS Rebinding 防護 + CSRF Token） */
+/** Start the local StateKernel Inspector UI (loopback-only + DNS Rebinding protection + CSRF Token). */
 export async function startStateKernelInspector(
   options: StateKernelInspectorOptions,
 ): Promise<StateKernelInspectorServer> {
   const host = options.host ?? '127.0.0.1';
   if (!LOOPBACK_HOSTS.has(host)) {
-    throw new Error(`E_INSPECTOR_LOOPBACK_ONLY: Inspector UI 僅允許監聽迴環位址，拒絕 "${host}"`);
+    throw new Error(`E_INSPECTOR_LOOPBACK_ONLY: Inspector UI only allows loopback hosts; rejected "${host}"`);
   }
   const csrfToken = options.csrfToken ?? randomBytes(24).toString('hex');
   const launchToken = randomBytes(24).toString('hex');
@@ -631,7 +631,7 @@ export async function startStateKernelInspector(
       const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
       const method = req.method ?? 'GET';
 
-      // cookie 名稱帶埠號：同一 127.0.0.1 上的多個 Inspector 不互相覆蓋
+      // Scope cookie name by port so multiple Inspectors on 127.0.0.1 do not overwrite each other.
       const cookieName = `sl_inspector_${req.socket.localPort}`;
       const queryToken = url.searchParams.get('token');
       const fromQuery = queryToken !== null && constantTimeEquals(queryToken, launchToken);
@@ -678,7 +678,7 @@ export async function startStateKernelInspector(
         const latestDiff =
           latest && prevState !== undefined ? computeTopLevelDiff(prevState, latest.state) : [];
         const txs = domain ? store.loadTransactions(domain) : [];
-        // 沿 append-only rollback 鏈計算目前邏輯版本，讓 UI 精準呈現是否仍可 Undo
+        // Walk the append-only rollback chain to compute logicalVersion so the UI knows whether Undo is still possible.
         let logicalVersion = currentVersion;
         if (currentVersion > 0) {
           const rollbackByNextVer = new Map<number, number>();
@@ -704,7 +704,7 @@ export async function startStateKernelInspector(
           currentVersion,
           logicalVersion,
           canUndo: logicalVersion > 0,
-          // 頁面只用來決定要不要顯示簽核按鈕；簽核人仍只由伺服器設定決定
+          // Used by the page only to decide whether to render approve/reject buttons; actual approver comes solely from server config.
           approver: approverId ?? null,
           latestState: latest?.state ?? null,
           latestDiff,
@@ -797,7 +797,7 @@ export async function startStateKernelInspector(
                 },
                 updatedAt: now,
               };
-        // 讀取、判定、寫入須原子：另一個行程可能同時決定同一筆事務
+        // Read, check, and write atomically: another process may decide on the same transaction concurrently.
         const refusal = store.runAtomic(() => {
           const current = store.loadTransactionById?.(txId) ?? targetTx;
           const no = decisionRefusal(current, decision);
@@ -870,7 +870,7 @@ export async function startStateKernelInspector(
           sendJson(res, 400, { ok: false, error: 'ALREADY_AT_VERSION_ZERO' });
           return;
         }
-        // 自動推導該 domain 之實際租戶 ID（而非硬寫 'local'，避免遺漏取消非 local 租戶之待發 Outbox）
+        // Derive actual tenantId for this domain instead of hardcoding 'local' so pending outbox cancellation covers non-local tenants.
         const txs = store.loadTransactions(domain);
         const outboxes = store.loadOutboxEffects(domain);
         const latestCommittedTx = [...txs]
@@ -908,7 +908,7 @@ export async function startStateKernelInspector(
             return;
           }
           const msg = undoErr instanceof Error ? undoErr.message : String(undoErr);
-          if (/最初版本|無法再|沒有可|already.*0|no previous/i.test(msg)) {
+          if (/\u6700\u521d\u7248\u672c|\u7121\u6cd5\u518d|\u6c92\u6709\u53ef|already.*0|no previous/i.test(msg)) {
             sendJson(res, 400, { ok: false, error: 'ALREADY_AT_VERSION_ZERO', message: msg });
             return;
           }
@@ -918,7 +918,7 @@ export async function startStateKernelInspector(
           ok: true,
           domain,
           tenantId: resolvedTenantId,
-          // 成功的回滾必為 expectedVersion + 1，與 restoredState 成對
+          // A successful rollback always creates expectedVersion + 1 paired with restoredState.
           currentVersion: expectedVersion + 1,
           restoredState: restored,
         });

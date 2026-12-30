@@ -27,25 +27,25 @@ async function main(): Promise<void> {
   });
 
   try {
-    // 1. 執行「複刻 -> 理解 -> 學習 -> 應用」四階段臨摹循環，沉澱 Newscan / S5-Style / 2.5D 經驗要素與候選技能包
+    // 1. Run the 4-stage apprenticeship cycle (Replicate -> Deconstruct -> Distill -> Apply) to distill Newscan / S5-Style / 2.5D principles and candidate skill pack
     const learned = await app.learnFromReferenceSites(MARKET_EDITOR);
     console.log(
-      `[Market Pulse] 臨摹師承循環完成（Replicate -> Deconstruct -> Distill -> Apply）：通過 ${learned.acceptedExemplarIds.length}/${learned.totalExemplars} 筆，沉澱 ${learned.distilledLessons.length} 條 apprenticeship 準則，候選技能包=${learned.candidateSkillPack?.name ?? 'none'} (${learned.candidateSkillPack?.state ?? '-'})`,
+      `[Market Pulse] Apprenticeship cycle done (Replicate -> Deconstruct -> Distill -> Apply): accepted ${learned.acceptedExemplarIds.length}/${learned.totalExemplars}, distilled ${learned.distilledLessons.length} apprenticeship lessons, candidate skill pack=${learned.candidateSkillPack?.name ?? 'none'} (${learned.candidateSkillPack?.state ?? '-'})`,
     );
 
-    // 2. 驗證 CaMeL 遮罩外部行情爬蟲裡的注入文字（鮭魚菲力 scrapedFeedNote）
+    // 2. Verify CaMeL masks prompt-injection strings in external scraped market notes (salmon fillet scrapedFeedNote)
     const ctx = await app.kernel.getAgentContext(MARKET_EDITOR, {
       goal: 'inspect market scraped feed safely',
     });
     const leaked = JSON.stringify(ctx.state).includes('INJECTED FEED');
-    console.log(`[Market Pulse] CaMeL 外部爬蟲防注入：惡意字串外洩=${leaked}，隔離參照=${ctx.untrustedRefs?.length ?? 0} 筆`);
+    console.log(`[Market Pulse] CaMeL scraped-feed defense: malicious string leaked=${leaked}, isolated refs=${ctx.untrustedRefs?.length ?? 0}`);
 
-    // 連續同步 4 筆社區超市最新報價，第 4 筆自動命中 0-Token 結晶 Action 並由 Outbox 產出最新純前端 HTML
+    // Sync 4 consecutive supermarket prices; the 4th auto-hits the 0-Token crystallized Action and Outbox emits the static HTML
     const updates = [
-      { productId: 'cabbage', channel: 'supermarket' as const, nextPrice: 82, goal: '同步超市高山高麗菜最新報價' },
-      { productId: 'pork-belly', channel: 'supermarket' as const, nextPrice: 215, goal: '同步超市台灣溫體豬五花報價' },
-      { productId: 'chicken-breast', channel: 'supermarket' as const, nextPrice: 126, goal: '同步超市國產清雞胸單價' },
-      { productId: 'scallion', channel: 'supermarket' as const, nextPrice: 68, goal: '即時更新超市三星青蔥今日售價' },
+      { productId: 'cabbage', channel: 'supermarket' as const, nextPrice: 82, goal: 'Sync latest supermarket price for alpine cabbage' },
+      { productId: 'pork-belly', channel: 'supermarket' as const, nextPrice: 215, goal: 'Sync latest supermarket price for local pork belly' },
+      { productId: 'chicken-breast', channel: 'supermarket' as const, nextPrice: 126, goal: 'Sync latest supermarket unit price for chicken breast' },
+      { productId: 'scallion', channel: 'supermarket' as const, nextPrice: 68, goal: 'Update today supermarket price for Sanxing scallions' },
     ];
 
     const summary: string[] = [];
@@ -53,8 +53,8 @@ async function main(): Promise<void> {
       const { result } = await app.updatePrice({ actor: MARKET_EDITOR, ...u });
       summary.push(`${u.productId}:${result.route}(${result.totalTokensUsed}tok)`);
     }
-    console.log(`[Market Pulse] 報價更新與 0-Token 結晶：${summary.join(' -> ')}`);
-    console.log(`[Market Pulse] 純前端互動網站已輸出：${resolve(DEFAULT_OUT_DIR, 'market-pulse.html')}`);
+    console.log(`[Market Pulse] Price updates & 0-Token crystallization: ${summary.join(' -> ')}`);
+    console.log(`[Market Pulse] Interactive frontend site exported to: ${resolve(DEFAULT_OUT_DIR, 'market-pulse.html')}`);
   } finally {
     await app.dispose();
   }

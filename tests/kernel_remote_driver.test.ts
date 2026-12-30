@@ -106,7 +106,7 @@ async function startMockRemoteHost(): Promise<MockHostHandle> {
     const url = (req.url ?? '/').split('?')[0];
 
     try {
-      // GET /entities/:id/state（測試 GET + ETag 模式）
+      // GET /entities/:id/state (tests GET + ETag mode)
       const getMatch = /^\/entities\/([^/]+)\/state$/.exec(url);
       if (method === 'GET' && getMatch) {
         const entityId = decodeURIComponent(getMatch[1]);
@@ -171,7 +171,7 @@ async function startMockRemoteHost(): Promise<MockHostHandle> {
         if (!after || !Array.isArray(after.nodes)) {
           issues.push({
             code: 'INVALID_SHAPE',
-            message: 'state.nodes 必須為陣列',
+            message: 'state.nodes must be an array',
             severity: 'error',
             path: 'nodes',
           });
@@ -180,19 +180,19 @@ async function startMockRemoteHost(): Promise<MockHostHandle> {
             if (typeof node.rate !== 'number' || !Number.isFinite(node.rate) || node.rate < 0) {
               issues.push({
                 code: 'RATE_NEGATIVE',
-                message: `節點 ${node.id} 速率不可為負數`,
+                message: `Node ${node.id} rate cannot be negative`,
                 severity: 'error',
                 path: `nodes.${node.id}.rate`,
-                hint: '請確保 rate >= 0',
+                hint: 'Ensure rate >= 0',
               });
             }
             if (typeof node.rate === 'number' && node.rate > 1000) {
               issues.push({
                 code: 'RATE_OVER_CAPACITY',
-                message: `節點 ${node.id} 速率 ${node.rate} 超過設備上限 1000`,
+                message: `Node ${node.id} rate ${node.rate} exceeds device cap 1000`,
                 severity: 'error',
                 path: `nodes.${node.id}.rate`,
-                hint: '請將 rate 限制於 0..1000 區間內',
+                hint: 'Keep rate within 0..1000',
               });
             }
           }
@@ -203,7 +203,7 @@ async function startMockRemoteHost(): Promise<MockHostHandle> {
           : 0;
 
         if (issues.length > 0) {
-          // 刻意以 HTTP 422 回傳確定性驗證失敗報告，測試相容性
+          // Intentionally return HTTP 422 for deterministic validation failure report to test compatibility
           writeJson(res, 422, {
             ok: false,
             issues,
@@ -240,7 +240,7 @@ async function startMockRemoteHost(): Promise<MockHostHandle> {
         ) {
           forceNextCommitConflict = false;
           writeJson(res, 409, {
-            message: `遠端修訂標籤衝突（預期 ${expectedTag ?? 'none'}，實際 ${rec.revisionTag}）`,
+            message: `Remote revision tag conflict (expected ${expectedTag ?? 'none'}, actual ${rec.revisionTag})`,
             actualVersion: rec.version,
             actualRevisionTag: rec.revisionTag,
           });
@@ -271,7 +271,7 @@ async function startMockRemoteHost(): Promise<MockHostHandle> {
         const rec = ensureEntity(entityId);
         const target = rec.versions.get(targetVersion);
         if (!target) {
-          writeJson(res, 404, { error: `找不到版本 v${targetVersion}` });
+          writeJson(res, 404, { error: `Version v${targetVersion} not found` });
           return;
         }
         rec.version = targetVersion;
@@ -324,7 +324,7 @@ async function startMockRemoteHost(): Promise<MockHostHandle> {
   };
 }
 
-test('D1 閉環：HttpStateDriver + RemoteDomainValidator 完成自癒預覽、Lesson 提煉、核准提交與 0-Token 結晶', async () => {
+test('D1 closed loop: HttpStateDriver + RemoteDomainValidator self-healing preview, lesson distillation, approval commit, and 0-Token crystallization', async () => {
   const host = await startMockRemoteHost();
   const driver = new HttpStateDriver<RemoteWorkspaceState>({
     domain: 'remote-control-plane',
@@ -355,10 +355,10 @@ test('D1 閉環：HttpStateDriver + RemoteDomainValidator 完成自癒預覽、L
     const actor = makeActor('proj-alpha');
     let plannerCalls = 0;
 
-    // 1. 第 1 筆：刻意先超上限撞遠端驗證器 (422)，第 2 次自癒通過並進 staged
+    // 1. First request: intentionally exceed cap to hit remote validator (422), then self-heal on 2nd attempt into staged
     const res1 = await kernel.fulfill({
       actor,
-      goal: '調整節點速率',
+      goal: 'Adjust node rate',
       params: { nodeId: 'n1', delta: 50 },
       planner: async (ctx) => {
         plannerCalls += 1;
@@ -382,11 +382,11 @@ test('D1 閉環：HttpStateDriver + RemoteDomainValidator 完成自癒預覽、L
     assert.equal(res1.tx.baseVersion, 0);
     assert.equal(res1.tx.baseRevisionTag, 'proj-alpha-rev-0');
     assert.equal(res1.tx.validation.summary?.residual, 1e-10);
-    assert.ok(res1.distilledLesson, 'staged 階段即應 0-Token 提煉老員工踩坑經驗');
+    assert.ok(res1.distilledLesson, 'Should distill veteran lesson with 0 tokens during staged phase');
     assert.ok(res1.distilledLesson.triggerCodes.includes('RATE_OVER_CAPACITY'));
 
-    // 2. 人工核准並正式提交 -> 遠端進 v1，且 kernel_versions 不重複膨脹
-    await kernel.approveTransaction(res1.tx.txId, actor, '核准第一次調整');
+    // 2. Human approves and commits -> remote advances to v1 without duplicating kernel_versions
+    await kernel.approveTransaction(res1.tx.txId, actor, 'Approve first adjustment');
     const committed1 = await kernel.commitTransaction(res1.tx.txId, actor);
     assert.equal(committed1.status, 'committed');
     assert.equal(committed1.nextVersion, 1);
@@ -394,11 +394,11 @@ test('D1 閉環：HttpStateDriver + RemoteDomainValidator 完成自癒預覽、L
     assert.equal(driver.getVersionState(1), undefined);
     assert.equal(kernel.store.loadVersions('remote-control-plane').length, 0);
 
-    // 3. 再做 2 次同構操作達到門檻 3 -> 自動結晶成 0-Token Action
+    // 3. Perform 2 more isomorphic operations to hit threshold 3 -> auto-crystallizes into 0-Token Action
     for (const delta of [20, 30]) {
       const r = await kernel.fulfill({
         actor,
-        goal: '調整節點速率',
+        goal: 'Adjust node rate',
         params: { nodeId: 'n1', delta },
         planner: async () => ({
           transformCode: `(s, p) => ({ ...s, nodes: s.nodes.map((n) => n.id === p.nodeId ? { ...n, rate: n.rate + Number(p.delta) } : n) })`,
@@ -412,15 +412,15 @@ test('D1 閉環：HttpStateDriver + RemoteDomainValidator 完成自癒預覽、L
 
     assert.equal(kernel.listActions(actor.tenantId).length, 1);
 
-    // 4. 第 4 次應直接走 0-Token 結晶快路徑，不再呼叫 Planner
+    // 4. 4th call takes 0-Token crystallized fast path without invoking Planner
     const callsBefore = plannerCalls;
     const res4 = await kernel.fulfill({
       actor,
-      goal: '再次調高主節點速率',
+      goal: 'Increase primary node rate again',
       params: { nodeId: 'n1', delta: 25 },
       planner: async () => {
         plannerCalls += 1;
-        throw new Error('不應呼叫 Planner');
+        throw new Error('Planner should not be called');
       },
     });
     assert.equal(res4.route, 'crystallized_action');
@@ -439,7 +439,7 @@ test('D1 閉環：HttpStateDriver + RemoteDomainValidator 完成自癒預覽、L
   }
 });
 
-test('D1 樂觀鎖與 Rebase：外部直接異動或遠端回傳 409 時觸發 StaleTransactionError 並可安全 Rebase', async () => {
+test('D1 optimistic locking & Rebase: external mutation or remote 409 triggers StaleTransactionError and allows safe Rebase', async () => {
   const host = await startMockRemoteHost();
   const driver = new HttpStateDriver<RemoteWorkspaceState>({
     domain: 'remote-rebase',
@@ -464,10 +464,10 @@ test('D1 樂觀鎖與 Rebase：外部直接異動或遠端回傳 409 時觸發 S
   try {
     const actor = makeActor('proj-conflict');
 
-    // 在 v0 建立一個待核准提案 (+50)
+    // Create a pending proposal (+50) on v0
     const staged = await kernel.evolveState({
       actor,
-      goal: '提議調高 50',
+      goal: 'Propose increasing by 50',
       transformCode: `(s, p) => ({ ...s, nodes: s.nodes.map((n) => n.id === 'n1' ? { ...n, rate: n.rate + Number(p.delta) } : n) })`,
       params: { delta: 50 },
     });
@@ -475,7 +475,7 @@ test('D1 樂觀鎖與 Rebase：外部直接異動或遠端回傳 409 時觸發 S
     assert.equal(staged.baseVersion, 0);
     assert.equal(staged.baseRevisionTag, 'proj-conflict-rev-0');
 
-    // 情境 A：外部系統繞過 StateKernel 直接把模型更新到 v1 (rate: 100 -> 200)
+    // Scenario A: external system bypasses StateKernel and updates model directly to v1 (rate: 100 -> 200)
     host.mutateExternally('proj-conflict', (s) => ({
       ...s,
       nodes: s.nodes.map((n) => (n.id === 'n1' ? { ...n, rate: 200 } : n)),
@@ -487,13 +487,13 @@ test('D1 樂觀鎖與 Rebase：外部直接異動或遠端回傳 409 時觸發 S
       (err: unknown) => err instanceof StaleTransactionError && err.actualVersion === 1,
     );
 
-    // 執行 Rebase：拉回最新 v1 (rate=200) 並重跑轉換 -> rate=250（Rebase 會清除舊核准，需重新核准）
+    // Execute Rebase: pull latest v1 (rate=200) and rerun transform -> rate=250 (clears prior approval, requires re-approval)
     const rebased = await kernel.rebaseTransaction(staged.txId, actor);
     assert.equal(rebased.baseVersion, 1);
     assert.equal(rebased.baseRevisionTag, 'proj-conflict-rev-1');
     assert.equal(rebased.afterState?.nodes[0].rate, 250);
 
-    // 情境 B：模擬提交瞬間競態（resolveVersion 時仍為 v1，但 /commit 收到 409）
+    // Scenario B: simulate commit-time race (resolveVersion still sees v1, but /commit returns 409)
     await kernel.approveTransaction(staged.txId, actor);
     host.setForceNextCommitConflict(true);
     await assert.rejects(
@@ -501,7 +501,7 @@ test('D1 樂觀鎖與 Rebase：外部直接異動或遠端回傳 409 時觸發 S
       (err: unknown) => err instanceof StaleTransactionError,
     );
 
-    // 重試提交（競態解除）-> 成功推進至 v2
+    // Retry commit (race cleared) -> advances cleanly to v2
     const committed = await kernel.commitTransaction(staged.txId, actor);
     assert.equal(committed.status, 'committed');
     assert.equal(committed.nextVersion, 2);
@@ -512,7 +512,7 @@ test('D1 樂觀鎖與 Rebase：外部直接異動或遠端回傳 409 時觸發 S
   }
 });
 
-test('D1 多實體作用域路由：單一 StateKernel 隔離多專案版本，同時跨專案共享 VeteranLesson', async () => {
+test('D1 multi-entity scoped routing: single StateKernel isolates per-project versions while sharing VeteranLessons across projects', async () => {
   const host = await startMockRemoteHost();
   const driver = new HttpStateDriver<RemoteWorkspaceState>({
     domain: 'multi-entity-workspace',
@@ -537,10 +537,10 @@ test('D1 多實體作用域路由：單一 StateKernel 隔離多專案版本，�
     const actorA = makeActor('proj-a', 'plant-1', 'u1');
     const actorB = makeActor('proj-b', 'plant-1', 'u2');
 
-    // proj-a 踩坑一次（負數速率）並自癒成功 -> 沉澱 Lesson
+    // proj-a hits a pitfall once (negative rate) and self-heals -> distills Lesson
     const resA = await kernel.fulfill({
       actor: actorA,
-      goal: '設定節點速率',
+      goal: 'Set node rate',
       params: { rate: 300 },
       planner: async (ctx) => {
         if (ctx.attempt === 1) {
@@ -558,9 +558,9 @@ test('D1 多實體作用域路由：單一 StateKernel 隔離多專案版本，�
     assert.equal(resA.tx.status, 'committed');
     assert.ok(resA.distilledLesson);
 
-    // proj-b 讀取上下文：狀態完全隔離（仍為 v0, rate=100），但直接繼承 proj-a 的 VeteranLesson！
+    // proj-b reads context: state is completely isolated (still v0, rate=100), yet inherits proj-a's VeteranLesson
     const ctxB = await kernel.getAgentContext(actorB, {
-      goal: '設定節點速率',
+      goal: 'Set node rate',
       params: { rate: 450 },
     });
     assert.equal(ctxB.state.entityId, 'proj-b');
@@ -568,10 +568,10 @@ test('D1 多實體作用域路由：單一 StateKernel 隔離多專案版本，�
     assert.equal(ctxB.veteranLessons.length, 1);
     assert.ok(ctxB.veteranLessons[0].triggerCodes.includes('RATE_NEGATIVE'));
 
-    // proj-b 獨立提交至自己的 v1，不影響 proj-a
+    // proj-b commits independently to its own v1 without affecting proj-a
     const resB = await kernel.evolveState({
       actor: actorB,
-      goal: '設定 proj-b 速率',
+      goal: 'Set proj-b rate',
       transformCode: `(s, p) => ({ ...s, nodes: s.nodes.map((n) => ({ ...n, rate: Number(p.rate) })) })`,
       params: { rate: 450 },
     });
@@ -580,8 +580,8 @@ test('D1 多實體作用域路由：單一 StateKernel 隔離多專案版本，�
     assert.equal(host.entities.get('proj-a')?.versions.get(1)?.state.nodes[0].rate, 300);
     assert.equal(host.entities.get('proj-b')?.versions.get(1)?.state.nodes[0].rate, 450);
 
-    // 對 proj-b 執行一鍵 Undo -> 還原回 v0 (rate=100)，proj-a 保持 v1 (rate=300)
-    const restoredB = await kernel.undo(actorB, '撤銷 proj-b 調整');
+    // One-click Undo on proj-b -> restores v0 (rate=100), while proj-a stays at v1 (rate=300)
+    const restoredB = await kernel.undo(actorB, 'Undo proj-b adjustment');
     assert.equal(restoredB.nodes[0].rate, 100);
     assert.equal(host.entities.get('proj-b')?.version, 0);
     assert.equal(host.entities.get('proj-a')?.version, 1);
@@ -591,7 +591,7 @@ test('D1 多實體作用域路由：單一 StateKernel 隔離多專案版本，�
   }
 });
 
-test('D1 滿血疊加：A-Lang 規則包與 RemoteDomainValidator 同核並聯把關，且支援 GET+ETag 與 fail-closed', async () => {
+test('D1 full stack: A-Lang rule pack and RemoteDomainValidator guard in parallel, supporting GET+ETag and fail-closed', async () => {
   const host = await startMockRemoteHost();
   let pack: AlangRulePack | undefined;
   let kernel: StateKernel<RemoteWorkspaceState> | undefined;
@@ -639,15 +639,15 @@ test('D1 滿血疊加：A-Lang 規則包與 RemoteDomainValidator 同核並聯�
 
     const actor = makeActor('proj-alang');
 
-    // 1. 驗證 GET + ETag 解析正常
+    // 1. Verify GET + ETag parsing works properly
     const snap = await driver.readSnapshot(actor);
     assert.equal(snap.version, 0);
     assert.equal(snap.revisionTag, 'proj-alang-rev-0');
 
-    // 2. 速率 20 通過遠端 (0..1000) 但被 A-Lang (>= 50) 攔截
+    // 2. Rate 20 passes remote (0..1000) but is blocked by A-Lang (>= 50)
     const blockedByAlang = await kernel.evolveState({
       actor,
-      goal: '設為低於下限',
+      goal: 'Set below minimum bound',
       transformCode: `(s) => ({ ...s, nodes: s.nodes.map((n) => ({ ...n, rate: 20 })) })`,
     });
     assert.equal(blockedByAlang.status, 'failed');
@@ -655,20 +655,20 @@ test('D1 滿血疊加：A-Lang 規則包與 RemoteDomainValidator 同核並聯�
       blockedByAlang.validation.issues.some((i) => i.code === 'ALANG:min_operating_rate:E_BELOW_MIN_RATE'),
     );
 
-    // 3. 速率 1500 通過 A-Lang (>= 50) 但被遠端驗證器 (<= 1000) 攔截
+    // 3. Rate 1500 passes A-Lang (>= 50) but is blocked by remote validator (<= 1000)
     const blockedByRemote = await kernel.evolveState({
       actor,
-      goal: '設為高於上限',
+      goal: 'Set above maximum bound',
       transformCode: `(s) => ({ ...s, nodes: s.nodes.map((n) => ({ ...n, rate: 1500 })) })`,
     });
     assert.equal(blockedByRemote.status, 'failed');
     assert.ok(blockedByRemote.validation.issues.some((i) => i.code === 'RATE_OVER_CAPACITY'));
 
-    // 4. 遠端驗證器 HTTP 500 或逾時時，必須 fail-closed（絕不放行）
+    // 4. When remote validator returns HTTP 500 or times out, must fail-closed (never allow)
     host.setValidatorMode('http_500');
     const failed500 = await kernel.evolveState({
       actor,
-      goal: '遠端 500 測試',
+      goal: 'Remote 500 test',
       transformCode: `(s) => ({ ...s, nodes: s.nodes.map((n) => ({ ...n, rate: 200 })) })`,
     });
     assert.equal(failed500.status, 'failed');
@@ -679,13 +679,13 @@ test('D1 滿血疊加：A-Lang 規則包與 RemoteDomainValidator 同核並聯�
     host.setValidatorMode('slow_timeout');
     const failedTimeout = await kernel.evolveState({
       actor,
-      goal: '遠端逾時測試',
+      goal: 'Remote timeout test',
       transformCode: `(s) => ({ ...s, nodes: s.nodes.map((n) => ({ ...n, rate: 200 })) })`,
     });
     assert.equal(failedTimeout.status, 'failed');
     assert.ok(failedTimeout.validation.issues.some((i) => i.code === 'REMOTE_TIMEOUT'));
 
-    // 5. throw 模式會直接拋出 RemoteTransportError
+    // 5. throw mode throws RemoteTransportError directly
     const strictValidator = createRemoteDomainValidator<RemoteWorkspaceState>({
       baseUrl: host.baseUrl,
       endpoint: '/internal/sl/validate',
@@ -703,11 +703,11 @@ test('D1 滿血疊加：A-Lang 規則包與 RemoteDomainValidator 同核並聯�
       (err: unknown) => err instanceof RemoteTransportError && err.code === 'REMOTE_TIMEOUT',
     );
 
-    // 6. 恢復正常後，同時符合 A-Lang (>= 50) 與遠端 (<= 1000) 即順利提交
+    // 6. After recovery, value satisfying both A-Lang (>= 50) and remote (<= 1000) commits cleanly
     host.setValidatorMode('normal');
     const okTx = await kernel.evolveState({
       actor,
-      goal: '調整至合規區間',
+      goal: 'Adjust into compliant range',
       transformCode: `(s) => ({ ...s, nodes: s.nodes.map((n) => ({ ...n, rate: 240 })) })`,
     });
     assert.equal(okTx.status, 'committed');

@@ -20,7 +20,7 @@ export function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-/** 判斷兩次操作內容是否相同時使用：不可信欄位（信件內文等）本來就會變動，不列入 */
+/** Used to check whether two operations have identical content; untrusted fields (e.g. email body) naturally vary and are excluded. */
 export function comparableInput(input: unknown): string {
   const entries = Object.entries((input ?? {}) as Record<string, unknown>).filter(
     ([, v]) => (v as { __opaqueUntrustedRef?: unknown } | null)?.__opaqueUntrustedRef !== true,
@@ -28,14 +28,14 @@ export function comparableInput(input: unknown): string {
   return canonicalJson(JSON.parse(JSON.stringify(Object.fromEntries(entries))));
 }
 
-/** 0.9.x 在工具沒有指定冪等鍵時，自動以輸入內容雜湊產生的鍵 */
+/** Legacy 0.9.x content-hash key automatically generated when a tool did not specify an idempotency key. */
 export function legacyContentHashKey(toolName: string, input: unknown): string {
   return `${toolName}:${sha256Hex(canonicalJson(input)).slice(0, 24)}`;
 }
 
 interface LegacyField {
   type: string;
-  /** 字串一律用雜湊，欄位改為不可信（或改回可信）後仍能比對 */
+  /** Strings are always hashed so fields remain comparable even if toggled between trusted and untrusted. */
   token: string;
   untrusted: boolean;
 }
@@ -54,9 +54,10 @@ export function legacyFields(input: unknown): Map<string, LegacyField> {
 }
 
 /**
- * 沒有單號的舊紀錄與新請求是否可能是同一筆；只有查得到的差異才算不同，其餘交由人工判斷。
- * 改名、移除或改型別的欄位無從比較，不能當成差異；不可信欄位（信件內文等）重送時可能改寫，
- * 只有在沒有其他欄位可比時才看它。
+ * Checks whether a legacy record without a request ID and a new request might be the same call.
+ * Only verifiable differences mark them distinct; otherwise defer to human review.
+ * Renamed, removed, or re-typed fields cannot be compared and do not count as differences.
+ * Untrusted fields (e.g. email body) may be rewritten on retry and are only checked when no other fields are comparable.
  */
 export function mayBeSameRequest(old: Map<string, LegacyField>, next: Map<string, LegacyField>): boolean {
   let trustedMatches = false;
@@ -71,7 +72,7 @@ export function mayBeSameRequest(old: Map<string, LegacyField>, next: Map<string
   return trustedMatches || !untrustedDiffers;
 }
 
-/** 帳本 legacy_match 欄位的值：以工具名開頭，之後是內容雜湊 */
+/** Value for the ledger legacy_match column: starts with tool name followed by content hash. */
 export function legacyMatchValue(toolName: string, input: unknown): string {
   return `${toolName}\n${sha256Hex(canonicalJson(JSON.parse(JSON.stringify(input ?? {}))))}`;
 }

@@ -1,4 +1,4 @@
-; 跨檔共用會計型別庫（供 SHA-256 釘選 import 使用）
+; Shared cross-file accounting type library (for SHA-256 pinned imports)
 (module "shared_accounting_types")
 
 (type Money (decimal 0.00 100000000.00 2))

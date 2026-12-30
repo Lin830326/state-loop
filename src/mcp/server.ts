@@ -59,16 +59,16 @@ import {
 import type { ApprovedRules, ApprovedSpec, RuleApprovalMarker, RulesDrift, RulesReview } from './approved-rules.ts';
 
 // ============================================================================
-// State-Loop 零依賴標準 MCP Server（Model Context Protocol / JSON-RPC 2.0）
-// 讓各大 AI Desktop（Antigravity / Claude Desktop / Cursor / Windsurf / Codex）
-// 免寫任何膠水程式碼，直接透過 stdio MCP 掛載 StateKernel、A-Lang Z3 紅線、
-// SQLite 狀態帳本、老員工經驗結晶、Tier-2 雜湊驗真外部橋接與 SKILL.md 遷移橋。
+// Zero-dependency standard State-Loop MCP Server (Model Context Protocol / JSON-RPC 2.0)
+// Allows AI desktop clients (Antigravity / Claude Desktop / Cursor / Windsurf / Codex)
+// to mount StateKernel, A-Lang Z3 redlines, SQLite state ledgers, veteran lessons,
+// Tier-2 attested external bridges, and SKILL.md portability over stdio MCP with zero glue code.
 // ============================================================================
 
 export const STATE_LOOP_MCP_SERVER_NAME = 'state-loop';
 export const STATE_LOOP_MCP_SERVER_VERSION = '0.10.2';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
-/** 本伺服器支援的協定版本（新到舊）；用戶端要求清單外版本時回覆第一項 */
+/** Supported protocol versions (newest first); replies with the first entry if client requests an unsupported version */
 const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', DEFAULT_MCP_PROTOCOL_VERSION];
 
 export interface McpJsonRpcRequest {
@@ -96,24 +96,24 @@ export interface McpToolDefinition {
 }
 
 export interface McpAlangSpecInput {
-  /** 磁碟上 .alang 檔案路徑（與 source 二擇一） */
+  /** Path to an .alang file on disk (mutually exclusive with source) */
   path?: string;
-  /** 內聯 A-Lang 規格名稱（當使用 source 時必填） */
+  /** Inline A-Lang spec name (required when using source) */
   name?: string;
-  /** 內聯 A-Lang 規格原始碼（與 path 二擇一） */
+  /** Inline A-Lang spec source code (mutually exclusive with path) */
   source?: string;
 }
 
 export interface McpListRuleBinding {
-  /** 對應的 A-Lang 模組名稱（若僅載入單一規格包可省略） */
+  /** Target A-Lang module name (optional if only a single rule pack is loaded) */
   packName?: string;
-  /** A-Lang 規則名稱 */
+  /** A-Lang rule name */
   ruleName: string;
-  /** State 中陣列欄位路徑（支援點號巢狀，例如 "items" 或 "pipeline.records"） */
+  /** Dot-separated path to the array field in state (e.g. "items" or "pipeline.records") */
   arrayPath: string;
-  /** 用於定位錯誤路徑之項目識別欄位（預設 "id"） */
+  /** Item identifier field used in error paths (default "id") */
   idField?: string;
-  /** 選配：A-Lang 輸入鍵 -> 項目屬性名之對應表；省略時直接將整個物件欄位傳入規則 */
+  /** Optional mapping from A-Lang input key -> item property name; omits to pass the whole object */
   fieldMap?: Record<string, string>;
 }
 
@@ -127,31 +127,31 @@ export interface PersistedMcpProjectConfig {
   listRuleBindings: McpListRuleBinding[];
   initialState: Record<string, unknown>;
   crystallizationThreshold: number;
-  /** 選配：Zero-Config 預設策略 */
+  /** Optional Zero-Config policy preset */
   preset?: GuardPresetName;
-  /** 選配：是否自動掃描初始狀態推導外部不可信欄位 */
+  /** Optional: auto-scan initialState to infer untrusted external fields */
   autoDetectUntrusted?: boolean;
-  /** 選配：顯式指定需隔離之不可信欄位路徑清單 */
+  /** Optional: explicit list of untrusted field paths to isolate */
   untrustedPaths?: string[];
-  /** 選配：純 JSON 宣告式規則（免寫 .alang） */
+  /** Optional: pure JSON declarative rules (no .alang required) */
   declarativeRules?: DeclarativeRuleSpec[];
-  /** 選配：雙 Sandbox 共存降級策略 */
+  /** Optional: dual-sandbox coexistence fallback mode */
   sandboxFallbackMode?: SandboxFallbackMode;
   createdAt: string;
   updatedAt: string;
-  /** 帳本裡目前生效的規則核准；由系統寫入 */
+  /** Active rule approval marker in the ledger; written by the system */
   ruleApproval?: RuleApprovalMarker;
 }
 
 interface LoadedWorkspaceHandle {
   workspaceDir: string;
-  /** 核准過的設定，不一定等於磁碟上的 project.json */
+  /** Approved configuration; may differ from project.json on disk */
   config: PersistedMcpProjectConfig;
   approvalStore: SqliteKernelStore;
   approval: RuleApprovalRecord;
-  /** 與 config.alangSpecs 一一對應 */
+  /** Corresponds 1:1 with config.alangSpecs */
   approvedSpecs: ApprovedSpec[];
-  /** project.json 沒能同步時的說明；規則仍以帳本為準 */
+  /** Warning if project.json could not be synced; ledger rules still take precedence */
   warning?: string;
   driver: StateDriver<Record<string, unknown>>;
   kernel: StateKernel<Record<string, unknown>>;
@@ -160,21 +160,21 @@ interface LoadedWorkspaceHandle {
 }
 
 export interface StateLoopMcpServerOptions {
-  /** 預設工作區根目錄（當工具呼叫省略 workspaceDir 時使用） */
+  /** Default workspace root directory (used when a tool call omits workspaceDir) */
   defaultWorkspaceDir?: string;
-  /** 選配：允許存取的根目錄白名單（含工作區、匯出目錄、腳本路徑邊界約束） */
+  /** Optional allowlist of root directories (bounds workspace, export dir, and script paths) */
   allowedRootDirs?: string[];
-  /** 選配：宿主預註冊之受信任外部橋接器註冊表（鍵為 bridgeId，優先且鎖定參數，防止呼叫端竄改） */
+  /** Optional host-registered trusted external bridge specs (keyed by bridgeId; locks arguments against caller tampering) */
   registeredBridges?: Record<string, AttestedExternalBridgeSpec>;
-  /** 選配：Tier-2 外部橋接器允許的可執行檔白名單（未設或為空時預設 fail-closed 拒絕 ad-hoc 執行） */
+  /** Optional allowlist of executables for Tier-2 external bridges (fail-closed for ad-hoc execution when unset/empty) */
   allowedBridgeExecutables?: string[];
-  /** 選配：受信任之人類主體 Ed25519 公鑰（64-hex 清單），用於核驗放寬／刪除規則時之 CapabilityToken */
+  /** Optional trusted human Ed25519 public keys (64-hex list) for verifying CapabilityTokens on rule loosening/removal */
   trustedHumanPublicKeys?: string[];
-  /** 選配：是否允許透過 sl_init_project 覆寫 sandboxFallbackMode（預設 false，僅由環境變數控制） */
+  /** Optional: allow sl_init_project to override sandboxFallbackMode (default false; controlled via env var only) */
   allowFallbackModeOverride?: boolean;
-  /** 預設租戶 ID（預設 "local"） */
+  /** Default tenant ID (default "local") */
   defaultTenantId?: string;
-  /** 預設使用者 ID（預設 "desktop-user"） */
+  /** Default user ID (default "desktop-user") */
   defaultUserId?: string;
 }
 
@@ -209,7 +209,7 @@ function isDangerousBridgeFlag(rawArg: string): boolean {
   const flagName = lower.includes('=') ? lower.slice(0, lower.indexOf('=')) : lower;
   if (DANGEROUS_BRIDGE_FLAGS.has(flagName)) return true;
   if (flagName.startsWith('--inspect') || flagName.startsWith('--env-file')) return true;
-  // 攔截 Node/Python 複合短旗標（如 -pe、-ep、-er、-pr、-ce 等含求值或預載字元之短旗標群組）
+  // Block combined short flags for Node/Python (e.g. -pe, -ep, -er, -pr, -ce containing eval/preload letters)
   if (/^-[a-z]{2,}$/.test(flagName) && /[eprc]/.test(flagName.slice(1))) {
     return true;
   }
@@ -274,7 +274,7 @@ function evolutionActorForConfig(cfg: PersistedMcpProjectConfig): ActorContext {
   };
 }
 
-/** 取出要存進核准紀錄的規格內容；內聯規格沒有檔名，給固定的名稱 */
+/** Extracts spec snapshots to store in the approval record; inline specs get a deterministic synthetic filename */
 function approvedSpecsOf(workspaceDir: string, specs: McpAlangSpecInput[], packs: AlangRulePack[]): ApprovedSpec[] {
   return packs.map((pack, i) => {
     const content = pack.getLoadedSpec(workspaceDir);
@@ -293,7 +293,7 @@ function packOfBinding(packs: AlangRulePack[], binding: McpListRuleBinding): Ala
 const declaresRule = (pack: AlangRulePack, name: string): boolean =>
   pack.catalog.rules.includes(name) || pack.catalog.memories.includes(name);
 
-/** 未授權時，既有綁定必須仍然檢查同一個陣列、同樣的欄位；可以多對應新的欄位 */
+/** Without authorization, existing bindings must keep checking the same array and fields; additional field mappings are allowed */
 function keepsBinding(existing: McpListRuleBinding, next: McpListRuleBinding): boolean {
   if (next.ruleName !== existing.ruleName || next.arrayPath !== existing.arrayPath) return false;
   const fields = Object.entries(existing.fieldMap ?? {});
@@ -301,15 +301,15 @@ function keepsBinding(existing: McpListRuleBinding, next: McpListRuleBinding): b
   return fields.length === 0 ? Object.keys(map).length === 0 : fields.every(([key, field]) => map[key] === field);
 }
 
-/** 未授權時，既有綁定不可移除、改成檢查別的欄位，或改接到另一個規格包的同名規則 */
+/** Without authorization, existing bindings cannot be removed, retargeted to different fields, or rebound to another pack's rule */
 function assertBindingsKept(
   current: { packs: AlangRulePack[]; bindings: McpListRuleBinding[] },
-  /** 還沒編譯時不給 packs，只比對綁定本身 */
+  /** Omit packs before compilation to compare binding definitions only */
   next: { packs?: AlangRulePack[]; bindings: McpListRuleBinding[] },
 ): void {
   for (const existing of current.bindings) {
     const from = packOfBinding(current.packs, existing);
-    // 只有一個舊規格包有這條規則時，包名可以換：演化證明就是和它比對的
+    // When only one previous pack declared this rule, renaming the pack is allowed because evolution compares against it
     const onlyOne = current.packs.filter((p) => declaresRule(p, existing.ruleName)).length <= 1;
     const isMemory = (p: AlangRulePack | undefined): boolean => !!p?.catalog.memories.includes(existing.ruleName);
     const kept = next.bindings.some((b) => {
@@ -320,7 +320,7 @@ function assertBindingsKept(
     });
     if (!kept) {
       throw new Error(
-        `E_RULE_BINDING_ILLEGAL_REMOVAL: 未經人類密碼學授權，禁止解綁既有規則 "${existing.ruleName}"（陣列路徑 "${existing.arrayPath}"），也不可改成檢查別的欄位或別的規格包`,
+        `E_RULE_BINDING_ILLEGAL_REMOVAL: Unbinding existing rule "${existing.ruleName}" (arrayPath "${existing.arrayPath}") or retargeting its fields/pack requires cryptographic human authorization`,
       );
     }
   }
@@ -330,8 +330,8 @@ const projectFileOf = (workspaceDir: string): string => join(workspaceDir, '.sta
 const approvalLedgerOf = (workspaceDir: string): string => join(workspaceDir, '.state-loop', 'kernel.sqlite');
 
 /**
- * 更新 project.json 的部分欄位，其他欄位照舊。先寫暫存檔再換上，別的行程不會讀到寫一半的內容。
- * 生效的規則以帳本為準，所以寫不進去只回傳說明，不當成失敗。
+ * Atomically updates selected fields in project.json via temp file + rename so concurrent readers never see partial writes.
+ * Since active rules are governed by the ledger, failure to sync project.json returns a warning rather than throwing.
  */
 async function updateProjectFile(
   workspaceDir: string,
@@ -349,7 +349,7 @@ async function updateProjectFile(
         await rename(temp, target);
         return undefined;
       } catch (err) {
-        // Windows 上別的程式正在讀取時會暫時無法替換
+        // On Windows, concurrent readers can temporarily block rename
         const code = (err as NodeJS.ErrnoException).code ?? '';
         if (attempt >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(code)) throw err;
         await new Promise((r) => setTimeout(r, 25));
@@ -357,11 +357,11 @@ async function updateProjectFile(
     }
   } catch (err) {
     if (temp) await rm(temp, { force: true }).catch(() => undefined);
-    return `規則已記進帳本，但 project.json 沒有更新成功：${err instanceof Error ? err.message : String(err)}`;
+    return `Rules were recorded in the ledger, but project.json failed to update: ${err instanceof Error ? err.message : String(err)}`;
   }
 }
 
-/** approved 有內容的規格從核准紀錄載入，其餘讀取目前的檔案 */
+/** Loads specs with approved content from the approval snapshot, and compiles remaining specs from current files */
 async function compilePacksAndValidators(
   workspaceDir: string,
   specs: McpAlangSpecInput[],
@@ -385,7 +385,7 @@ async function compilePacksAndValidators(
         await AlangRulePack.compileFromSource(packName, spec.source, { baseDir: workspaceDir }),
       );
     } else {
-      throw new Error('alangSpecs 每一項必須提供 path 或 source');
+      throw new Error('Each entry in alangSpecs must provide either path or source');
     }
   }
 
@@ -394,7 +394,7 @@ async function compilePacksAndValidators(
     const targetPack = packOfBinding(packs, binding);
     if (!targetPack) {
       throw new Error(
-        `找不到規則或結晶記憶 "${binding.ruleName}" 所屬之 A-Lang 規格包（packName=${binding.packName ?? 'auto'}）`,
+        `Could not find an A-Lang rule pack declaring rule or memory "${binding.ruleName}" (packName=${binding.packName ?? 'auto'})`,
       );
     }
     const idField = binding.idField ?? 'id';
@@ -432,12 +432,12 @@ class ExpectedVersionError extends Error {
   readonly code = 'E_EXPECTED_VERSION_REQUIRED';
 }
 
-/** 寫入類工具一律由呼叫端帶入它讀到的版本；伺服器端不代猜 */
+/** Write tools always require the caller to supply the version it read; the server never guesses */
 function requireExpectedVersion(tool: string, args: Record<string, unknown>): number {
   const v = args.expectedVersion;
   if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
     throw new ExpectedVersionError(
-      `E_EXPECTED_VERSION_REQUIRED: ${tool} 必須提供整數 expectedVersion（>= 0）。請先呼叫 sl_get_context 讀取狀態，並帶入其回傳的 currentVersion。`,
+      `E_EXPECTED_VERSION_REQUIRED: ${tool} requires an integer expectedVersion (>= 0). Call sl_get_context first and pass its currentVersion.`,
     );
   }
   return v;
@@ -447,7 +447,7 @@ const EXPECTED_VERSION_SCHEMA = {
   type: 'integer',
   minimum: 0,
   description:
-    '必填：呼叫端讀到的版本號（sl_get_context 或前一次寫入回傳的 currentVersion）；版本已前進則回傳 conflict',
+    'Required: version number previously read by the caller (currentVersion from sl_get_context or prior write); returns conflict if state has advanced',
 };
 
 function buildDeclarativeTransformCode(args: {
@@ -464,7 +464,7 @@ function buildDeclarativeTransformCode(args: {
       !/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)*$/.test(pathKey) ||
       pathKey.split('.').some((seg) => FORBIDDEN_PATH_SEGMENTS.has(seg))
     ) {
-      throw new Error(`不合法的 arrayPath："${pathKey}"`);
+      throw new Error(`Invalid arrayPath: "${pathKey}"`);
     }
     return {
       code: `(s, p) => {
@@ -474,14 +474,14 @@ function buildDeclarativeTransformCode(args: {
   for (let i = 0; i < parts.length - 1; i++) {
     const k = parts[i];
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
-      throw new TypeError('禁止存取危險原型屬性：' + k);
+      throw new TypeError('Access to dangerous prototype property is forbidden: ' + k);
     }
     if (!Object.prototype.hasOwnProperty.call(cur, k) || !cur[k] || typeof cur[k] !== 'object') cur[k] = {};
     cur = cur[k];
   }
   const leaf = parts[parts.length - 1];
   if (leaf === '__proto__' || leaf === 'constructor' || leaf === 'prototype') {
-    throw new TypeError('禁止存取危險原型屬性：' + leaf);
+    throw new TypeError('Access to dangerous prototype property is forbidden: ' + leaf);
   }
   const prev = Object.prototype.hasOwnProperty.call(cur, leaf) && Array.isArray(cur[leaf]) ? cur[leaf] : [];
   cur[leaf] = [...prev, ...p.__items];
@@ -499,23 +499,23 @@ function buildDeclarativeTransformCode(args: {
       params: { __patch: args.mergePatch },
     };
   }
-  throw new Error('sl_commit 必須提供 transformCode、mergePatch 或 appendToArray 三者之一');
+  throw new Error('sl_commit requires one of transformCode, mergePatch, or appendToArray');
 }
 
 export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_init_project',
     description:
-      '初始化或重新載入指定工作區的 State-Loop 治理帳本（.state-loop/project.json 與 kernel.sqlite），可掛載 A-Lang 規格檔與宣告式清單驗證規則，完全免寫 TypeScript 膠水程式。第一次載入時會把規則記成核准內容，之後改檔案不會生效，只在 rulesDrift 回報差異。',
+      'Initialize or reload a State-Loop governance ledger (.state-loop/project.json and kernel.sqlite) for a workspace, optionally mounting A-Lang specs and declarative list validators without writing TypeScript glue code. On first load, rules are recorded as approved; subsequent edits on disk do not take effect and are reported under rulesDrift.',
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceDir: { type: 'string', description: '目標專案工作區絕對路徑（省略時使用預設目錄）' },
-        domain: { type: 'string', description: '專案領域識別碼（例如 "research-curation"、"site-ops"）' },
-        initialState: { type: 'object', description: '初始 JSON 狀態物件（僅在首次建立時生效）' },
+        workspaceDir: { type: 'string', description: 'Absolute path to target workspace directory (defaults to server workspaceDir)' },
+        domain: { type: 'string', description: 'Project domain identifier (e.g. "research-curation", "site-ops")' },
+        initialState: { type: 'object', description: 'Initial JSON state object (only applied on first creation)' },
         alangSpecs: {
           type: 'array',
-          description: '選配：要掛載的 A-Lang 規格清單（支援磁碟 path 或內聯 source）',
+          description: 'Optional list of A-Lang specs to mount (disk path or inline source)',
           items: {
             type: 'object',
             properties: {
@@ -527,7 +527,7 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
         },
         listRuleBindings: {
           type: 'array',
-          description: '選配：將 A-Lang rule 自動綁定至狀態陣列欄位之宣告式對應表',
+          description: 'Optional declarative bindings mapping A-Lang rules to array fields in state',
           items: {
             type: 'object',
             required: ['ruleName', 'arrayPath'],
@@ -542,31 +542,31 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
         },
         crystallizationThreshold: {
           type: 'number',
-          description: '自動結晶 0-Token Action 所需重複次數（預設 3）',
+          description: 'Repetition count required to auto-crystallize a 0-token Action (default 3)',
         },
         preset: {
           type: 'string',
           enum: ['strict_write_guard', 'fast_cache_workflow', 'mcp_readonly_inspector'],
-          description: '選配：Zero-Config 預設策略原型（自動決定不可信欄位偵測與結晶參數）',
+          description: 'Optional Zero-Config policy preset (sets untrusted field detection and crystallization defaults)',
         },
         autoDetectUntrusted: {
           type: 'boolean',
-          description: '選配：自動掃描 initialState 偵測外部不可信文字欄位並啟用雙域 Vault 隔離',
+          description: 'Optional: auto-scan initialState for untrusted text fields and enable dual-domain Vault isolation',
         },
         untrustedPaths: {
           type: 'array',
           items: { type: 'string' },
-          description: '選配：顯式指定需鎖入 Vault 隔離之欄位路徑（支援 [*] 陣列萬用字元）',
+          description: 'Optional: explicit field paths to isolate in the Vault (supports [*] array wildcards)',
         },
         declarativeRules: {
           type: 'array',
-          description: '選配：純 JSON 宣告式規則清單（免手寫 .alang，可設範圍、唯一鍵、超額需簽核與累計上限）',
+          description: 'Optional: pure JSON declarative rules (bounds, unique keys, approval flags, sum caps without writing .alang)',
           items: { type: 'object' },
         },
         sandboxFallbackMode: {
           type: 'string',
           enum: ['fail_closed', 'vm_isolated_fallback'],
-          description: '選配：外層容器/CLI 沙盒封鎖 Worker 時之處理模式（預設 fail_closed）',
+          description: 'Optional: fallback mode when an outer container/CLI sandbox blocks Workers (default fail_closed)',
         },
       },
     },
@@ -574,16 +574,16 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_get_context',
     description:
-      '極低 Token 喚醒當前工作區的 State-Loop 狀態、版本號、A-Lang 硬規則原文、現役老員工踩坑經驗（VeteranLessons）、已結晶 0-Token Actions 與現役技能包。',
+      'Low-token wakeup returning current workspace state, version, raw A-Lang rule sources, active VeteranLessons, crystallized 0-token Actions, and active skill packs.',
     inputSchema: {
       type: 'object',
       properties: {
         workspaceDir: { type: 'string' },
-        goal: { type: 'string', description: '選配：當前任務目標，用於排序最相關的經驗與技能' },
-        params: { type: 'object', description: '選配：任務參數' },
+        goal: { type: 'string', description: 'Optional current task goal used to rank relevant lessons and skills' },
+        params: { type: 'object', description: 'Optional task parameters' },
         compact: {
           type: 'boolean',
-          description: '若為 true，僅回傳精簡狀態摘要與統計計數以極度節省 Token（預設 false）',
+          description: 'When true, returns a compact state summary and counts to minimize token usage (default false)',
         },
       },
     },
@@ -591,29 +591,29 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_commit',
     description:
-      '透過 StateKernel 提交受 A-Lang 規格把關的狀態變更。支援純函式 transformCode、淺層合併 mergePatch 或陣列追加 appendToArray；若違反 A-Lang 規則將拒絕入帳並回傳結構化診斷供即時自癒，重複模式將自動結晶為 0-Token Action。',
+      'Commits a state transition governed by StateKernel and A-Lang rules. Supports pure transformCode, shallow mergePatch, or appendToArray; rejects rule violations with structured diagnostics for self-healing and auto-crystallizes repeated patterns into 0-token Actions.',
     inputSchema: {
       type: 'object',
       required: ['goal', 'expectedVersion'],
       properties: {
         workspaceDir: { type: 'string' },
-        goal: { type: 'string', description: '本次狀態變更之業務目標說明' },
-        params: { type: 'object', description: '傳遞給 transformCode 或已結晶 Action 的參數' },
+        goal: { type: 'string', description: 'Business goal description for this state change' },
+        params: { type: 'object', description: 'Parameters passed to transformCode or crystallized Action' },
         transformCode: {
           type: 'string',
-          description: '純函式轉換程式碼，例如 "(s, p) => ({ ...s, count: s.count + 1 })"',
+          description: 'Pure transform function, e.g. "(s, p) => ({ ...s, count: s.count + 1 })"',
         },
-        mergePatch: { type: 'object', description: '宣告式頂層合併物件（無須寫 JS）' },
+        mergePatch: { type: 'object', description: 'Declarative top-level merge object (no JS required)' },
         appendToArray: {
           type: 'object',
-          description: '宣告式陣列追加（無須寫 JS）',
+          description: 'Declarative array append (no JS required)',
           required: ['arrayPath', 'items'],
           properties: {
             arrayPath: { type: 'string' },
             items: { type: 'array' },
           },
         },
-        tokensUsed: { type: 'number', description: '選配：本次推論消耗之 Token 數' },
+        tokensUsed: { type: 'number', description: 'Optional token count consumed by planning' },
         expectedVersion: EXPECTED_VERSION_SCHEMA,
       },
     },
@@ -621,14 +621,14 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_undo',
     description:
-      '一鍵單調遞增回滾狀態至上一版本（或指定 targetVersion），不刪除歷史或重用版號；僅在現行版本等於 expectedVersion 時執行，防止誤撤銷他人之新提交。',
+      'Monotonic append-only rollback to the previous version (or targetVersion) without deleting history or reusing version numbers; executes only when current version matches expectedVersion.',
     inputSchema: {
       type: 'object',
       required: ['expectedVersion'],
       properties: {
         workspaceDir: { type: 'string' },
-        targetVersion: { type: 'number', description: '選配：指定回滾版本號；省略時回滾至上一版' },
-        reason: { type: 'string', description: '回滾原因說明' },
+        targetVersion: { type: 'number', description: 'Optional target version to roll back to; omits to undo one step' },
+        reason: { type: 'string', description: 'Reason for rollback' },
         expectedVersion: EXPECTED_VERSION_SCHEMA,
       },
     },
@@ -636,13 +636,13 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_record_lesson',
     description:
-      '將使用者回饋、視覺偏好或踩坑避雷規則記為持久化 VeteranLesson（manual_note），跨對話與重啟自動喚醒。',
+      'Records user feedback, style preferences, or pitfall-avoidance rules as a persistent VeteranLesson (manual_note) recalled across conversations and restarts.',
     inputSchema: {
       type: 'object',
       required: ['guidance'],
       properties: {
         workspaceDir: { type: 'string' },
-        guidance: { type: 'string', description: '具體可執行的避坑規則或使用者偏好' },
+        guidance: { type: 'string', description: 'Concrete, actionable guidance or user preference' },
         triggerCodes: { type: 'array', items: { type: 'string' } },
         goalPattern: { type: 'string' },
         paramKeys: { type: 'array', items: { type: 'string' } },
@@ -651,7 +651,7 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'sl_list_lessons',
-    description: '查詢工作區內持久化之老員工踩坑經驗（支援 compact 極簡文字格式）。',
+    description: 'Lists persistent veteran lessons for the workspace (supports compact text format).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -665,7 +665,7 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_evolve_rules',
     description:
-      '熱升級工作區之 A-Lang 規格與清單驗證綁定，自動執行 Z3 四態演化證明（防止未授權放寬規則）、重驗舊結晶 Action 並歸檔過期自動筆記（保留 manual_note）。通過後記為新的核准內容；放寬規則或改其他設定，請由人在終端機執行 state-loop rules approve。',
+      'Hot-upgrades workspace A-Lang specs and list rule bindings, running Z3 4-state evolution proofs (blocking unauthorized loosening), revalidating crystallized Actions, and archiving stale auto-lessons (preserving manual_note). Approved on pass; to loosen rules or change other settings, have a human run `state-loop rules approve` in the terminal.',
     inputSchema: {
       type: 'object',
       required: ['alangSpecs'],
@@ -698,22 +698,22 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
         },
         humanAuthorized: {
           type: 'boolean',
-          description: '當規格涉及放寬（loosen）或移除既有 memory/world 時，須明確經人工授權為 true',
+          description: 'Must be explicitly true with a valid capabilityToken when loosening or removing existing memory/world units',
         },
         archiveStaleLessons: { type: 'boolean' },
         mode: {
           type: 'string',
           enum: ['replace', 'patch'],
-          description: 'replace=全量替換（預設）；patch=僅覆蓋同名規格包並保留其餘規格包',
+          description: 'replace = replace all packs (default); patch = overwrite matching packs and keep others',
         },
         casStoreDir: {
           type: 'string',
-          description: '選配：將通過驗證的規格原子寫入指定 .alang-cas 稽核樹目錄',
+          description: 'Optional .alang-cas audit tree directory to commit verified specs atomically',
         },
         allowedRemovedMemories: {
           type: 'array',
           items: { type: 'string' },
-          description: '選配：顯式允許重構移除的舊結晶記憶名稱清單',
+          description: 'Optional list of crystallized memory names explicitly permitted to be removed during refactoring',
         },
       },
     },
@@ -721,12 +721,12 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_invoke_bridge',
     description:
-      '安全呼叫經 SHA-256 雜湊驗真的外部確定性 CLI 腳本（零 Shell 注入、stdin JSON、逾時保護），或先計算腳本之 SHA-256 指紋供註冊防竄改。',
+      'Safely invokes a SHA-256-attested external deterministic CLI script (zero shell injection, stdin JSON, timeout guard), or computes a script SHA-256 digest for pinning.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['hash', 'run'], description: 'hash=計算腳本SHA-256；run=驗真並執行' },
+        action: { type: 'string', enum: ['hash', 'run'], description: 'hash = compute script SHA-256; run = attest and execute' },
         scriptPath: { type: 'string' },
         bridgeId: { type: 'string' },
         version: { type: 'string' },
@@ -743,18 +743,18 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_export_skill',
     description:
-      '將已轉正之 ConsolidatedSkillPack（或附帶當前活躍經驗之指定技能包）匯出為跨專案可移植之標準 SKILL.md 目錄結構（含 manifest.json、references/lessons.md 與 resources/spec.alang）。',
+      'Exports an active ConsolidatedSkillPack (or an ad-hoc pack synthesized from active lessons) to a portable SKILL.md directory structure (manifest.json, references/lessons.md, resources/spec.alang).',
     inputSchema: {
       type: 'object',
       required: ['outDir'],
       properties: {
         workspaceDir: { type: 'string' },
-        outDir: { type: 'string', description: '輸出技能目錄路徑' },
-        skillIdOrName: { type: 'string', description: '已存在於帳本內之技能包 ID 或名稱' },
-        allowNonActive: { type: 'boolean', description: '是否允許匯出尚未達 active 之技能包（預設 false）' },
+        outDir: { type: 'string', description: 'Output skill directory path' },
+        skillIdOrName: { type: 'string', description: 'Existing skill pack ID or name in the ledger' },
+        allowNonActive: { type: 'boolean', description: 'Allow exporting a skill pack that is not yet active (default false)' },
         adHocSkillName: {
           type: 'string',
-          description: '選配：若尚無睡眠整理後之技能包，可直接以當前現役經驗與 SOP 合成可攜技能包（需搭配 allowNonActive: true）',
+          description: 'Optional: synthesize a portable skill pack from current active lessons and SOP if none exists yet (requires allowNonActive: true)',
         },
         adHocSop: { type: 'array', items: { type: 'string' } },
         adHocKeywords: { type: 'array', items: { type: 'string' } },
@@ -764,34 +764,34 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_import_skill',
     description:
-      '將外部標準 SKILL.md 技能目錄安全匯入當前工作區之 StateKernel（經 CaMeL 防注入與零常數外洩掃描，降格為 apprenticeship 經驗與候選技能包）。',
+      'Safely imports an external SKILL.md directory into the workspace StateKernel (with CaMeL anti-injection and zero-memorization scans, demoted to apprenticeship lessons and a candidate skill pack).',
     inputSchema: {
       type: 'object',
       required: ['skillDir'],
       properties: {
         workspaceDir: { type: 'string' },
-        skillDir: { type: 'string', description: '外部 SKILL.md 技能目錄路徑' },
+        skillDir: { type: 'string', description: 'External SKILL.md directory path' },
         skillPackName: { type: 'string' },
         sensitiveLiterals: { type: 'array', items: { type: 'string' } },
         activateSpec: {
           type: 'boolean',
-          description: '選配：是否於 SHA-256 驗真通過後顯式啟用附帶的 resources/spec.alang 成為現役硬護欄（預設 false，僅回傳 pendingSpecPath）',
+          description: 'Optional: explicitly activate bundled resources/spec.alang after SHA-256 verification (default false; returns pendingSpecPath only)',
         },
         allowUnpinnedSpec: {
           type: 'boolean',
-          description: '搭配 activateSpec: true 時，若 manifest.json 未釘選 specSha256 預設拒絕，設為 true 方放行',
+          description: 'When activateSpec is true, allow unpinned spec if manifest.json omits specSha256 (default false)',
         },
         casStoreDir: {
           type: 'string',
-          description: '搭配 activateSpec: true 時選配指定 .alang-cas 稽核樹目錄（省略時若工作區已有 .alang-cas 則自動寫入）',
+          description: 'Optional .alang-cas directory when activateSpec is true (defaults to workspace .alang-cas if present)',
         },
         humanAuthorized: {
           type: 'boolean',
-          description: '搭配 activateSpec: true 時，若涉及放寬／重構需明確人工授權',
+          description: 'Required with capabilityToken when activateSpec involves loosening/refactoring',
         },
         listRuleBindings: {
           type: 'array',
-          description: '搭配 activateSpec: true 時選配附加之陣列驗證綁定',
+          description: 'Optional additional array validator bindings when activateSpec is true',
           items: {
             type: 'object',
             required: ['ruleName', 'arrayPath'],
@@ -810,15 +810,15 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_probe_sandbox',
     description:
-      '即時探測外層宿主環境（Docker / 桌面多 CLI 沙盒 / Node --permission）與 State-Loop 內建隔離 Worker 沙盒是否無衝突共存，並回傳建議降級設定。',
+      'Probes whether the outer host environment (Docker / desktop CLI sandbox / Node --permission) coexists cleanly with State-Loop isolated Workers and recommends a fallback mode.',
     inputSchema: {
       type: 'object',
       properties: {
-        timeoutMs: { type: 'number', description: '探測逾時毫秒（預設 3000）' },
+        timeoutMs: { type: 'number', description: 'Probe timeout in ms (default 3000)' },
         fallbackMode: {
           type: 'string',
           enum: ['fail_closed', 'vm_isolated_fallback'],
-          description: '選配：檢視目標降級模式',
+          description: 'Optional target fallback mode to evaluate',
         },
       },
     },
@@ -826,44 +826,44 @@ export const STATE_LOOP_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'sl_propose_hardening',
     description:
-      '將工作區高命中率之 VeteranLesson 軟記憶確定性蒸餾為 .alang 硬契約（memory invariant / world forbid），先跑 Z3 編譯與四態演化預演（自動過濾 EQUIVALENT_NOOP 與攔截矛盾／放寬）；預設 dry-run（apply=false），僅於顯式 apply=true 時套用並可同步落盤 .alang-cas。',
+      'Deterministically distills high-hit VeteranLessons into .alang hard contracts (memory invariants / world forbids), pre-testing with Z3 compilation and 4-state evolution (filtering EQUIVALENT_NOOP and blocking contradictions/relaxations); defaults to dry-run (apply=false), applying and optionally committing to .alang-cas only when apply=true.',
     inputSchema: {
       type: 'object',
       properties: {
         workspaceDir: { type: 'string' },
         minHits: {
           type: 'number',
-          description: '最低命中次數門檻（省略時 manual_note=1、其餘經驗=2）',
+          description: 'Minimum hit count threshold (defaults to 1 for manual_note, 2 for other lessons)',
         },
         targetPackName: {
           type: 'string',
-          description: '選配：指定要在其上收緊的既有規格包名稱（省略時自動取第一份現役規格包）',
+          description: 'Optional existing rule pack name to tighten (defaults to the first active pack)',
         },
         targetMemoryName: {
           type: 'string',
-          description: '選配：指定要收緊或新建的 memory 單元名稱',
+          description: 'Optional memory unit name to tighten or create',
         },
         targetWorldName: {
           type: 'string',
-          description: '選配：指定要附加 forbid 或新建的 world 單元名稱',
+          description: 'Optional world unit name to append forbids to or create',
         },
         syncRuleNames: {
           type: 'array',
           items: { type: 'string' },
-          description: '選配：同步收緊指定名稱之 (rule ...)',
+          description: 'Optional (rule ...) names to tighten in sync',
         },
         explicitCandidates: {
           type: 'array',
-          description: '選配：額外提供結構化候選規則（numeric_bound / world_forbid）',
+          description: 'Optional additional structured hardening candidates (numeric_bound / world_forbid)',
           items: { type: 'object' },
         },
         apply: {
           type: 'boolean',
-          description: '是否實際套用通過 Z3 預演之推薦提案（預設 false 僅回傳預演草案）',
+          description: 'Whether to apply the Z3-verified recommended proposal (default false, dry-run only)',
         },
         casStoreDir: {
           type: 'string',
-          description: '搭配 apply=true 時寫入之 .alang-cas 稽核樹目錄（省略時若工作區已有 .alang-cas 則自動寫入）',
+          description: 'Optional .alang-cas directory when apply=true (defaults to workspace .alang-cas if present)',
         },
       },
     },
@@ -906,7 +906,7 @@ export class StateLoopMcpServer {
     const roots = [...this.allowedRootDirs, ...extraAllowedRoots.map((r) => resolve(r))];
     if (!roots.some((root) => isWithinDirectory(root, resolvedTarget))) {
       throw new Error(
-        `PATH_OUTSIDE_ALLOWED_ROOTS: 路徑 "${label}" (${resolvedTarget}) 超出宿主允許之根目錄邊界`,
+        `PATH_OUTSIDE_ALLOWED_ROOTS: Path "${label}" (${resolvedTarget}) is outside allowed root boundaries`,
       );
     }
   }
@@ -930,7 +930,7 @@ export class StateLoopMcpServer {
       }
       if (!realRoots.some((root) => isWithinDirectory(root, realTarget))) {
         throw new Error(
-          `PATH_OUTSIDE_ALLOWED_ROOTS: 實體路徑 "${label}" (${realTarget}) 透過符號連結超出允許之根目錄邊界`,
+          `PATH_OUTSIDE_ALLOWED_ROOTS: Real path "${label}" (${realTarget}) escapes allowed root boundaries via symlink`,
         );
       }
     }
@@ -949,20 +949,20 @@ export class StateLoopMcpServer {
     if (!rawToken || typeof rawToken !== 'object') {
       throw new CapabilitySecurityError(
         'E_PRINCIPAL_UNAUTHORIZED',
-        `E_HUMAN_APPROVAL_REQUIRED: 操作 "${operation}" 要求人類授權（humanAuthorized=true）時必須提供經宿主釘選人類公鑰簽署之 Ed25519 capabilityToken，不可僅傳布林值自授權`,
+        `E_HUMAN_APPROVAL_REQUIRED: Operation "${operation}" with humanAuthorized=true requires an Ed25519 capabilityToken signed by a host-pinned human public key; a bare boolean is not accepted`,
       );
     }
     if (this.trustedHumanPublicKeys.size === 0) {
       throw new CapabilitySecurityError(
         'E_PRINCIPAL_UNAUTHORIZED',
-        `E_HUMAN_APPROVAL_REQUIRED: 宿主未設定 trustedHumanPublicKeys（SL_MCP_TRUSTED_HUMAN_PUBKEYS），拒絕未驗證之人類授權覆寫`,
+        `E_HUMAN_APPROVAL_REQUIRED: Host has no trustedHumanPublicKeys configured (SL_MCP_TRUSTED_HUMAN_PUBKEYS); rejecting unverified human override`,
       );
     }
     const pub = (rawToken.pub_key ?? '').trim().toLowerCase();
     if (!this.trustedHumanPublicKeys.has(pub)) {
       throw new CapabilitySecurityError(
         'E_PRINCIPAL_UNAUTHORIZED',
-        `capabilityToken 公鑰不在宿主 trustedHumanPublicKeys 清單內，拒絕操作 "${operation}"`,
+        `capabilityToken public key is not in host trustedHumanPublicKeys; rejecting operation "${operation}"`,
       );
     }
     handle.kernel.revocationRegistry.assertNotRevoked(rawToken);
@@ -982,7 +982,7 @@ export class StateLoopMcpServer {
       typeof raw === 'string' && raw.trim().length > 0
         ? resolve(raw.trim())
         : this.defaultWorkspaceDir;
-    // 先展開符號連結與 Windows Directory Junction 再驗證 allowedRootDirs，杜絕免特權 Junction 逃逸
+    // Resolve symlinks and Windows Directory Junctions before checking allowedRootDirs to block unprivileged junction escapes
     const canonical = resolveCanonicalPath(rawResolved);
     this.assertPathAllowed(rawResolved, 'workspaceDir');
     this.assertPathAllowed(canonical, 'workspaceDir');
@@ -991,7 +991,7 @@ export class StateLoopMcpServer {
 
   private syncSharedSqliteRegistries(handle: LoadedWorkspaceHandle): void {
     const domain = handle.config.domain;
-    // 經驗每次變更都會即時落盤，帳本即權威；hydrate 會清空再載入，因此必須整批傳入
+    // Every lesson mutation is persisted immediately, so the ledger is authoritative; hydrate clears and reloads the full list
     const savedLessons = handle.kernel.store.loadLessons?.(domain);
     if (savedLessons) handle.kernel.lessonRegistry.hydrate(savedLessons);
     const savedActions = handle.kernel.store.loadActions(domain);
@@ -1002,7 +1002,7 @@ export class StateLoopMcpServer {
 
   private async openOrLoadWorkspace(workspaceDir: string): Promise<LoadedWorkspaceHandle> {
     const existing = this.handles.get(workspaceDir);
-    // 規則有沒有更新只看帳本的核准序號（別的行程或人工核准都會新增一筆），不看 project.json
+    // Detect rule updates solely via the ledger's approval sequence (incremented by any process or human approval), not project.json
     if (existing && existing.approvalStore.latestRuleApprovalSeq(MCP_RULE_SCOPE) === existing.approval.seq) {
       this.syncSharedSqliteRegistries(existing);
       return existing;
@@ -1020,13 +1020,13 @@ export class StateLoopMcpServer {
     const cfg = JSON.parse(await readFile(projectFileOf(workspaceDir), 'utf8')) as PersistedMcpProjectConfig;
     if (!isWithinDirectory(workspaceDir, cfg.dbPath)) {
       throw new Error(
-        `PATH_OUTSIDE_ALLOWED_ROOTS: project.json 內的 dbPath (${cfg.dbPath}) 超出工作區目錄邊界`,
+        `PATH_OUTSIDE_ALLOWED_ROOTS: dbPath (${cfg.dbPath}) in project.json is outside the workspace boundary`,
       );
     }
     return { ...cfg, alangSpecs: cfg.alangSpecs ?? [], listRuleBindings: cfg.listRuleBindings ?? [] };
   }
 
-  /** 編譯磁碟上目前的規則，並取出要核准的完整內容 */
+  /** Compiles current rules from disk and captures the full snapshot to be approved */
   private async compileRulesFromDisk(
     workspaceDir: string,
     cfg: PersistedMcpProjectConfig,
@@ -1045,7 +1045,7 @@ export class StateLoopMcpServer {
     return { ...compiled, rules: { config: governanceOf(workspaceDir, cfg), specs } };
   }
 
-  /** 取得這個工作區生效的規則：帳本有核准紀錄就只用那一份，第一次載入才收下磁碟上的檔案 */
+  /** Loads active rules for this workspace: uses the ledger approval if present, or adopts disk files on first load */
   private async loadApprovedRules(
     workspaceDir: string,
     approvalStore: SqliteKernelStore,
@@ -1077,7 +1077,7 @@ export class StateLoopMcpServer {
           rules: loaded.rules,
         });
         if (!approvalStore.appendRuleApproval(approval, 0)) {
-          // 別的行程剛好先收下了，改用那一份
+          // Another process just recorded the first approval; reload and use that one
           for (const p of loaded.packs) await p.dispose();
           continue;
         }
@@ -1109,10 +1109,10 @@ export class StateLoopMcpServer {
   private async mountWorkspace(workspaceDir: string): Promise<LoadedWorkspaceHandle> {
     if (!existsSync(projectFileOf(workspaceDir))) {
       throw new Error(
-        `工作區 "${workspaceDir}" 尚未初始化 State-Loop，請先呼叫 sl_init_project`,
+        `Workspace "${workspaceDir}" is not initialized for State-Loop; call sl_init_project first`,
       );
     }
-    // 核准紀錄固定放在這裡，不看 project.json 的 dbPath：否則改 dbPath 就等於換掉整份紀錄
+    // Approval records always live at this fixed path rather than project.json's dbPath, so editing dbPath cannot swap out the ledger
     const approvalPath = approvalLedgerOf(workspaceDir);
     const approvalStore = new SqliteKernelStore(approvalPath);
     let loaded: Awaited<ReturnType<typeof this.loadApprovedRules>>;
@@ -1211,16 +1211,16 @@ export class StateLoopMcpServer {
     for (const p of handle.packs) await p.dispose();
   }
 
-  /** 編譯期間別的行程可能已核准新規則，這時手上的比對基準就過期了 */
+  /** Rejects if another process or human approval updated the rules while compiling */
   private assertApprovalUnchanged(handle: LoadedWorkspaceHandle, baseSeq: number): void {
     if (handle.approvalStore.latestRuleApprovalSeq(MCP_RULE_SCOPE) === baseSeq) return;
     throw new RuleApprovalError(
       'E_RULE_APPROVAL_CONFLICT',
-      '規則剛被另一個行程或人工核准更新過，這次更新沒有生效；請重新呼叫 sl_get_context 後再試',
+      'Rules were updated by another process or human approval; this update was not applied. Call sl_get_context and retry',
     );
   }
 
-  /** 內核比對通過後，把新規則記進帳本並換上；記不進去就整個重新載入，不留下只在記憶體生效的規則 */
+  /** Persists approved rules to the ledger and activates them; closes workspace on failure so memory never diverges from ledger */
   private async approveUpdate(
     handle: LoadedWorkspaceHandle,
     baseSeq: number,
@@ -1228,7 +1228,7 @@ export class StateLoopMcpServer {
       alangSpecs: McpAlangSpecInput[];
       listRuleBindings: McpListRuleBinding[];
       packs: AlangRulePack[];
-      /** 有簽章授權時，簽署人的公鑰 */
+      /** Signer public key when authorized by a signed capability token */
       signer?: string;
     },
   ): Promise<void> {
@@ -1266,7 +1266,7 @@ export class StateLoopMcpServer {
     for (const p of oldPacks) await p.dispose();
   }
 
-  /** 回報生效的是哪一次核准，以及磁碟上的檔案有沒有和它不同 */
+  /** Reports which approval is active and whether files on disk have drifted from it */
   private async describeApproval(
     handle: LoadedWorkspaceHandle,
   ): Promise<{ rulesApproval: Record<string, unknown>; rulesDrift?: RulesDrift }> {
@@ -1280,7 +1280,7 @@ export class StateLoopMcpServer {
     };
   }
 
-  /** project.json 不見了，但帳本有核准紀錄：照核准過的設定寫回去，不接受重新初始化成別的規則 */
+  /** Restores project.json from the ledger's approved snapshot if deleted, preventing re-initialization with altered rules */
   private async restoreProjectFile(workspaceDir: string): Promise<void> {
     const store = new SqliteKernelStore(approvalLedgerOf(workspaceDir));
     try {
@@ -1303,13 +1303,13 @@ export class StateLoopMcpServer {
   }
 
   /**
-   * 給人核准前看的：磁碟上目前的規則和核准過的差在哪裡。不會讓任何規則生效。
-   * 這兩個方法只給宿主和終端機指令使用，不是 MCP 工具，代理呼叫不到。
+   * Produces a diff between disk rules and approved rules for human review without activating anything.
+   * Exposed only to hosts and CLI commands, never as an MCP tool callable by agents.
    */
   async reviewRules(rawWorkspaceDir?: string): Promise<RulesReview> {
     const workspaceDir = this.resolveWorkspaceDir(rawWorkspaceDir);
     if (!existsSync(projectFileOf(workspaceDir))) {
-      throw new Error(`工作區 "${workspaceDir}" 尚未初始化 State-Loop，請先執行 state-loop init`);
+      throw new Error(`Workspace "${workspaceDir}" is not initialized for State-Loop; run \`state-loop init\` first`);
     }
     const disk = await this.readProjectFile(workspaceDir);
     const review: RulesReview = {
@@ -1346,10 +1346,10 @@ export class StateLoopMcpServer {
     return review;
   }
 
-  /** 核准 reviewRules() 給人看過的那一份內容；呼叫端必須確認操作的是人 */
+  /** Approves the snapshot previously reviewed via reviewRules(); caller must ensure a human confirmed */
   async approveRules(review: RulesReview, approvedBy: string): Promise<RuleApprovalRecord> {
     const { workspaceDir, proposed } = review;
-    if (!proposed) throw new Error(`磁碟上的規則沒有通過檢查，不能核准：${review.proposedError ?? ''}`);
+    if (!proposed) throw new Error(`Rules on disk failed verification and cannot be approved: ${review.proposedError ?? ''}`);
     const approval = buildRuleApproval({
       via: 'human',
       approvedBy,
@@ -1361,14 +1361,14 @@ export class StateLoopMcpServer {
     const store = new SqliteKernelStore(approvalLedgerOf(workspaceDir));
     try {
       if (!store.appendRuleApproval(approval, review.latestSeq)) {
-        throw new RuleApprovalError('E_RULE_APPROVAL_CONFLICT', '看差異的這段時間規則又更新過，請重新執行一次');
+        throw new RuleApprovalError('E_RULE_APPROVAL_CONFLICT', 'Rules were updated while reviewing the diff; please run again');
       }
     } finally {
       store.close();
     }
     const ruleApproval = { seq: approval.seq, digest: approval.digest };
     const warning = await updateProjectFile(workspaceDir, { ruleApproval });
-    // 用新規則載入一次：確定能用，並讓舊的 Action 與自動筆記照新規則重新檢查
+    // Reload with the new rules to verify usability and revalidate existing Actions and auto-lessons
     const handle = await this.openOrLoadWorkspace(workspaceDir);
     handle.warning ??= warning;
     const actor = defaultActorForConfig(handle.config);
@@ -1410,7 +1410,7 @@ export class StateLoopMcpServer {
       case 'sl_propose_hardening':
         return this.toolProposeHardening(args);
       default:
-        throw new Error(`未知的 State-Loop MCP 工具：${name}`);
+        throw new Error(`Unknown State-Loop MCP tool: ${name}`);
     }
   }
 
@@ -1440,7 +1440,7 @@ export class StateLoopMcpServer {
       ].filter((k) => args[k] !== undefined);
       if (forbiddenMutationKeys.length > 0) {
         throw new Error(
-          `WORKSPACE_ALREADY_INITIALIZED: 工作區 "${workspaceDir}" 已完成初始化，禁止透過 sl_init_project 直接覆寫治理規格或安全設定（試圖修改：${forbiddenMutationKeys.join(', ')}）；變更規則請改走受 Z3 與權限把關的 sl_evolve_rules`,
+          `WORKSPACE_ALREADY_INITIALIZED: Workspace "${workspaceDir}" is already initialized; overwriting governance specs or security settings via sl_init_project is forbidden (attempted: ${forbiddenMutationKeys.join(', ')}); use sl_evolve_rules for Z3-gated rule changes`,
         );
       }
     } else {
@@ -1454,7 +1454,7 @@ export class StateLoopMcpServer {
         process.env.SL_SANDBOX_FALLBACK?.trim().toLowerCase() !== 'vm_isolated_fallback'
       ) {
         throw new Error(
-          'SANDBOX_FALLBACK_FORBIDDEN: 禁止由 MCP 工具參數自行開啟 vm_isolated_fallback，必須由宿主環境變數 SL_SANDBOX_FALLBACK=vm_isolated_fallback 明確授權',
+          'SANDBOX_FALLBACK_FORBIDDEN: Enabling vm_isolated_fallback via MCP tool arguments is forbidden; it must be explicitly authorized via env SL_SANDBOX_FALLBACK=vm_isolated_fallback',
         );
       }
       const domain =
@@ -1496,11 +1496,11 @@ export class StateLoopMcpServer {
         createdAt: now,
         updatedAt: now,
       };
-      // 先檢查再寫 project.json：收下讀不回來的初始狀態，工作區就無法再提交
+      // Validate before writing project.json: accepting an unreadable initialState would prevent future commits
       try {
         assertStateWithinLimits(cfg.initialState, {
           label: 'initialState',
-          hint: '請縮小初始狀態，初始化後再分批提交',
+          hint: 'Reduce initialState size and commit remaining data in batches after initialization',
         });
       } catch (err) {
         if (!(err instanceof RuntimeSecurityError)) throw err;
@@ -1514,7 +1514,7 @@ export class StateLoopMcpServer {
       }
     }
 
-    // 生效的是帳本裡核准過的規則，磁碟上的 project.json 被改過也不會因為重新初始化而生效
+    // Active rules come from the ledger approval; edits to project.json on disk do not take effect on reload
     const handle = await this.openOrLoadWorkspace(workspaceDir);
     const activeCfg = handle.config;
     const actor = defaultActorForConfig(activeCfg);
@@ -1597,7 +1597,7 @@ export class StateLoopMcpServer {
     const handle = await this.openOrLoadWorkspace(workspaceDir);
     const actor = defaultActorForConfig(handle.config);
     const goal = typeof args.goal === 'string' && args.goal.trim() ? args.goal.trim() : '';
-    if (!goal) throw new Error('sl_commit 必須提供非空 goal');
+    if (!goal) throw new Error('sl_commit requires a non-empty goal');
 
     const built = buildDeclarativeTransformCode({
       transformCode: typeof args.transformCode === 'string' ? args.transformCode : undefined,
@@ -1627,7 +1627,7 @@ export class StateLoopMcpServer {
         expectedVersion,
         actualVersion: liveVersion,
         currentVersion: liveVersion,
-        error: `工作區版本衝突：expectedVersion 為 v${expectedVersion}，但其他視窗或進程已將狀態推進至 v${liveVersion}。請先呼叫 sl_get_context 讀取最新狀態後再提交。`,
+        error: `Workspace version conflict: expectedVersion is v${expectedVersion}, but another window or process has advanced state to v${liveVersion}. Call sl_get_context to read the latest state before committing.`,
       };
     }
 
@@ -1657,13 +1657,13 @@ export class StateLoopMcpServer {
           expectedVersion,
           actualVersion: latestVer,
           currentVersion: latestVer,
-          error: `併發版本衝突：其他視窗或進程已搶先推進至 v${latestVer}（${err.message}）。請先呼叫 sl_get_context 後再重試。`,
+          error: `Concurrent version conflict: another window or process advanced state to v${latestVer} (${err.message}). Call sl_get_context and retry.`,
         };
       }
       throw err;
     }
 
-    // 回傳本次交易產生的版本；事後重讀可能讀到他人的新版本，讓呼叫端在沒看過的狀態上接著寫
+    // Return the version produced by this transaction; re-reading afterward could pick up someone else's newer version
     const afterVersion = res.tx.status === 'committed' ? res.tx.nextVersion : expectedVersion;
 
     return {
@@ -1696,13 +1696,13 @@ export class StateLoopMcpServer {
     const handle = await this.openOrLoadWorkspace(workspaceDir);
     const actor = defaultActorForConfig(handle.config);
     const reason =
-      typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'MCP 一鍵回滾';
+      typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'MCP one-click rollback';
     const targetVersion = args.targetVersion ?? undefined;
     if (targetVersion !== undefined && !(Number.isSafeInteger(targetVersion) && (targetVersion as number) >= 0)) {
       return {
         ok: false,
         code: 'E_INVALID_TARGET_VERSION',
-        error: 'targetVersion 必須是 0 以上的整數（數字型別）；省略則回滾一步。',
+        error: 'targetVersion must be a non-negative integer; omit to roll back one step.',
       };
     }
 
@@ -1715,7 +1715,7 @@ export class StateLoopMcpServer {
         expectedVersion,
         actualVersion: liveVersion,
         currentVersion: liveVersion,
-        error: `回滾版本衝突：expectedVersion 為 v${expectedVersion}，但其他視窗或進程已將狀態推進至 v${liveVersion}。請先呼叫 sl_get_context 確認最新狀態後再決定是否回滾。`,
+        error: `Rollback version conflict: expectedVersion is v${expectedVersion}, but another window or process has advanced state to v${liveVersion}. Call sl_get_context to inspect the latest state before rolling back.`,
       };
     }
 
@@ -1735,7 +1735,7 @@ export class StateLoopMcpServer {
           expectedVersion,
           actualVersion: latestVer,
           currentVersion: latestVer,
-          error: `併發回滾衝突：其他視窗已推進至 v${latestVer}（${err.message}）。請先呼叫 sl_get_context 後再重試。`,
+          error: `Concurrent rollback conflict: another window advanced state to v${latestVer} (${err.message}). Call sl_get_context and retry.`,
         };
       }
       throw err;
@@ -1743,7 +1743,7 @@ export class StateLoopMcpServer {
 
     return {
       ok: true,
-      // 回滾是 Append-Only：成功時版本必為 expectedVersion + 1，與 restoredState 成對
+      // Rollback is append-only: on success the new version is always expectedVersion + 1, paired with restoredState
       currentVersion: expectedVersion + 1,
       reason,
       restoredState: handle.kernel.sanitizeStateForAgent(restored).state,
@@ -1755,7 +1755,7 @@ export class StateLoopMcpServer {
     const handle = await this.openOrLoadWorkspace(workspaceDir);
     const actor = defaultActorForConfig(handle.config);
     const guidance = typeof args.guidance === 'string' ? args.guidance.trim() : '';
-    if (!guidance) throw new Error('sl_record_lesson 必須提供非空 guidance');
+    if (!guidance) throw new Error('sl_record_lesson requires a non-empty guidance string');
 
     const lesson = handle.kernel.recordLesson({
       actor,
@@ -1797,7 +1797,7 @@ export class StateLoopMcpServer {
     const workspaceDir = this.resolveWorkspaceDir(args.workspaceDir);
     const handle = await this.openOrLoadWorkspace(workspaceDir);
     const baseSeq = handle.approval.seq;
-    // 先驗權限、人類密碼學憑證與綁定完整性，再編譯外部 .alang 規格（防未授權輸入先觸發編譯）
+    // Verify permissions, human cryptographic token, and binding integrity before compiling external .alang specs
     const actor = evolutionActorForConfig(handle.config);
     const verifiedHumanAuthorized = this.verifyMcpHumanAuthorization(
       args,
@@ -1805,7 +1805,7 @@ export class StateLoopMcpServer {
       'sl_evolve_rules',
     );
     if (!Array.isArray(args.alangSpecs) || args.alangSpecs.length === 0) {
-      throw new Error('sl_evolve_rules 必須提供非空 alangSpecs');
+      throw new Error('sl_evolve_rules requires a non-empty alangSpecs array');
     }
     const mode = args.mode === 'patch' ? 'patch' : 'replace';
     const incomingSpecs = args.alangSpecs as McpAlangSpecInput[];
@@ -1824,7 +1824,7 @@ export class StateLoopMcpServer {
       ? (args.listRuleBindings as McpListRuleBinding[])
       : handle.config.listRuleBindings;
 
-    // 防解綁攻擊：未經人類密碼學授權，不可移除或改接既有綁定；換到別的規格包要等編譯後才看得出來
+    // Guard against unbinding attacks: without human cryptographic authorization, existing bindings cannot be removed or retargeted; pack reassignment is verified post-compile
     const current = { packs: handle.packs, bindings: handle.config.listRuleBindings };
     if (!verifiedHumanAuthorized) assertBindingsKept(current, { bindings: nextBindings });
 
@@ -1842,9 +1842,9 @@ export class StateLoopMcpServer {
       ? (args.allowedRemovedRules as string[])
       : undefined;
 
-    // S7a：在 patch 模式下同時比對「宣告 name / path」與「實際編譯後的 pack.name（來自 module 名稱）」，
-    // 避免舊規格只填 path 而新規格只填 name+source 時產生雙份並存未覆蓋。
-    // 沒被取代的規格沿用核准過的內容，不重讀磁碟：檔案可能已被改過
+    // S7a: in patch mode, match both declared name/path and compiled pack.name (from module name)
+    // so replacing a path-based spec with a name+source spec does not leave duplicates.
+    // Unreplaced specs keep their approved snapshots rather than re-reading disk files.
     let mergedSpecs = incomingSpecs;
     let keptSpecs: ApprovedSpec[] = [];
     if (mode === 'patch') {
@@ -1876,7 +1876,7 @@ export class StateLoopMcpServer {
       nextBindings,
       keptSpecs,
     );
-    // 熱升級後必須持續保留既有 JSON 宣告式規則（declarativeRules），不可在記憶體中靜默遺失
+    // Preserve existing JSON declarativeRules across hot-upgrades so they are never silently dropped in memory
     if (Array.isArray(handle.config.declarativeRules) && handle.config.declarativeRules.length > 0) {
       nextValidators.push(
         createDeclarativeRuleValidator<Record<string, unknown>>(handle.config.declarativeRules),
@@ -1913,7 +1913,7 @@ export class StateLoopMcpServer {
         ...(report.worldEvolutionReports
           ? { worldEvolutionReports: report.worldEvolutionReports }
           : {}),
-        // 回歸失敗原因可能含轉換例外原文
+        // Regression failure reasons may contain raw transform exception details
         revalidation:
           report.revalidation &&
           handle.kernel.hidesUntrustedDetail(handle.driver.cloneState((await handle.driver.readState(actor)) as Record<string, unknown>))
@@ -1939,7 +1939,7 @@ export class StateLoopMcpServer {
 
     if (action === 'hash') {
       if (typeof args.scriptPath !== 'string' || !args.scriptPath.trim()) {
-        throw new Error('sl_invoke_bridge (action="hash") 必須提供 scriptPath');
+        throw new Error('sl_invoke_bridge (action="hash") requires scriptPath');
       }
       const realScriptPath = await this.assertExistingRealPathAllowed(
         args.scriptPath.trim(),
@@ -1960,22 +1960,22 @@ export class StateLoopMcpServer {
           ? (args.stdinPayload as Record<string, unknown>)
           : {};
 
-      // 優先使用宿主靜態預註冊之橋接器（鎖死 executable / fixedArgs / scriptPath / expectedScriptSha256）
+      // Prefer host-registered static bridges (locks executable / fixedArgs / scriptPath / expectedScriptSha256)
       const registered = this.registeredBridges[bridgeId];
       if (registered) {
         return invokeAttestedBridge(structuredClone(registered), stdinPayload);
       }
 
-      // Ad-hoc 呼叫預設 fail-closed：必須已配置非空 allowedBridgeExecutables、強制釘選腳本與雜湊、且禁止危險直譯器求值旗標
+      // Ad-hoc invocations fail closed by default: require non-empty allowedBridgeExecutables, script+digest pinning, and no dangerous interpreter flags
       if (!this.allowedBridgeExecutables || this.allowedBridgeExecutables.length === 0) {
         throw new ExternalBridgeError(
           'BRIDGE_EXECUTABLE_DENIED',
           bridgeId,
-          '宿主未預註冊該 bridgeId 且未配置 allowedBridgeExecutables（SL_MCP_ALLOWED_EXECUTABLES），預設 fail-closed 拒絕執行外部程式',
+          'Bridge ID is not pre-registered and allowedBridgeExecutables (SL_MCP_ALLOWED_EXECUTABLES) is not configured; refusing external execution (fail-closed)',
         );
       }
       if (typeof args.executable !== 'string' || !args.executable.trim()) {
-        throw new Error('sl_invoke_bridge (action="run") 必須提供 executable');
+        throw new Error('sl_invoke_bridge (action="run") requires executable');
       }
       if (
         typeof args.scriptPath !== 'string' ||
@@ -1986,7 +1986,7 @@ export class StateLoopMcpServer {
         throw new ExternalBridgeError(
           'BRIDGE_DIGEST_MISMATCH',
           bridgeId,
-          'MCP ad-hoc 橋接呼叫強制要求提供 scriptPath 與 expectedScriptSha256 進行雜湊釘選（禁止無腳本任意執行）',
+          'MCP ad-hoc bridge invocation requires scriptPath and expectedScriptSha256 for digest pinning (arbitrary scriptless execution is forbidden)',
         );
       }
       const fixedArgs = Array.isArray(args.fixedArgs)
@@ -1998,14 +1998,14 @@ export class StateLoopMcpServer {
           throw new ExternalBridgeError(
             'BRIDGE_EXECUTABLE_DENIED',
             bridgeId,
-            `禁止於 ad-hoc 橋接參數中使用危險直譯器旗標："${flag}"`,
+            `Dangerous interpreter flag is forbidden in ad-hoc bridge arguments: "${flag}"`,
           );
         }
         if (trimmedFlag && !trimmedFlag.startsWith('-')) {
           throw new ExternalBridgeError(
             'BRIDGE_EXECUTABLE_DENIED',
             bridgeId,
-            `禁止於 ad-hoc 橋接 fixedArgs 傳入非旗標位置參數 "${flag}"（請改透過 stdinPayload 傳遞）`,
+            `Positional non-flag argument "${flag}" is forbidden in ad-hoc bridge fixedArgs (pass via stdinPayload instead)`,
           );
         }
       }
@@ -2037,7 +2037,7 @@ export class StateLoopMcpServer {
       });
     }
 
-    throw new Error(`不支援的 sl_invoke_bridge action："${String(action)}"`);
+    throw new Error(`Unsupported sl_invoke_bridge action: "${String(action)}"`);
   }
 
   private async toolExportSkill(args: Record<string, unknown>): Promise<unknown> {
@@ -2045,7 +2045,7 @@ export class StateLoopMcpServer {
     const handle = await this.openOrLoadWorkspace(workspaceDir);
     const actor = defaultActorForConfig(handle.config);
     const outDir = typeof args.outDir === 'string' ? resolve(workspaceDir, args.outDir.trim()) : '';
-    if (!outDir) throw new Error('sl_export_skill 必須提供 outDir');
+    if (!outDir) throw new Error('sl_export_skill requires outDir');
     this.assertPathAllowed(outDir, 'outDir', [workspaceDir]);
 
     const skills = handle.kernel.listSkills(actor.tenantId);
@@ -2061,7 +2061,7 @@ export class StateLoopMcpServer {
       pack = skills.find((s) => s.state === 'active') ?? skills[0];
     }
 
-    // 多份規格併成一個檔時只留第一個 (module ...)：一個檔只能宣告一次
+    // Keep only the first (module ...) declaration when concatenating multiple specs into one file
     const alangSpecSource =
       handle.packs.length > 0
         ? handle.packs
@@ -2124,7 +2124,7 @@ export class StateLoopMcpServer {
 
     if (!pack) {
       throw new Error(
-        '找不到可匯出之 ConsolidatedSkillPack；請先透過 consolidateSkills 產出技能包，或提供 adHocSkillName 與 allowNonActive: true',
+        'No exportable ConsolidatedSkillPack found; generate one via consolidateSkills or provide adHocSkillName with allowNonActive: true',
       );
     }
 
@@ -2143,7 +2143,7 @@ export class StateLoopMcpServer {
     const baseSeq = handle.approval.seq;
     const actor = defaultActorForConfig(handle.config);
     if (typeof args.skillDir !== 'string' || !args.skillDir.trim()) {
-      throw new Error('sl_import_skill 必須提供 skillDir');
+      throw new Error('sl_import_skill requires skillDir');
     }
     const skillDir = await this.assertExistingRealPathAllowed(
       resolve(workspaceDir, args.skillDir.trim()),
@@ -2151,7 +2151,7 @@ export class StateLoopMcpServer {
       [workspaceDir],
     );
     const activateSpec = args.activateSpec === true;
-    // 若要求啟用外部規格，先驗權限與人類密碼學憑證，再進入編譯流程
+    // Verify permissions and human cryptographic token before compiling any external spec
     const evoActor = activateSpec ? evolutionActorForConfig(handle.config) : undefined;
     const verifiedHumanAuthorized = activateSpec
       ? this.verifyMcpHumanAuthorization(args, handle, 'sl_import_skill:activateSpec')
@@ -2171,7 +2171,7 @@ export class StateLoopMcpServer {
     if (activateSpec && result.pendingSpecPath && evoActor) {
       if (result.pendingSpecPinned === false && args.allowUnpinnedSpec !== true) {
         throw new Error(
-          'SKILL_SPEC_UNPINNED: manifest.json 未釘選 specSha256，拒絕未驗真啟用 resources/spec.alang（如需強制啟用請顯式設定 allowUnpinnedSpec: true）',
+          'SKILL_SPEC_UNPINNED: manifest.json does not pin specSha256; refusing to activate unverified resources/spec.alang (pass allowUnpinnedSpec: true to force)',
         );
       }
       const specSource = await readFile(result.pendingSpecPath, 'utf8');
@@ -2316,7 +2316,7 @@ export class StateLoopMcpServer {
     };
   }
 
-  /** 處理單筆或批次 MCP JSON-RPC 2.0 請求；若為 Notification（無 id）則回傳 null */
+  /** Handles a single or batched MCP JSON-RPC 2.0 request; returns null for notifications (no id) */
   async handleMessage(
     req: McpJsonRpcRequest | McpJsonRpcRequest[] | unknown,
   ): Promise<McpJsonRpcResponse | McpJsonRpcResponse[] | null> {

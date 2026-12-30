@@ -39,7 +39,7 @@ async function collectTsFiles(dir: string): Promise<string[]> {
   return files;
 }
 
-test('架構純淨度：核心保持純 Headless（無 src/server）且零領域殘留', async () => {
+test('architecture purity: core stays headless (no src/server) with zero domain leakage', async () => {
   assert.equal(existsSync(join(ROOT_DIR, 'src', 'server')), false);
 
   const coreFiles = await collectTsFiles(join(ROOT_DIR, 'src', 'core'));
@@ -54,13 +54,13 @@ test('架構純淨度：核心保持純 Headless（無 src/server）且零領域
       assert.equal(
         content.includes(term),
         false,
-        `${filePath} 不應包含領域詞彙或引用 "${term}"`,
+        `${filePath} must not contain domain terminology or reference "${term}"`,
       );
     }
   }
 });
 
-test('零外掛依賴：package.json 不得引入任何外部 npm 套件', async () => {
+test('zero external dependencies: package.json must not declare any npm packages', async () => {
   const pkgRaw = await readFile(join(ROOT_DIR, 'package.json'), 'utf8');
   const pkg = JSON.parse(pkgRaw) as {
     dependencies?: Record<string, string>;
@@ -70,7 +70,7 @@ test('零外掛依賴：package.json 不得引入任何外部 npm 套件', async
   assert.deepEqual(pkg.devDependencies ?? {}, {});
 });
 
-test('SQLite Schema 純淨度：runs 與 audit_events 資料表僅包含通用治理欄位', () => {
+test('SQLite schema purity: runs and audit_events tables contain only generic governance columns', () => {
   const store = new SqliteRunStore(':memory:');
   try {
     const runCols = store.getTableColumns('runs');
@@ -107,7 +107,7 @@ test('SQLite Schema 純淨度：runs 與 audit_events 資料表僅包含通用�
   }
 });
 
-test('Kernel SQLite Schema 純淨度：9 張治理表僅包含領域無關欄位', () => {
+test('Kernel SQLite schema purity: 9 governance tables contain only domain-agnostic columns', () => {
   const store = new SqliteKernelStore(':memory:');
   try {
     assert.deepEqual(store.getTableColumns('kernel_versions'), [
@@ -206,15 +206,15 @@ test('Kernel SQLite Schema 純淨度：9 張治理表僅包含領域無關欄位
   }
 });
 
-test('開源完整性與衛生檢查：Apache-2.0 授權與無私有備忘／本機個人路徑殘留', async () => {
-  assert.equal(existsSync(join(ROOT_DIR, 'LICENSE')), true, '缺少 LICENSE 檔案');
-  assert.equal(existsSync(join(ROOT_DIR, 'NOTICE')), true, '缺少 NOTICE 檔案');
-  assert.equal(existsSync(join(ROOT_DIR, 'SECURITY.md')), true, '缺少 SECURITY.md 檔案');
-  assert.equal(existsSync(join(ROOT_DIR, 'CONTRIBUTING.md')), true, '缺少 CONTRIBUTING.md 檔案');
+test('open-source completeness and hygiene: Apache-2.0 license and no private memos or local personal paths', async () => {
+  assert.equal(existsSync(join(ROOT_DIR, 'LICENSE')), true, 'missing LICENSE file');
+  assert.equal(existsSync(join(ROOT_DIR, 'NOTICE')), true, 'missing NOTICE file');
+  assert.equal(existsSync(join(ROOT_DIR, 'SECURITY.md')), true, 'missing SECURITY.md file');
+  assert.equal(existsSync(join(ROOT_DIR, 'CONTRIBUTING.md')), true, 'missing CONTRIBUTING.md file');
   assert.equal(
     existsSync(join(ROOT_DIR, 'docs', 'open-core-boundary.md')),
     false,
-    '不應保留私有開源邊界備忘 docs/open-core-boundary.md',
+    'private open-core boundary memo docs/open-core-boundary.md must not remain',
   );
 
   const licenseText = await readFile(join(ROOT_DIR, 'LICENSE'), 'utf8');
@@ -222,7 +222,7 @@ test('開源完整性與衛生檢查：Apache-2.0 授權與無私有備忘／本
 
   const pkgRaw = await readFile(join(ROOT_DIR, 'package.json'), 'utf8');
   const pkg = JSON.parse(pkgRaw) as { private?: boolean; license?: string };
-  assert.notEqual(pkg.private, true, '公開開源專案 package.json 不應設為 private: true');
+  assert.notEqual(pkg.private, true, 'public open-source package.json must not set private: true');
   assert.equal(pkg.license, 'Apache-2.0');
 
   const filesToScan = [
@@ -236,7 +236,7 @@ test('開源完整性與衛生檢查：Apache-2.0 授權與無私有備忘／本
     if (!existsSync(fp)) continue;
     const text = await readFile(fp, 'utf8');
     for (const pat of forbiddenPatterns) {
-      assert.equal(pat.test(text), false, `${fp} 不應殘留敏感模式 ${pat}`);
+      assert.equal(pat.test(text), false, `${fp} must not contain sensitive pattern ${pat}`);
     }
   }
 });

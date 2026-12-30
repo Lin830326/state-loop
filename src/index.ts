@@ -1,6 +1,6 @@
 export * from '../generated/run_lifecycle.ts';
 export * from '../generated/tool_firewall.ts';
-// 兩份產生檔都宣告 RuleResult（型別相同），需指定一份
+// Both generated files declare RuleResult (identical type); re-export explicitly from one.
 export type { RuleResult } from '../generated/run_lifecycle.ts';
 export * from './core/types.ts';
 export * from './core/adapter.ts';

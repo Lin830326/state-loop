@@ -52,7 +52,7 @@ const LIMITED_ACTOR: ActorContext = {
   rlsScope: {},
 };
 
-test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整合 → SQLite 跨重啟恢復 → 規格熱升級連動與竄改偵測', async () => {
+test('SL-AESA v3 end-to-end loop: read-only tool evolution -> causal sleep skill consolidation -> SQLite cross-restart recovery -> rule hot-upgrade & tamper detection', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'sl-aesa-v3-e2e-'));
   const dbPath = join(tmpDir, 'kernel.db');
   const packV1 = await AlangRulePack.compileFromSource('billing_policy_v1', RULE_V1);
@@ -81,7 +81,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
 
   try {
     // ------------------------------------------------------------------------
-    // 第一階段：啟動 Kernel 1，走完「工具觀察 → 歸併 → Holdout 驗收 → e-Process 轉正 → 因果睡眠打包技能」
+    // Phase 1: start Kernel 1, run through tool observation -> merge -> Holdout -> e-Process promotion -> causal sleep skill consolidation
     // ------------------------------------------------------------------------
     const kernel1 = new StateKernel<BillingState>({
       ...durableState<BillingState>({
@@ -99,7 +99,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
     let expectedRhoAfterQualify = 0;
 
     try {
-      // 1. 註冊可銷毀差分隱私保留集（sigma=0.25 -> 每次消耗 rho=8.0，總預算 40.0）
+      // 1. Register burnable differential-privacy holdout pool (sigma=0.25 -> rho=8.0 per query, total budget 40.0)
       kernel1.registerHoldoutEpoch({
         epochId: 'holdout-e1',
         domain: 'billing-e2e',
@@ -111,7 +111,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
         status: 'active',
       });
 
-      // 2. 兩段不同寫法但語意等價的唯讀診斷工具，跨 3 個獨立 Session 與 Task 自動歸併並轉 qualifying
+      // 2. Two syntactically different but semantically equivalent read-only tools auto-merge across 3 independent sessions/tasks and become qualifying
       const codeLoop = `(state, params) => {
         let count = 0;
         let total = 0;
@@ -150,7 +150,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
       const obs1 = kernel1.registerReadOnlyToolObservation({
         actor: FINANCE_ACTOR,
         name: 'sum_invoices_by_status',
-        description: '依狀態加總發票金額與筆數',
+        description: 'Sum invoice amount and count by status',
         sourceCode: codeLoop,
         behavioralSignatureHash: sigLoop.behavioralSignatureHash,
         ioShapeSignature: sigLoop.ioShapeSignature,
@@ -164,7 +164,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
       const obs2 = kernel1.registerReadOnlyToolObservation({
         actor: FINANCE_ACTOR,
         name: 'sum_invoices_by_status_alt',
-        description: '依狀態加總發票金額與筆數',
+        description: 'Sum invoice amount and count by status',
         sourceCode: codeFunctional,
         behavioralSignatureHash: sigFunc.behavioralSignatureHash,
         ioShapeSignature: sigFunc.ioShapeSignature,
@@ -179,7 +179,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
       const obs3 = kernel1.registerReadOnlyToolObservation({
         actor: FINANCE_ACTOR,
         name: 'sum_invoices_by_status_3',
-        description: '依狀態加總發票金額與筆數',
+        description: 'Sum invoice amount and count by status',
         sourceCode: codeFunctional,
         behavioralSignatureHash: sigFunc.behavioralSignatureHash,
         ioShapeSignature: sigFunc.ioShapeSignature,
@@ -191,7 +191,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
       assert.equal(obs3.transitionedTo, 'qualifying');
       promotedToolId = obs3.tool.toolId;
 
-      // 3. Holdout 驗收 + e-Process 轉正為 active
+      // 3. Holdout verification + e-Process promotion to active
       const qualTool = kernel1.qualifyToolWithHoldout(promotedToolId, {
         epochId: 'holdout-e1',
         trainScore: 0.96,
@@ -213,7 +213,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
       }
       assert.equal(kernel1.toolRegistry.getTool(promotedToolId)?.state, 'active');
 
-      // 4. 於零能力沙盒執行唯讀工具 + 驗證權限不足者遭攔截
+      // 4. Run read-only tool in zero-capability sandbox + verify unauthorized actor is blocked
       const runRes = await kernel1.runReadOnlyTool<{ count: number; total: number }>({
         actor: FINANCE_ACTOR,
         toolIdOrName: promotedToolId,
@@ -229,10 +229,10 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
             toolIdOrName: promotedToolId,
             params: { status: 'unmatched' },
           }),
-        /權限不足|permission/i,
+        /permission|denied|unauthorized/i,
       );
 
-      // 5. 記錄 6 成功 + 6 失敗執行軌跡（含高頻背景噪音工具），由因果睡眠整理器合成技能包並轉正
+      // 5. Record 6 success + 6 failure traces (with high-frequency background noise tool), consolidate into skill pack via causal sleep, and promote
       for (let i = 1; i <= 6; i += 1) {
         kernel1.recordExecutionTrace({
           traceId: `tr-ok-${i}`,
@@ -304,7 +304,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
     }
 
     // ------------------------------------------------------------------------
-    // 第二階段：冷重啟 Kernel 2（同一 SQLite 檔），驗證跨重啟完整恢復、上下文自動注入與規格升級連動
+    // Phase 2: cold restart Kernel 2 (same SQLite file), verify full recovery, auto context injection, and rule-upgrade linkage
     // ------------------------------------------------------------------------
     const kernel2 = new StateKernel<BillingState>({
       ...durableState<BillingState>({
@@ -317,7 +317,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
     });
 
     try {
-      // 1. 驗證工具、技能、Holdout 剩餘預算全部自 SQLite 完整還原
+      // 1. Verify tools, skills, and remaining holdout budget are fully restored from SQLite
       assert.equal(kernel2.toolRegistry.getTool(promotedToolId)?.state, 'active');
       assert.equal(kernel2.skillRegistry.getSkill(promotedSkillId)?.state, 'active');
       assert.equal(
@@ -325,7 +325,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
         expectedRhoAfterQualify,
       );
 
-      // 2. 驗證 getAgentContext 自動注入現役唯讀工具與職業技能包（且依權限過濾）
+      // 2. Verify getAgentContext auto-injects active read-only tools and skill packs (filtered by permissions)
       const finCtx = await kernel2.getAgentContext(FINANCE_ACTOR, {
         goal: 'reconcile invoice',
         params: { period: '2026-12' },
@@ -342,7 +342,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
       assert.equal(limitedCtx.availableReadOnlyTools, undefined);
       assert.equal(limitedCtx.activeSkills, undefined);
 
-      // 3. 規則熱升級（evolveRulePacks）應同步將現役工具與技能包轉入 probation 並持久化
+      // 3. Rule hot-upgrade (evolveRulePacks) must demote active tools and skill packs to probation and persist
       const evoReport = await kernel2.evolveRulePacks([packV2], [], FINANCE_ACTOR);
       assert.deepEqual(evoReport.probationToolIds, [promotedToolId]);
       assert.deepEqual(evoReport.probationSkillIds, [promotedSkillId]);
@@ -353,7 +353,7 @@ test('SL-AESA v3 端到端閉環：唯讀工具演化 → 因果睡眠技能整�
     }
 
     // ------------------------------------------------------------------------
-    // 第三階段：SQLite 外部竄改偵測（竄改 kernel_tools.payload_json -> 重啟立即拋出 ToolIntegrityError）
+    // Phase 3: SQLite external tamper detection (tampering kernel_tools.payload_json throws ToolIntegrityError on restart)
     // ------------------------------------------------------------------------
     const rawDb = new DatabaseSync(dbPath);
     try {

@@ -17,10 +17,10 @@ export interface PromoteSampleInput {
 }
 
 /**
- * 活範本儲存庫（LiveSampleStore）。
- * 冷啟動時完全為空，不預塞任何黃金範本；
- * 只有經使用者滿意並核准升格（Promote to Sample）的真實成品才會沉澱下來，
- * 並於後續同領域、同租戶任務投影至沙盒的 `/context/samples/`。
+ * Live sample repository (LiveSampleStore).
+ * Starts completely empty on cold boot with no pre-seeded golden samples.
+ * Only real outputs approved and promoted by users (Promote to Sample) are stored,
+ * and projected into `/context/samples/` for subsequent same-domain, same-tenant tasks.
  */
 export class LiveSampleStore {
   private readonly storeDir?: string;
@@ -53,7 +53,7 @@ export class LiveSampleStore {
     await writeFile(join(this.storeDir, 'index.json'), JSON.stringify(all, null, 2), 'utf8');
   }
 
-  /** 將核准的真實成品升格為活範本 */
+  /** Promote an approved real output into a live sample. */
   async promoteSample(input: PromoteSampleInput): Promise<SampleRecord> {
     await this.ensureLoaded();
     this.seq += 1;
@@ -87,7 +87,7 @@ export class LiveSampleStore {
     return record;
   }
 
-  /** 依領域與租戶查詢活範本（確保租戶資料隔離） */
+  /** List live samples by domain and tenant (enforcing tenant isolation). */
   async listSamples(domain: string, tenantId: string): Promise<SampleRecord[]> {
     await this.ensureLoaded();
     return Array.from(this.samples.values()).filter(
@@ -95,7 +95,7 @@ export class LiveSampleStore {
     );
   }
 
-  /** 依 sampleId 取得單筆活範本（須吻合租戶） */
+  /** Get a single live sample by sampleId (must match tenant). */
   async getSample(sampleId: string, tenantId: string): Promise<SampleRecord | null> {
     await this.ensureLoaded();
     const rec = this.samples.get(sampleId);
@@ -104,8 +104,8 @@ export class LiveSampleStore {
   }
 
   /**
-   * 將同領域、同租戶的活範本投影至沙盒的 `/context/samples/` 目錄。
-   * 冷啟動無範本時不會寫入任何範本檔案。
+   * Project same-domain, same-tenant live samples into the sandbox `/context/samples/` directory.
+   * Writes nothing on cold boot when no samples exist.
    */
   async projectToContext(domain: string, tenantId: string, targetDir: string): Promise<number> {
     const items = await this.listSamples(domain, tenantId);
@@ -113,9 +113,9 @@ export class LiveSampleStore {
 
     await mkdir(targetDir, { recursive: true });
     const indexLines: string[] = [
-      `# 已沉澱活範本清單（領域：${domain}）`,
+      `# Promoted Live Samples (Domain: ${domain})`,
       '',
-      '以下皆為真實任務核准後沉澱的參考成品，僅供參考風格與結構，請勿直接照抄數值：',
+      'The following are approved outputs from real tasks. Use them as style/structure references only; do not copy values verbatim:',
       '',
     ];
 
@@ -143,7 +143,7 @@ export class LiveSampleStore {
         await mkdir(dirname(dest), { recursive: true });
         await writeFile(dest, content, 'utf8');
       }
-      indexLines.push(`- **${item.title}**（\`${item.sampleId}/\`）：主檔案 \`${item.primaryFile}\``);
+      indexLines.push(`- **${item.title}** (\`${item.sampleId}/\`): primary file \`${item.primaryFile}\``);
     }
 
     await writeFile(join(targetDir, 'INDEX.md'), indexLines.join('\n') + '\n', 'utf8');

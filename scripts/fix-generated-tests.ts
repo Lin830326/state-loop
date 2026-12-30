@@ -1,5 +1,5 @@
-// alang --emit-tests 把偽造 context 的 state，以及展開後再改壞的輸入裡的列舉值寫成一般字串，
-// tsc 會推成 string 而非聯集；產生後補上 as const。
+// alang --emit-tests emits plain string literals for forged context states and mutated enum inputs,
+// which tsc widens to string instead of union literals; append `as const` after generation.
 import { readFileSync, writeFileSync } from 'node:fs';
 
 for (const file of process.argv.slice(2)) {

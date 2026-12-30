@@ -1,4 +1,4 @@
--- 同一個帳本先後由 state-loop 0.9.1 與 0.9.4 實際寫入（只含有資料的表）。用於升級測試，請勿手動修改
+-- Same ledger written sequentially by state-loop 0.9.1 then 0.9.4 (non-empty tables only). Used for upgrade tests; do not edit manually.
 CREATE TABLE kernel_outbox (
         effect_id TEXT PRIMARY KEY,
         idempotency_key TEXT NOT NULL UNIQUE,

@@ -16,7 +16,7 @@ import type {
   StateValidator,
 } from './types.ts';
 
-/** 將轉換函式碼正規化（移除註解與多餘空白）並回傳 SHA-256 雜湊 */
+/** Normalize transform source code (strip comments and extra whitespace) and compute SHA-256 hash. */
 export function normalizeTransformCode(sourceCode: string): {
   normalized: string;
   normalizedHash: string;
@@ -30,8 +30,8 @@ export function normalizeTransformCode(sourceCode: string): {
 }
 
 /**
- * 遞迴比對前後兩個 State，產出正規化後的欄位變更路徑（陣列索引統一泛化為 `[*]`）。
- * 這讓「在不同資料項目上做同一種修改」也能被穩定辨識成相同行為模式。
+ * Recursively diff before/after states and return normalized changed field paths (array indices generalized to `[*]`).
+ * Enables recognizing the same mutation pattern applied across different items.
  */
 export function computeStateDiffPaths(before: unknown, after: unknown): string[] {
   assertMaxJsonDepth(before, DEFAULT_MAX_JSON_DEPTH, 'beforeState');
@@ -77,19 +77,19 @@ export function computeStateDiffPaths(before: unknown, after: unknown): string[]
 }
 
 export interface PatternObserverOptions {
-  /** 同一模式累積多少次成功提交後觸發結晶候選（預設 3 次） */
+  /** Number of identical successful commits before triggering a crystallization candidate (default: 3). */
   threshold?: number;
-  /** suggest：產生待人工確認候選；auto：回歸全過後自動固化為 Action */
+  /** suggest: emit pending candidate for human review; auto: crystallize automatically after regression passes. */
   mode?: CrystallizationMode;
   maxHistoryPerPattern?: number;
-  /** 全域最多保留於記憶體中的觀測總筆數（預設 2000，避免長期執行無界記憶體增長） */
+  /** Global cap on observations kept in memory (default: 2000) to avoid unbounded growth. */
   maxTotalObservations?: number;
 }
 
 /**
- * 行為模式觀察器（PatternObserver）。
- * 持續觀察活在軟體裡的 Agent 在各個事務中反覆編寫的轉換邏輯與 State Diff 特徵，
- * 當偵測到高頻穩定模式時，觸發回歸驗證並結晶為 0-Token Action。
+ * Behavioral Pattern Observer (PatternObserver).
+ * Continuously observes transform logic and state-diff signatures across transactions;
+ * when a frequent stable pattern emerges, triggers regression verification and crystallizes a 0-Token Action.
  */
 export class PatternObserver {
   readonly threshold: number;
@@ -177,7 +177,7 @@ export class PatternObserver {
       this.observations.delete(oldestKey);
     }
 
-    // 若此模式尚未結晶且達到重複門檻，產生或更新結晶候選
+    // If not yet crystallized and repetition threshold reached, create or update a pending candidate.
     if (!this.crystallizedKeys.has(patternKey) && list.length >= this.threshold) {
       const existing = Array.from(this.candidates.values()).find(
         (c) =>
@@ -274,7 +274,7 @@ export class PatternObserver {
     c.status = 'dismissed';
   }
 
-  /** 從持久化儲存還原歷史觀察與結晶候選（避免重啟失憶與 ID 碰撞） */
+  /** Hydrate historical observations and candidates from persistent storage (avoids restart amnesia and ID collisions). */
   hydrate(
     observations: ExecutionObservation[],
     candidates: CrystallizationCandidate[],
@@ -323,7 +323,7 @@ export class PatternObserver {
     this.candSeq = candidates.length;
   }
 
-  /** 當舊 Action 因規則升級失效後，解除該模式的結晶鎖定，允許日後依新規則重新結晶 */
+  /** Unlock crystallization for a pattern after an old action is invalidated by a rule upgrade. */
   unmarkCrystallized(
     domain: string,
     tenantId: string,
@@ -351,9 +351,9 @@ export type RegisterActionInput = Omit<
 };
 
 /**
- * 活代碼區（ActionRegistry）：
- * 存放隨使用自然結晶出的 0-Token 原生 Action。
- * Action 不是能力的邊界，而是高頻穩定模式的優化結果。
+ * Live Code Registry (ActionRegistry):
+ * Stores 0-Token native actions crystallized from repeated usage.
+ * Actions are optimizations for high-frequency patterns, not capability boundaries.
  */
 export class ActionRegistry {
   private readonly actions = new Map<string, CrystallizedAction>();
@@ -367,7 +367,7 @@ export class ActionRegistry {
     const key = this.makeKey(input.domain, input.tenantId, input.name);
     const existing = this.actions.get(key);
     if (existing && existing.status === 'active') {
-      throw new Error(`Action "${input.name}" 已存在於領域 "${input.domain}"`);
+      throw new Error(`Action "${input.name}" already exists in domain "${input.domain}"`);
     }
     this.seq += 1;
     const record: CrystallizedAction = {
@@ -423,7 +423,7 @@ export class ActionRegistry {
     return undefined;
   }
 
-  /** 將不再符合最新規則的舊 Action 標記為 invalidated */
+  /** Mark an outdated action that no longer complies with upgraded rules as invalidated. */
   invalidate(
     domain: string,
     tenantId: string,
@@ -452,9 +452,9 @@ export class ActionRegistry {
 }
 
 /**
- * 自動回歸驗證（ActionCrystallizer）：
- * 拿歷史上所有同模式的真實 `(beforeState, params) -> afterState` 樣本重跑一次，
- * 必須 100% 吻合歷史結果且通過所有確定性規則校驗，才准固化成 0-Token Action。
+ * Automated Regression Suite (ActionCrystallizer):
+ * Replays all historical `(beforeState, params) -> afterState` samples for the same pattern;
+ * requires 100% output parity and passing all deterministic validators before crystallizing into a 0-Token Action.
  */
 export async function verifyRegressionSuite<TState>(input: {
   sourceCode: string;
@@ -465,7 +465,7 @@ export async function verifyRegressionSuite<TState>(input: {
   actor: ActorContext;
 }): Promise<{ ok: boolean; passedCount: number; failureReason?: string }> {
   if (input.observations.length === 0) {
-    return { ok: false, passedCount: 0, failureReason: '缺少歷史觀察樣本，無法回歸驗證' };
+    return { ok: false, passedCount: 0, failureReason: 'No historical observation samples available for regression verification' };
   }
 
   let passedCount = 0;
@@ -483,7 +483,7 @@ export async function verifyRegressionSuite<TState>(input: {
         return {
           ok: false,
           passedCount,
-          failureReason: `樣本 ${obs.observationId} 回歸輸出與歷史結果不一致`,
+          failureReason: `Regression output mismatch on sample ${obs.observationId}`,
         };
       }
 
@@ -498,7 +498,7 @@ export async function verifyRegressionSuite<TState>(input: {
           return {
             ok: false,
             passedCount,
-            failureReason: `樣本 ${obs.observationId} 未通過確定性驗證：${report.issues
+            failureReason: `Sample ${obs.observationId} failed deterministic validation: ${report.issues
               .map((i) => i.code)
               .join(', ')}`,
           };
@@ -510,7 +510,7 @@ export async function verifyRegressionSuite<TState>(input: {
       return {
         ok: false,
         passedCount,
-        failureReason: `樣本 ${obs.observationId} 回歸執行失敗：${
+        failureReason: `Sample ${obs.observationId} failed during regression execution: ${
           err instanceof Error ? err.message : String(err)
         }`,
       };

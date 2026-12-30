@@ -1,4 +1,4 @@
-// Subpath: "state-loop/legacy" — 既有檔案沙盒引擎（StateLoopEngine）向下相容封存入口
+// Subpath: "state-loop/legacy" — Backward-compatible archive entry for the legacy file-sandbox engine (StateLoopEngine)
 export * from '../core/types.ts';
 export * from '../core/adapter.ts';
 export * from '../core/sandbox.ts';

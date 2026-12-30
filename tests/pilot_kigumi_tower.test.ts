@@ -33,7 +33,7 @@ const APPRENTICE: ActorContext = {
   rlsScope: {},
 };
 
-test('木構疊塔 KIGUMI TOWER：導師指導實習生全閉環（Z3 v1->v2 演化、口述心法、CaMeL 防暗黑注入、0-Token 結晶、e-Process 轉正與可玩 HTML 輸出）', async () => {
+test('KIGUMI TOWER: mentor-guided apprentice closed loop (Z3 v1->v2 evolution, spoken principles, CaMeL anti-injection, 0-token crystallization, e-Process promotion, and playable HTML output)', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'sl-kigumi-'));
   const outDir = join(tmpDir, 'out');
   const dbPath = join(tmpDir, 'kigumi.sqlite');
@@ -48,12 +48,12 @@ test('木構疊塔 KIGUMI TOWER：導師指導實習生全閉環（Z3 v1->v2 演
     try {
       const report = await app.runMentorGuidedGraduation(MENTOR, APPRENTICE);
 
-      // Act 1: 菜鳥實習生首次嘗試必撞 Z3 牆並自癒
+      // Act 1: rookie apprentice hits Z3 guardrail on first attempt and self-heals
       assert.equal(report.rookieBuild.tx.status, 'committed');
       assert.equal(report.rookieBuild.attempts, 2);
       assert.ok(report.rookieBuild.distilledLesson);
 
-      // Act 2: 導師口述 3 條心法 + 臨摹 3 筆通過 + CaMeL 攔截 1 筆暗黑手遊提示詞注入
+      // Act 2: mentor speaks 3 principles + 3 exemplars accepted + CaMeL blocks 1 dark-pattern prompt injection
       assert.equal(report.mentorCoaching.oralLessons.length, 3);
       assert.equal(report.mentorCoaching.exemplarReport.acceptedExemplarIds.length, 3);
       assert.equal(report.mentorCoaching.exemplarReport.rejectedExemplars.length, 1);
@@ -62,7 +62,7 @@ test('木構疊塔 KIGUMI TOWER：導師指導實習生全閉環（Z3 v1->v2 演
         'E_EPISTEMIC_TAINT_VIOLATION',
       );
 
-      // Act 2: Z3 規格熱升級 v1 -> v2 tighten 通過，舊菜鳥自癒筆記自動歸檔、3 條導師口述心法保留
+      // Act 2: Z3 spec hot-upgrade v1 -> v2 tighten passes; stale rookie lessons archived while 3 spoken principles remain
       assert.equal(report.specEvolution.archivedLessonIds?.length, 1);
       const activeLessons = app.kernel.listLessons(MENTOR.tenantId, false);
       assert.equal(
@@ -74,17 +74,17 @@ test('木構疊塔 KIGUMI TOWER：導師指導實習生全閉環（Z3 v1->v2 演
         3,
       );
 
-      // Act 3: 建築 4 階調校第 4 階自動命中 0-Token 結晶 Action，技能包經 e-Process 自動轉正為 active
+      // Act 3: 4th tier tuning automatically hits 0-token crystallized action; skill pack promotes to active via e-Process
       assert.equal(report.tierTuningRoutes.length, 4);
       assert.equal(report.tierTuningRoutes[3].route, 'crystallized_action');
       assert.equal(report.tierTuningRoutes[3].tokensUsed, 0);
       assert.equal(report.veteranFeelBuild.attempts, 1);
       assert.equal(report.skillPromotedToActive, true);
 
-      // Outbox 產出完整可玩 HTML（含菜鳥版 vs 導師版即時切換與零暗黑注入外洩）
+      // Outbox produces full playable HTML (with rookie vs mentor live toggle and zero dark-pattern leakage)
       assert.ok(report.outputHtmlPath);
       const html = await readFile(report.outputHtmlPath, 'utf8');
-      assert.equal(html.includes('木構疊塔 KIGUMI TOWER'), true);
+      assert.equal(html.includes('KIGUMI TOWER'), true);
       assert.equal(html.includes('id="kigumi-canvas"'), true);
       assert.equal(html.includes('btn-mode-veteran'), true);
       assert.equal(html.includes('btn-mode-rookie'), true);

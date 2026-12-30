@@ -1,4 +1,4 @@
-// Subpath: "state-loop/evolution" — SL-AESA v3 統計演化（e-Process / CUSUM / Holdout / Causal Sleep / SSI）
+// Subpath: "state-loop/evolution" — SL-AESA v3 statistical evolution (e-Process / CUSUM / Holdout / Causal Sleep / SSI)
 export * from '../kernel/aesa-types.ts';
 export * from '../kernel/assets.ts';
 export * from '../kernel/causal-sleep.ts';

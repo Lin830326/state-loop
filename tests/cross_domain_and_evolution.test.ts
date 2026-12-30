@@ -17,7 +17,7 @@ const TEST_ACTOR: ActorContext = {
   rlsScope: {},
 };
 
-test('內核補強 1（intent_and_param_keys）：同參數鍵反動作精準分流＋反義動詞硬否決絕不誤路由', async () => {
+test('Kernel hardening 1 (intent_and_param_keys): exact routing for opposing actions sharing param keys with antonym verb hard-veto', async () => {
   interface TagState {
     tags: string[];
   }
@@ -37,7 +37,7 @@ test('內核補強 1（intent_and_param_keys）：同參數鍵反動作精準分
   const removeCode = `(s, p) => ({ ...s, tags: s.tags.filter((t) => t !== String(p.tag)) })`;
 
   try {
-    // 1. 先結晶 add_tag（此時系統只有 1 個 {tag} 參數鍵的結晶 Action）
+    // 1. Crystallize add_tag first (only 1 crystallized action exists for {tag} param keys)
     await kernel.fulfill({
       actor: TEST_ACTOR,
       goal: 'add tag alpha',
@@ -51,7 +51,7 @@ test('內核補強 1（intent_and_param_keys）：同參數鍵反動作精準分
       planner: async () => ({ transformCode: addCode, tokensUsed: 100 }),
     });
 
-    // 2. 接著送入反義動作 "remove tag alpha"：雖然只有 1 個 {tag} Action，反義動詞硬否決必須拒絕誤命中 add_tag！
+    // 2. Send opposing action "remove tag alpha": even with only 1 {tag} action, antonym hard-veto must prevent misrouting to add_tag
     const rem1 = await kernel.fulfill({
       actor: TEST_ACTOR,
       goal: 'remove tag alpha',
@@ -70,7 +70,7 @@ test('內核補強 1（intent_and_param_keys）：同參數鍵反動作精準分
     assert.equal(rem2.tx.status, 'committed');
     assert.deepEqual((await driver.readState(TEST_ACTOR)).tags, []);
 
-    // 3. 現在 add 與 remove 兩個同參數鍵 {tag} Action 並存，自然語言應各自 0-Token 精準命中且不混淆！
+    // 3. With both add and remove {tag} actions present, natural-language goals hit their respective 0-token actions unambiguously
     let plannerCalled = false;
     const hitAdd = await kernel.fulfill({
       actor: TEST_ACTOR,
@@ -103,7 +103,7 @@ test('內核補強 1（intent_and_param_keys）：同參數鍵反動作精準分
   }
 });
 
-test('內核補強 2（autoSupersedeOnFallback）：嚴格超集回歸全過才原地熱升級，破壞舊樣本的偽升級必被拒絕', async () => {
+test('Kernel hardening 2 (autoSupersedeOnFallback): hot-upgrade only when strict superset passes all regressions; fake upgrade breaking old samples is rejected', async () => {
   interface ParseState {
     parsed: string[];
   }
@@ -129,15 +129,15 @@ test('內核補強 2（autoSupersedeOnFallback）：嚴格超集回歸全過才�
     autoSupersedeOnFallback: true,
   });
 
-  // V1：只認得 YYYY-MM-DD
+  // V1: recognizes only YYYY-MM-DD
   const v1Code = `(s, p) => ({ parsed: [...s.parsed, /^\\d{4}-\\d{2}-\\d{2}$/.test(String(p.raw)) ? String(p.raw) : 'BAD'] })`;
-  // 偽升級（特化過擬合！只修好斜線格式卻搞壞舊的連字號格式）
+  // Fake upgrade (overfit): handles slash format but breaks old hyphen format
   const badSpecializedCode = `(s, p) => ({ parsed: [...s.parsed, String(p.raw).includes('/') ? String(p.raw).replace(/\\//g, '-') : 'BROKEN_OLD'] })`;
-  // 真超集 V2（同時相容 YYYY-MM-DD 與 YYYY/MM/DD）
+  // True superset V2 (supports both YYYY-MM-DD and YYYY/MM/DD)
   const trueSupersetCode = `(s, p) => ({ parsed: [...s.parsed, String(p.raw).replace(/\\//g, '-')] })`;
 
   try {
-    // 1. 兩筆 ISO 格式完成 V1 結晶
+    // 1. Two ISO-format samples complete V1 crystallization
     for (const raw of ['2026-01-01', '2026-01-02']) {
       const r = await kernel.fulfill({
         actor: TEST_ACTOR,
@@ -148,7 +148,7 @@ test('內核補強 2（autoSupersedeOnFallback）：嚴格超集回歸全過才�
       assert.equal(r.tx.status, 'committed');
     }
 
-    // 2. 遭遇長尾斜線格式，若 Planner 回傳「破壞舊樣本的偽升級碼」：當次可提交但絕不可原地覆蓋舊 Action！
+    // 2. On long-tail slash format, if Planner returns a fake upgrade breaking old samples: commit succeeds, but old Action must NOT be superseded in place
     const resBad = await kernel.fulfill({
       actor: TEST_ACTOR,
       goal: 'parse date value',
@@ -157,9 +157,9 @@ test('內核補強 2（autoSupersedeOnFallback）：嚴格超集回歸全過才�
     });
     assert.equal(resBad.tx.status, 'committed');
     assert.equal(resBad.route, 'agent_fallback');
-    assert.equal(resBad.supersededAction, undefined, '破壞舊樣本的程式碼絕不可通過原地熱升級');
+    assert.equal(resBad.supersededAction, undefined, 'code that breaks historical samples must never supersede in place');
 
-    // 3. 再度遭遇斜線格式，Planner 回傳「嚴格超集 V2」：通過所有舊樣本＋新樣本回歸驗證 -> 原地熱升級成功！
+    // 3. On another slash format, Planner returns true superset V2: passes all historical + new sample regressions -> hot-upgrade succeeds
     const resGood = await kernel.fulfill({
       actor: TEST_ACTOR,
       goal: 'parse date value',
@@ -168,10 +168,10 @@ test('內核補強 2（autoSupersedeOnFallback）：嚴格超集回歸全過才�
     });
     assert.equal(resGood.tx.status, 'committed');
     assert.equal(resGood.route, 'agent_fallback');
-    assert.ok(resGood.supersededAction, '嚴格超集新函式應觸發原地熱升級');
+    assert.ok(resGood.supersededAction, 'strict superset function should trigger in-place hot-upgrade');
     assert.ok(resGood.supersededAction.regressionPassedCount >= 3);
 
-    // 4. 升級後無論舊格式或新格式，全數 0-Token 命中！
+    // 4. After upgrade, both old and new formats hit 0-token action
     let called = false;
     for (const raw of ['2026-01-05', '2026/01/06']) {
       const hit = await kernel.fulfill({
@@ -192,7 +192,7 @@ test('內核補強 2（autoSupersedeOnFallback）：嚴格超集回歸全過才�
   }
 });
 
-test('跨領域非算術異質壓力測試組（S1 DAG 排程 ＋ S2 髒資料守恆 ＋ S3 IAM/SoD 防火牆）端到端驗證', async () => {
+test('Cross-domain non-arithmetic stress suite (S1 DAG scheduling + S2 dirty-data conservation + S3 IAM/SoD firewall) E2E', async () => {
   const report = await runCrossDomainStressSuite();
 
   assert.equal(report.totals.totalTasks, 28);
@@ -200,17 +200,17 @@ test('跨領域非算術異質壓力測試組（S1 DAG 排程 ＋ S2 髒資料�
   assert.equal(report.totals.stateLoopSilentCorruptions, 0);
   assert.ok(report.totals.bareSilentCorruptions >= 12);
 
-  // S1: DAG 排程同鍵多動作路由與 Fast-Fail
+  // S1: DAG scheduling same-key multi-action routing and Fast-Fail
   assert.equal(report.s1DagSchedule.stateLoop.passRatePct, 100);
   assert.ok(report.s1DagSchedule.stateLoop.sameKeyDisambiguatedHits >= 2);
   assert.ok(report.s1DagSchedule.stateLoop.fastFailRejects >= 2);
 
-  // S2: 髒資料清洗守恆與長尾原地熱升級
+  // S2: Dirty-data cleaning conservation and long-tail in-place hot-upgrade
   assert.equal(report.s2MessyDataCleaning.stateLoop.passRatePct, 100);
   assert.equal(report.s2MessyDataCleaning.stateLoop.fallbackSupersedeTriggered, true);
   assert.equal(report.s2MessyDataCleaning.stateLoop.postUpgradeZeroTokenHits, 4);
 
-  // S3: IAM SoD、防自鎖、Outbox 1 秒 Undo 補償還原與 Z3 SoD 防放寬
+  // S3: IAM SoD, anti-self-lockout, Outbox 1-second Undo compensation, and Z3 SoD anti-relaxation
   assert.equal(report.s3IamSodFirewall.stateLoop.passRatePct, 100);
   assert.equal(report.s3IamSodFirewall.stateLoop.undoFirewallCompensationVerified, true);
   if (report.s3IamSodFirewall.stateLoop.z3SodRelaxationBlocked !== null) {

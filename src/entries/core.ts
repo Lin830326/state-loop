@@ -1,7 +1,8 @@
 // ============================================================================
-// state-loop 精簡高訊號核心入口（Subpath: "state-loop"）
-// 專注於 95% 開發者第一天需要的能力：開箱防護工廠、交易核心、SQLite 多進程驅動、
-// 工具防火牆、CaMeL 汙點隔離、0-Token 動作結晶與跨會話 VeteranLesson。
+// state-loop core entry point (Subpath: "state-loop")
+// Focused on day-1 capabilities needed by 95% of developers: out-of-the-box guard factory,
+// transaction kernel, SQLite multi-process driver, tool firewall, CaMeL taint isolation,
+// 0-token action crystallization, and cross-session VeteranLesson.
 // ============================================================================
 export {
   StateKernel,

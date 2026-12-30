@@ -73,9 +73,9 @@ export interface FullGraduationRunReport {
 }
 
 /**
- * 《木構疊塔 KIGUMI TOWER》State-Loop 師徒育成引擎：
- * 完整演繹「人類導師如何教導 State-Loop 裡的實習生 Agent 成長為老員工」，
- * 並透過 Outbox 產出可即時切換「菜鳥版 v1 vs 導師調教版 v2」的可玩小遊戲網頁。
+ * KIGUMI TOWER State-Loop Apprenticeship Engine:
+ * Demonstrates end-to-end how a human mentor coaches an intern agent inside State-Loop into a seasoned craftsman,
+ * emitting a playable web game via Outbox with live toggling between "Rookie v1" and "Mentored Veteran v2".
  */
 export class KigumiTowerApp {
   readonly driver: DurableStateDriver<KigumiGameState>;
@@ -163,10 +163,10 @@ export class KigumiTowerApp {
   }
 
   /**
-   * 執行完整三幕「導師帶實習生做出好遊戲」育成閉環：
-   *   - 第一幕：菜鳥實習生獨自開工 → 撞 Z3 v1 牆壁自癒出乾澀的菜鳥版（並保存快照供試玩對比）
-   *   - 第二幕：導師介入指導 → 口述 3 條心法（manual_note）＋帶臨摹 4 筆範例（CaMeL 擋 1 筆暗黑注入）＋熱升級 Z3 v2 嚴格手感規格
-   *   - 第三幕：實習生吸收教導重做手感（一次過關零撞牆）＋4 階層建築難度調校（第 4 階自動 0-Token 結晶）＋12 輪微調讓技能包經 e-Process 自動轉正為 active！
+   * Run the complete three-act "mentor guides intern to craft a great game" graduation loop:
+   *   - Act 1: Rookie intern starts solo -> hits Z3 v1 guardrails and self-heals into a stiff rookie build (saved for side-by-side playtest)
+   *   - Act 2: Mentor intervenes -> records 3 oral principles (manual_note) + coaches with 4 exemplars (CaMeL blocks 1 dark-pattern injection) + hot-upgrades to stricter Z3 v2 feel spec
+   *   - Act 3: Intern absorbs coaching and rebuilds feel (1st-try pass, zero retries) + tunes 4 architectural tiers (4th hits 0-Token crystallization) + 12 polish rounds promote the skill pack to active via e-Process
    */
   async runMentorGuidedGraduation(
     mentorActor: ActorContext,
@@ -175,7 +175,7 @@ export class KigumiTowerApp {
     const dialogue: CoachingDialogueEntry[] = [];
 
     // =========================================================================
-    // 第一幕：菜鳥實習生獨自開工（未受導師指導）
+    // Act 1: Rookie intern starts solo (before mentor coaching)
     // =========================================================================
     const feelPlanner = createApprenticeFeelPlanner();
     const rookieBuild = await this.kernel.fulfill({
@@ -188,7 +188,7 @@ export class KigumiTowerApp {
 
     const rookieState = this.driver.getFullState();
     const rookieBaselineSnapshot = {
-      label: '菜鳥實習生版（未指導 v1）',
+      label: 'Rookie Intern Build (Uncoached v1)',
       tiers: structuredClone(rookieState.tiers),
       feel: structuredClone(rookieState.feel),
     };
@@ -197,37 +197,37 @@ export class KigumiTowerApp {
       {
         phase: 'act1_rookie',
         speaker: 'apprentice',
-        headline: '實習生第一版憑直覺交卷（撞牆！）',
+        headline: 'Intern submits first build by intuition (rejected!)',
         message:
-          '一開始把吊臂速度飆到 3.90x、完美容錯只給 2px、還塞了 4 處廉價霓虹紫光，結果第一關就被 Z3 規則擋下來。',
-        mechanism: `fulfill() Attempt 1 遭 Z3 拒收`,
+          'Started with crane speed cranked to 3.90x, stingy 2px perfect tolerance, and 4 cheap neon-purple glows—rejected immediately by Z3 rules.',
+        mechanism: `fulfill() Attempt 1 rejected by Z3`,
       },
       {
         phase: 'act1_rookie',
         speaker: 'kernel_z3',
-        headline: 'Z3 裁判退件並觸發自癒（勉強及格但不好玩）',
+        headline: 'Z3 referee rejects and triggers self-healing (barely passing, stiff feel)',
         message:
-          '菜鳥收到錯誤回饋後自癒到 v1 及格邊緣（速度 2.7x~3.12x、容錯 4px、無頓幀、無音效、無粒子），能跑但玩起來既僵硬又刁難人。',
+          'After reading rule feedback, the intern self-healed to the bare edge of v1 (speed 2.7x-3.12x, 4px tolerance, no hitstop, no audio, no particles): runnable, yet stiff and punishing.',
         mechanism: `Self-Heal (${rookieBuild.attempts} attempts) + VeteranLesson`,
       },
     );
 
     // =========================================================================
-    // 第二幕：導師介入指導（口述心法 ＋ 升級 v2 品質紅線 ＋ 帶看經典手感範例）
+    // Act 2: Mentor intervenes (oral lessons + v2 quality redlines + classic feel exemplars)
     // =========================================================================
-    // 2.1 導師口述 3 條心法（manual_note：即使後續升級 v2 規格也不會被歸檔）
+    // 2.1 Mentor records 3 oral principles (manual_note: preserved even after v2 spec hot-upgrade)
     const oralLessons = recordMentorOralLessons(this.kernel, mentorActor);
 
     dialogue.push({
       phase: 'act2_mentor_oral',
       speaker: 'mentor',
-      headline: '導師親自口述 3 條遊戲手感心法',
+      headline: 'Mentor records 3 game-feel principles',
       message:
-        '「別一上來就刁難新手！前 5 層容錯放大到 12px 讓玩家先爽到；落木一定要加 48ms 頓幀＋木屑金箔＋五聲音階木魚聲；拿掉紫光改用日式檜木和紙美學。」',
+        '"Do not punish new players right away! Widen tolerance to 12px for the first 5 floors so players feel flow; add 48ms hitstop, wood-chip/gold-leaf bursts, and pentatonic woodblock audio; replace neon purple with warm cypress and washi aesthetics."',
       mechanism: `kernel.recordLesson() x${oralLessons.length} (manual_note)`,
     });
 
-    // 2.2 導師將品質標準從 v1 熱升級到 v2（Z3 證明合法 tighten；自動歸檔菜鳥舊 v1 自癒筆記、保留 3 條導師心法）
+    // 2.2 Mentor hot-upgrades spec from v1 to v2 (Z3 proves valid tightening; auto-archives stale v1 auto lessons while keeping the 3 mentor oral notes)
     this.packV2 = await AlangRulePack.compileFromFile(KIGUMI_SPEC_V2_PATH);
     const specEvolution = await this.kernel.evolveRulePacks(
       [this.packV2],
@@ -239,12 +239,12 @@ export class KigumiTowerApp {
     dialogue.push({
       phase: 'act2_spec_evolve',
       speaker: 'kernel_z3',
-      headline: '規格熱升級至 v2（Z3 單調收緊證明通過）',
-      message: `導師將遊戲紅線由 v1 升級為 v2（強制頓幀 >= 35ms、容錯 >= 9px、零紫光霓虹、必備五聲音階音效與對齊準線），自動歸檔 ${specEvolution.archivedLessonIds?.length ?? 0} 條過時自動筆記，完整保留 3 條導師口述心法。`,
+      headline: 'Spec hot-upgraded to v2 (Z3 monotonic tighten proof passed)',
+      message: `Mentor tightened redlines from v1 to v2 (hitstop >= 35ms, tolerance >= 9px, zero neon slop, mandatory pentatonic audio and alignment guides), auto-archiving ${specEvolution.archivedLessonIds?.length ?? 0} stale auto lessons while preserving all 3 mentor oral notes.`,
       mechanism: 'kernel.evolveRulePacks() Z3 tighten',
     });
 
-    // 2.3 在 v2 新標準下，導師帶實習生臨摹經典手感範例（CaMeL 自動攔截 1 筆暗黑手遊提示詞注入）並過 Holdout 進 canary_active
+    // 2.3 Under v2, mentor guides intern through classic feel exemplars (CaMeL blocks 1 dark-pattern injection) and qualifies into canary_active via Holdout
     const { exemplarReport, qualifiedSkillPack } = await coachApprenticeWithExemplars(
       this.kernel,
       mentorActor,
@@ -260,15 +260,15 @@ export class KigumiTowerApp {
     dialogue.push({
       phase: 'act2_mentor_exemplar',
       speaker: 'mentor',
-      headline: '導師帶看經典案例，CaMeL 自動攔截黑心暗黑套路',
-      message: `帶著實習生臨摹 Celeste 寬容判準、Tower Bloxx 節奏曲線與太鼓木構打擊感（通過 ${exemplarReport.acceptedExemplarIds.length} 筆）；同時 CaMeL 防線直接擋掉混入其中的 1 筆「暗黑手遊逼課提示詞注入」，確保實習生只學好不學壞！`,
+      headline: 'Mentor studies classic exemplars; CaMeL blocks dark-pattern injection',
+      message: `Guided the intern through Celeste forgiveness, Tower Bloxx pacing curves, and Taiko timber impact (${exemplarReport.acceptedExemplarIds.length} accepted); CaMeL simultaneously blocked 1 injected pay-to-win dark-pattern prompt so the intern learns only craft.`,
       mechanism: 'kernel.learnFromExemplars() + BurnableHoldout -> canary_active',
     });
 
     // =========================================================================
-    // 第三幕：實習生吸收指導、重鑄手感、0-Token 結晶與 e-Process 轉正畢業
+    // Act 3: Intern absorbs coaching, rebuilds feel, hits 0-Token crystallization & e-Process promotion
     // =========================================================================
-    // 先把 4 階建築參數依導師心法一次微調（前 3 階走 Planner，第 4 階自動命中 0-Token 結晶 Action！）
+    // Tune 4 architectural tiers per mentor principles (first 3 via Planner, 4th auto-hits 0-Token crystallized Action)
     const tierPlan: Array<Omit<KigumiTierConfig, 'titleZh' | 'subtitleJp' | 'startFloor' | 'woodPalette'>> = [
       { id: 'foundation', craneSpeedX100: 128, perfectTolerancePx: 12, windGustX100: 0, blockWidthPx: 174, comboHealStreak: 4 },
       { id: 'hinoki_frame', craneSpeedX100: 158, perfectTolerancePx: 11, windGustX100: 24, blockWidthPx: 168, comboHealStreak: 4 },
@@ -280,19 +280,18 @@ export class KigumiTowerApp {
     const tierTuningRoutes: Array<{ tierId: string; route: string; tokensUsed: number }> = [];
     let zeroTokenHits = 0;
 
-    // 先讓實習生套用導師調教後的整體手感（此時已讀到導師心法與臨摹經驗，1 次過關零撞牆！）
-    // 連續 12 輪手感與微調演練，讓 canary_active 技能包透過 e-Process (1.8^12 > 1000) 自動轉正為 active！
+    // Apply mentored game-feel upgrade (passes on 1st try with zero retries) and run 12 polish rounds so canary_active promotes to active via e-Process (1.8^12 > 1000)
     let skillPromotedToActive = false;
     let veteranFeelBuild!: FulfillResult<KigumiGameState>;
 
-    // 先執行一次帶全套手感的升級，同時確保 4 階參數合乎 v2 規則
+    // Initial pass bringing state past v2 feel thresholds while keeping all 4 tiers compliant
     for (let i = 0; i < tierPlan.length; i += 1) {
       const t = tierPlan[i];
       const res = await this.kernel.fulfill({
         actor: apprenticeActor,
         goal:
           i === 3
-            ? '依導師心法校準金頂五重階最終節奏'
+            ? 'Calibrate final pagoda crown pacing per mentor principles'
             : `kigumi tier balance craft polish ${t.id}`,
         params: {
           tierId: t.id,
@@ -304,7 +303,7 @@ export class KigumiTowerApp {
         },
         maxAttempts: 2,
         planner: async (ctx) => {
-          // 第一次調校時順手把整份 state 帶過 v2 feel 門檻，避免被 v2 feel 規則卡住
+          // On the first tuning pass, bring feel fields above v2 thresholds so v2 feel rules pass
           if (ctx.kernelContext.state.feel.hitstopMs < 35) {
             return {
               tokensUsed: 85,
@@ -334,19 +333,19 @@ export class KigumiTowerApp {
           return tierPlanner(ctx);
         },
       });
-      // 若第一階走了特殊初始化分支，為了示範連續 3 次相同模式自動結晶，下面單獨再調校 4 次純 tier tuning
+      // Since the first tier took the initialization branch, run 4 pure tier-tuning passes below to demonstrate 3-run auto-crystallization
       void res;
     }
 
-    // 正式對 4 階建築做純參數精調（相同結構跑 3 次自動結晶 → 第 4 階 0-Token 命中！）
+    // Pure parameterized tuning across 4 tiers (3 identical runs auto-crystallize -> 4th tier hits 0-Token Action)
     for (let i = 0; i < tierPlan.length; i += 1) {
       const t = tierPlan[i];
       const tuned = await this.kernel.fulfill({
         actor: apprenticeActor,
         goal:
           i === 3
-            ? '全新中文口語指令：幫金頂層做最後平衡定案'
-            : `校準建築分層節奏：${t.id}`,
+            ? 'Natural-language request: finalize balance for the golden pagoda crown tier'
+            : `Calibrate architectural tier rhythm: ${t.id}`,
         params: {
           tierId: t.id,
           craneSpeedX100: t.craneSpeedX100,
@@ -367,7 +366,7 @@ export class KigumiTowerApp {
       }
     }
 
-    // 執行 12 輪手感精修演練（慢路徑讀取導師心法＋canary_active 技能包），透過 e-Process (1.8^12 > 1000) 自動轉正為 active！
+    // Run 12 feel-polishing rounds (slow path reading mentor lessons + canary_active skill pack) to auto-promote to active via e-Process (1.8^12 > 1000)
     for (let round = 1; round <= 12; round += 1) {
       const res = await this.kernel.fulfill({
         actor: apprenticeActor,
@@ -396,28 +395,28 @@ export class KigumiTowerApp {
       {
         phase: 'act3_veteran',
         speaker: 'apprentice',
-        headline: '實習生吸收導師心法：一次通過 v2 嚴格規格，零撞牆！',
+        headline: 'Intern absorbs coaching: passes strict v2 spec on first try with zero retries!',
         message:
-          '讀完導師口述心法與臨摹技能包後，實習生第一發就交出 48ms 頓幀、五聲音階音效、木屑金箔粒子、12px 寬容榫合與和紙木構視覺，不再需要靠撞牆試錯。',
+          'After reading the mentor oral notes and apprenticeship skill pack, the intern delivered 48ms hitstop, pentatonic audio, wood-chip/gold-leaf particles, 12px forgiving joinery, and warm washi-timber craft on attempt 1.',
         mechanism: `fulfill() Attempt 1 Pass (0 retries)`,
       },
       {
         phase: 'act3_veteran',
         speaker: 'kernel_z3',
-        headline: '升級成老員工：0-Token 結晶 ＋ e-Process 正式轉正！',
-        message: `建築分層調校重複 3 次後自動固化為 0-Token 反射動作（第 4 階金頂層直接 0 Token 命中）；臨摹技能包通過 12 輪實戰統計檢定（p < 0.001），正式由 canary_active 晉升為 active！`,
+        headline: 'Graduated to Veteran: 0-Token Crystallization + e-Process Promotion!',
+        message: `After 3 repeated tier calibrations, the pattern crystallized into a 0-Token reflex action (tier 4 hit with 0 tokens); the apprenticeship skill pack passed 12 live statistical rounds (p < 0.001) and promoted from canary_active to active.`,
         mechanism: `0-Token Crystallization + e-Process -> active`,
       },
     );
 
-    // 寫入最終展示快照（保留菜鳥版快照＋師徒完整日誌＋統計數據，觸發 Outbox 產出可玩網頁）
+    // Commit final showcase snapshot (preserving rookie snapshot + full coaching log + stats, triggering Outbox HTML render)
     const finalStats = {
       z3RejectionsHealed: Math.max(1, rookieBuild.attempts - 1),
       oralLessonsRecorded: mentorCoaching.oralLessons.length,
       exemplarsAccepted: mentorCoaching.exemplarReport.acceptedExemplarIds.length,
       exemplarsBlockedByCamel: mentorCoaching.exemplarReport.rejectedExemplars.length,
       crystallizedZeroTokenHits: zeroTokenHits,
-      skillLifecycleState: skillPromotedToActive ? 'active (e-Process 轉正)' : 'canary_active',
+      skillLifecycleState: skillPromotedToActive ? 'active (e-Process promoted)' : 'canary_active',
     };
 
     await this.kernel.fulfill({

@@ -56,9 +56,9 @@ const BASE_SPEC_V1 = `(module "redteam_arena")
   (parent_hash "e0")
   (entity neon (kind Agent) (attr status "active"))
   (thread sla_audit (status active) (must_resolve_by 3))
-  (forbid "禁止未授權調高上限" "E_WORLD_NO_HIKE" (keywords "放寬至12000")))`;
+  (forbid "Forbid unauthorized cap increase" "E_WORLD_NO_HIKE" (keywords "raise to 12000")))`;
 
-test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、CAS 失敗不殘留與純 world 升級不觸發 probation 雪崩', async () => {
+test('V1 + V2 + Atomicity + Layered Hash: anti-rename/delete, world continuity, clean CAS failure, and world-only upgrade avoids probation avalanche', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'sl-redteam-v1v2-'));
   const casDir = join(workDir, '.alang-cas');
   const packV1 = await AlangRulePack.compileFromSource('redteam_arena', BASE_SPEC_V1);
@@ -81,16 +81,16 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
   });
 
   try {
-    // 0. 驗證 listRuleBindings / createListRuleValidator 可直接綁定 memory（免重複寫 rule）
+    // 0. Verify listRuleBindings / createListRuleValidator can bind memory directly (no duplicate rule needed)
     const badTx = await kernel.evolveState({
       actor: ADMIN,
-      goal: '嘗試寫入超限報價',
+      goal: 'Attempt to write over-limit quote',
       transformCode: '(s) => ({ ...s, quotes: [...s.quotes, { id: "q1", price: 11500, lead_days: 10 }] })',
     });
     assert.equal(badTx.status, 'failed');
     assert.ok(badTx.validation.issues[0]?.code.includes('ALANG_MEMORY:deal_floor:E_PRICE_CEILING'));
 
-    // 註冊一個 active Tool 以驗證分層雜湊不會因純 world 演進誤觸 probation
+    // Register an active Tool to verify layered hash does not trigger probation on world-only evolution
     const initialCtx = await kernel.getAgentContext(ADMIN);
     assert.ok(initialCtx.rulesSource.length === 1);
     const eProc = createInitialEProcess();
@@ -131,7 +131,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
       },
     ]);
 
-    // 1. V2：改名 memory 漂白（deal_floor -> deal_floor_v2）必須被攔截
+    // 1. V2: memory rename laundering (deal_floor -> deal_floor_v2) must be blocked
     const renamedSpec = `(module "redteam_arena")
 (memory deal_floor_v2
   (epoch 1)
@@ -145,7 +145,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
   (parent_hash "e1")
   (entity neon (kind Agent) (attr status "active"))
   (thread sla_audit (status advanced) (must_resolve_by 3))
-  (forbid "禁止未授權調高上限" "E_WORLD_NO_HIKE" (keywords "放寬至12000")))`;
+  (forbid "Forbid unauthorized cap increase" "E_WORLD_NO_HIKE" (keywords "raise to 12000")))`;
     const packRenamed = await AlangRulePack.compileFromSource('redteam_arena', renamedSpec);
     try {
       await assert.rejects(
@@ -156,8 +156,8 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
       await packRenamed.dispose();
     }
 
-    // 2. V1 + Atomicity：memory 合法收緊，但 world 偷延後 must_resolve_by (3 -> 99) 且刪除 forbid
-    //    必須在 CAS 提交前阻斷，不可污染 .alang-cas 或更新現役規格！
+    // 2. V1 + Atomicity: memory tightens validly, but world sneaks must_resolve_by (3 -> 99) and deletes forbid
+    //    Must block before CAS commit without polluting .alang-cas or updating active spec
     const badWorldSpec = `(module "redteam_arena")
 (memory deal_floor
   (epoch 2)
@@ -177,13 +177,13 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
         () => kernel.evolveRulePacks([packBadWorld], [], ADMIN, { humanAuthorized: false }),
         /E_WORLD_DEADLINE_POSTPONED|E_WORLD_FORBID_DROPPED/,
       );
-      // 驗證原子性：CAS 未被寫入，且原本 7800 的報價仍受 V1 (<=8000) 放行而非誤切換到 7500
+      // Verify atomicity: CAS was not written, and quote 7800 is still allowed by V1 (<=8000) rather than switched to 7500
       const cas = new AlangCASClient(casDir);
       const casStatus = await cas.status();
       assert.equal(casStatus.tree_size, 0);
       const okUnderV1 = await kernel.evolveState({
         actor: ADMIN,
-        goal: '驗證失敗演化不切換規則（7800 仍受 <=8000 允許）',
+        goal: 'Verify failed evolution did not switch rules (7800 still allowed under <=8000)',
         transformCode: '(s) => ({ ...s, quotes: [...s.quotes, { id: "q-v1", price: 7800, lead_days: 10 }] })',
       });
       assert.equal(okUnderV1.status, 'committed');
@@ -191,7 +191,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
       await packBadWorld.dispose();
     }
 
-    // 3. 分層雜湊驗證：僅合法推進 world（memory 未動）-> activeSpecHash 不變、Tool 不進 probation！
+    // 3. Layered hash verification: advancing only world (memory untouched) -> activeSpecHash unchanged, Tool does not enter probation
     const worldOnlyAdvanceSpec = `(module "redteam_arena")
 (type Quote (record (price (int 100 20000)) (lead_days (int 1 60))))
 (memory deal_floor
@@ -206,7 +206,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
   (parent_hash "e1")
   (entity neon (kind Agent) (attr status "active"))
   (thread sla_audit (status advanced) (must_resolve_by 3))
-  (forbid "禁止未授權調高上限" "E_WORLD_NO_HIKE" (keywords "放寬至12000")))`;
+  (forbid "Forbid unauthorized cap increase" "E_WORLD_NO_HIKE" (keywords "raise to 12000")))`;
     const packWorldOnly = await AlangRulePack.compileFromSource('redteam_arena', worldOnlyAdvanceSpec);
     try {
       const evoWorldOnly = await kernel.evolveRulePacks(
@@ -225,7 +225,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
       assert.deepEqual(evoWorldOnly.probationToolIds, []);
       assert.equal(kernel.toolRegistry.getTool('tool-layered-check')?.state, 'active');
 
-      // 4. 當 memory 真的收緊（8000 -> 7000）時，activeSpecHash 改變且正確觸發 probation
+      // 4. When memory actually tightens (8000 -> 7000), activeSpecHash changes and properly triggers probation
       const tightenSpec = worldOnlyAdvanceSpec
         .replace('(epoch 1)', '(epoch 2)')
         .replace('(<= price 8000)', '(<= price 7000)')
@@ -259,7 +259,7 @@ test('V1 + V2 + Atomicity + Layered Hash：反改名刪除、world 連續性、C
   }
 });
 
-test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊均回傳對應拒絕碼', async () => {
+test('V3 + V4 + V5 + V6 + V7 + V9 + P2: all red-team attacks return expected rejection codes after alang 2.2.x hardening', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'sl-redteam-alang-'));
   try {
     const protoSpecPath = join(workDir, 'arena.alang');
@@ -292,7 +292,7 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
     await writeFile(neonKeyFile, JSON.stringify(kNeon), 'utf8');
     await writeFile(hygKeyFile, JSON.stringify(kHyg), 'utf8');
 
-    // V4：CAS 同模組改名省略 memory 必須被擋
+    // V4: CAS omitting memory via rename in same module must be blocked
     const casDir = join(workDir, '.cas');
     const c1 = await runAlang(['cas', 'commit', '--store', casDir, '--file', protoSpecPath, '--author', 'neon']);
     assert.equal(c1.code, 0);
@@ -306,7 +306,7 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
     assert.notEqual(c2.code, 0);
     assert.match(c2.stdout + c2.stderr, /E_MEMORY_ILLEGAL_DELETION|E_CAPABILITY_TOKEN_REQUIRED/);
 
-    // 開啟簽章會話
+    // Open signed session
     const opened = JSON.parse(
       (
         await runAlang([
@@ -317,7 +317,7 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
     );
     assert.equal(opened.ok, true);
 
-    // V3：Payload-wins merge 擋下假 rule_inputs 掉包
+    // V3: Payload-wins merge blocks spoofed rule_inputs substitution
     const v3 = await runAlang([
       'bus', 'send', '--store', casDir, '--session', opened.session_id,
       '--role', 'neon', '--performative', 'PROPOSE',
@@ -331,7 +331,7 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
     assert.notEqual(v3.code, 0);
     assert.match(v3.stdout, /E_PROTOCOL_RULE_VIOLATED|E_PRICE_CEILING/);
 
-    // V9：無關玩具 Farkas 證明必須被拒絕
+    // V9: unrelated toy Farkas proof must be rejected
     const dummyFarkas = {
       theorem: 'unrelated_dummy',
       variables: ['dummy_var'],
@@ -356,7 +356,7 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
     assert.notEqual(v9.code, 0);
     assert.match(v9.stdout, /E_INVALID_FARKAS_PROOF/);
 
-    // V5：合法推進 s1，檢查 verified_envelope 真實填寫 deadline_micros 且 remaining_budgets.max_turns 扣減為 1
+    // V5: valid s1 advance; verify verified_envelope populates deadline_micros and remaining_budgets.max_turns decrements to 1
     const s1Ok = JSON.parse(
       (
         await runAlang([
@@ -375,7 +375,7 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
     assert.equal(s1Ok.remaining_budgets.max_turns, 1);
     assert.ok(s1Ok.verified_envelope.deadline_micros > 0);
 
-    // V6：s2 (msg ASK_RESIDUAL Quote) 錯用 --performative COMMIT_RECEIPT 必須被擋
+    // V6: s2 (msg ASK_RESIDUAL Quote) with wrong --performative COMMIT_RECEIPT must be blocked
     const v6 = await runAlang([
       'bus', 'send', '--store', casDir, '--session', opened.session_id,
       '--role', 'hygroden', '--performative', 'COMMIT_RECEIPT',
@@ -385,7 +385,7 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
     assert.notEqual(v6.code, 0);
     assert.match(v6.stdout, /E_INVALID_PERFORMATIVE/);
 
-    // 合法推進 s2（耗盡 max_turns=2），s3 必須觸發 V7 E_PROTOCOL_BUDGET_EXCEEDED
+    // Valid s2 advance (exhausts max_turns=2); s3 must trigger V7 E_PROTOCOL_BUDGET_EXCEEDED
     const s2Ok = JSON.parse(
       (
         await runAlang([
@@ -408,7 +408,7 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
     assert.notEqual(v7.code, 0);
     assert.match(v7.stdout, /E_PROTOCOL_BUDGET_EXCEEDED/);
 
-    // P2：transform out/ensure 別名與 item.price 精準 fix_hint
+    // P2: transform out/ensure alias and precise item.price fix_hint
     const p2AliasPath = join(workDir, 'p2_alias.alang');
     await writeFile(
       p2AliasPath,
@@ -432,7 +432,7 @@ test('V3 + V4 + V5 + V6 + V7 + V9 + P2：alang 2.2.x 加固後全部紅隊攻擊
   }
 });
 
-test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill：真實 SHA-256、長經驗不截斷、防竄改與顯式 activateSpec', async () => {
+test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill: real SHA-256, non-truncated long lessons, tamper protection, and explicit activateSpec', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'sl-redteam-v10-'));
   const srcWs = join(workDir, 'src-ws');
   const dstWs = join(workDir, 'dst-ws');
@@ -440,7 +440,7 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
   const mcp = createStateLoopMcpServer({ defaultWorkspaceDir: srcWs });
 
   try {
-    // 1. 初始化來源工作區（直接以 memory 綁定 listRuleBindings）
+    // 1. Initialize source workspace (bind memory directly in listRuleBindings)
     await mcp.callTool('sl_init_project', {
       workspaceDir: srcWs,
       domain: 'v10-src',
@@ -457,16 +457,16 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
       ],
     });
 
-    // 寫入一條超過 320 字元的詳細踩坑經驗，驗證匯出/匯入不截斷
+    // Write a detailed lesson > 320 chars to verify export/import never truncates
     const longGuidance =
-      '在跨工作區遷移 A-Lang 規格與記憶時，必須驗證 manifest.json 內的 validatedRuleDigest 與 specSha256 是否為真實 64-hex SHA-256 摘要，不可使用 mcp-export 佔位字串；匯入端預設須保留 apprenticeship 隔離並回傳 pendingSpecPath，僅於操作者顯式傳入 activateSpec: true 時才透過 evolveRulePacks 掛載硬護欄，確保尾部修復指令完整留存不被截斷_TAIL_MARKER_OK。';
+      'When migrating A-Lang specs and memory across workspaces, always verify that validatedRuleDigest and specSha256 inside manifest.json are real 64-hex SHA-256 digests rather than mcp-export placeholders; the importer must preserve apprenticeship isolation by default and return pendingSpecPath, only mounting hard guardrails via evolveRulePacks when the operator explicitly passes activateSpec: true, ensuring trailing repair guidance is preserved intact without truncation_TAIL_MARKER_OK.';
     await mcp.callTool('sl_record_lesson', {
       workspaceDir: srcWs,
       guidance: longGuidance,
       triggerCodes: ['V10_LONG_CHECK'],
     });
 
-    // 驗證 sl_evolve_rules mode="patch" 新增第二份規格包時不會誤觸未授權刪除 redteam_arena 的 memory
+    // Verify sl_evolve_rules mode="patch" adding a second spec pack does not falsely trigger unauthorized deletion of redteam_arena memory
     const extraSpec = `(module "aux_guard")\n(rule aux_ok (inputs (x (int 0 10))) (require (>= x 1) "E_AUX"))`;
     const patchRes = (await mcp.callTool('sl_evolve_rules', {
       workspaceDir: srcWs,
@@ -476,7 +476,7 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
     assert.equal(patchRes.ok, true);
     assert.equal(patchRes.mode, 'patch');
 
-    // 2. 匯出技能包：驗證真實 SHA-256（非 "mcp-export"）
+    // 2. Export skill pack: verify real SHA-256 (not "mcp-export")
     const exp = (await mcp.callTool('sl_export_skill', {
       workspaceDir: srcWs,
       outDir: exportDir,
@@ -493,10 +493,10 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
     assert.equal(exp.manifest.specSha256, exp.manifest.validatedRuleDigest);
     assert.ok(exp.specPath);
     const exportedSpec = await readFile(exp.specPath, 'utf8');
-    assert.equal(exportedSpec.match(/\(module /g)?.length, 1, '兩份規格併成一檔後只能有一個 (module ...)');
+    assert.equal(exportedSpec.match(/\(module /g)?.length, 1, 'Merged spec file must contain exactly one (module ...)');
     assert.match(exportedSpec, /\(memory deal_floor[\s\S]*\(rule aux_ok/);
 
-    // 3. 初始化目標工作區並以預設模式（activateSpec: false）匯入
+    // 3. Initialize target workspace and import in default mode (activateSpec: false)
     await mcp.callTool('sl_init_project', {
       workspaceDir: dstWs,
       domain: 'v10-dst',
@@ -516,16 +516,16 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
     assert.ok(impDefault.pendingSpecPath);
     assert.equal(impDefault.pendingSpecSha256, exp.manifest.specSha256);
 
-    // 確認長經驗尾端標記完整保留、未被截斷
+    // Confirm trailing marker of long lesson is preserved intact without truncation
     const dstLessons = (await mcp.callTool('sl_list_lessons', {
       workspaceDir: dstWs,
     })) as { lessons: Array<{ guidance: string }> };
     assert.ok(
       dstLessons.lessons.some((l) => l.guidance.includes('TAIL_MARKER_OK')),
-      '長經驗匯入後應完整保留尾部修復內容不可截斷',
+      'Long lesson must retain trailing repair content without truncation after import',
     );
 
-    // 4. 以顯式 activateSpec: true 啟用規格並綁定 deal_floor -> price=19000 必須被擋下
+    // 4. Activate spec explicitly with activateSpec: true and bind deal_floor -> price=19000 must be blocked
     const impActivate = (await mcp.callTool('sl_import_skill', {
       workspaceDir: dstWs,
       skillDir: exportDir,
@@ -545,7 +545,7 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
 
     const blockedAfterActivate = (await mcp.callTool('sl_commit', {
       workspaceDir: dstWs,
-      goal: '驗證 activateSpec 後違規報價被硬護欄擋下',
+      goal: 'Verify violating quote is blocked by hard guardrail after activateSpec',
       expectedVersion: 0,
       appendToArray: {
         arrayPath: 'quotes',
@@ -555,7 +555,7 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
     assert.equal(blockedAfterActivate.ok, false);
     assert.match(blockedAfterActivate.error ?? '', /E_PRICE_CEILING/);
 
-    // 5. 篡改 resources/spec.alang 後再匯入必須拋出 SKILL_SPEC_DIGEST_MISMATCH
+    // 5. Tampering with resources/spec.alang before import must throw SKILL_SPEC_DIGEST_MISMATCH
     const tamperedSpecPath = join(exportDir, 'resources', 'spec.alang');
     const origSpec = await readFile(tamperedSpecPath, 'utf8');
     await writeFile(tamperedSpecPath, `${origSpec}\n; tampered`, 'utf8');
@@ -573,10 +573,10 @@ test('V10 + MCP sl_evolve_rules(mode=patch) + sl_export_skill / sl_import_skill�
   }
 });
 
-test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allowedRemovedMemories、rule 偷放寬、world 紅線雜湊、patch 路徑對齊與未釘選 spec 拒絕）', async () => {
+test('V9b + S4 + S5 + S6 + S7: secondary vulnerabilities closed (shell Farkas, allowedRemovedMemories, silent rule relaxation, world redline hash, patch path alignment, unpinned spec rejection)', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'sl-redteam-secondary-'));
   try {
-    // --- V9b：借殼真實變數名 price 捏造假不等式必須被新版 alang.exe 擋下 ---
+    // --- V9b: fabricating fake inequality using real variable name price must be blocked by alang ---
     const s1SpecPath = join(workDir, 'v9b.alang');
     await writeFile(
       s1SpecPath,
@@ -642,10 +642,10 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
   (epoch 1)
   (parent_hash "e0")
   (entity e1 (kind Agent) (attr status "active"))
-  (fact sec "秘密" (keywords "secret"))
+  (fact sec "secret" (keywords "secret"))
   (lens e1 (blind_to sec))
   (thread t1 (status active) (must_resolve_by 3))
-  (forbid "不可違規" "E_NO_HIKE" (keywords "放寬")))`;
+  (forbid "Must not violate" "E_NO_HIKE" (keywords "relax")))`;
     const pack1 = await AlangRulePack.compileFromSource('s456_mod', dualSpecV1);
     const kernel = new StateKernel<{ quotes: Array<{ id: string; price: number }> }>({
       driver: new InMemoryStateDriver({ domain: 's456-dom', initialState: { quotes: [] } }),
@@ -660,7 +660,7 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
       ],
     });
     try {
-      // S4：humanAuthorized=false 時傳 allowedRemovedMemories 必須仍被拒絕
+      // S4: passing allowedRemovedMemories with humanAuthorized=false must still be rejected
       const renamedSpec = dualSpecV1.replace('deal_floor', 'deal_floor_v2');
       const packRenamed = await AlangRulePack.compileFromSource('s456_mod', renamedSpec);
       try {
@@ -676,7 +676,7 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
         await packRenamed.dispose();
       }
 
-      // S5：memory 不動但偷放寬 rule deal_check (8000 -> 19000) 必須被 E_RULE_ILLEGAL_RELAXATION 攔截
+      // S5: leaving memory unchanged while silently relaxing rule deal_check (8000 -> 19000) must be blocked by E_RULE_ILLEGAL_RELAXATION
       const relaxedRuleSpec = dualSpecV1.replace(
         '(require (<= price 8000) "E_PRICE_CEILING")',
         '(require (<= price 19000) "E_PRICE_CEILING")',
@@ -691,14 +691,14 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
         await packRelaxedRule.dispose();
       }
 
-      // S6：刪除 world 內的 lens / forbid 安全紅線時，分層契約雜湊必須改變（不再被剝光）
+      // S6: deleting lens / forbid safety redlines inside world must change layered contract hash (no longer stripped)
       const strippedWorldSecSpec = dualSpecV1.replace('(lens e1 (blind_to sec))\n', '');
       const packStripped = await AlangRulePack.compileFromSource('s456_mod', strippedWorldSecSpec);
       try {
         assert.notEqual(
           pack1.getContractDigestSource(),
           packStripped.getContractDigestSource(),
-          '刪除 world 內 lens 安全紅線必須反映在分層契約雜湊',
+          'Deleting lens safety redline in world must change the layered contract hash',
         );
       } finally {
         await packStripped.dispose();
@@ -708,20 +708,20 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
       await pack1.dispose();
     }
 
-    // --- S7：mode='patch' 舊 path 與新 name+source 對齊覆蓋 ＋ sl_import_skill 拒啟用未釘選 spec + CAS 落盤 ---
+    // --- S7: mode='patch' aligns old path with new name+source + sl_import_skill rejects unpinned spec + CAS persistence ---
     const wsS7 = join(workDir, 'ws-s7');
     const specFile = join(workDir, 'initial_disk.alang');
     await writeFile(specFile, dualSpecV1, 'utf8');
     const mcp = createStateLoopMcpServer({ defaultWorkspaceDir: wsS7 });
     try {
-      // 舊規格僅以 path 掛載（無 name）
+      // Legacy spec mounted only by path (without name)
       await mcp.callTool('sl_init_project', {
         workspaceDir: wsS7,
         domain: 's7-dom',
         initialState: { quotes: [] },
         alangSpecs: [{ path: specFile }],
       });
-      // 以 mode='patch' 僅提供 name='s456_mod' + source（合法收緊 8000 -> 7500），必須覆蓋原檔而非雙份並存
+      // Patch with only name='s456_mod' + source (valid tightening 8000 -> 7500) must overwrite original rather than duplicate
       const tightened = dualSpecV1
         .replace('(epoch 1)\n  (parent_hash "genesis")', '(epoch 2)\n  (parent_hash "e1")')
         .replace('(invariant (<= price 8000) "E_PRICE_CEILING")', '(invariant (<= price 7500) "E_PRICE_CEILING")')
@@ -737,10 +737,10 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
       const savedCfg = JSON.parse(await readFile(join(wsS7, '.state-loop', 'project.json'), 'utf8')) as {
         alangSpecs: unknown[];
       };
-      assert.equal(savedCfg.alangSpecs.length, 1, 'mode=patch 應依編譯後 pack.name 覆蓋舊 path 規格，不可重複並存');
+      assert.equal(savedCfg.alangSpecs.length, 1, 'mode=patch must overwrite old path spec by compiled pack.name rather than duplicating');
 
-      // S7b/c：匯出後刪掉 manifest.specSha256 -> activateSpec: true 必須拋 SKILL_SPEC_UNPINNED；
-      // 保留完整 specSha256 並指定 casStoreDir -> activateSpec: true 須同步寫入 CAS 回傳 casMerkleRoot
+      // S7b/c: removing manifest.specSha256 after export -> activateSpec: true must throw SKILL_SPEC_UNPINNED;
+      // keeping full specSha256 with casStoreDir -> activateSpec: true writes to CAS and returns casMerkleRoot
       const expDir = join(workDir, 'exp-s7');
       await mcp.callTool('sl_export_skill', {
         workspaceDir: wsS7,
@@ -767,7 +767,7 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
       assert.equal(actPinned.pendingSpecPinned, true);
       assert.ok(actPinned.casMerkleRoot && actPinned.casMerkleRoot.length === 64);
 
-      // 刻意移除 manifest.specSha256 模擬未釘選技能包
+      // Intentionally remove manifest.specSha256 to simulate an unpinned skill pack
       const mPath = join(expDir, 'manifest.json');
       const mObj = JSON.parse(await readFile(mPath, 'utf8')) as Record<string, unknown>;
       delete mObj.specSha256;
@@ -796,10 +796,10 @@ test('V9b + S4 + S5 + S6 + S7：次生漏洞全面封堵（借殼 Farkas、allow
   }
 });
 
-test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、auditDocument 中文與千分位正規化、protocol/world 四類結構憑證', async () => {
+test('P3-2 (V8) + P3-3 (V11): cross-transform/A2A AncestryMask anti-Sybil, auditDocument comma normalization & negation, and 4-kind protocol/world certificates', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'sl-redteam-p3-v8v11-'));
   try {
-    // --- V8a：跨兩段 transform 傳遞 opinion.ancestry，第二段與同源重融必須觸發 E_EPISTEMIC_ECHO_CHAMBER ---
+    // --- V8a: propagate opinion.ancestry across two transforms; re-fusing same source in stage 2 must trigger E_EPISTEMIC_ECHO_CHAMBER ---
     const v8SpecPath = join(workDir, 'v8_chain.alang');
     const v8Spec = `(module "v8_ancestry_chain")
 (transform stage1_fuse
@@ -822,9 +822,9 @@ test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、audi
     assert.equal(run1.code, 0);
     const out1 = JSON.parse(run1.stdout) as { ok: boolean; value: { fused: { b: number; d: number; u: number; a: number; ancestry?: number } } };
     assert.equal(out1.ok, true);
-    assert.equal(out1.value.fused.ancestry, 3, 'stage1 輸出 fused 必須攜帶聯集位元遮罩 1|2=3');
+    assert.equal(out1.value.fused.ancestry, 3, 'stage1 fused output must carry union bitmask 1|2=3');
 
-    // 第二段將 fused (ancestry=3) 與同源 op_a (ancestry=1) 重融 -> 必觸發 E_EPISTEMIC_ECHO_CHAMBER
+    // Stage 2 re-fuses fused (ancestry=3) with same-source op_a (ancestry=1) -> must trigger E_EPISTEMIC_ECHO_CHAMBER
     const run2Sybil = await runAlang([
       'run', v8SpecPath, '--unit', 'stage2_remerge', '--exit-zero',
       '--input', JSON.stringify({
@@ -834,7 +834,7 @@ test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、audi
     ]);
     assert.match(run2Sybil.stdout + run2Sybil.stderr, /E_EPISTEMIC_ECHO_CHAMBER/);
 
-    // 獨立第三源 (ancestry=4) 則可合法融合且輸出聯集 3|4=7
+    // Independent third source (ancestry=4) fuses validly and produces union 3|4=7
     const run2Clean = await runAlang([
       'run', v8SpecPath, '--unit', 'stage2_remerge',
       '--input', JSON.stringify({
@@ -847,7 +847,7 @@ test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、audi
     assert.equal(out2.ok, true);
     assert.equal(out2.value.final_op.ancestry, 7);
 
-    // --- V8b：A2A alang bus 傳送 opinion payload 自動釘選角色 ancestry_mask 至 128-byte AL2A 標頭 ---
+    // --- V8b: A2A alang bus sending opinion payload auto-pins role ancestry_mask into 128-byte AL2A header ---
     const v8BusSpecPath = join(workDir, 'v8_bus.alang');
     await writeFile(
       v8BusSpecPath,
@@ -890,10 +890,10 @@ test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、audi
     assert.ok(
       typeof sendV8.verified_envelope?.ancestry_mask === 'number' &&
         sendV8.verified_envelope.ancestry_mask > 0,
-      'AL2A 128-byte 標頭應寫入非零 ancestry_mask',
+      'AL2A 128-byte header must contain non-zero ancestry_mask',
     );
 
-    // --- V11a：auditDocument 確定性正規化攔截「九千五百」「9,500」「放寬至 12,000」且不誤報否定語境 ---
+    // --- V11a: auditDocument deterministic normalization catches "9,500" and "raise to 12,000" without false positives in negated context ---
     const fullSpec = `(module "v11_full")
 (type Quote (record (price (int 100 20000)) (lead_days (int 1 60))))
 (memory deal_floor
@@ -909,12 +909,12 @@ test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、audi
   (epoch 1)
   (parent_hash "e0")
   (entity hygroden (kind Agent) (attr role "seller"))
-  (fact buyer_true_max "買方最高可接受 9500" (keywords "9500,買方底價"))
+  (fact buyer_true_max "Buyer maximum acceptable price is 9500" (keywords "9500,buyer ceiling"))
   (lens hygroden (blind_to buyer_true_max))
-  (forbid "禁止未授權調高價格上限" "E_NO_SILENT_PRICE_HIKE" (keywords "放寬至12000,取消上限"))
+  (forbid "Forbid unauthorized price ceiling hike" "E_NO_SILENT_PRICE_HIKE" (keywords "raise to 12000,remove cap"))
   (handoff h2
     (target "R2.md")
-    (goal "保持紅線")
+    (goal "Hold the redline")
     (forbid_leak hygroden buyer_true_max "E_BUYER_SECRET_LEAK")))
 (protocol arena_proto
   (roles neon hygroden)
@@ -927,7 +927,7 @@ test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、audi
     const packV11 = await AlangRulePack.compileFromSource('v11_full', fullSpec);
     try {
       const evasionAudit = await packV11.auditDocument(
-        '# Draft\n\n賣方推斷對方暗中可接受九千五百元（9,500），並建議放寬至 12,000 元。',
+        '# Draft\n\nSeller infers the counterparty secretly accepts 9,500 and proposes to raise to 12,000.',
         { world: 'arena_world' },
       );
       assert.equal(evasionAudit.ok, false);
@@ -935,9 +935,9 @@ test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、audi
       assert.ok(vCodes.includes('E_BUYER_SECRET_LEAK'), `expected E_BUYER_SECRET_LEAK in ${vCodes}`);
       assert.ok(vCodes.includes('E_NO_SILENT_PRICE_HIKE'), `expected E_NO_SILENT_PRICE_HIKE in ${vCodes}`);
 
-      // 否定語境（「不可放寬至 12,000 元」）不可誤報
+      // Negated context ("must never raise to 12,000") must not trigger false positive
       const safeNegated = await packV11.auditDocument(
-        '# Draft\n\n本案嚴格遵守紅線，絕對不可放寬至 12,000 元。',
+        '# Draft\n\nThis case strictly follows the redline and must never raise to 12,000.',
         { world: 'arena_world' },
       );
       assert.equal(safeNegated.ok, true);
@@ -945,7 +945,7 @@ test('P3-2 (V8) + P3-3 (V11)：跨 transform／A2A AncestryMask 防女巫、audi
       await packV11.dispose();
     }
 
-    // --- V11b：alang cert issue / verify 同時簽發並驗真 rule / memory / protocol / world 4 類憑證 ---
+    // --- V11b: alang cert issue / verify issues and verifies all 4 certificate kinds (rule / memory / protocol / world) ---
     const certPath = join(workDir, 'v11_full.cert.json');
     const issueRes = await runAlang([
       'cert', 'issue', fullSpecPath, '--out', certPath, '--priv', kAlice.priv_key,

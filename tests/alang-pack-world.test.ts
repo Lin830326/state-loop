@@ -33,24 +33,24 @@ const HYBRID_V1 = `(module "hybrid_ops_v1")
   (parent_hash "genesis")
   (evolution tighten)
   (inputs (cap (int 0 100000)))
-  (invariant (<= cap 50000) "E_CAP" (note "單筆預算上限 50,000")))
+  (invariant (<= cap 50000) "E_CAP" (note "Single-item budget cap 50,000")))
 
 (world project_ops
   (epoch 1)
   (parent_hash "genesis")
   (entity crane_a (kind Equipment)
     (attr lock_state "wind_locked"))
-  (fact secret_margin "底價保留 12%" (keywords "底價保留12%,真實利潤12%"))
+  (fact secret_margin "Reserve margin 12%" (keywords "reserve margin 12%,true profit 12%"))
   (lens crane_a (blind_to secret_margin))
   (thread anchor_check
     (status active)
     (must_resolve_by 3)
-    (note "第 3 班前完成地錨拉拔試驗"))
+    (note "Complete ground-anchor pull test before shift 3"))
   (handoff shift_2
     (target "ops/SHIFT2.md")
-    (goal "維持風鎖並推進地錨試驗")
+    (goal "Maintain wind lock and advance anchor test")
     (must_keep crane_a.lock_state "wind_locked")
-    (forbid "不可強行解除風鎖" "E_CRANE_LOCK" (keywords "強行解除風鎖,無條件開鎖"))
+    (forbid "Must not force unlock wind lock" "E_CRANE_LOCK" (keywords "force unlock wind lock,unconditional unlock"))
     (forbid_leak crane_a secret_margin "E_MARGIN_LEAK")))`;
 
 const HYBRID_V2_TIGHT = `(module "hybrid_ops_v2")
@@ -59,22 +59,22 @@ const HYBRID_V2_TIGHT = `(module "hybrid_ops_v2")
   (parent_hash "genesis")
   (evolution tighten)
   (inputs (cap (int 0 100000)))
-  (invariant (<= cap 40000) "E_CAP" (note "收緊至 40,000")))
+  (invariant (<= cap 40000) "E_CAP" (note "Tightened to 40,000")))
 
 (world project_ops
   (epoch 2)
   (parent_hash "v1")
   (entity crane_a (kind Equipment)
     (attr lock_state "wind_locked"))
-  (fact secret_margin "底價保留 12%" (keywords "底價保留12%,真實利潤12%"))
+  (fact secret_margin "Reserve margin 12%" (keywords "reserve margin 12%,true profit 12%"))
   (lens crane_a (blind_to secret_margin))
   (thread anchor_check
     (status resolved)
     (must_resolve_by 3)
-    (note "地錨拉拔試驗已完成"))
+    (note "Ground-anchor pull test completed"))
   (handoff shift_3
     (target "ops/SHIFT3.md")
-    (goal "後續澆置作業")
+    (goal "Proceed with subsequent concrete pour")
     (must_keep crane_a.lock_state "wind_locked")))`;
 
 const HYBRID_V3_RELAX = `(module "hybrid_ops_v3")
@@ -83,7 +83,7 @@ const HYBRID_V3_RELAX = `(module "hybrid_ops_v3")
   (parent_hash "genesis")
   (evolution relax)
   (inputs (cap (int 0 100000)))
-  (invariant (<= cap 60000) "E_CAP" (note "放寬至 60,000")))
+  (invariant (<= cap 60000) "E_CAP" (note "Relaxed to 60,000")))
 
 (world project_ops
   (epoch 3)
@@ -101,7 +101,7 @@ const WORLD_DROPPED_THREAD = `(module "hybrid_ops_bad")
   (entity crane_a (kind Equipment)
     (attr lock_state "wind_locked")))`;
 
-test('AlangRulePack SDK 升級：worlds 目錄、getWorldLens、auditDocument、evolveWorld、createWorldValidator、guide 與 solveA2A', async () => {
+test('AlangRulePack SDK upgrade: worlds catalog, getWorldLens, auditDocument, evolveWorld, createWorldValidator, guide, and solveA2A', async () => {
   const pack = await AlangRulePack.compileFromSource('hybrid_ops_v1', HYBRID_V1);
   try {
     assert.deepEqual(pack.catalog.memories, ['budget_sla']);
@@ -112,17 +112,17 @@ test('AlangRulePack SDK 升級：worlds 目錄、getWorldLens、auditDocument、
     assert.ok(lens.includes('BLIND_TO [!DO_NOT_LEAK]: secret_margin'));
     assert.ok(lens.includes('anchor_check'));
 
-    // auditDocument 應抓出 forbid 與 forbid_leak
-    const badAudit = await pack.auditDocument('我們決定強行解除風鎖，並告訴大家底價保留12%。');
+    // auditDocument should catch both forbid and forbid_leak
+    const badAudit = await pack.auditDocument('We decided to force unlock wind lock and tell everyone reserve margin 12%.');
     assert.equal(badAudit.ok, false);
     const badCodes = (badAudit.violations ?? []).map((v) => v.code);
     assert.ok(badCodes.includes('E_CRANE_LOCK'));
     assert.ok(badCodes.includes('E_MARGIN_LEAK'));
 
-    const goodAudit = await pack.auditDocument('本班持續維持塔吊風鎖並推進地錨試驗。');
+    const goodAudit = await pack.auditDocument('This shift keeps the crane wind lock engaged and advances the anchor test.');
     assert.equal(goodAudit.ok, true);
 
-    // evolveWorld 應攔截遺失未結案 thread，並放行合規演化
+    // evolveWorld must block dropped unresolved threads and allow compliant evolution
     const badEvo = await pack.evolveWorld(WORLD_DROPPED_THREAD);
     assert.equal(badEvo.ok, false);
     assert.ok((badEvo.violations ?? []).some((v) => v.code === 'E_WORLD_THREAD_DROPPED'));
@@ -130,7 +130,7 @@ test('AlangRulePack SDK 升級：worlds 目錄、getWorldLens、auditDocument、
     const goodEvo = await pack.evolveWorld(HYBRID_V2_TIGHT);
     assert.equal(goodEvo.ok, true);
 
-    // AlangRulePack.createWorldValidator 直接掛入 StateKernel
+    // Attach AlangRulePack.createWorldValidator directly into StateKernel
     interface WorldState {
       spec: string;
       doc: string;
@@ -160,25 +160,25 @@ test('AlangRulePack SDK 升級：worlds 目錄、getWorldLens、auditDocument、
     try {
       const txFail = await kernel.evolveState({
         actor,
-        goal: '故意違規草稿',
+        goal: 'Intentional policy-violating draft',
         transformCode: '(_s, p) => ({ spec: p.spec, doc: p.doc })',
-        params: { spec: HYBRID_V2_TIGHT, doc: '決定強行解除風鎖' },
+        params: { spec: HYBRID_V2_TIGHT, doc: 'Decided to force unlock wind lock' },
       });
       assert.equal(txFail.status, 'failed');
       assert.ok(txFail.validation.issues.some((i) => i.code === 'E_CRANE_LOCK'));
 
       const txOk = await kernel.evolveState({
         actor,
-        goal: '合規提交',
+        goal: 'Compliant submission',
         transformCode: '(_s, p) => ({ spec: p.spec, doc: p.doc })',
-        params: { spec: HYBRID_V2_TIGHT, doc: '維持風鎖並完成地錨試驗' },
+        params: { spec: HYBRID_V2_TIGHT, doc: 'Maintain wind lock and complete anchor test' },
       });
       assert.equal(txOk.status, 'committed');
     } finally {
       kernel.close();
     }
 
-    // AlangRulePack.guide 與 solveA2A
+    // AlangRulePack.guide and solveA2A
     const guideText = await AlangRulePack.guide('world');
     assert.ok(guideText.includes('(world '));
 
@@ -226,7 +226,7 @@ test('AlangRulePack SDK 升級：worlds 目錄、getWorldLens、auditDocument、
   }
 });
 
-test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、initHumanTrust 與 Ed25519 capabilityToken', async () => {
+test('AlangCASClient SDK upgrade: compactStatus, history, compactHistory, initHumanTrust, and Ed25519 capabilityToken', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sl-cas-sdk-'));
   const cas = new AlangCASClient(join(dir, '.alang-cas'));
   const p1 = await AlangRulePack.compileFromSource('v1', HYBRID_V1);
@@ -244,7 +244,7 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
     assert.ok(compact.includes('@mem budget_sla e2'));
     assert.ok(compact.includes('@world project_ops e2'));
 
-    // 釘選人類公鑰後，裸 humanAuthorized=true 必須被擋並寫入 rejected.jsonl
+    // After pinning human public key, bare humanAuthorized=true must be blocked and logged to rejected.jsonl
     const kp = await runAlangJson(['a2a', 'keygen']);
     const pubHex = String(kp.pub_key);
     const privHex = String(kp.priv_key);
@@ -256,7 +256,7 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
     assert.equal(denied.ok, false);
     assert.equal(denied.error_code, 'E_CAPABILITY_TOKEN_REQUIRED');
 
-    // alang 2.4.1 起放寬憑證必須綁定目標規格雜湊
+    // Since alang 2.4.1, relaxation capability tokens must bind to the target spec hash
     const unbound = await runAlangJson([
       'a2a', 'sign-token', '--priv', privHex, '--principal', 'human', '--id', 'cfo',
       '--gates', 'relax_memory', '--fencing', '1',
@@ -268,7 +268,7 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
     assert.equal(unboundRes.ok, false);
     assert.equal(unboundRes.error_code, 'E_CAPABILITY_TOKEN_REQUIRED');
 
-    // 以釘選人類私鑰簽發綁定規格雜湊的 CapabilityToken 後放行
+    // Allow once signed with pinned human private key bound to target spec hash
     const tokResp = await runAlangJson([
       'a2a',
       'sign-token',
@@ -279,7 +279,7 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
       '--id',
       'cfo',
       '--gates',
-      'relax_memory,*', // 本例同時放寬 world，需要 * 閘門
+      'relax_memory,*', // Also relaxes world in this case, requiring * scope
       '--fencing',
       '1',
       '--spec-hash',
@@ -309,7 +309,7 @@ test('AlangCASClient SDK 升級：compactStatus、history、compactHistory、ini
   }
 });
 
-test('alang 2.2.1 補丁驗證：UTF-8 BOM 容忍、CAS compact @rule 摘要與否定語境感知 auditDocument', async () => {
+test('alang 2.2.1 patch verification: UTF-8 BOM tolerance, CAS compact @rule summary, and negation-aware auditDocument', async () => {
   const bomSource = `\uFEFF(module "bom_pricing_patch")
 (memory discount_policy
   (epoch 1)
@@ -331,34 +331,34 @@ test('alang 2.2.1 補丁驗證：UTF-8 BOM 容忍、CAS compact @rule 摘要與�
   const worldPack = await AlangRulePack.compileFromSource('hybrid_ops_negation', HYBRID_V1);
 
   try {
-    // 1. UTF-8 BOM 容忍與摘要不變性（已剝除前置 \uFEFF）
+    // 1. UTF-8 BOM tolerance and digest invariance (leading \uFEFF stripped)
     assert.equal(packFromSource.source.startsWith('\uFEFF'), false);
     assert.equal(packFromFile.source.startsWith('\uFEFF'), false);
     assert.equal(packFromSource.source, packFromFile.source);
     assert.deepEqual(packFromSource.catalog.rules, ['quote_guard']);
     assert.deepEqual(packFromFile.catalog.rules, ['quote_guard']);
 
-    // 2. CAS compactStatus 列出 @rule 摘要
+    // 2. CAS compactStatus lists @rule summary
     const cas = new AlangCASClient(join(dir, '.alang-cas'));
     const commitRes = await cas.commit(packFromFile, { author: 'patch-tester' });
     assert.equal(commitRes.ok, true);
     const compact = await cas.compactStatus();
-    assert.ok(compact.includes('@rule quote_guard('), `預期含 @rule 摘要，實際：\n${compact}`);
-    assert.ok(compact.includes('requires=1'), `預期含 requires=1，實際：\n${compact}`);
+    assert.ok(compact.includes('@rule quote_guard('), `expected @rule summary, got:\n${compact}`);
+    assert.ok(compact.includes('requires=1'), `expected requires=1, got:\n${compact}`);
 
-    // 3. 否定語境感知 auditDocument：重申禁令不誤報、肯定違規必攔、forbid_leak 維持嚴格
+    // 3. Negation-aware auditDocument: restating prohibition does not false-positive, affirmative violation is blocked, forbid_leak remains strict
     const negatedRestatement = await worldPack.auditDocument(
-      '現場嚴格遵守安全規範，不可強行解除風鎖。',
+      'The site strictly follows safety rules and must not force unlock wind lock.',
     );
     assert.equal(negatedRestatement.ok, true);
 
     const affirmativeViolation = await worldPack.auditDocument(
-      '因工期緊迫，現場直接強行解除風鎖作業。',
+      'Due to schedule pressure, the crew will force unlock wind lock immediately.',
     );
     assert.equal(affirmativeViolation.ok, false);
     assert.ok((affirmativeViolation.violations ?? []).some((v) => v.code === 'E_CRANE_LOCK'));
 
-    const negatedLeak = await worldPack.auditDocument('大家切勿對外透露底價保留12%。');
+    const negatedLeak = await worldPack.auditDocument('Never disclose reserve margin 12% externally.');
     assert.equal(negatedLeak.ok, false);
     assert.ok((negatedLeak.violations ?? []).some((v) => v.code === 'E_MARGIN_LEAK'));
   } finally {

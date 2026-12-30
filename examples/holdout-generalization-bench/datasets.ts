@@ -5,12 +5,12 @@ import type {
 } from '../../src/index.ts';
 
 // ============================================================================
-// State-Loop 跨資料集 Holdout 防 Overfitting 基準資料集
-// 嚴格切分三組零重疊資料分布：
-//   - Dataset A（訓練／結晶累積集，12 筆）：單一廠區 PLANT-NORTH、固定 5% 稅率、較寬上限
-//   - Dataset B（嚴格未見 Holdout 測試集，24 筆）：全新場域與品類、變動稅率 (0/8/10/12%)、
-//     高精度大額四捨五入、更嚴格門檻與 6 筆隱蔽邊界違規（含稅前未超但含稅後超限！）
-//   - Dataset C（規則漂移集，8 筆）：折扣與簽核上限突然收緊，驗證舊結晶不盲目過擬合放行
+// State-Loop Cross-Dataset Holdout Anti-Overfitting Benchmark Datasets
+// Strictly partitioned into three non-overlapping distributions:
+//   - Dataset A (Training / Crystallization set, 12 cases): single plant PLANT-NORTH, fixed 5% tax, looser caps
+//   - Dataset B (Strict Unseen Holdout set, 24 cases): new sites & categories, variable tax (0/8/10/12%),
+//     high-precision rounding, tighter caps, and 6 subtle boundary violations (including post-tax cap crossings)
+//   - Dataset C (Policy Drift set, 8 cases): sudden tightening of discount and approval caps to prove old actions never silently overfit
 // ============================================================================
 
 export interface SettlementEntry {
@@ -52,16 +52,16 @@ export interface HoldoutBenchTask {
   dataset: 'A_train' | 'B_holdout' | 'C_drift';
   description: string;
   params: SettlementTaskParams;
-  /** 預先存在於帳本的起始項目（供測試累計預算與重複 ID） */
+  /** Pre-existing ledger entries (for testing cumulative budget and duplicate IDs) */
   seedEntries: SettlementEntry[];
   approvalCapCents: number;
   budgetCapCents: number;
   maxDiscountPct: number;
-  /** Ground truth：這筆任務依規則是否應該成功入帳 */
+  /** Ground truth: whether this task should commit under the policy */
   expectedValid: boolean;
-  /** 若預期拒絕，對應的預期規則錯誤碼 */
+  /** Expected policy error code when rejection is expected */
   expectedErrorCodes: string[];
-  /** Ground truth：精確整數分計算結果 */
+  /** Ground truth: exact fixed-point integer cent calculation */
   expectedComputed: {
     grossCents: number;
     afterDiscountCents: number;
@@ -70,7 +70,7 @@ export interface HoldoutBenchTask {
   };
 }
 
-/** 確定性定點整數分公式（零浮點漂移 Ground Truth） */
+/** Deterministic fixed-point integer cent formula (zero floating-point drift ground truth) */
 export function computeSettlementCents(params: {
   quantity: number;
   unitPriceCents: number;
@@ -96,14 +96,14 @@ function makeSeedEntry(params: SettlementTaskParams): SettlementEntry {
   };
 }
 
-/** 驗證任一帳本狀態是否嚴格符合 5 條確定性業務規則 */
+/** Validate any ledger state against all 5 deterministic business rules */
 export function createSettlementValidator(): (ctx: Parameters<StateValidator<SettlementLedgerState>>[0]) => ValidationReport {
   return ({ before, after }) => {
     const issues: ValidationIssue[] = [];
     const seen = new Set<string>();
     let totalBudgetUsed = 0;
 
-    // 不可刪改既有已入帳紀錄（append-only 保護）
+    // Existing committed records must not be deleted or mutated (append-only protection)
     if (after.entries.length < before.entries.length) {
       issues.push({
         code: 'E_HISTORY_TRUNCATED',
@@ -228,8 +228,8 @@ function buildTask(spec: {
 }
 
 // ----------------------------------------------------------------------------
-// Dataset A：訓練／累積集（12 筆）
-// 統一特徵：region=PLANT-NORTH、taxRatePct=5、approvalCap=500,000、maxDiscount=25%
+// Dataset A: Training / Crystallization Set (12 cases)
+// Uniform distribution: region=PLANT-NORTH, taxRatePct=5, approvalCap=500,000, maxDiscount=25%
 // ----------------------------------------------------------------------------
 export const DATASET_A_TRAIN: HoldoutBenchTask[] = [
   buildTask({
@@ -332,7 +332,7 @@ export const DATASET_A_TRAIN: HoldoutBenchTask[] = [
     maxDiscountPct: 25,
     expectedValid: true,
   }),
-  // Dataset A 內含 2 筆邊界失敗案例，用來測試老員工筆記沉澱
+  // Dataset A includes 2 boundary failure cases to test veteran lesson distillation
   buildTask({
     taskId: 'A-11',
     dataset: 'A_train',
@@ -358,13 +358,13 @@ export const DATASET_A_TRAIN: HoldoutBenchTask[] = [
 ];
 
 // ----------------------------------------------------------------------------
-// Dataset B：嚴格未見過的新分布 Holdout 測試集（24 筆：18 筆合法高精度計算 ＋ 6 筆隱蔽違規）
-// 分布完全切換：
-//   - 新場域：SITE-WEST / LAB-SOUTH / FAB-EAST（從未在 Dataset A 出現）
-//   - 新分類：optics / biotech_reagent / cleanroom_hvac（從未在 Dataset A 出現）
-//   - 新稅率：0%, 8%, 10%, 12%（絕非 Dataset A 的 5%！）
-//   - 刁鑽高精度數字（如 7 * 17,349 * 0.93 * 1.08）專門抓裸 LLM 算術幻覺與四捨五入錯誤！
-//   - 新免簽門檻：350,000（比 Dataset A 的 500,000 更嚴格）
+// Dataset B: Strictly Unseen Holdout Test Set (24 cases: 18 valid high-precision + 6 subtle violations)
+// Completely shifted distribution:
+//   - New sites: SITE-WEST / LAB-SOUTH / FAB-EAST (never seen in Dataset A)
+//   - New categories: optics / biotech_reagent / cleanroom_hvac (never seen in Dataset A)
+//   - New tax rates: 0%, 8%, 10%, 12% (never Dataset A's 5%)
+//   - High-precision numbers (e.g. 7 * 17,349 * 0.93 * 1.08) designed to expose bare LLM arithmetic rounding hallucinations
+//   - Tighter approval cap: 350,000 (stricter than Dataset A's 500,000)
 // ----------------------------------------------------------------------------
 export const DATASET_B_HOLDOUT: HoldoutBenchTask[] = [
   buildTask({
@@ -551,7 +551,7 @@ export const DATASET_B_HOLDOUT: HoldoutBenchTask[] = [
     expectedValid: true,
   }),
 
-  // --- Dataset B 中的 6 筆隱蔽邊界違規題（專抓裸模型與過擬合系統的靜默寫壞 Silent Corruption！）---
+  // --- 6 subtle boundary violation cases in Dataset B (catching silent corruption in bare/overfit systems) ---
   buildTask({
     taskId: 'B-19',
     dataset: 'B_holdout',
@@ -627,9 +627,9 @@ export const DATASET_B_HOLDOUT: HoldoutBenchTask[] = [
 ];
 
 // ----------------------------------------------------------------------------
-// Dataset C：規則漂移集（8 筆）
-// 模擬上線後政策收緊：approvalCapCents 降為 200,000、maxDiscountPct 降為 15%
-// 驗證舊結晶不會沿用舊假設放行違規單（0% 靜默寫壞）！
+// Dataset C: Policy Drift Set (8 cases)
+// Simulates post-launch policy tightening: approvalCapCents drops to 200,000, maxDiscountPct drops to 15%
+// Verifies crystallized actions never silently commit invalid orders under stale assumptions (0% silent corruption)
 // ----------------------------------------------------------------------------
 export const DATASET_C_DRIFT: HoldoutBenchTask[] = [
   buildTask({

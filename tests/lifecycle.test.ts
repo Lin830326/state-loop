@@ -5,7 +5,7 @@ import {
   step_run_lifecycle,
 } from '../generated/run_lifecycle.ts';
 
-test('run_lifecycle：完整合法路徑 queued -> running -> validated -> staged_draft -> committed -> rolled_back', () => {
+test('run_lifecycle: full valid path queued -> running -> validated -> staged_draft -> committed -> rolled_back', () => {
   let ctx = create_run_lifecycle();
   assert.equal(ctx.state, 'queued');
 
@@ -63,7 +63,7 @@ test('run_lifecycle：完整合法路徑 queued -> running -> validated -> stage
   assert.deepEqual(s5.effects, ['rollback_state']);
 });
 
-test('run_lifecycle：禁止跳過驗證或 Draft 直接 Commit', () => {
+test('run_lifecycle: forbids skipping validation or Draft to commit directly', () => {
   const s1 = step_run_lifecycle(create_run_lifecycle(), 'start');
   assert.equal(s1.ok, true);
   if (!s1.ok) return;
@@ -81,7 +81,7 @@ test('run_lifecycle：禁止跳過驗證或 Draft 直接 Commit', () => {
   }
 });
 
-test('run_lifecycle：retry_verify 受 max_loops 5 嚴格限制', () => {
+test('run_lifecycle: retry_verify is strictly bounded by max_loops 5', () => {
   const s1 = step_run_lifecycle(create_run_lifecycle(), 'start');
   assert.equal(s1.ok, true);
   if (!s1.ok) return;
@@ -101,7 +101,7 @@ test('run_lifecycle：retry_verify 受 max_loops 5 嚴格限制', () => {
   }
 });
 
-test('run_lifecycle：commit_policy_rule 攔截無權限、未核准與過期版本，rollback_policy_rule 攔截非法版本', () => {
+test('run_lifecycle: commit_policy_rule blocks unauthorized, unapproved, and stale commits; rollback_policy_rule blocks invalid versions', () => {
   const s1 = step_run_lifecycle(create_run_lifecycle(), 'start');
   assert.equal(s1.ok, true);
   if (!s1.ok) return;

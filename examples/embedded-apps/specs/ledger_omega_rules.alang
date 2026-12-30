@@ -1,14 +1,14 @@
-; 工程估驗請款 Omega 規格（展示 A-Lang Ω v2.2.0 全特性）
-;   - SHA-256 釘選跨檔 DAG import
-;   - 有界向量量詞 vec / forall_vec / exists_vec / vec_map_sum / at 越界證明
-;   - 128-bit scale_mul（銀行家捨入）＋ ensures 尾差精確守恆
-;   - 四腦區結晶記憶 ledger_policy_memory
-;   - 跨系統供應商核價聯邦協定 supplier_settlement_protocol
+; Construction Valuation & Claim Omega Specification (showcasing A-Lang Omega v2.2.0 features)
+;   - SHA-256 pinned cross-file DAG import
+;   - Bounded vector quantifiers: vec / forall_vec / exists_vec / vec_map_sum / out-of-bounds proof for at
+;   - 128-bit scale_mul (banker's rounding) + ensures exact penny conservation
+;   - Four-region crystallized memory: ledger_policy_memory
+;   - Cross-system supplier settlement federation protocol: supplier_settlement_protocol
 (module "ledger_omega_rules")
 
-(import "./shared_accounting_types.alang" (sha256 "4609efa0c4b248e65e4f84663aa40647219e74d1123f3452ae73ea4bd98c2ef3") (as acct))
+(import "./shared_accounting_types.alang" (sha256 "a1cf7bd3d4ce72627f2e975f63f08093c68c7f2b1c304f6adaf325fad3913a13") (as acct))
 
-; 整單估驗明細向量全域檢核（Z3 一次證明跨列加總與索引不越界）
+; Whole-batch claim line vector guard (Z3 proves cross-row sum and index bounds in one shot)
 (rule batch_claims_vector_guard
   (inputs
     (lines (vec acct.ClaimLine 1 8))
@@ -20,7 +20,7 @@
   (require (<= (vec_map_sum lines approved) contract_cap) "batch_exceeds_contract_cap")
   (require (implies (< focus_idx (len lines)) (> (get (at lines focus_idx) approved) 0.00)) "focus_line_must_be_positive"))
 
-; 128-bit 精準保留款計算與尾差零漂移守恆證明（可編譯為 Tier-0 WASM 反射）
+; 128-bit exact retention calculation and zero-drift penny conservation proof (compilable to Tier-0 WASM reflex)
 (transform settle_claim_decimal
   (inputs
     (approved_amount acct.Money))
@@ -33,7 +33,7 @@
   (ensures (= (+ net_payable retention_amount) approved_amount) "penny_conservation_exact")
   (ensures (<= net_payable approved_amount) "net_le_approved"))
 
-; 結晶記憶帳本：鎖定合約上限與保留款底線
+; Crystallized memory ledger: locks contract ceiling and retention floor
 (memory ledger_policy_memory
   (epoch 1)
   (parent_hash "genesis")
@@ -42,13 +42,13 @@
     (line acct.ClaimLine)
     (contract_cap acct.Money))
   (invariant (<= (get line approved) contract_cap) "line_exceeds_contract_cap"
-    (note "單筆估驗核定額絕不可大於合約總上限")
+    (note "A single claim line's approved amount must never exceed the contract ceiling")
     (author "principal:human:finance_director"))
   (invariant (>= (get line retention_bps) 500) "retention_floor_5pct"
-    (note "工程保留款比例不得低於 5%（500 bps）")
+    (note "Construction retention ratio must not fall below 5% (500 bps)")
     (author "principal:human:finance_director")))
 
-; 跨核心供應商請款核價聯邦協定（MPST）
+; Cross-kernel supplier claim settlement federation protocol (MPST)
 (protocol supplier_settlement_protocol
   (roles buyer_kernel supplier_kernel audit_verifier)
   (budget max_rounds 4)

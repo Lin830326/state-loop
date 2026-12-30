@@ -27,7 +27,7 @@ const POLICY_V1 = `(module "apprenticeship_policy_v1")
   (invariant (<= score 100) "E_SCORE_CAP"))
 (rule item_score_rule
   (inputs (score (int 0 1000)))
-  (require (<= score 100) "E_SCORE_CAP" (note "分數不可超過 100")))`;
+  (require (<= score 100) "E_SCORE_CAP" (note "Score must not exceed 100")))`;
 
 const POLICY_V2_TIGHT = `(module "apprenticeship_policy_v2")
 (memory item_score_cap
@@ -38,7 +38,7 @@ const POLICY_V2_TIGHT = `(module "apprenticeship_policy_v2")
   (invariant (<= score 80) "E_SCORE_CAP"))
 (rule item_score_rule
   (inputs (score (int 0 1000)))
-  (require (<= score 80) "E_SCORE_CAP" (note "分數上限收緊至 80")))`;
+  (require (<= score 80) "E_SCORE_CAP" (note "Score cap tightened to 80")))`;
 
 const EDITOR: ActorContext = {
   userId: 'editor-1',
@@ -58,7 +58,7 @@ function makeValidators(pack: AlangRulePack) {
   ];
 }
 
-test('臨摹師承閉環 1：來源白名單 ＋ CaMeL 隔離防注入 ＋ 零記憶外洩 ＋ Holdout → Canary → e-Process 轉正', async () => {
+test('Apprenticeship loop 1: source allowlist + CaMeL anti-injection + zero-memorization + Holdout -> Canary -> e-Process promotion', async () => {
   const pack = await AlangRulePack.compileFromSource('apprenticeship_policy_v1', POLICY_V1);
   const kernel = new StateKernel<CraftState>({
     driver: new InMemoryStateDriver<CraftState>({
@@ -182,7 +182,7 @@ test('臨摹師承閉環 1：來源白名單 ＋ CaMeL 隔離防注入 ＋ 零�
       report.distilledLessons[0].fingerprint,
     ]);
 
-    // Holdout 驗收 → canary_active
+    // Holdout verification -> canary_active
     kernel.registerHoldoutEpoch({
       epochId: 'holdout-appr-1',
       domain: 'apprenticeship-craft',
@@ -206,7 +206,7 @@ test('臨摹師承閉環 1：來源白名單 ＋ CaMeL 隔離防注入 ＋ 零�
     });
     assert.equal(qualified.skill.state, 'canary_active');
 
-    // 連續 12 筆線上成功 → e-Process (1.8^12 > 1000) 自動轉正為 active
+    // 12 consecutive online successes -> e-Process (1.8^12 > 1000) auto-promotes to active
     let promoted = false;
     for (let i = 1; i <= 12; i += 1) {
       const res = await kernel.fulfill({
@@ -228,7 +228,7 @@ test('臨摹師承閉環 1：來源白名單 ＋ CaMeL 隔離防注入 ＋ 零�
         promoted = true;
       }
     }
-    assert.equal(promoted, true, '臨摹技能包應透過 12 筆線上成功樣本經 e-Process 自動轉正為 active');
+    assert.equal(promoted, true, 'apprenticeship skill pack should auto-promote to active via e-Process after 12 online successes');
 
     const ctxAfter = await kernel.getAgentContext(EDITOR, {
       goal: 'craft score update verify',
@@ -243,7 +243,7 @@ test('臨摹師承閉環 1：來源白名單 ＋ CaMeL 隔離防注入 ＋ 零�
   }
 });
 
-test('臨摹師承閉環 2：CUSUM 實戰退化降級 → 消融淘汰自動歸檔無效 apprenticeship 經驗（保留 manual_note）＋ SQLite 持久化', async () => {
+test('Apprenticeship loop 2: CUSUM regression demotion -> ablation retirement auto-archives ineffective apprenticeship lessons (keeping manual_note) + SQLite persistence', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'sl-appr-retire-'));
   const dbPath = join(tmpDir, 'appr.sqlite');
   const pack = await AlangRulePack.compileFromSource('apprenticeship_policy_v1', POLICY_V1);
@@ -269,7 +269,7 @@ test('臨摹師承閉環 2：CUSUM 實戰退化降級 → 消融淘汰自動歸�
     try {
       const manual = kernel.recordLesson({
         actor: EDITOR,
-        guidance: '主管口述紅線：任何外部風格不可覆蓋核心品牌識別',
+        guidance: 'Director spoken redline: no external style may override core brand identity',
         triggerCodes: ['MANUAL_BRAND_GUARD'],
         goalPattern: 'craft score update',
         paramKeys: ['itemId', 'score'],
@@ -333,12 +333,12 @@ test('臨摹師承閉環 2：CUSUM 實戰退化降級 → 消融淘汰自動歸�
         noiseSeed: 7,
       });
 
-      // 快速推進到 active
+      // Fast-forward to active
       for (let i = 0; i < 12; i += 1) {
         kernel.recordSkillOnlineOutcome(skillId, { success: true });
       }
 
-      // 實戰中反覆失敗（違反 Z3 規則 score > 100），觸發 CUSUM 自動降級至 probation
+      // Repeated production failures (violating Z3 score > 100) trigger CUSUM auto-demotion to probation
       let droppedToProbation = false;
       for (let i = 1; i <= 10 && !droppedToProbation; i += 1) {
         const failRes = await kernel.fulfill({
@@ -360,10 +360,10 @@ test('臨摹師承閉環 2：CUSUM 實戰退化降級 → 消融淘汰自動歸�
           droppedToProbation = true;
         }
       }
-      assert.equal(droppedToProbation, true, '反覆失敗應由 CUSUM 自動將臨摹技能包降級至 probation');
+      assert.equal(droppedToProbation, true, 'repeated failures should cause CUSUM to demote apprenticeship skill pack to probation');
       assert.ok(kernel.listProbationAssets(EDITOR.tenantId).skills.some((s) => s.skillId === skillId));
 
-      // 消融重考顯示零／負增益 → 淘汰為 superseded，並自動歸檔其綁定的 apprenticeship 經驗
+      // Ablation re-evaluation shows zero/negative gain -> retire to superseded and auto-archive bound apprenticeship lessons
       const ablation = await kernel.runProbationAblation({
         actor: EDITOR,
         assetKind: 'skill',
@@ -386,7 +386,7 @@ test('臨摹師承閉環 2：CUSUM 實戰退化降級 → 消融淘汰自動歸�
       kernel.close();
     }
 
-    // 冷重啟 SQLite 驗證淘汰狀態與歸檔結果完整持久化
+    // Cold-restart SQLite to verify retirement state and archived lessons persisted cleanly
     const restarted = new StateKernel<CraftState>({
       ...durableState<CraftState>({
         domain: 'apprenticeship-retire',
@@ -415,7 +415,7 @@ test('臨摹師承閉環 2：CUSUM 實戰退化降級 → 消融淘汰自動歸�
   }
 });
 
-test('臨摹師承閉環 3：規則熱升級（evolveRulePacks）自動歸檔舊規格 apprenticeship 經驗並保留 manual_note', async () => {
+test('Apprenticeship loop 3: rule hot-upgrade (evolveRulePacks) auto-archives stale apprenticeship lessons while preserving manual_note', async () => {
   const packV1 = await AlangRulePack.compileFromSource('apprenticeship_policy_v1', POLICY_V1);
   const packV2 = await AlangRulePack.compileFromSource('apprenticeship_policy_v2', POLICY_V2_TIGHT);
   const kernel = new StateKernel<CraftState>({
@@ -431,7 +431,7 @@ test('臨摹師承閉環 3：規則熱升級（evolveRulePacks）自動歸檔舊
   try {
     const manual = kernel.recordLesson({
       actor: EDITOR,
-      guidance: '跨版本保留之人工架構備忘',
+      guidance: 'Manual architecture note preserved across versions',
       triggerCodes: ['MANUAL_ARCH'],
     });
     const learned = await kernel.learnFromExemplars({

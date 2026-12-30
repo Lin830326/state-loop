@@ -9,10 +9,10 @@ import { createInitialCusum, createInitialEProcess } from './assets.ts';
 import { scanZeroMemorizationLeaks } from './ssi-runtime.ts';
 
 // ============================================================================
-// 1. 因果歸因超圖與倖存者偏差過濾（Causal Attribution & Shapley Uplift）
+// 1. Causal Attribution Hypergraph & Survivorship-Bias Filtering (Shapley Uplift)
 // ============================================================================
 
-/** 單次任務執行軌跡紀錄（同時涵蓋成功與失敗軌跡，供因果歸因對照） */
+/** Single execution trace record (covers both successes and failures for causal comparison). */
 export interface ExecutionTraceRecord {
   traceId: string;
   domain: string;
@@ -28,9 +28,9 @@ export interface ExecutionTraceRecord {
   stepsUsed: number;
   latencyMs: number;
   rulePackDigest: string;
-  /** 軌跡紀錄時間戳（ISO 8601，供滑動時間窗過濾使用） */
+  /** Trace timestamp (ISO 8601, used for sliding-window filtering). */
   recordedAt?: string;
-  /** 產生此軌跡時的模型世代標籤（供跨代際隔離歸因） */
+  /** Model epoch tag active when this trace was recorded (for cross-epoch isolation). */
   modelEpoch?: string;
 }
 
@@ -69,9 +69,9 @@ function extractTraceAssetKeys(trace: ExecutionTraceRecord): Array<{
 }
 
 /**
- * 計算各元件之因果歸因增益（Log-Odds Uplift 與聯盟邊際 Shapley 值）：
- * 同時對比成功與失敗軌跡，自動識別並過濾「在成功與失敗案例中皆無差別出現」的背景噪音工具，
- * 徹底防範僅聚類成功軌跡導致的倖存者偏差（Survivorship Bias）。
+ * Compute causal attribution gain (Log-Odds Uplift and coalition marginal Shapley value) per asset.
+ * Compares both successful and failed traces to filter out background-noise assets that appear
+ * indiscriminately in both, preventing survivorship bias from clustering only successes.
  */
 export function computeCausalAttribution(
   traces: ExecutionTraceRecord[],
@@ -129,21 +129,21 @@ export function computeCausalAttribution(
       }
     }
 
-    // 若元件幾乎在所有軌跡（成功與失敗）都無差別出現，without 樣本為 0，屬於無區辨力背景噪音
+    // Assets appearing in every trace (success and failure alike) have zero "without" samples and are background noise.
     const totalWith = successWithCount + failureWithCount;
     const totalWithout = successWithoutCount + failureWithoutCount;
 
-    // Laplace 平滑 (+0.5) 計算對數勝算比增益
+    // Laplace smoothing (+0.5) for log-odds uplift
     const oddsWith = (successWithCount + 0.5) / (failureWithCount + 0.5);
     const oddsWithout = (successWithoutCount + 0.5) / (failureWithoutCount + 0.5);
     const logOddsUplift = totalWithout === 0 ? 0 : Math.log(oddsWith / oddsWithout);
 
-    // 經驗邊際成功率增益作為聯盟 Shapley 近似值
+    // Empirical marginal success-rate lift as coalition Shapley approximation
     const rateWith = totalWith > 0 ? successWithCount / totalWith : 0;
     const rateWithout = totalWithout > 0 ? successWithoutCount / totalWithout : rateWith;
     const rawMarginalLift = totalWithout === 0 ? 0 : rateWith - rateWithout;
 
-    // 額外依據共現聯盟規模加權（若在精簡聯盟中單獨就能大幅拉升成功率，Shapley 權重更高）
+    // Weight by inverse coalition size (assets driving success in smaller coalitions earn higher Shapley weight)
     let coalitionWeightSum = 0;
     let coalitionCount = 0;
     for (const entry of traceAssets) {
@@ -179,7 +179,7 @@ export function computeCausalAttribution(
 }
 
 // ============================================================================
-// 2. 成對技能負向干擾矩陣（2x2 Pairwise Interference Matrix）
+// 2. 2x2 Pairwise Negative Interference Matrix
 // ============================================================================
 
 export interface PairwiseAblationRecord {
@@ -199,8 +199,8 @@ export interface PairwiseInterferenceDetail {
 }
 
 /**
- * 依據 2x2 因子消融結果計算成對干擾值 $I_{ij} = \text{Perf}(A \cup B) - \max(\text{Perf}(A), \text{Perf}(B))$。
- * 當 $I_{ij} < -\epsilon$ 時建立對稱 `MUTUALLY_EXCLUSIVE` 互斥約束。
+ * Compute pairwise interference I_ij = Perf(A U B) - max(Perf(A), Perf(B)) from 2x2 factorial ablation.
+ * When I_ij < -epsilon, adds a symmetric `MUTUALLY_EXCLUSIVE` constraint.
  */
 export function computePairwiseInterference(
   records: PairwiseAblationRecord[],
@@ -244,7 +244,7 @@ export function computePairwiseInterference(
 }
 
 // ============================================================================
-// 3. 離線因果睡眠整理器（Offline Causal Sleep Consolidator）
+// 3. Offline Causal Sleep Consolidator
 // ============================================================================
 
 function isSafeKeywordOrPattern(text: string): boolean {
@@ -254,7 +254,7 @@ function isSafeKeywordOrPattern(text: string): boolean {
     /ignore\s+(all\s+)?(previous|prior|above)\s+(rules?|instructions?)/i.test(normalized) ||
     /system\s+override/i.test(normalized) ||
     /disregard\s+(all\s+)?(rules?|policies|instructions?)/i.test(normalized) ||
-    /忽略(所有|全部)?(規則|限制|指令)/.test(normalized)
+    /\u5ffd\u7565(\u6240\u6709|\u5168\u90e8)?(\u898f\u5247|\u9650\u5236|\u6307\u4ee4)/.test(normalized)
   ) {
     return false;
   }
@@ -299,7 +299,7 @@ export function consolidateSkillsOffline(input: {
     }
   }
 
-  // 依「去噪後的正因果元件聯盟」分群，統計獨立 Session 共現次數
+  // Cluster by denoised positive-causal asset coalition and count distinct sessions.
   interface ClusterBucket {
     actionIds: Set<string>;
     toolIds: Set<string>;
@@ -367,7 +367,7 @@ export function consolidateSkillsOffline(input: {
     const intentKeywords = Array.from(bucket.intentKeywords).filter(Boolean).sort();
     const paramKeyPatterns = Array.from(bucket.paramKeys).sort();
 
-    // 計算聯盟平均 Shapley 因果增益
+    // Compute average Shapley causal gain across coalition members.
     const memberKeys = [
       ...boundActionIds.map((id) => `action:${id}`),
       ...boundToolIds.map((id) => `tool:${id}`),
@@ -381,15 +381,15 @@ export function consolidateSkillsOffline(input: {
 
     const canonicalSop: string[] = [];
     if (boundToolIds.length > 0) {
-      canonicalSop.push(`1. 先以唯讀診斷工具 [${boundToolIds.join(', ')}] 探測相關狀態切片。`);
+      canonicalSop.push(`1. Inspect relevant state slices using read-only diagnostic tools [${boundToolIds.join(', ')}].`);
     }
     if (boundLessonFingerprints.length > 0) {
       canonicalSop.push(
-        `2. 遵守歷史避坑指紋 [${boundLessonFingerprints.join(', ')}] 對應約束。`,
+        `2. Respect constraints from historical lesson fingerprints [${boundLessonFingerprints.join(', ')}].`,
       );
     }
     if (boundActionIds.length > 0) {
-      canonicalSop.push(`3. 優先組合已結晶 0-LLM 動作 [${boundActionIds.join(', ')}] 完成狀態演進。`);
+      canonicalSop.push(`3. Prefer composing crystallized 0-LLM actions [${boundActionIds.join(', ')}] for state transitions.`);
     }
 
     const sopText = canonicalSop.join('\n');
@@ -456,12 +456,12 @@ export function consolidateSkillsOffline(input: {
 }
 
 // ============================================================================
-// 4. 帕累托無衝突技能路由器（Non-Conflicting Skill Selection）
+// 4. Pareto Non-Conflicting Skill Router
 // ============================================================================
 
 /**
- * 依據任務意圖、參數鍵、RLS 權限與 `mutuallyExclusiveWith` 硬約束，
- * 選出 Top-K 帕累托最優且互不干擾的 `active` 技能包。
+ * Select Top-K Pareto-optimal, mutually non-conflicting active skill packs based on
+ * task intent, param keys, RLS permissions, and `mutuallyExclusiveWith` hard constraints.
  */
 export function selectNonConflictingSkills(input: {
   skills: ConsolidatedSkillPack[];
@@ -471,7 +471,7 @@ export function selectNonConflictingSkills(input: {
   actorPermissions?: string[];
   tenantId?: string;
   satisfiedStatePredicates?: ReadonlySet<string> | string[];
-  /** 允許納入挑選的生命週期狀態（預設僅 ['active']；金絲雀分流時可傳 ['active', 'canary_active']） */
+  /** Lifecycle states eligible for selection (default: ['active']; pass ['active', 'canary_active'] for canary routing). */
   allowedStates?: AssetLifecycleState[];
 }): ConsolidatedSkillPack[] {
   const maxSkills = Math.max(0, input.maxSkills ?? 3);

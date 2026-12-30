@@ -24,7 +24,7 @@ export interface AlangDiagnostic {
   counterexample?: unknown;
 }
 
-/** A-Lang 規格未通過 Z3 或 Farkas 證明驗證時拋出的結構化錯誤 */
+/** Structured error thrown when an A-Lang spec fails Z3 or Farkas proof verification */
 export class AlangVerificationError extends Error {
   readonly code = 'ALANG_VERIFICATION_FAILED';
   readonly diagnostics: AlangDiagnostic[];
@@ -33,31 +33,31 @@ export class AlangVerificationError extends Error {
     const summary =
       diagnostics.length > 0
         ? diagnostics.map((d) => `${d.code ?? 'ERR'}: ${d.message ?? ''}`).join('; ')
-        : rawOutput ?? '未知編譯錯誤';
-    super(`A-Lang 規格 "${fileOrName}" 驗證失敗：${summary}`);
+        : rawOutput ?? 'Unknown compilation error';
+    super(`A-Lang spec "${fileOrName}" verification failed: ${summary}`);
     this.name = 'AlangVerificationError';
     this.diagnostics = diagnostics;
   }
 }
 
 export interface CompileAlangOptions {
-  /** 自訂 alang 執行檔名稱或路徑，預設為 PATH 中的 "alang" */
+  /** Custom alang binary name or path (defaults to "alang" on PATH) */
   alangBinary?: string;
-  /** 指定產出檔案目錄（若省略則自動使用系統暫存目錄） */
+  /** Output directory for compiled files (defaults to a system temp directory) */
   outDir?: string;
-  /** 顯式指定規格包名稱（未設時 compileFromFile 會優先採用檔案內之 (module "...") 名稱，其次才退回檔名） */
+  /** Explicit rule pack name (when omitted, compileFromFile prefers the (module "...") name in the file, falling back to filename) */
   name?: string;
-  /** 供 compileFromSource 解析相對路徑 (import "...") 的基準目錄 */
+  /** Base directory for resolving relative (import "...") paths in compileFromSource */
   baseDir?: string;
-  /** 模擬或強制測試 Z3 不可用情境（供 loadWithFarkasFallback 容災驗證） */
+  /** Simulate Z3 unavailability (for loadWithFarkasFallback failover tests) */
   simulateZ3Unavailable?: boolean;
-  /** loadWithFarkasFallback 釘選的可信 ProofCertificate 簽章公鑰清單（64-hex）；未提供時改讀環境變數 SL_ALANG_TRUSTED_CERT_PUBKEYS */
+  /** Pinned trusted ProofCertificate signing public keys (64-hex) for loadWithFarkasFallback; falls back to env SL_ALANG_TRUSTED_CERT_PUBKEYS */
   trustedPublicKeys?: string[];
-  /** 是否強制 ProofCertificate 必須攜帶 Ed25519 簽章（loadWithFarkasFallback 預設為 true） */
+  /** Whether to require an Ed25519 signature on ProofCertificates (defaults to true in loadWithFarkasFallback) */
   requireSignature?: boolean;
 }
 
-/** 可攜式零 Z3 信任證明憑證（對齊 A-Lang Ω proof_cert.go） */
+/** Portable zero-Z3 trust proof certificate (aligned with A-Lang Omega proof_cert.go) */
 export interface AlangProofCertificate {
   version: string;
   module_hash: string;
@@ -132,9 +132,9 @@ export interface AlangFlowEdgeSpec {
   passes: string[];
 }
 
-/** flow 閘門的主體檢查；只能由可信宿主填入，不可取自 agent 提供的參數 */
+/** Principal check for flow gates; must be populated by a trusted host, never taken from agent-supplied params */
 export interface AlangFlowStepOptions {
-  /** 目前操作主體類別（未提供時視為 agent） */
+  /** Current actor principal kind (defaults to agent when omitted) */
   principal?: string;
   authorizeGate?: (gate: string, requiredPrincipal: string) => boolean;
 }
@@ -156,7 +156,7 @@ interface CliExecResult {
   stderr: string;
 }
 
-/** 支援的最低 alang 版本（全專案唯一定義處） */
+/** Minimum supported alang version (single source of truth across the repository) */
 export const MIN_ALANG_VERSION = '2.4.1';
 
 export class AlangVersionError extends Error {
@@ -164,8 +164,8 @@ export class AlangVersionError extends Error {
 
   constructor(alangBin: string, reported: string) {
     super(
-      `E_ALANG_VERSION_UNSUPPORTED: State-Loop 需要 alang >= ${MIN_ALANG_VERSION}，` +
-        `但 "${alangBin} --version" 回報 "${reported}"。請升級 alang，或以 alangBinary 指定新版執行檔。`,
+      `E_ALANG_VERSION_UNSUPPORTED: State-Loop requires alang >= ${MIN_ALANG_VERSION}, ` +
+        `but "${alangBin} --version" reported "${reported}". Upgrade alang or set alangBinary to a newer executable.`,
     );
     this.name = 'AlangVersionError';
   }
@@ -173,7 +173,7 @@ export class AlangVersionError extends Error {
 
 const checkedAlangBinaries = new Map<string, Promise<void>>();
 
-/** 每個執行檔只查一次版本；失敗不快取，升級後可直接重試 */
+/** Check each binary's version once; failures are not cached so upgrading allows immediate retry */
 export function assertAlangVersion(alangBin: string): Promise<void> {
   let pending = checkedAlangBinaries.get(alangBin);
   if (!pending) {
@@ -216,11 +216,11 @@ function runAlangBinary(alangBin: string, args: string[]): Promise<CliExecResult
   });
 }
 
-// ---------- 輕量 S-Expression 解析器（萃取頂層單元與 Flow 閘門主體映射） ----------
+// ---------- Lightweight S-Expression parser (extracts top-level units and flow gate principal maps) ----------
 
 type SExprNode = string | SExprNode[];
 
-/** 剝除 Windows PowerShell UTF-8 檔案常見之前置 BOM（對齊 alang 2.2.1 parser.go 補丁） */
+/** Strip leading UTF-8 BOM commonly added by Windows PowerShell (aligned with alang 2.2.1 parser.go) */
 function stripUtf8Bom(text: string): string {
   return text.startsWith('\uFEFF') ? text.slice(1) : text;
 }
@@ -313,10 +313,10 @@ function serializeSExprNode(node: SExprNode): string {
 }
 
 /**
- * 萃取 `(world ...)` 內的安全紅線契約子句：
- * 剝除純敘事進度（`epoch`、`parent_hash`（舊寫法 `parent`）、`thread`，以及 `handoff` 內的 `target`/`goal`/`must_advance`），
- * 完整保留 `entity`、`fact`、`lens`、`forbid`、`forbid_leak`、`must_keep` 等安全紅線，
- * 讓正常推進章節/伏筆不誤觸 probation，同時刪改視角盲區或禁令仍會改變契約雜湊。
+ * Extracts safety redline contract clauses from `(world ...)`:
+ * strips pure narrative progress (`epoch`, `parent_hash` / legacy `parent`, `thread`, and `handoff` `target`/`goal`/`must_advance`),
+ * while preserving `entity`, `fact`, `lens`, `forbid`, `forbid_leak`, and `must_keep` so advancing chapters/threads
+ * does not trigger spurious probation, whereas editing blind spots or forbids changes the contract digest.
  */
 function sanitizeWorldFormForContractDigest(worldForm: SExprNode[]): SExprNode[] | null {
   const kept: SExprNode[] = [worldForm[0], worldForm[1]];
@@ -343,8 +343,8 @@ function sanitizeWorldFormForContractDigest(worldForm: SExprNode[]): SExprNode[]
 }
 
 /**
- * 分層雜湊正規化：剝除 `(module ...)` 標頭與 `(world ...)` 中的純敘事進度子句，
- * 保留所有數值規則／記憶與 `world` 內的安全紅線（`lens`、`forbid`、`forbid_leak`、`must_keep` 等）。
+ * Layered digest normalization: strips `(module ...)` header and pure narrative clauses in `(world ...)`,
+ * retaining all numeric rules/memories and world safety redlines (`lens`, `forbid`, `forbid_leak`, `must_keep`, etc.).
  */
 export function extractContractSourceWithoutWorld(source: string): string {
   const forms = parseSExpressions(source);
@@ -389,7 +389,7 @@ function assertSafeAlangSourceBeforeBuild(name: string, source: string): void {
       {
         code: 'E_BAD_IDENTIFIER',
         unit: 'module',
-        message: 'module 名稱包含非法換行或控制字元，拒絕編譯載入',
+        message: 'Module name contains illegal newline or control characters; refusing to compile',
       },
     ]);
   }
@@ -401,7 +401,7 @@ function assertSafeEmittedTypeScriptBeforeImport(name: string, outPath: string, 
   const rel = relative(resolvedWork, resolvedOut);
   if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new AlangVerificationError(name, [
-      { code: 'E_UNSAFE_EMIT_PATH', message: `產出路徑 ${resolvedOut} 超出安全暫存目錄` },
+      { code: 'E_UNSAFE_EMIT_PATH', message: `Emitted path ${resolvedOut} escapes the safe temp directory` },
     ]);
   }
   const lines = tsCode.split(/\r?\n/);
@@ -419,25 +419,25 @@ function assertSafeEmittedTypeScriptBeforeImport(name: string, outPath: string, 
     throw new AlangVerificationError(name, [
       {
         code: 'E_UNSAFE_EMITTED_HEADER',
-        message: '編譯產出檔頭出現未預期之非註解語句，拒絕於主程序匯入執行',
+        message: 'Unexpected non-comment statement in emitted file header; refusing to import in main process',
       },
     ]);
   }
 }
 
 /**
- * 載入當下的規格內容：主檔加上所有匯入檔（鍵為絕對路徑）。
- * 之後的比對、提交與子指令一律用這一份，磁碟上的檔案事後被改也不影響。
+ * Snapshot of loaded spec contents: main file plus all imported files (keyed by absolute path).
+ * All subsequent comparisons, commits, and subcommands use this snapshot so later disk edits have no effect.
  */
 interface SpecSnapshot {
   mainPath: string;
   files: Map<string, Buffer>;
 }
 
-/** 可存檔的規格內容：主檔與所有匯入檔，路徑相對於呼叫端指定的目錄，一律用 `/` */
+/** Serializable spec content: main file and all imports, paths relative to caller's baseDir using `/` */
 export interface AlangSpecContent {
   main: string;
-  /** 不是 UTF-8 的檔案（例如 `.albc`）改存 base64 */
+  /** Non-UTF-8 files (e.g. `.albc`) are stored as base64 */
   files: Array<{ path: string; text: string } | { path: string; base64: string }>;
 }
 
@@ -466,7 +466,7 @@ function fromSpecContent(content: AlangSpecContent, baseDir: string): SpecSnapsh
   };
 }
 
-/** 匯入指向的絕對路徑；A-Lang 禁止的寫法（絕對路徑、磁碟機、UNC）回 undefined */
+/** Resolves an import's absolute path; returns undefined for paths forbidden by A-Lang (absolute, drive letter, UNC) */
 function resolveImportPath(fromFile: string, quotedPath: SExprNode): string | undefined {
   const target = unquoteAtom(quotedPath);
   if (!target || isAbsolute(target) || /^[\\/]|^[a-zA-Z]:|\0/.test(target)) return undefined;
@@ -477,7 +477,7 @@ function parseSpecBytes(bytes: Buffer): SExprNode[] {
   return parseSExpressions(stripUtf8Bom(bytes.toString('utf8')));
 }
 
-/** `.alang` 的 `(import "…")` 與 `.alir` 的 `IMPORT "…"` 都算 */
+/** Handles both `.alang` `(import "...")` and `.alir` `IMPORT "..."` */
 function listImportPaths(file: string, bytes: Buffer): string[] {
   const quoted: SExprNode[] = [...bytes.toString('utf8').matchAll(/^[ \t]*IMPORT[ \t]+("(?:[^"\\\r\n]|\\.)*")/gm)].map(
     (m) => m[1],
@@ -490,11 +490,11 @@ function listImportPaths(file: string, bytes: Buffer): string[] {
 
 async function readSpecSnapshot(mainPath: string): Promise<SpecSnapshot> {
   const files = new Map<string, Buffer>([[mainPath, await readFile(mainPath)]]);
-  // Map 走訪時會接著走到新加入的項目，所以匯入檔的匯入也會讀到
+  // Iterating a Map visits newly appended entries, so transitive imports are loaded automatically
   for (const [file, bytes] of files) {
     for (const target of listImportPaths(file, bytes)) {
       if (files.has(target)) continue;
-      // 讀不到就略過：路徑是否合法、檔案是否存在由 alang build 判定
+      // Skip unreadable files; path validity and existence are enforced by alang build
       const content = await readFile(target).catch(() => undefined);
       if (content) files.set(target, content);
     }
@@ -502,7 +502,7 @@ async function readSpecSnapshot(mainPath: string): Promise<SpecSnapshot> {
   return { mainPath, files };
 }
 
-/** 規格內容的指紋：與主檔放在哪個目錄、叫什麼名字無關 */
+/** Content digest independent of the main file's directory or filename */
 function specSnapshotDigest(snapshot: SpecSnapshot): string {
   const base = dirname(snapshot.mainPath);
   const hash = createHash('sha256');
@@ -513,7 +513,7 @@ function specSnapshotDigest(snapshot: SpecSnapshot): string {
   return hash.digest('hex');
 }
 
-/** 把快照寫進暫存目錄（保留相對位置）供 alang 子指令讀取，用完即刪 */
+/** Materializes a snapshot into a temporary directory (preserving relative paths) for alang subcommands, cleaning up afterwards */
 async function withSnapshotOnDisk<T>(
   snapshot: SpecSnapshot,
   fn: (specPath: string) => Promise<T>,
@@ -523,7 +523,7 @@ async function withSnapshotOnDisk<T>(
   while (paths.some((file) => /^\.\.([\\/]|$)/.test(relative(root, file)))) root = dirname(root);
   const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-spec-'));
   try {
-    // alang 以此標記認定專案根目錄，匯入 "../" 才找得到同一份快照裡的檔案
+    // Marker file so alang recognizes the project root and resolves "../" imports within this snapshot
     await writeFile(join(tempDir, 'alang.root'), '');
     for (const [file, bytes] of snapshot.files) {
       const target = join(tempDir, relative(root, file));
@@ -536,12 +536,12 @@ async function withSnapshotOnDisk<T>(
   }
 }
 
-/** 單元名稱在編譯產物裡的寫法：命名空間 `shared.cap_guard` → `shared__cap_guard` */
+/** Emitted unit identifier format: namespaced `shared.cap_guard` -> `shared__cap_guard` */
 function toEmittedUnitName(unitName: string): string {
   return unitName.replaceAll('.', '__');
 }
 
-/** 取出 `(import "./x.alang" ... (as shared))` 的命名空間；沒有就回 undefined */
+/** Extracts the namespace from `(import "./x.alang" ... (as shared))`, or undefined if none */
 function importNamespace(form: SExprNode[]): string | undefined {
   const clause = form.find((c): c is SExprNode[] => Array.isArray(c) && c[0] === 'as');
   return typeof clause?.[1] === 'string' ? clause[1] : undefined;
@@ -551,7 +551,7 @@ function mapAtoms(node: SExprNode, fn: (atom: string) => string): SExprNode {
   return typeof node === 'string' ? fn(node) : node.map((child) => mapAtoms(child, fn));
 }
 
-/** 被匯入檔的型別與單元改掛到命名空間底下：`Quota` → `shared__Quota` */
+/** Qualifies imported types and units under their namespace: `Quota` -> `shared__Quota` */
 function qualifyForms(forms: SExprNode[], namespace: string): SExprNode[] {
   const typeNames = new Set(
     forms.filter((f) => Array.isArray(f) && f[0] === 'type').map((f) => f[1] as string),
@@ -584,7 +584,7 @@ function expandImportForms(
       const target = resolveImportPath(file, form[1]);
       const namespace = importNamespace(form);
       if (namespace) namespaces.add(namespace);
-      // 同一檔可掛在不同命名空間下各展開一次，但不可繞回自己的上層
+      // The same file may be expanded under distinct namespaces, but must not cycle back to an ancestor
       const seen = namespace ? new Set(ancestors) : visited;
       const visitKey = process.platform === 'win32' ? target?.toLowerCase() : target;
       if (!target || !visitKey || seen.has(visitKey)) continue;
@@ -625,7 +625,7 @@ function mergeCatalogs(base: AlangUnitCatalog, extra?: Partial<AlangUnitCatalog>
   };
 }
 
-/** 將指定 `(rule <unit> ...)` 與同模組 `(type ...)` 投影為等價 `(memory ...)` 以供 Z3 四態反放寬證明 */
+/** Projects a `(rule <unit> ...)` and module `(type ...)` forms into an equivalent `(memory ...)` for Z3 4-state anti-relaxation proof */
 function projectRuleAsMemorySource(
   source: string,
   ruleName: string,
@@ -751,7 +751,7 @@ function extractSpecMetadata(source: string): {
   return { catalog, flowGatePrincipals, flowEdges };
 }
 
-/** 新版規格：規則包用它載入當下的內容，純文字則寫成暫存檔 */
+/** Next spec helper: uses the pack's loaded snapshot if an AlangRulePack, or writes raw source to a temp file */
 async function withNextSpec<T>(
   next: AlangRulePack | string,
   fn: (specPath: string) => Promise<T>,
@@ -762,12 +762,12 @@ async function withNextSpec<T>(
 }
 
 /**
- * A-Lang Ω v2.2.0 一等公民規則與認知記憶掛載器（AlangRulePack）。
- * 完整支援：
- *   - `rule` / `memory` / `transform` / `flow` / `protocol` / `world` 與跨檔 SHA-256 釘選 `(import ...)`
- *   - Z3 `--strict` 證明與 Level-2 零 Z3 信任 Farkas 證明憑證容災降級載入
- *   - 4 態結晶記憶演化（`evolveMemory`）、半格合併（`mergeMemory`）、E-Graph 壓縮合成（`synthesizeMemory`）
- *   - Tier-0 二進位編譯（`.wasm` / `.albc`）、受約束解碼文法匯出（GBNF / Lark / JSON Schema）與原生 VM 執行
+ * First-class A-Lang Omega rule and crystallized memory loader (AlangRulePack).
+ * Supports:
+ *   - `rule` / `memory` / `transform` / `flow` / `protocol` / `world` and cross-file SHA-256-pinned `(import ...)`
+ *   - Z3 `--strict` verification and Level-2 zero-Z3 Farkas proof-certificate failover loading
+ *   - 4-state memory evolution (`evolveMemory`), meet-semilattice merge (`mergeMemory`), and E-Graph synthesis (`synthesizeMemory`)
+ *   - Tier-0 binary compilation (`.wasm` / `.albc`), constrained decoding grammar export (GBNF / Lark / JSON Schema), and native VM execution
  */
 export class AlangRulePack {
   readonly name: string;
@@ -814,7 +814,7 @@ export class AlangRulePack {
     this.flowEdges = meta.flowEdges;
   }
 
-  /** 從磁碟 `.alang` / `.alir` / `.albc` 規格檔案驗證、編譯並載入 */
+  /** Verify, compile, and load an `.alang` / `.alir` / `.albc` spec file from disk */
   static async compileFromFile(
     alFilePath: string,
     options?: CompileAlangOptions,
@@ -829,7 +829,7 @@ export class AlangRulePack {
     return AlangRulePack.compileInternal(name, absPath, source, options, false, true);
   }
 
-  /** 從純文字 `.alang` 規格字串驗證、編譯並載入（支援透過 options.baseDir 解析相對 import） */
+  /** Verify, compile, and load from raw `.alang` source text (supports relative imports via options.baseDir) */
   static async compileFromSource(
     name: string,
     rawSource: string,
@@ -871,12 +871,12 @@ export class AlangRulePack {
     );
   }
 
-  /** 讀出規格檔與所有匯入檔目前的內容，不編譯 */
+  /** Read the current content of a spec file and all its imports without compiling */
   static async readSpecContent(specPath: string, baseDir: string): Promise<AlangSpecContent> {
     return toSpecContent(await readSpecSnapshot(resolve(specPath)), resolve(baseDir));
   }
 
-  /** 從存下來的規格內容驗證、編譯並載入；不讀磁碟上的原檔 */
+  /** Verify, compile, and load from saved spec content without reading original files on disk */
   static async compileFromContent(
     name: string,
     content: AlangSpecContent,
@@ -884,17 +884,17 @@ export class AlangRulePack {
   ): Promise<AlangRulePack> {
     const snapshot = fromSpecContent(content, resolve(options.baseDir));
     const main = snapshot.files.get(snapshot.mainPath);
-    if (!main) throw new Error(`規格內容缺少主檔 "${content.main}"`);
+    if (!main) throw new Error(`Spec content is missing main file "${content.main}"`);
     return withSnapshotOnDisk(snapshot, (specPath) =>
       AlangRulePack.compileInternal(name, specPath, stripUtf8Bom(main.toString('utf8')), options, false, true, snapshot),
     );
   }
 
   /**
-   * Level-2 零 Z3 信任容災降級載入器（Farkas Proof-Carrying Code Fallback）：
-   *   1. 優先嘗試標準 `alang build --z3 --strict`
-   *   2. 若 Z3 不可用（或 `simulateZ3Unavailable: true`），立刻切換至零 Z3 Farkas 對偶證明驗簽（`alang cert verify`）
-   *   3. 偽造或過期憑證將當場拋出含 `E_INVALID_FARKAS_PROOF` 之 AlangVerificationError；驗簽通過後零停機載入
+   * Level-2 zero-Z3 trust failover loader (Farkas Proof-Carrying Code Fallback):
+   *   1. Attempts standard `alang build --z3 --strict` first
+   *   2. If Z3 is unavailable (or `simulateZ3Unavailable: true`), falls back to zero-Z3 Farkas dual proof verification (`alang cert verify`)
+   *   3. Forged or stale certificates throw AlangVerificationError with `E_INVALID_FARKAS_PROOF`; verified specs load with zero downtime
    */
   static async loadWithFarkasFallback(
     alFilePath: string,
@@ -945,12 +945,12 @@ export class AlangRulePack {
         {
           code: 'E_UNTRUSTED_CERT_SIGNER',
           message:
-            '零 Z3 容災降級必須提供 trustedPublicKeys（或環境變數 SL_ALANG_TRUSTED_CERT_PUBKEYS），拒絕接受未釘選來源之證明憑證',
+            'Zero-Z3 failover requires trustedPublicKeys (or env SL_ALANG_TRUSTED_CERT_PUBKEYS); rejecting unpinned proof certificates',
         },
       ]);
     }
 
-    // 零 Z3 容災路徑：先獨立驗證 Farkas 證明憑證（強制 Ed25519 簽章、釘選公鑰與完整義務覆蓋）
+    // Zero-Z3 failover path: verify Farkas proof certificates (enforcing Ed25519 signature, pinned keys, and complete obligations)
     const certVerify = await AlangRulePack.verifyCertificatesForFile(absPath, certificates, alangBin, {
       requireSignature: options?.requireSignature ?? true,
       trustedPublicKeys,
@@ -967,17 +967,17 @@ export class AlangRulePack {
                 ? 'E_INVALID_FARKAS_PROOF'
                 : 'E_INVALID_PROOF_CERTIFICATE',
           unit: r.unit,
-          message: r.error ?? 'Farkas 證明憑證驗證失敗',
+          message: r.error ?? 'Farkas proof certificate verification failed',
         }));
       throw new AlangVerificationError(
         name,
         diags.length > 0
           ? diags
-          : [{ code: 'E_INVALID_PROOF_CERTIFICATE', message: '零 Z3 Farkas 憑證驗證未通過' }],
+          : [{ code: 'E_INVALID_PROOF_CERTIFICATE', message: 'Zero-Z3 Farkas certificate verification failed' }],
       );
     }
 
-    // 憑證數學驗簽通過後，以不帶 --z3 的確定性轉譯完成零停機熱載入
+    // After mathematical proof verification passes, transpile deterministically without --z3 for zero-downtime hot load
     return AlangRulePack.compileInternal(name, absPath, source, options, false, false);
   }
 
@@ -1020,7 +1020,7 @@ export class AlangRulePack {
               kind: 'certificate',
               farkas_proofs: 0,
               ok: false,
-              error: res.stderr || res.stdout || 'cert verify 執行失敗',
+              error: res.stderr || res.stdout || 'cert verify failed',
             },
           ],
         };
@@ -1037,7 +1037,7 @@ export class AlangRulePack {
     options: CompileAlangOptions | undefined,
     ownsTempDir: boolean,
     useZ3Strict: boolean,
-    /** 內容取自存檔時，保留原本的路徑，而不是編譯用的暫存路徑 */
+    /** When loading from saved content, preserve the original paths instead of the temp build path */
     original?: SpecSnapshot,
   ): Promise<AlangRulePack> {
     assertSafeAlangSourceBeforeBuild(name, source);
@@ -1082,7 +1082,7 @@ export class AlangRulePack {
       throw new AlangVerificationError(name, parsed.diagnostics ?? [], buildRes.stderr);
     }
 
-    // 編譯期間檔案若被改過，產物與留下的內容就不是同一份，拒絕載入
+    // Reject if the spec files changed during compilation so the emitted code always matches the snapshot
     const digest = specSnapshotDigest(snapshot);
     const unchanged =
       stripUtf8Bom(snapshot.files.get(snapshot.mainPath)!.toString('utf8')) === source &&
@@ -1094,14 +1094,14 @@ export class AlangRulePack {
       throw new AlangVerificationError(name, [
         {
           code: 'E_SPEC_CHANGED_WHILE_LOADING',
-          message: '規格檔在載入期間被修改，請確認內容後重新載入',
+          message: 'Spec file was modified while loading; verify contents and reload',
         },
       ]);
     }
 
     const emittedTs = await readFile(outPath, 'utf8');
     assertSafeEmittedTypeScriptBeforeImport(name, outPath, workDir, emittedTs);
-    // Node 以網址快取模組：同一個 outDir 重新載入時要帶指紋，否則拿到的是舊規則
+    // Node caches ESM modules by URL; include the digest query so reloads in the same outDir pick up updated rules
     const mod = (await import(`${pathToFileURL(outPath).href}?spec=${digest}`)) as Record<string, unknown>;
     return new AlangRulePack({
       name,
@@ -1117,34 +1117,34 @@ export class AlangRulePack {
     });
   }
 
-  /** 取出載入當下的規格內容（含匯入檔），供存檔後用 compileFromContent() 重新載入 */
+  /** Returns the loaded spec snapshot (including imports) for persistence and reloading via compileFromContent() */
   getLoadedSpec(baseDir: string): AlangSpecContent {
     return toSpecContent(this.snapshot, resolve(baseDir));
   }
 
-  /** 以載入當下的規格內容（含匯入檔）執行 alang 子指令；不讀磁碟上可能已被改過的原檔 */
+  /** Runs an alang subcommand against the loaded spec snapshot (including imports) without reading disk files */
   withLoadedSpec<T>(fn: (specPath: string) => Promise<T>): Promise<T> {
     return withSnapshotOnDisk(this.snapshot, fn);
   }
 
-  /** 取得指定 flow 宣告的閘門主體綁定表（human / verifier / agent / any） */
+  /** Returns the gate-to-principal binding table declared by the given flow (human / verifier / agent / any) */
   getFlowGatePrincipals(flowName: string): Record<string, PrincipalKind> {
     return { ...(this.flowGatePrincipals.get(flowName) ?? {}) };
   }
 
-  /** 取得指定 flow 在特定 (fromState, action) 轉移邊上所跨越的閘門清單 */
+  /** Returns the gates crossed by the specified (fromState, action) edge in the given flow */
   getFlowEdgePassedGates(flowName: string, fromState: string, action: string): string[] {
     const edges = this.flowEdges.get(flowName) ?? [];
     const matched = edges.find((e) => e.from === fromState && e.action === action);
     return matched ? [...matched.passes] : [];
   }
 
-  /** 取得載入時的規格檔案路徑；檔案內容可能已被改過，要讀規格請用 `source` 或 `withLoadedSpec()` */
+  /** Returns the spec path at load time; disk contents may have changed, so prefer `source` or `withLoadedSpec()` */
   getSpecPath(): string {
     return this.specPath;
   }
 
-  /** 取得正規化 ALIR 模組雜湊（64-hex，與 CapabilityToken.spec_hash 對應） */
+  /** Returns the canonical ALIR module hash (64-hex, corresponding to CapabilityToken.spec_hash) */
   async getModuleHash(): Promise<string> {
     if (this.cachedModuleHash) return this.cachedModuleHash;
     const { canonicalHash } = await this.compileALBC();
@@ -1152,7 +1152,7 @@ export class AlangRulePack {
     return canonicalHash;
   }
 
-  /** 編譯為三態同構 ALBC（44-byte header + SHA-256 + 16-byte SSA 節點二進位） */
+  /** Compiles to tri-isomorphic ALBC binary (44-byte header + SHA-256 + 16-byte SSA nodes) */
   async compileALBC(): Promise<{
     canonicalHash: string;
     albcHash: string;
@@ -1181,7 +1181,7 @@ export class AlangRulePack {
     });
   }
 
-  /** 編譯純數值／定點單元為零依賴 W3C WebAssembly MVP（.wasm）二進位 */
+  /** Compiles pure numeric/fixed-point units to a zero-dependency W3C WebAssembly MVP (.wasm) binary */
   async compileWasm(): Promise<Uint8Array> {
     return this.withLoadedSpec(async (specPath) => {
       const tmpDir = await mkdtemp(join(tmpdir(), 'state-loop-wasm-'));
@@ -1200,8 +1200,8 @@ export class AlangRulePack {
           }
           return diags;
         };
-        // alang 2.4.1 的 --strict 會把「非數值單元不匯出 wasm」警告當失敗：
-        // 嚴格證明交給 check，build 只容許這一種警告
+        // In alang 2.4.1, --strict treats "non-numeric unit skipped for wasm" warnings as errors:
+        // run strict proof via check, and only allow W_WASM_UNSUPPORTED_UNIT during build
         assertOk(await execAlangCli(this.alangBinary, ['check', specPath, '--z3', '--strict']));
         const unexpected = assertOk(
           await execAlangCli(this.alangBinary, [
@@ -1225,7 +1225,7 @@ export class AlangRulePack {
     });
   }
 
-  /** 簽發攜帶 Farkas 引理代數 UNSAT 對偶證明與 Ed25519 簽章之零 Z3 信任憑證 */
+  /** Issues zero-Z3 trust certificates carrying Farkas lemma UNSAT dual proofs and optional Ed25519 signatures */
   async issueCertificates(privKeyHex?: string): Promise<AlangProofCertificate[]> {
     return this.withLoadedSpec(async (specPath) => {
       const args = ['cert', 'issue', specPath];
@@ -1247,14 +1247,14 @@ export class AlangRulePack {
     });
   }
 
-  /** 零 Z3 獨立重驗 ProofCertificate（含 Farkas 對偶乘子與 Ed25519 簽章） */
+  /** Independently verifies ProofCertificates without Z3 (Farkas dual multipliers and Ed25519 signatures) */
   async verifyCertificates(certs: AlangProofCertificate[]): Promise<AlangCertVerifyResult> {
     return this.withLoadedSpec(async (specPath) =>
       AlangRulePack.verifyCertificatesForFile(specPath, certs, this.alangBinary),
     );
   }
 
-  /** 執行 Z3 4 態結晶記憶演化檢核（SELF_UNSAT / EQUIVALENT / STRICT_TIGHTENING / CONTROLLED_RELAXATION） */
+  /** Runs Z3 4-state crystallized memory evolution check (SELF_UNSAT / EQUIVALENT / STRICT_TIGHTENING / CONTROLLED_RELAXATION) */
   async evolveMemory(
     nextPackOrSource: AlangRulePack | string,
     options?: {
@@ -1290,16 +1290,16 @@ export class AlangRulePack {
     );
   }
 
-  /** 取得精簡的 A-Lang 語法說明與最小可通過範例（供內嵌 Planner 與盲測風洞即時查閱） */
+  /** Fetches compact A-Lang syntax reference and minimal passing examples (for embedded Planners and blind wind tunnels) */
   static async guide(topic = 'all', alangBinary = 'alang'): Promise<string> {
     const res = await execAlangCli(alangBinary, ['guide', topic]);
     if (res.exitCode !== 0) {
-      throw new Error(`alang guide ${topic} 失敗：${res.stderr || res.stdout}`);
+      throw new Error(`alang guide ${topic} failed: ${res.stderr || res.stdout}`);
     }
     return res.stdout.trim();
   }
 
-  /** 呼叫 A2A 多方協商求解器（支援 --known 代入私密參數與 --priority 字典序多目標） */
+  /** Invokes the A2A multi-party negotiation solver (supports --known private params and --priority lexicographic objectives) */
   static async solveA2A(options: {
     peerSpecPathOrSource: string;
     unit?: string;
@@ -1355,7 +1355,7 @@ export class AlangRulePack {
     }
   }
 
-  /** 輸出非數值 `(world ...)` 的極簡 AI 喚醒導航卡（視角盲區 / 伏筆期限 / 交接禁令） */
+  /** Emits a compact AI wakeup navigation card for a non-numeric `(world ...)` (blind spots / thread deadlines / handoff forbids) */
   async getWorldLens(options?: {
     world?: string;
     actor?: string;
@@ -1375,8 +1375,8 @@ export class AlangRulePack {
   }
 
   /**
-   * 掃描 `.md` 草稿是否觸犯 `(world ...)` 的交接禁令（forbid）或視角穿幫（forbid_leak）。
-   * 支援 alang 2.2.1 否定語境感知稽核（重申禁令如「不可…」不誤報，但 `forbid_leak` 維持嚴格阻斷）。
+   * Audits a `.md` draft against `(world ...)` handoff forbids and epistemic leaks (`forbid_leak`).
+   * Supports alang 2.2.1 negation-aware auditing (restating a prohibition does not false-positive, while `forbid_leak` stays strict).
    */
   async auditDocument(
     docContent: string,
@@ -1399,8 +1399,8 @@ export class AlangRulePack {
   }
 
   /**
-   * 針對同名 `(rule ...)` 進行 Z3 四態演化驗證（投影為等價 `memory` 呼叫 `alang memory evolve`），
-   * 封堵「`memory` 不變卻偷放寬 `(rule ...)`」的雙頭馬車繞過（S5）。
+   * Runs Z3 4-state evolution verification for a same-named `(rule ...)` by projecting it to an equivalent `memory`
+   * and calling `alang memory evolve`, closing the bypass where `memory` stays unchanged while `(rule ...)` is loosened (S5).
    */
   async evolveRule(
     nextPack: AlangRulePack,
@@ -1416,7 +1416,7 @@ export class AlangRulePack {
       if (!this.catalog.rules.includes(options.unit)) {
         return { ok: true, unit: options.unit, classification: 'SKIPPED_NON_RULE' };
       }
-      // 是規則卻展不開（例如 .alir 檔）：內容完全相同才放行，否則無從證明沒有放寬
+      // Rule exists but cannot be projected (e.g. .alir): allow only if identical, otherwise relaxation cannot be disproved
       if (specSnapshotDigest(this.snapshot) === specSnapshotDigest(nextPack.snapshot)) {
         return { ok: true, unit: options.unit, classification: 'EQUIVALENT' };
       }
@@ -1424,7 +1424,7 @@ export class AlangRulePack {
         ok: false,
         unit: options.unit,
         error_code: 'E_RULE_EVOLUTION_DENIED',
-        message: '無法比對新舊規則，只支援 .alang 原文',
+        message: 'Unable to compare old and new rules; only .alang source is supported',
       };
     }
     const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-rule-evo-'));
@@ -1455,7 +1455,7 @@ export class AlangRulePack {
     }
   }
 
-  /** 檢查相鄰兩代 `(world ...)` 的語意連續性（防伏筆遺忘、屬性吃書、blind_to 洩漏） */
+  /** Checks semantic continuity between adjacent `(world ...)` epochs (guards against dropped threads, retcons, and blind_to leaks) */
   async evolveWorld(
     nextPackOrSource: AlangRulePack | string,
     options?: { world?: string; humanAuthorized?: boolean },
@@ -1473,10 +1473,10 @@ export class AlangRulePack {
   }
 
   /**
-   * 建立 StateKernel 原生非數值世界與跨棒交接驗證器：
-   * 一次執行 `alang check --z3 --strict`（含伏筆期限與混合數值規則）、
-   * `alang lens --audit-doc`（掃描 `.md` 草稿防吃書與視角穿幫）與
-   * `alang lens --evolve-from`（檢查跨代世界狀態連續性）。
+   * Creates a StateKernel-native non-numeric world and cross-hop handover validator:
+   * runs `alang check --z3 --strict` (including thread deadlines and hybrid numeric rules),
+   * `alang lens --audit-doc` (audits `.md` drafts against retcons and epistemic leaks), and
+   * `alang lens --evolve-from` (verifies cross-epoch world continuity) in one pass.
    */
   static createWorldValidator<TState>(
     extractor: (ctx: {
@@ -1513,7 +1513,7 @@ export class AlangRulePack {
           await writeFile(draftPath, spec.draftDoc as string, 'utf8');
         }
 
-        // 1. 嚴格靜態＋Z3 檢查（同時覆蓋混合 memory/rule 與 world 語意約束）
+        // 1. Strict static + Z3 check (covers hybrid memory/rule and world semantic constraints)
         let nextCompileFailed = false;
         const chk = await execAlangCli(alangBin, ['check', nextPath, '--z3', '--strict']);
         if (chk.exitCode !== 0) {
@@ -1539,7 +1539,7 @@ export class AlangRulePack {
           }
         }
 
-        // 2. 檢查本棒 `.md` 草稿是否觸犯上一棒 `.alang` 交接禁令或視角穿幫
+        // 2. Audit this hop's `.md` draft against the previous hop's `.alang` handoff forbids and epistemic leaks
         if (prevSrc !== '' && draftDoc !== '') {
           const audArgs = ['lens', prevPath];
           if (spec.world) audArgs.push('--world', spec.world);
@@ -1567,7 +1567,7 @@ export class AlangRulePack {
           }
         }
 
-        // 3. 跨章／跨班次世界狀態連續性檢查（防伏筆憑空消失、屬性吃書、blind_to 洩漏）
+        // 3. Cross-chapter / cross-shift world continuity check (guards against dropped threads, retcons, and blind_to leaks)
         if (prevSrc !== '' && !nextCompileFailed) {
           const evoArgs = ['lens', nextPath];
           if (spec.world) evoArgs.push('--world', spec.world);
@@ -1602,7 +1602,7 @@ export class AlangRulePack {
     };
   }
 
-  /** 執行交集半格合併（Meet-Semilattice Merge）與冗餘不變量消去 */
+  /** Performs meet-semilattice merge and redundant invariant elimination */
   async mergeMemory(
     otherPackOrSource: AlangRulePack | string,
     options?: { unit?: string },
@@ -1624,7 +1624,7 @@ export class AlangRulePack {
     });
   }
 
-  /** 依觀測條件 O(1) 查詢適用之結晶記憶單元 */
+  /** Queries applicable crystallized memory units in O(1) for a given observation */
   async queryMemory(observation: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.withLoadedSpec(async (specPath) => {
       const tempDir = await mkdtemp(join(tmpdir(), 'state-loop-mquery-'));
@@ -1645,7 +1645,7 @@ export class AlangRulePack {
     });
   }
 
-  /** 執行有界 E-Graph 同餘閉包壓縮與 MDL 跨單元原語合成 */
+  /** Runs bounded E-Graph congruence closure compression and MDL cross-unit primitive synthesis */
   async synthesizeMemory(): Promise<Record<string, unknown>> {
     return this.withLoadedSpec(async (specPath) => {
       const res = await execAlangCli(this.alangBinary, ['memory', 'synthesize', specPath]);
@@ -1653,7 +1653,7 @@ export class AlangRulePack {
     });
   }
 
-  /** 匯出依本規格特化之受約束解碼文法（GBNF / Lark CFG / JSON Schema） */
+  /** Exports constrained decoding grammars specialized to this spec (GBNF / Lark CFG / JSON Schema) */
   async exportConstrainedGrammar(
     format: 'gbnf' | 'lark' | 'json_schema' = 'gbnf',
   ): Promise<string> {
@@ -1672,7 +1672,7 @@ export class AlangRulePack {
     });
   }
 
-  /** 呼叫 .alir 型別堆疊前綴自動機，取得部分前綴之合法性與嚴格型別過濾的 allowed_tokens */
+  /** Calls the .alir typed-stack prefix automaton to check prefix validity and strictly typed allowed_tokens */
   static async completeAlirPrefix(
     prefix: string,
     alangBinary = 'alang',
@@ -1688,7 +1688,7 @@ export class AlangRulePack {
     }
   }
 
-  /** 直接呼叫原生 Go 暫存器 VM 零 LLM 執行 rule / memory / transform / flow（支援 Ed25519 CapabilityToken） */
+  /** Executes rule / memory / transform / flow directly in the native Go register VM without an LLM (supports Ed25519 CapabilityToken) */
   async runNativeVM(options: {
     unit: string;
     input?: Record<string, unknown>;
@@ -1736,7 +1736,7 @@ export class AlangRulePack {
     });
   }
 
-  /** 產出人類可讀的繁體中文 Markdown 規格驗收說明書（含 Z3 實例對照表與 Mermaid 流程圖） */
+  /** Generates a human-readable Markdown specification report (with Z3 example tables and Mermaid flowcharts) */
   async explain(options?: { z3?: boolean; strict?: boolean }): Promise<string> {
     const useZ3 = options?.z3 ?? true;
     const useStrict = options?.strict ?? true;
@@ -1759,48 +1759,48 @@ export class AlangRulePack {
     });
   }
 
-  /** 呼叫指定 `(rule ...)` 的驗證函式 */
+  /** Invokes the compiled checker for a `(rule ...)` unit */
   checkRule(ruleName: string, input: Record<string, unknown>): { ok: boolean; errors: string[] } {
     const fn = this.mod[`check_${toEmittedUnitName(ruleName)}`] as AlangRuleChecker | undefined;
     if (typeof fn !== 'function') {
-      throw new Error(`A-Lang 規格 "${this.name}" 中找不到 rule "${ruleName}"`);
+      throw new Error(`Rule "${ruleName}" not found in A-Lang spec "${this.name}"`);
     }
     const res = fn(input);
     return res.ok ? { ok: true, errors: [] } : { ok: false, errors: res.errors };
   }
 
-  /** 呼叫指定 `(memory ...)` 的結晶不變量驗證函式 */
+  /** Invokes the compiled invariant checker for a `(memory ...)` unit */
   checkMemory(memoryName: string, input: Record<string, unknown>): { ok: boolean; errors: string[] } {
     const fn = this.mod[`check_${toEmittedUnitName(memoryName)}`] as AlangRuleChecker | undefined;
     if (typeof fn !== 'function') {
-      throw new Error(`A-Lang 規格 "${this.name}" 中找不到 memory "${memoryName}"`);
+      throw new Error(`Memory "${memoryName}" not found in A-Lang spec "${this.name}"`);
     }
     const res = fn(input);
     return res.ok ? { ok: true, errors: [] } : { ok: false, errors: res.errors };
   }
 
-  /** 呼叫指定 `(transform ...)` 的轉換驗證函式 */
+  /** Invokes the compiled runner for a `(transform ...)` unit */
   runTransform(
     transformName: string,
     input: Record<string, unknown>,
   ): { ok: true; value: Record<string, unknown> } | { ok: false; errors: string[] } {
     const fn = this.mod[`transform_${toEmittedUnitName(transformName)}`] as AlangTransformRunner | undefined;
     if (typeof fn !== 'function') {
-      throw new Error(`A-Lang 規格 "${this.name}" 中找不到 transform "${transformName}"`);
+      throw new Error(`Transform "${transformName}" not found in A-Lang spec "${this.name}"`);
     }
     return fn(input);
   }
 
-  /** 建立指定 `(flow ...)` 的狀態機初始上下文 */
+  /** Creates the initial state machine context for a `(flow ...)` unit */
   createFlow<TCtx = unknown>(flowName: string): TCtx {
     const fn = this.mod[`create_${toEmittedUnitName(flowName)}`] as (() => TCtx) | undefined;
     if (typeof fn !== 'function') {
-      throw new Error(`A-Lang 規格 "${this.name}" 中找不到 flow "${flowName}"`);
+      throw new Error(`Flow "${flowName}" not found in A-Lang spec "${this.name}"`);
     }
     return fn();
   }
 
-  /** 推進指定 `(flow ...)` 的狀態機 */
+  /** Advances the state machine for a `(flow ...)` unit */
   stepFlow<TCtx = unknown>(
     flowName: string,
     ctx: TCtx,
@@ -1814,12 +1814,12 @@ export class AlangRulePack {
           | { ok: false; error: string; ruleErrors?: string[] })
       | undefined;
     if (typeof fn !== 'function') {
-      throw new Error(`A-Lang 規格 "${this.name}" 中找不到 flow "${flowName}"`);
+      throw new Error(`Flow "${flowName}" not found in A-Lang spec "${this.name}"`);
     }
     return fn(ctx, action, ruleInputs, options);
   }
 
-  /** 將單一 `.alang` rule 轉成 StateKernel 可直接掛載的確定性驗證器 */
+  /** Wraps a single `.alang` rule as a deterministic StateValidator for StateKernel */
   createRuleValidator<TState>(
     ruleName: string,
     extractor: (ctx: {
@@ -1836,14 +1836,14 @@ export class AlangRulePack {
       }
       const issues: ValidationIssue[] = res.errors.map((errCode) => ({
         code: `ALANG:${ruleName}:${errCode}`,
-        message: `違反 A-Lang 規格 (${this.name}/${ruleName})：${errCode}`,
+        message: `Violated A-Lang spec (${this.name}/${ruleName}): ${errCode}`,
         severity: 'error',
       }));
       return { ok: false, issues };
     };
   }
 
-  /** 將單一 `.alang` memory 轉成 StateKernel 可直接掛載的結晶記憶不變量驗證器 */
+  /** Wraps a single `.alang` memory unit as a deterministic StateValidator for StateKernel */
   createMemoryValidator<TState>(
     memoryName: string,
     extractor: (ctx: {
@@ -1860,19 +1860,19 @@ export class AlangRulePack {
       }
       const issues: ValidationIssue[] = res.errors.map((errCode) => ({
         code: `ALANG_MEMORY:${memoryName}:${errCode}`,
-        message: `違反 A-Lang 結晶記憶 (${this.name}/${memoryName})：${errCode}`,
+        message: `Violated A-Lang crystallized memory (${this.name}/${memoryName}): ${errCode}`,
         severity: 'error',
       }));
       return { ok: false, issues };
     };
   }
 
-  /** 取得分層契約雜湊用之正規化規格字串（忽略純 world 敘事變動，避免 probation 雪崩） */
+  /** Returns normalized spec source for layered contract digesting (ignores pure world narrative changes to avoid probation cascades) */
   getContractDigestSource(): string {
     return extractContractSourceWithoutWorld(this.source);
   }
 
-  /** 執行 rule 或 memory 檢核（優先查 rule，其次查 memory，避免雙寫規則） */
+  /** Checks either a rule or memory unit (prefers rule, falls back to memory to avoid duplicating rules) */
   checkRuleOrMemory(
     unitName: string,
     input: Record<string, unknown>,
@@ -1886,7 +1886,7 @@ export class AlangRulePack {
     return this.checkRule(unitName, input);
   }
 
-  /** 將 `.alang` rule 或 memory 批次套用到狀態內的陣列集合 */
+  /** Applies an `.alang` rule or memory unit across an array collection in state */
   createListRuleValidator<TState, TItem>(
     ruleName: string,
     itemsExtractor: (ctx: {
@@ -1913,7 +1913,7 @@ export class AlangRulePack {
           for (const errCode of res.errors) {
             issues.push({
               code: `${codePrefix}:${ruleName}:${errCode}`,
-              message: `項目 ${mapped.path ?? `#${i}`} 違反 A-Lang 規格 (${ruleName})：${errCode}`,
+              message: `Item ${mapped.path ?? `#${i}`} violated A-Lang spec (${ruleName}): ${errCode}`,
               severity: 'error',
               path: mapped.path,
             });
@@ -1924,7 +1924,7 @@ export class AlangRulePack {
     };
   }
 
-  /** 清理編譯產生的暫存目錄 */
+  /** Cleans up temporary build directory */
   async dispose(): Promise<void> {
     if (this.tempDirToClean) {
       await rm(this.tempDirToClean, {
@@ -1996,9 +1996,9 @@ export interface CASHistoryReport {
 }
 
 /**
- * 持久化 CAS Merkle-DAG 與 RFC-6962 透明稽核儲存庫客戶端（四腦區小腦結晶帳本）：
- * 支援毫秒級精簡喚醒（compactStatus / status）、跨 Epoch 差異與被拒嘗試稽核（history）、
- * 人類公鑰釘選（initHumanTrust）、受 Z3 與 World 演化把關的原子落盤（commit）與獨立包含證明驗證（audit / verifyProof）。
+ * Persistent CAS Merkle-DAG and RFC-6962 transparency audit store client (four-brain crystallized memory ledger):
+ * supports millisecond compact wakeup (compactStatus / status), cross-epoch diffs and rejection logs (history),
+ * human public-key pinning (initHumanTrust), Z3 + World evolution-gated atomic commits (commit), and inclusion proof verification (audit / verifyProof).
  */
 export class AlangCASClient {
   readonly storeDir: string;
@@ -2014,7 +2014,7 @@ export class AlangCASClient {
     return JSON.parse(res.stdout) as CASStatusReport;
   }
 
-  /** 極簡低 Token 喚醒輸出（含現役 @mem 與 @world 摘要，體積比 Markdown 表更小） */
+  /** Ultra-compact low-token wakeup output (active @mem and @world summaries, smaller than Markdown tables) */
   async compactStatus(): Promise<string> {
     const res = await execAlangCli(this.alangBinary, [
       'cas',
@@ -2024,12 +2024,12 @@ export class AlangCASClient {
       '--compact',
     ]);
     if (res.exitCode !== 0) {
-      throw new Error(`alang cas status --compact 失敗：${res.stderr || res.stdout}`);
+      throw new Error(`alang cas status --compact failed: ${res.stderr || res.stdout}`);
     }
     return res.stdout.trim();
   }
 
-  /** 查詢跨 Epoch 記憶變更差異與 audit/rejected.jsonl 完整被拒嘗試紀錄 */
+  /** Queries cross-epoch memory change diffs and complete audit/rejected.jsonl rejection logs */
   async history(options?: { unit?: string }): Promise<CASHistoryReport> {
     const args = ['cas', 'history', '--store', this.storeDir];
     if (options?.unit) args.push('--unit', options.unit);
@@ -2037,18 +2037,18 @@ export class AlangCASClient {
     return JSON.parse(res.stdout) as CASHistoryReport;
   }
 
-  /** 查詢精簡文字版跨 Epoch 差異與被拒嘗試摘要 */
+  /** Queries compact text summary of cross-epoch diffs and rejected attempts */
   async compactHistory(options?: { unit?: string }): Promise<string> {
     const args = ['cas', 'history', '--store', this.storeDir, '--compact'];
     if (options?.unit) args.push('--unit', options.unit);
     const res = await execAlangCli(this.alangBinary, args);
     if (res.exitCode !== 0) {
-      throw new Error(`alang cas history --compact 失敗：${res.stderr || res.stdout}`);
+      throw new Error(`alang cas history --compact failed: ${res.stderr || res.stdout}`);
     }
     return res.stdout.trim();
   }
 
-  /** 釘選人類授權 Ed25519 公鑰至 .alang-cas/trust/human.pub（啟用後放寬必驗 CapabilityToken） */
+  /** Pins a human authorization Ed25519 public key to .alang-cas/trust/human.pub (relaxations require a CapabilityToken once pinned) */
   async initHumanTrust(pubKeyHex: string): Promise<{
     ok: boolean;
     store_dir: string;

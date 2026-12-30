@@ -1,7 +1,7 @@
 // ============================================================================
-// scripts/build-dist.ts 的 .d.ts 是手寫字串：這個檔案讓 tsc 逐一比對它與原始碼型別。
-// 需先 npm run build，再執行 tsc -p typecheck。任何一行報錯，訊息裡的字串就是不一致的位置。
-// 只比型別，不會執行。
+// The .d.ts files in scripts/build-dist.ts are hand-written strings; this file lets tsc compare them one-by-one against source types.
+// Run `npm run build` first, then `tsc -p typecheck`. Any error message string pinpoints the mismatch location.
+// Type-only check; never executed.
 // ============================================================================
 import type * as S from '../src/index.ts';
 import type * as D from '../dist/src/index.js';
@@ -14,19 +14,19 @@ type OptionalKeys<T> = { [K in keyof T]-?: {} extends Pick<T, K> ? K : never }[k
 type Next<N extends unknown[]> = [...N, 0];
 
 type MemberDiff<A, B, P extends string, N extends unknown[]> =
-  | { [K in Exclude<keyof A, keyof B>]: `${P}.${K & string}: 宣告缺少` }[Exclude<keyof A, keyof B>]
-  | { [K in Exclude<keyof B, keyof A>]: `${P}.${K & string}: 原始碼沒有` }[Exclude<keyof B, keyof A>]
+  | { [K in Exclude<keyof A, keyof B>]: `${P}.${K & string}: missing in declaration` }[Exclude<keyof A, keyof B>]
+  | { [K in Exclude<keyof B, keyof A>]: `${P}.${K & string}: missing in source` }[Exclude<keyof B, keyof A>]
   | {
       [K in keyof A & keyof B]-?: (K extends OptionalKeys<A> ? true : false) extends (K extends OptionalKeys<B> ? true : false)
         ? (K extends OptionalKeys<B> ? true : false) extends (K extends OptionalKeys<A> ? true : false)
           ? Diff<Exclude<A[K], undefined>, Exclude<B[K], undefined>, `${P}.${K & string}`, Next<N>>
-          : `${P}.${K & string}: 選填與否不同`
-        : `${P}.${K & string}: 選填與否不同`;
+          : `${P}.${K & string}: optionality mismatch`
+        : `${P}.${K & string}: optionality mismatch`;
     }[keyof A & keyof B];
 
 /**
- * 刻意的差異：這些 class 的 .d.ts 只宣告部分方法（class 內容不在比對範圍），
- * 巢狀出現時只要求宣告端指向同名 class。
+ * Intentional differences: these classes only declare a subset of methods in .d.ts (class bodies are out of scope);
+ * when nested, the declaration only needs to reference the same class name.
  */
 type PartialClass<A> =
   A extends S.StateKernel<any> ? D.StateKernel<any>
@@ -37,30 +37,30 @@ type PartialClass<A> =
   : A extends S.RecipeRegistry ? D.RecipeRegistry
   : never;
 
-/** 回傳 never 代表一致；否則是不一致位置的字串聯集 */
+/** Returns never when identical; otherwise a union of mismatch location strings. */
 type Diff<A, B, P extends string, N extends unknown[] = []> =
-  IsAny<A> extends true ? (IsAny<B> extends true ? never : `${P}: 原始碼為 any`)
-  : IsAny<B> extends true ? `${P}: 宣告為 any`
+  IsAny<A> extends true ? (IsAny<B> extends true ? never : `${P}: source is any`)
+  : IsAny<B> extends true ? `${P}: declaration is any`
   : Identical<A, B> extends true ? never
   : [PartialClass<A>] extends [never] ? DiffStructure<A, B, P, N>
-  : [B] extends [PartialClass<A>] ? never : `${P}: 指向不同的 class`;
+  : [B] extends [PartialClass<A>] ? never : `${P}: points to different class`;
 
 type DiffStructure<A, B, P extends string, N extends unknown[]> =
-  N['length'] extends 8 ? (Mutual<A, B> extends true ? never : `${P}: 型別不相容`)
+  N['length'] extends 8 ? (Mutual<A, B> extends true ? never : `${P}: incompatible types`)
   : [A] extends [(...args: infer PA) => infer RA]
     ? [B] extends [(...args: infer PB) => infer RB]
       ? Diff<PA, PB, `${P}()`, Next<N>> | Diff<RA, RB, `${P}=>`, Next<N>>
-      : `${P}: 不是函式`
+      : `${P}: not a function`
   : [A] extends [readonly unknown[]]
     ? [B] extends [readonly unknown[]]
       ? A extends unknown[]
         ? number extends A['length']
-          ? B extends unknown[] ? Diff<A[number], B[number], `${P}[]`, Next<N>> : `${P}: 唯讀與否不同`
+          ? B extends unknown[] ? Diff<A[number], B[number], `${P}[]`, Next<N>> : `${P}: readonly mismatch`
           : Mutual<A['length'], B extends unknown[] ? B['length'] : never> extends true
             ? { [K in keyof A]: K extends `${number}` ? Diff<A[K], K extends keyof B ? B[K] : never, `${P}[${K}]`, Next<N>> : never }[number] & string
-            : `${P}: 參數個數不同`
-        : Mutual<A, B> extends true ? never : `${P}: 型別不相容`
-      : `${P}: 不是陣列`
+            : `${P}: parameter count mismatch`
+        : Mutual<A, B> extends true ? never : `${P}: incompatible types`
+      : `${P}: not an array`
   : [A] extends [object]
     ? [B] extends [object]
       ? Mutual<AllKeys<A>, AllKeys<B>> extends true
@@ -68,10 +68,10 @@ type DiffStructure<A, B, P extends string, N extends unknown[]> =
           ? MemberDiff<A, B, P, N> extends infer M
             ? M
             : never
-          : Mutual<A, B> extends true ? never : `${P}: 型別不相容`
+          : Mutual<A, B> extends true ? never : `${P}: incompatible types`
         : MemberDiff<A, B, P, N>
-      : `${P}: 型別不相容`
-  : Mutual<A, B> extends true ? never : `${P}: 型別不相容`;
+      : `${P}: incompatible types`
+  : Mutual<A, B> extends true ? never : `${P}: incompatible types`;
 
 type Expect<T extends never> = T;
 type CtorArgs<C> = C extends abstract new (...args: infer P) => unknown ? P : never;
@@ -224,7 +224,7 @@ type T_WasmOutputBindingSpec = Expect<Diff<S.WasmOutputBindingSpec, D.WasmOutput
 type T_WasmReflexRegistrationOptions = Expect<Diff<S.WasmReflexRegistrationOptions, D.WasmReflexRegistrationOptions, 'WasmReflexRegistrationOptions'>>;
 type T_ZeroMemorizationScanResult = Expect<Diff<S.ZeroMemorizationScanResult, D.ZeroMemorizationScanResult, 'ZeroMemorizationScanResult'>>;
 
-// 建構子參數
+// Constructor parameters
 type C_ActionIntegrityError = Expect<Diff<CtorArgs<typeof S.ActionIntegrityError>, CtorArgs<typeof D.ActionIntegrityError>, 'new ActionIntegrityError'>>;
 type C_ActionRegistry = Expect<Diff<CtorArgs<typeof S.ActionRegistry>, CtorArgs<typeof D.ActionRegistry>, 'new ActionRegistry'>>;
 type C_AlangBusBridge = Expect<Diff<CtorArgs<typeof S.AlangBusBridge>, CtorArgs<typeof D.AlangBusBridge>, 'new AlangBusBridge'>>;
@@ -279,7 +279,7 @@ type C_UntrustedPayloadVault = Expect<Diff<CtorArgs<typeof S.UntrustedPayloadVau
 type C_WasmReflexPool = Expect<Diff<CtorArgs<typeof S.WasmReflexPool>, CtorArgs<typeof D.WasmReflexPool>, 'new WasmReflexPool'>>;
 type C_ZeroCapabilityWorkerPool = Expect<Diff<CtorArgs<typeof S.ZeroCapabilityWorkerPool>, CtorArgs<typeof D.ZeroCapabilityWorkerPool>, 'new ZeroCapabilityWorkerPool'>>;
 
-// 帶 options / request 物件的函式與方法簽章
+// Function and method signatures accepting options / request objects
 type Fn<N extends keyof typeof S & keyof typeof D> = Diff<(typeof S)[N], (typeof D)[N], N>;
 type F_createToolFirewall = Expect<Fn<'createToolFirewall'>>;
 type F_guardTool = Expect<Mutual<Parameters<typeof S.guardTool>, Parameters<typeof D.guardTool>> extends true ? never : 'guardTool'>;

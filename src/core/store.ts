@@ -4,8 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type { AuditEvent, AuditFilter, RunFilter, RunRecord } from './types.ts';
 
 /**
- * 領域無關的任務與稽核持久化介面（RunStore）。
- * 僅儲存平台治理所需的狀態機、草稿、版本與稽核紀錄，不解析也不存放宿主特定業務欄位。
+ * Domain-agnostic run and audit persistence interface (RunStore).
+ * Stores only platform governance state machines, drafts, versions, and audit records,
+ * without parsing or storing host-specific business fields.
  */
 export interface RunStore {
   saveRun(run: RunRecord): void;
@@ -16,7 +17,7 @@ export interface RunStore {
   close(): void;
 }
 
-/** 預設記憶體儲存實作（適用於無須落盤的短生命週期測試） */
+/** Default in-memory store implementation (for short-lived tests without disk persistence). */
 export class InMemoryRunStore implements RunStore {
   private readonly runs = new Map<string, RunRecord>();
   private readonly audits: AuditEvent[] = [];
@@ -58,13 +59,13 @@ export class InMemoryRunStore implements RunStore {
   }
 
   close(): void {
-    // 記憶體實作無需釋放外部資源
+    // In-memory store holds no external resources to release.
   }
 }
 
 /**
- * 基於 Node 24 內建 `node:sqlite` 的零外掛持久化儲存。
- * 資料表結構完全領域無關，任何領域接入與移除皆不留下 schema 殘留。
+ * Zero-dependency persistent store built on Node 24's native `node:sqlite`.
+ * Table schemas are completely domain-agnostic, leaving zero schema residue when domains are added or removed.
  */
 export class SqliteRunStore implements RunStore {
   readonly dbPath: string;
@@ -255,7 +256,7 @@ export class SqliteRunStore implements RunStore {
     }));
   }
 
-  /** 檢視指定資料表的欄位名稱清單（供結構驗證與診斷使用） */
+  /** Inspect column names of a given table (for schema verification and diagnostics). */
   getTableColumns(tableName: 'runs' | 'audit_events'): string[] {
     const rows = this.db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
       name: string;

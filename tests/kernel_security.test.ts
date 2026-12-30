@@ -6,7 +6,7 @@ import {
   probeRuntimePermissionModel,
 } from '../src/kernel/runtime.ts';
 
-test('ZeroCapabilityRuntime：正常純轉換可以執行並回傳純 JSON 新狀態', async () => {
+test('ZeroCapabilityRuntime: valid pure transform executes and returns pure JSON next state', async () => {
   const res = await executeIsolatedTransform<{ count: number; items: number[] }>({
     sourceCode: `(state, params) => ({
       ...state,
@@ -20,7 +20,7 @@ test('ZeroCapabilityRuntime：正常純轉換可以執行並回傳純 JSON 新�
   assert.deepEqual(res.nextState, { count: 15, items: [1, 5] });
 });
 
-test('ZeroCapabilityRuntime 防線 1：禁止存取 require / import / fs 讀取系統檔案', async () => {
+test('ZeroCapabilityRuntime defense 1: forbids require / import / fs access to system files', async () => {
   await assert.rejects(
     executeIsolatedTransform({
       sourceCode: `(state) => {
@@ -34,7 +34,7 @@ test('ZeroCapabilityRuntime 防線 1：禁止存取 require / import / fs 讀取
   );
 });
 
-test('ZeroCapabilityRuntime 防線 2：禁止讀取 process / process.env 機密環境變數', async () => {
+test('ZeroCapabilityRuntime defense 2: forbids reading process / process.env secrets', async () => {
   const res = await executeIsolatedTransform<{ hasProcess: boolean }>({
     sourceCode: `(state) => ({ ...state, hasProcess: typeof process !== 'undefined' })`,
     state: { hasProcess: true },
@@ -52,7 +52,7 @@ test('ZeroCapabilityRuntime 防線 2：禁止讀取 process / process.env 機密
   );
 });
 
-test('ZeroCapabilityRuntime 防線 3：禁止呼叫 fetch / 網路外連', async () => {
+test('ZeroCapabilityRuntime defense 3: forbids fetch / outbound network calls', async () => {
   const res = await executeIsolatedTransform<{ hasFetch: boolean }>({
     sourceCode: `(state) => ({ ...state, hasFetch: typeof fetch !== 'undefined' })`,
     state: { hasFetch: true },
@@ -70,7 +70,7 @@ test('ZeroCapabilityRuntime 防線 3：禁止呼叫 fetch / 網路外連', async
   );
 });
 
-test('ZeroCapabilityRuntime 防線 4：阻擋 eval / Function / 原型鏈逃逸', async () => {
+test('ZeroCapabilityRuntime defense 4: blocks eval / Function / prototype-chain escape', async () => {
   await assert.rejects(
     executeIsolatedTransform({
       sourceCode: `(state) => {
@@ -96,7 +96,7 @@ test('ZeroCapabilityRuntime 防線 4：阻擋 eval / Function / 原型鏈逃逸'
   );
 });
 
-test('ZeroCapabilityRuntime 防線 5：無窮迴圈 DoS 必須在 timeoutMs 內強制終止且不卡死主程序', async () => {
+test('ZeroCapabilityRuntime defense 5: infinite-loop DoS terminates within timeoutMs without hanging host', async () => {
   const started = Date.now();
   await assert.rejects(
     executeIsolatedTransform({
@@ -108,10 +108,10 @@ test('ZeroCapabilityRuntime 防線 5：無窮迴圈 DoS 必須在 timeoutMs 內�
     (err: unknown) => err instanceof RuntimeSecurityError && err.code === 'RUNTIME_TIMEOUT',
   );
   const elapsed = Date.now() - started;
-  assert.ok(elapsed < 3000, `終止耗時過長 (${elapsed}ms)`);
+  assert.ok(elapsed < 3000, `termination took too long (${elapsed}ms)`);
 });
 
-test('ZeroCapabilityRuntime 防線 6：Worker --permission 權限模型確實生效且零 fs/child/worker 權限', async () => {
+test('ZeroCapabilityRuntime defense 6: Worker --permission model is active with zero fs/child/worker permissions', async () => {
   const probe = await probeRuntimePermissionModel();
   assert.deepEqual(probe, {
     enforced: true,
@@ -122,7 +122,7 @@ test('ZeroCapabilityRuntime 防線 6：Worker --permission 權限模型確實生
   });
 });
 
-test('ZeroCapabilityRuntime 防線 7：輸出大小超過 maxOutputBytes 必須被攔截（含 UTF-8 位元組計量）', async () => {
+test('ZeroCapabilityRuntime defense 7: output exceeding maxOutputBytes is blocked (including UTF-8 byte accounting)', async () => {
   const okRes = await executeIsolatedTransform<{ text: string }>({
     sourceCode: `(state) => ({ text: 'ok' })`,
     state: { text: '' },
@@ -143,10 +143,10 @@ test('ZeroCapabilityRuntime 防線 7：輸出大小超過 maxOutputBytes 必須�
       err instanceof RuntimeSecurityError && err.code === 'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
   );
 
-  // 中文 UTF-8 每字 3 bytes，確保以 byte 而非字元數計量
+  // 3-byte UTF-8 character (U+2605) ensures byte-length rather than char-length accounting
   await assert.rejects(
     executeIsolatedTransform({
-      sourceCode: `(state) => ({ text: '永'.repeat(20) })`,
+      sourceCode: `(state) => ({ text: '★'.repeat(20) })`,
       state: {},
       params: {},
       limits: { maxOutputBytes: 50 },
@@ -156,7 +156,7 @@ test('ZeroCapabilityRuntime 防線 7：輸出大小超過 maxOutputBytes 必須�
   );
 });
 
-test('ZeroCapabilityRuntime 防線 8：記憶體上限 maxMemoryMb 觸發 OOM 時隔離終止且不拖垮主程序', async () => {
+test('ZeroCapabilityRuntime defense 8: maxMemoryMb OOM terminates in isolation without crashing host', async () => {
   await assert.rejects(
     executeIsolatedTransform({
       sourceCode: `(state) => {
@@ -179,7 +179,7 @@ test('ZeroCapabilityRuntime 防線 8：記憶體上限 maxMemoryMb 觸發 OOM �
       err.code === 'RUNTIME_MEMORY_LIMIT_EXCEEDED',
   );
 
-  // 驗證主程序仍健康，後續合法轉換可正常完成
+  // Verify host process remains healthy and subsequent valid transforms succeed
   const followUp = await executeIsolatedTransform<{ alive: boolean }>({
     sourceCode: `(state) => ({ alive: true })`,
     state: { alive: false },
@@ -188,7 +188,7 @@ test('ZeroCapabilityRuntime 防線 8：記憶體上限 maxMemoryMb 觸發 OOM �
   assert.deepEqual(followUp.nextState, { alive: true });
 });
 
-test('ZeroCapabilityRuntime 防線 9：禁止非確定性 API（Math.random、Date.now、new Date、Date()），確保重跑與回歸 100% 確定', async () => {
+test('ZeroCapabilityRuntime defense 9: forbids non-deterministic APIs (Math.random, Date.now, new Date, Date()) for 100% deterministic replay', async () => {
   const nonDetCalls = [
     `(state) => ({ ...state, r: Math.random() })`,
     `(state) => ({ ...state, t: Date.now() })`,
@@ -222,7 +222,7 @@ test('ZeroCapabilityRuntime 防線 9：禁止非確定性 API（Math.random、Da
   assert.deepEqual(run1.nextState, run2.nextState);
 });
 
-test('ZeroCapabilityRuntime 防線 10：內建確定性 structuredClone 可用，且不可透過其 constructor.constructor 逃逸', async () => {
+test('ZeroCapabilityRuntime defense 10: built-in deterministic structuredClone works and cannot escape via constructor.constructor', async () => {
   const okRes = await executeIsolatedTransform<{
     items: Array<{ id: string; v: number }>;
     orig: number;

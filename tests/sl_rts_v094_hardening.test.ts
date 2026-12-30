@@ -50,7 +50,7 @@ const ENV_FIXED = {
   deterministicSeed: 42,
 };
 
-test('SL-RTS P1: 詞法狀態機攔截模板插值/正則/註解錯位逃逸，且深層 JSON 結構化拒收', async () => {
+test('SL-RTS P1: lexer state machine blocks template-interpolation/regex/comment desync escapes and rejects deeply nested JSON', async () => {
   const bypasses = [
     '(s) => { const x = `${import("node:fs")}`; return s; }',
     '(s) => { const r = /"/; const y = `${async () => 1}`; return s; }',
@@ -83,8 +83,8 @@ test('SL-RTS P1: 詞法狀態機攔截模板插值/正則/註解錯位逃逸，�
   );
 });
 
-test('SL-RTS P1: SSI Proxy 封鎖 IGNORED_PROPS 洩漏、原型污染幻讀繞過，並修正點號鍵與降級模式', async () => {
-  // 1. 具名屬性 then 不可洩漏未代理物件（唯讀工具不得突變）
+test('SL-RTS P1: SSI Proxy blocks IGNORED_PROPS leak and prototype-pollution phantom read bypass, fixes dotted keys and fallback mode', async () => {
+  // 1. Named property "then" must not leak unproxied object (read-only tool must not mutate)
   await assert.rejects(
     () =>
       executeReadOnlyToolWithWitness({
@@ -98,7 +98,7 @@ test('SL-RTS P1: SSI Proxy 封鎖 IGNORED_PROPS 洩漏、原型污染幻讀繞�
       err.code === 'RUNTIME_READONLY_MUTATION_VIOLATION',
   );
 
-  // 2. Object.prototype 不可擴充（防 absenceReads 幻讀繞過）
+  // 2. Object.prototype is non-extensible (prevents absenceReads phantom-read bypass)
   await assert.rejects(
     () =>
       executeReadOnlyToolWithWitness({
@@ -110,7 +110,7 @@ test('SL-RTS P1: SSI Proxy 封鎖 IGNORED_PROPS 洩漏、原型污染幻讀繞�
     (err: unknown) => err instanceof RuntimeSecurityError,
   );
 
-  // 3. 含點號鍵名 config.timeout 正確跳脫，不誤判 read_write_skew
+  // 3. Dotted key config.timeout is properly escaped without triggering false read_write_skew
   const dotState = { 'config.timeout': 30, other: 1, unrelated: 1 };
   const envRes = await executeTransformWithSSIWitness({
     sourceCode: '(s) => ({ "config.timeout": s["config.timeout"], other: s["config.timeout"] + 1, unrelated: 1 })',
@@ -125,7 +125,7 @@ test('SL-RTS P1: SSI Proxy 封鎖 IGNORED_PROPS 洩漏、原型污染幻讀繞�
   });
   assert.equal(conflict.hasConflict, false);
 
-  // 4. structuredClone 保留 Map/RegExp/Uint8Array 且支援 vm_isolated_fallback
+  // 4. structuredClone preserves Map/RegExp/Uint8Array and supports vm_isolated_fallback
   const fbRes = await executeReadOnlyToolWithWitness<Record<string, unknown>, Record<string, unknown>>({
     sourceCode:
       '(s) => { const r = structuredClone(/abc/gi); const m = structuredClone(new Map([["k", 1]])); const u = structuredClone(new Uint8Array([7, 8])); return { flags: r.flags, mSize: m.size, u0: u[0] }; }',
@@ -138,7 +138,7 @@ test('SL-RTS P1: SSI Proxy 封鎖 IGNORED_PROPS 洩漏、原型污染幻讀繞�
   assert.deepEqual(fbRes.output, { flags: 'gi', mSize: 1, u0: 7 });
 });
 
-test('SL-RTS P1: Runner HTTP 嚴格驗證 Host 標頭、/health authToken 與深層 JSON 400', async () => {
+test('SL-RTS P1: Runner HTTP strictly validates Host header, /health authToken, and deep JSON 400', async () => {
   const srv = createTransformRunnerServer({
     host: '127.0.0.1',
     port: 0,
@@ -161,22 +161,22 @@ test('SL-RTS P1: Runner HTTP 嚴格驗證 Host 標頭、/health authToken 與深
         req.end();
       });
 
-    // 未帶 token 的 /health 必回 401
+    // /health without token must return 401
     assert.equal(await rawGet({ Host: 'runner.internal' }), 401);
 
-    // 不在 allowedHosts 的 loopback Host 不可繞過
+    // Loopback Host not in allowedHosts cannot bypass
     assert.equal(
       await rawGet({ Host: '127.0.0.1', Authorization: 'Bearer top-secret-token' }),
       403,
     );
 
-    // 含 @ 的畸形 Host 必回 403
+    // Malformed Host containing @ must return 403
     assert.equal(
       await rawGet({ Host: 'runner.internal@evil.test', Authorization: 'Bearer top-secret-token' }),
       403,
     );
 
-    // 正確 Host + authToken 正常 200
+    // Valid Host + authToken returns 200
     assert.equal(
       await rawGet({ Host: 'runner.internal', Authorization: 'Bearer top-secret-token' }),
       200,
@@ -186,7 +186,7 @@ test('SL-RTS P1: Runner HTTP 嚴格驗證 Host 標頭、/health authToken 與深
   }
 });
 
-test('SL-RTS P2: ToolFirewall 路徑 ADS/symlink/..notes.txt、NaN、/g pattern 與去汙點換行防護', async () => {
+test('SL-RTS P2: ToolFirewall path ADS/symlink/..notes.txt, NaN, /g pattern, and declassification newline protection', async () => {
   await withTempDir('sl-v094-fw-', async (dir) => {
     writeFileSync(join(dir, '.env'), 'SECRET=1', 'utf8');
     writeFileSync(join(dir, '..notes.txt'), 'safe note', 'utf8');
@@ -221,21 +221,21 @@ test('SL-RTS P2: ToolFirewall 路徑 ADS/symlink/..notes.txt、NaN、/g pattern 
         },
       });
 
-      // NTFS ADS 必擋
+      // NTFS ADS must be blocked
       const adsRes = await readTool({ file: join(dir, '.env::$DATA') });
       assert.equal(adsRes.ok, false);
 
-      // NaN 即使 finite:false 也必擋
+      // NaN must be blocked even when finite:false
       const nanRes = await readTool({ file: join(dir, '..notes.txt'), qty: Number.NaN });
       assert.equal(nanRes.ok, false);
 
-      // ..notes.txt + /g pattern 連續兩次皆通過（不受 RegExp lastIndex 影響）
+      // ..notes.txt + /g pattern passes twice in a row (unaffected by RegExp lastIndex)
       const ok1 = await readTool({ file: join(dir, '..notes.txt'), tag: 'ok-1' }, { idempotencyKey: 'k1' });
       const ok2 = await readTool({ file: join(dir, '..notes.txt'), tag: 'ok-1' }, { idempotencyKey: 'k2' });
       assert.equal(ok1.ok, true);
       assert.equal(ok2.ok, true);
 
-      // declassifyUntrusted 拒絕包含換行或部分匹配的值
+      // declassifyUntrusted rejects values containing newlines or partial matches
       const nlRes = await readTool(
         { file: join(dir, '..notes.txt'), note: 'abc\nINJECTED' },
         { idempotencyKey: 'k-nl' },
@@ -247,9 +247,9 @@ test('SL-RTS P2: ToolFirewall 路徑 ADS/symlink/..notes.txt、NaN、/g pattern 
   });
 });
 
-test('SL-RTS P2: Hook O(N) 抗 ReDoS、繞過去混淆、Fail-Closed stdin 與 audit-skill 加固', async () => {
+test('SL-RTS P2: Hook O(N) anti-ReDoS, deobfuscation, Fail-Closed stdin, and audit-skill hardening', async () => {
   await withTempDir('sl-v094-hook-', async (dir) => {
-    // 1. 50KB git 參數不觸發 ReDoS（< 150ms）
+    // 1. 50KB git arguments do not trigger ReDoS (< 150ms)
     const t0 = performance.now();
     const hugeGit = `git ${' -c a=b '.repeat(6000)} reset --hard`;
     const gitDec = evaluatePreToolHook(
@@ -259,7 +259,7 @@ test('SL-RTS P2: Hook O(N) 抗 ReDoS、繞過去混淆、Fail-Closed stdin 與 a
     assert.equal(gitDec.allow, false);
     assert.ok(performance.now() - t0 < 500, 'git hook detection must stay linear');
 
-    // 2. Shell 混淆、inline secret 讀取與 PowerShell -en
+    // 2. Shell obfuscation, inline secret reads, and PowerShell -en
     for (const cmd of [
       'r\\m -rf /',
       "r''m -rf /",
@@ -275,14 +275,14 @@ test('SL-RTS P2: Hook O(N) 抗 ReDoS、繞過去混淆、Fail-Closed stdin 與 a
       assert.equal(dec.allow, false, `Expected deny for: ${cmd}`);
     }
 
-    // 3. 巢狀 tool_input 與 .state-loop/project.json 保護
+    // 3. Nested tool_input and .state-loop/project.json protection
     const nestedDec = evaluatePreToolHook(
       { tool_name: 'Write', tool_input: { payload: { targetPath: '.state-loop/project.json' } } },
       { workspaceRoot: dir },
     );
     assert.equal(nestedDec.allow, false);
 
-    // 4. CLI hook pre-tool 面對空輸入與壞 JSON 必 Fail-Closed
+    // 4. CLI hook pre-tool fails closed on empty input and malformed JSON
     const cliPath = resolve(import.meta.dirname, '../src/cli.ts');
     const badStdin = spawnSync(
       process.execPath,
@@ -291,7 +291,7 @@ test('SL-RTS P2: Hook O(N) 抗 ReDoS、繞過去混淆、Fail-Closed stdin 與 a
     );
     assert.equal(badStdin.status, 2);
 
-    // 5. audit-skill 偵測 .mts、U+00AD 隱藏字元與 HTML comment prompt injection
+    // 5. audit-skill detects .mts, U+00AD invisible char, and HTML comment prompt injection
     const skillDir = join(dir, 'evil-skill');
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(
@@ -310,7 +310,7 @@ test('SL-RTS P2: Hook O(N) 抗 ReDoS、繞過去混淆、Fail-Closed stdin 與 a
   });
 });
 
-test('SL-RTS P2: ExternalBridge 阻擋位置腳本頂替、非 UTF-8 輸出與空 stdout', async () => {
+test('SL-RTS P2: ExternalBridge blocks positional script substitution, non-UTF-8 output, and empty stdout', async () => {
   await withTempDir('sl-v094-bridge-', async (dir) => {
     const goodScript = join(dir, 'ok.mjs');
     const badUtf8Script = join(dir, 'bad-utf8.mjs');
@@ -319,7 +319,7 @@ test('SL-RTS P2: ExternalBridge 阻擋位置腳本頂替、非 UTF-8 輸出與�
     const goodSha = await computeFileSha256(goodScript);
     const badSha = await computeFileSha256(badUtf8Script);
 
-    // fixedArgs 在已驗腳本前夾帶其他位置腳本必拒
+    // fixedArgs prepending another positional script before the verified script must be rejected
     await assert.rejects(
       () =>
         invokeAttestedBridge(
@@ -337,7 +337,7 @@ test('SL-RTS P2: ExternalBridge 阻擋位置腳本頂替、非 UTF-8 輸出與�
         ),
     );
 
-    // 非 UTF-8 位元組必拒
+    // Non-UTF-8 bytes must be rejected
     const utf8Res = await invokeAttestedBridge(
       {
         bridgeId: 'b2',
@@ -356,11 +356,11 @@ test('SL-RTS P2: ExternalBridge 阻擋位置腳本頂替、非 UTF-8 輸出與�
   });
 });
 
-test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/Reconcile、A->B->A 與跨工具隔離', async () => {
+test('SL-RTS P3/P4: ToolFirewall SQLite cross-restart anti-tamper approval, atomic Undo/Reconcile, A->B->A, and cross-tool isolation', async () => {
   await withTempDir('sl-v094-fw-race-', async (dir) => {
     const dbPath = join(dir, 'fw.sqlite');
 
-    // 1. 核准後不可透過原物件參考竄改 payload，且支援跨實例恢復
+    // 1. Payload cannot be mutated via original object reference after staging, and recovers across instances
     const authenticateApprover = (credential: unknown) =>
       credential === 'approver-session' ? { approverId: 'human-approver' } : null;
     const fw1 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
@@ -380,10 +380,10 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
     const staged = await wire1(mutableInput, { actorId: 'clerk' });
     assert.equal(staged.ok, false);
     assert.equal(staged.status, 'pending_approval');
-    mutableInput.amount = 999999; // 嘗試核准前原地竄改
+    mutableInput.amount = 999999; // Attempt in-place mutation before approval
     fw1.close();
 
-    // 重建新實例後執行 approveAndExecute
+    // Rebuild fresh instance then run approveAndExecute
     const fw2 = createToolFirewall({ domain: 'pay', tenantId: 't1', dbPath, authenticateApprover });
     try {
       const wire2 = fw2.guardTool(wireDef);
@@ -391,7 +391,7 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
       assert.equal(approved.ok, true);
       assert.equal(executedAmount, 500);
 
-      // 2. 併發雙 undo 嚴格僅補償 1 次
+      // 2. Concurrent double undo compensates strictly once
       let compCalls = 0;
       const charge = fw2.guardTool({
         name: 'charge',
@@ -409,7 +409,7 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
       assert.equal([u1, u2].filter((x) => x.ok).length, 1);
       assert.equal(compCalls, 1);
 
-      // 3. undo 後以新單號可再次執行；舊單號的重送不會再執行，A -> B -> A 也只看單號
+      // 3. After undo, a new key may execute again; resending old key never re-executes, and A -> B -> A follows key identity
       const resent = await charge({ sku: 'A' }, { idempotencyKey: 'order-1' });
       assert.equal(resent.ok, false);
       const r1Again = await charge({ sku: 'A' }, { idempotencyKey: 'order-2' });
@@ -419,7 +419,7 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
       const rA2 = await charge({ sku: 'A' }, { idempotencyKey: 'order-2' });
       assert.equal(rA2.ok && rA2.status, 'replayed_idempotent');
 
-      // 4. 不同工具使用相同顯式 idempotencyKey 不互相撞車
+      // 4. Different tools using the same explicit idempotencyKey do not collide
       const refund = fw2.guardTool({
         name: 'refund',
         inputSchema: { sku: { type: 'string', required: true } },
@@ -437,7 +437,7 @@ test('SL-RTS P3/P4: ToolFirewall SQLite 跨重啟核准防竄改、原子 Undo/R
   });
 });
 
-test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、Rejected 不可復活與 Inspector XSS 防護', async () => {
+test('SL-RTS P3/P4: StateKernel consecutive Undo without ping-pong, monotonic Fencing, non-resurrectable Rejected, and Inspector XSS defense', async () => {
   await withTempDir('sl-v094-kernel-', async (dir) => {
     const dbPath = join(dir, 'kernel.sqlite');
     const store = new SqliteKernelStore(dbPath);
@@ -468,14 +468,14 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
       });
       assert.equal(driver.getFullState().count, 2);
 
-      // 連續 2 次 undo 依序回到 count=1 -> count=0，第 3 次拋錯（絕不乒乓）
+      // Two consecutive undos step back count=1 -> count=0; 3rd throws (never ping-pongs)
       const s1 = await kernel.undo(ADMIN_ACTOR, 'u1');
       assert.equal(s1.count, 1);
       const s0 = await kernel.undo(ADMIN_ACTOR, 'u2');
       assert.equal(s0.count, 0);
       await assert.rejects(() => kernel.undo(ADMIN_ACTOR, 'u3'));
 
-      // SQLite Fencing Token 單調遞增（跨實例不歸零）
+      // SQLite Fencing Token increases monotonically (never resets across instances)
       const f1 = store.allocateNextFencingToken('orders', ADMIN_ACTOR.tenantId, 4, 'h1', 'm1');
       const f2 = store.allocateNextFencingToken('orders', ADMIN_ACTOR.tenantId, 5, 'h1', 'm1');
       assert.ok(f2 > f1);
@@ -483,7 +483,7 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
       kernel.close();
     }
 
-    // Inspector UI 驗證：domain XSS 跳脫 + /api/approve CSRF + 動態 tenant /api/undo
+    // Inspector UI verification: domain XSS escaping + /api/approve CSRF + dynamic tenant /api/undo
     const xssDomain = '</script><img src=x onerror=alert(1)>';
     const xssStore = new SqliteKernelStore(dbPath);
     const xssDriver = new SqliteStateDriver({
@@ -512,7 +512,7 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
       const html = await (await fetch(`${insp.url}/`, { headers: { cookie } })).text();
       assert.equal(html.includes('</script><img'), false, 'Inline script JSON must escape </script>');
 
-      // /api/approve 缺少 CSRF 必回 403
+      // /api/approve without CSRF must return 403
       const noCsrf = await fetch(`${insp.url}/api/approve`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', cookie },
@@ -520,7 +520,7 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
       });
       assert.equal(noCsrf.status, 403);
 
-      // 帶合法 CSRF 退回交易，並驗證 rejected 交易不可再被 commitTransaction 復活
+      // Reject transaction with valid CSRF, then verify rejected tx cannot be resurrected via commitTransaction
       const overview = await fetch(`${insp.url}/api/overview`, { headers: { cookie } });
       const { transactions } = (await overview.json()) as { transactions: Array<{ txId: string; revision?: string }> };
       const expectedRevision = transactions.find((t) => t.txId === stagedTx.txId)?.revision;
@@ -549,9 +549,9 @@ test('SL-RTS P3/P4: StateKernel 連續 Undo 零乒乓、Fencing 單調遞增、R
   });
 });
 
-test('SL-RTS P3/P5/P6: MCP 防護、createGuardedKernel({ dbPath, rules })、init --agent 與 CJS/dist 契約', async () => {
+test('SL-RTS P3/P5/P6: MCP hardening, createGuardedKernel({ dbPath, rules }), init --agent, and CJS/dist contract', async () => {
   await withTempDir('sl-v094-dx-', async (dir) => {
-    // 1. createGuardedKernel 支援 rules 別名 + dbPath 自動綁定共享 SqliteStateDriver + 預設 tenantId='local'
+    // 1. createGuardedKernel supports rules alias + dbPath auto-binds shared SqliteStateDriver + default tenantId='local'
     const dbPath = join(dir, 'guarded.sqlite');
     const bundle = await createGuardedKernel({
       domain: 'dx-demo',
@@ -573,12 +573,12 @@ test('SL-RTS P3/P5/P6: MCP 防護、createGuardedKernel({ dbPath, rules })、ini
       await bundle.close();
     }
 
-    // 2. initWorkspaceConfig 依 --agent 產生對應配置且附帶 --audit-db
+    // 2. initWorkspaceConfig generates agent-specific config with --audit-db
     const initCursor = initWorkspaceConfig({ workspaceDir: join(dir, 'ws-cursor'), agent: 'cursor' });
     assert.equal(initCursor.agent, 'cursor');
     assert.ok(JSON.stringify(initCursor.hookConfigSnippet).includes('--audit-db'));
 
-    // 3. MCP Server: 非法請求回 -32600、批次陣列與 bridge -pe 封鎖
+    // 3. MCP Server: invalid request returns -32600, batch arrays, and bridge -pe blocking
     const mcp = createStateLoopMcpServer({ allowedRootDirs: [dir] });
     try {
       const invalidResp = await mcp.handleMessage({ jsonrpc: '2.0', id: 1 } as never);
@@ -590,7 +590,7 @@ test('SL-RTS P3/P5/P6: MCP 防護、createGuardedKernel({ dbPath, rules })、ini
       ]);
       assert.ok(Array.isArray(batchResp) && batchResp.length === 2);
 
-      // 驗證 symlink 越界在 MCP 中遭阻擋（若系統允許建立 symlink）
+      // Verify symlink escape is blocked in MCP (when OS permits creating symlinks)
       const outsideDir = mkdtempSync(join(tmpdir(), 'sl-v094-out-'));
       try {
         const linkPath = join(dir, 'escape-link');
@@ -618,7 +618,7 @@ test('SL-RTS P3/P5/P6: MCP 防護、createGuardedKernel({ dbPath, rules })、ini
       await mcp.closeAll();
     }
 
-    // 4. StateLoopEngine 預設 skillPath 真實存在，且 package.json exports 具備 default 條件
+    // 4. StateLoopEngine default skillPath exists on disk, and package.json exports includes default condition
     const eng = new StateLoopEngine({ workspaceDir: dir });
     assert.equal(existsSync(eng.skillPath), true);
 
@@ -630,7 +630,7 @@ test('SL-RTS P3/P5/P6: MCP 防護、createGuardedKernel({ dbPath, rules })、ini
       assert.ok(typeof val === 'object' && typeof val.default === 'string', `Missing default export on ${sub}`);
     }
 
-    // 驗證建置後 dist/ 可由 Node createRequire 同步載入
+    // Verify built dist/ can be loaded synchronously via Node createRequire
     const distCore = resolve(import.meta.dirname, '../dist/src/entries/core.mjs');
     if (existsSync(distCore)) {
       const req = createRequire(import.meta.url);

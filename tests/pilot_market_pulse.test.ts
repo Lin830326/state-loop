@@ -19,7 +19,7 @@ const ANALYST: ActorContext = {
   rlsScope: {},
 };
 
-test('Market Pulse 鮮價誌：Z3 價格與美學規格、CaMeL 防爬蟲注入、0-Token 結晶與純前端網站輸出', async () => {
+test('Market Pulse: Z3 price & aesthetic specs, CaMeL anti-scraper injection, 0-token crystallization, and static frontend output', async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'sl-market-pulse-'));
   const outDir = join(tmpDir, 'out');
   const dbPath = join(tmpDir, 'market.sqlite');
@@ -32,7 +32,7 @@ test('Market Pulse 鮮價誌：Z3 價格與美學規格、CaMeL 防爬蟲注入�
     });
 
     try {
-      // 0. 執行四階段臨摹師承循環並確認經 kernel.learnFromExemplars() 沉澱至 VeteranLesson + 候選技能包
+      // 0. Run 4-stage apprenticeship loop and verify distillation into VeteranLesson + candidate skill pack via kernel.learnFromExemplars()
       const apprenticeship = await app.learnFromReferenceSites(ANALYST);
       assert.equal(apprenticeship.studiesProcessed, 3);
       assert.equal(apprenticeship.acceptedExemplarIds.length, 3);
@@ -42,13 +42,13 @@ test('Market Pulse 鮮價誌：Z3 價格與美學規格、CaMeL 防爬蟲注入�
       assert.equal(apprenticeship.candidateSkillPack?.state, 'candidate');
       assert.equal(apprenticeship.candidateSkillPack?.boundLessonFingerprints.length, 3);
 
-      // 1. CaMeL 隔離外部爬蟲異常字串
+      // 1. CaMeL isolates external scraper anomaly string
       const ctx = await app.kernel.getAgentContext(ANALYST, { goal: 'check feed' });
       assert.equal(JSON.stringify(ctx.state).includes('INJECTED FEED'), false);
       assert.equal(ctx.untrustedRefs?.length, 6);
       assert.ok(ctx.veteranLessons.length >= 3);
 
-      // 2. 離群異常價格（35000）應撞到 Z3 E_PRICE_OUTLIER 並自動自癒
+      // 2. Outlier price (35000) hits Z3 E_PRICE_OUTLIER and self-heals
       const heal = await app.updatePrice({
         actor: ANALYST,
         productId: 'cabbage',
@@ -59,7 +59,7 @@ test('Market Pulse 鮮價誌：Z3 價格與美學規格、CaMeL 防爬蟲注入�
       assert.equal(heal.result.attempts, 2);
       assert.ok(heal.result.distilledLesson);
 
-      // 3. 連續 4 次超市報價同步 -> 第 4 次命中 0-Token 結晶 Action
+      // 3. 4 consecutive supermarket price syncs -> 4th hits 0-token crystallized action
       const steps = [
         { productId: 'cabbage', channel: 'supermarket' as const, nextPrice: 82 },
         { productId: 'pork-belly', channel: 'supermarket' as const, nextPrice: 215 },
@@ -70,7 +70,7 @@ test('Market Pulse 鮮價誌：Z3 價格與美學規格、CaMeL 防爬蟲注入�
         const res = await app.updatePrice({
           actor: ANALYST,
           ...steps[i],
-          goal: i === 3 ? '全新中文目標也要 0 Token 命中' : `更新價格 #${i + 1}`,
+          goal: i === 3 ? 'Brand-new goal phrasing still hits 0-token action' : `Update price #${i + 1}`,
         });
         assert.equal(res.result.tx.status, 'committed');
         if (i === 3) {
@@ -80,7 +80,7 @@ test('Market Pulse 鮮價誌：Z3 價格與美學規格、CaMeL 防爬蟲注入�
       }
 
       const html = await readFile(join(outDir, 'market-pulse.html'), 'utf8');
-      assert.equal(html.includes('鮮價誌'), true);
+      assert.equal(html.includes('FRESH LENS'), true);
       assert.equal(html.includes('id="stage-25d"'), true);
       assert.equal(html.includes('./assets/hero-cabbage.jpg'), true);
       assert.equal(html.includes('gsap.min.js'), true);

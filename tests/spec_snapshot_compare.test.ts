@@ -1,4 +1,4 @@
-// 規格檔載入後，磁碟上的內容再怎麼改，比對與提交都必須以「載入當下的內容」為準。
+// Once a spec file is loaded, subsequent edits on disk must not alter comparison or commit; everything uses the loaded snapshot.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -34,9 +34,9 @@ const ruleSpec = (cap: number): string =>
   `(module "m")\n(rule cap (inputs (q (int 0 1000))) (require (<= q ${cap}) "E_CAP"))\n`;
 const worldSpec = (epoch: number, thread: string): string =>
   `(module "m")\n(world w (epoch ${epoch}) (parent_hash "e${epoch - 1}") (entity a (kind Policy) (attr s "x"))${thread})\n`;
-const OPEN_THREAD = ' (thread t (status active) (must_resolve_by 9) (note "未結案"))';
+const OPEN_THREAD = ' (thread t (status active) (must_resolve_by 9) (note "unresolved"))';
 
-/** 主檔加匯入檔；`lib` 是匯入檔相對主檔的位置 */
+/** Entry file plus imported file; `lib` is the imported file path relative to entry */
 const withImport = (lib: string, cap: number): Record<string, string> => {
   const shared = `(module "shared")\n(rule cap_guard (inputs (q (int 0 1000))) (require (<= q ${cap}) "E_CAP"))\n`;
   return {
@@ -107,7 +107,7 @@ const CASES: Array<{
     rejected: /E_WORLD_THREAD_DROPPED/,
   },
   ...['./shared.alang', '../lib/shared.alang'].map((lib) => ({
-    name: `匯入檔 ${lib}`,
+    name: `imported file ${lib}`,
     before: withImport(lib, 500),
     tighter: withImport(lib, 400),
     looser: withImport(lib, 900),
@@ -116,7 +116,7 @@ const CASES: Array<{
 ];
 
 for (const c of CASES) {
-  test(`原地改檔：${c.name} 改寬要擋下，收緊照樣放行`, async () => {
+  test(`in-place edit: relaxing ${c.name} is blocked, tightening is allowed`, async () => {
     await withProject(async (root) => {
       const before = await load(root, c.before);
       try {
@@ -139,7 +139,7 @@ for (const c of CASES) {
   });
 }
 
-test('另存到別的目錄時，上層目錄的匯入規則一樣會比對', async () => {
+test('when saved to another directory, parent-directory imported rules are still compared', async () => {
   await withProject(async (root) => {
     const before = await load(join(root, 'v1'), withImport('../lib/shared.alang', 500));
     const looser = await load(join(root, 'v2'), withImport('../lib/shared.alang', 900));
@@ -152,7 +152,7 @@ test('另存到別的目錄時，上層目錄的匯入規則一樣會比對', as
   });
 });
 
-test('.alir 檔的規則無法展開比對：內容相同才放行，不同就擋下', async () => {
+test('.alir rules cannot be expanded for diffing: identical content passes, modified content is blocked', async () => {
   await withProject(async (root) => {
     const loadAlir = async (dir: string, cap: number): Promise<AlangRulePack> => {
       await mkdir(join(root, dir), { recursive: true });
@@ -176,7 +176,7 @@ test('.alir 檔的規則無法展開比對：內容相同才放行，不同就�
   });
 });
 
-test('.alir 自己的 IMPORT 寫法也一起留下，載入後的子指令才讀得到', async (t) => {
+test('.alir IMPORT syntax is preserved in snapshot so post-load subcommands can read it', async (t) => {
   await withProject(async (root) => {
     const mid = `ALIR 1.0\nMODULE "mid"\nIMPORT "./base.alang" SHA256 "${sha256Hex(ruleSpec(500))}"\n`;
     const pack = await load(root, {
@@ -187,8 +187,8 @@ test('.alir 自己的 IMPORT 寫法也一起留下，載入後的子指令才讀
       if (err.diagnostics?.[0]?.code !== 'W_IMPORT_NO_NAMESPACE') throw err;
       return undefined;
     });
-    // IMPORT 不能寫命名空間，要求命名空間的 A-Lang 版本在 --strict 會直接拒絕
-    if (!pack) return t.skip('這個 A-Lang 版本不收沒有命名空間的 IMPORT');
+    // IMPORT cannot carry a namespace; A-Lang versions requiring namespaces reject it under --strict
+    if (!pack) return t.skip('this A-Lang version rejects IMPORT without namespace');
     try {
       assert.match(await pack.getModuleHash(), /^[0-9a-f]{64}$/);
     } finally {
@@ -197,7 +197,7 @@ test('.alir 自己的 IMPORT 寫法也一起留下，載入後的子指令才讀
   });
 });
 
-test('載入後檔案被改：模組雜湊與 CAS 提交都仍是載入時的內容', async () => {
+test('file edited after load: module hash and CAS commit still reflect loaded content', async () => {
   await withProject(async (root) => {
     const loaded = await load(join(root, 'edited'), withImport('../lib/shared.alang', 500));
     const untouched = await load(join(root, 'kept'), withImport('../lib/shared.alang', 500));
@@ -218,7 +218,7 @@ test('載入後檔案被改：模組雜湊與 CAS 提交都仍是載入時的內
   });
 });
 
-test('固定輸出目錄時原地改檔再載入，執行的是新規則', async () => {
+test('with fixed output dir, editing in place and reloading executes the new rules', async () => {
   await withProject(async (root) => {
     const file = join(root, 'main.alang');
     const outDir = join(root, 'out');
@@ -232,7 +232,7 @@ test('固定輸出目錄時原地改檔再載入，執行的是新規則', async
   });
 });
 
-test('載入期間檔案被改：不是拒絕載入，就是產物與留下的內容一致', async () => {
+test('file edited during load: either load is rejected or artifact matches retained snapshot', async () => {
   await withProject(async (root) => {
     await Promise.all(
       [0, 10, 25, 50, 80, 120].map(async (delayMs) => {
@@ -244,7 +244,7 @@ test('載入期間檔案被改：不是拒絕載入，就是產物與留下的�
         const writing = new Promise((done) => setTimeout(done, delayMs)).then(() => writeFile(file, ruleSpec(900), 'utf8'));
         const [result] = await Promise.allSettled([loading, writing]);
         if (result.status === 'rejected') {
-          // 寫到一半時 A-Lang 也可能先以語法不全拒絕；只要沒有載入就好
+          // A-Lang may also reject half-written files as syntax errors; as long as it does not load, that is fine
           assert.ok(result.reason instanceof AlangVerificationError, String(result.reason));
           return;
         }
@@ -259,7 +259,7 @@ test('載入期間檔案被改：不是拒絕載入，就是產物與留下的�
   });
 });
 
-test('MCP：代理原地改寬規格檔再呼叫 sl_evolve_rules 要被擋下，舊上限持續生效', async () => {
+test('MCP: agent relaxing spec file in place and calling sl_evolve_rules is blocked while old cap stays active', async () => {
   await withProject(async (root) => {
     const mcp = createStateLoopMcpServer({ defaultWorkspaceDir: root });
     const listRuleBindings = [
@@ -268,7 +268,7 @@ test('MCP：代理原地改寬規格檔再呼叫 sl_evolve_rules 要被擋下，
     const add = async (q: number) =>
       (await mcp.callTool('sl_commit', {
         workspaceDir: root,
-        goal: `加入 ${q}`,
+        goal: `Add ${q}`,
         expectedVersion: 0,
         appendToArray: { arrayPath: 'items', items: [{ id: `q-${q}`, q }] },
       })) as { ok: boolean; error?: string };

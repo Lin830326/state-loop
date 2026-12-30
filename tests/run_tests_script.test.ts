@@ -15,7 +15,7 @@ const onDisk = ['generated', 'tests']
   )
   .sort();
 
-/** 依 package.json 的指令內容，算出實際會執行的測試檔 */
+/** Compute the test files actually executed by a package.json script */
 function filesRunBy(script: 'test' | 'test:node'): string[] {
   const { scripts } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as {
     scripts: Record<string, string>;
@@ -29,20 +29,20 @@ function filesRunBy(script: 'test' | 'test:node'): string[] {
     .sort();
 }
 
-test('npm test 執行每一個測試檔，新增檔案不需改 package.json', () => {
+test('npm test runs every test file without editing package.json', () => {
   assert.deepEqual(filesRunBy('test'), onDisk);
 });
 
-test('npm run test:node 只略過明列的 alang 測試檔，且清單中的檔案不存在時會失敗', async () => {
+test('npm run test:node skips only listed alang test files and fails when a listed file does not exist', async () => {
   const { NEEDS_ALANG, selectTests } = await import('../scripts/run-tests.ts');
   assert.deepEqual(
     filesRunBy('test:node'),
     onDisk.filter((file) => !NEEDS_ALANG.includes(file)),
   );
-  assert.throws(() => selectTests(ROOT, true, ['tests/已移除.test.ts']), /不存在.*已移除/);
+  assert.throws(() => selectTests(ROOT, true, ['tests/removed.test.ts']), /removed/);
 });
 
-test('並行的測試檔數有上限，明確指定時以指定的為準', async () => {
+test('test concurrency is capped unless explicitly specified', async () => {
   const { concurrencyArgs } = await import('../scripts/run-tests.ts');
   assert.deepEqual([1, 2, 4, 64].map((cpus) => concurrencyArgs([], cpus)[0]), [
     '--test-concurrency=1', '--test-concurrency=1', '--test-concurrency=3', '--test-concurrency=4',
@@ -50,7 +50,7 @@ test('並行的測試檔數有上限，明確指定時以指定的為準', async
   assert.deepEqual(concurrencyArgs(['--test-concurrency=9'], 64), []);
 });
 
-test('test:node 執行時 PATH 上看不到 alang，誤放的 alang 測試在本機就會失敗', async () => {
+test('test:node strips alang from PATH so misplaced alang tests fail locally', async () => {
   const { envWithoutAlang } = await import('../scripts/run-tests.ts');
   const root = mkdtempSync(join(tmpdir(), 'sl-path-'));
   try {

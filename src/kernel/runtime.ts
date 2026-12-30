@@ -7,13 +7,13 @@ import { hasOwnProcess, startSandboxWorker, takeSandboxSlot } from './sandbox-pr
 import type { SandboxWorker } from './sandbox-process.ts';
 import type { RuntimeLimits } from './types.ts';
 
-/** 雙 Sandbox 共存降級策略：預設 fail_closed，僅於外層已具容器/OS 沙盒且封鎖 Worker 時由呼叫端顯式開啟降級 */
+/** Dual-sandbox coexistence fallback mode: defaults to fail_closed; enable vm_isolated_fallback only when an outer container/OS sandbox blocks workers */
 export type SandboxFallbackMode = 'fail_closed' | 'vm_isolated_fallback';
 
-/** 實際採用的隔離執行層級 */
+/** Effective isolation execution tier */
 export type SandboxExecutionMode = 'worker_permission' | 'vm_isolated_fallback';
 
-/** 雙 Sandbox 環境共存探測報告 */
+/** Dual-sandbox coexistence probe report */
 export interface SandboxCompatibilityReport {
   nodeVersion: string;
   outerPermissionModelActive: boolean;
@@ -34,15 +34,15 @@ export interface SandboxCompatibilityReport {
 }
 
 export interface ProbeSandboxOptions {
-  /** 探測 Worker 逾時上限（預設 3000ms） */
+  /** Probe worker timeout in ms (default: 3000) */
   timeoutMs?: number;
-  /** 覆寫檢查之目標降級策略（預設讀取 SL_SANDBOX_FALLBACK 或 fail_closed） */
+  /** Override target fallback mode (defaults to SL_SANDBOX_FALLBACK or fail_closed) */
   fallbackMode?: SandboxFallbackMode;
-  /** 選配（測試與診斷用）：模擬外層沙盒封鎖 Worker 建立 */
+  /** Optional (for tests/diagnostics): simulate outer sandbox blocking worker creation */
   simulateOuterBlocksWorker?: boolean;
 }
 
-/** 執行隔離圍欄攔截到非法操作、二進位竄改或超時時拋出的錯誤 */
+/** Error thrown when the runtime isolation fence blocks an illegal operation, binary tampering, or timeout */
 export class RuntimeSecurityError extends Error {
   readonly code: string;
 
@@ -54,14 +54,14 @@ export class RuntimeSecurityError extends Error {
 }
 
 export interface IsolatedTransformRequest<TState = unknown> {
-  /** 純狀態轉換函式表達式，簽章為 (state, params, actions) => nextState */
+  /** Pure state transform function expression with signature (state, params, actions) => nextState */
   sourceCode: string;
   state: TState;
   params: Record<string, unknown>;
-  /** 已經過驗證固化的純函式映射，讓 Agent 可以組合呼叫 actions[name](state, params) */
+  /** Verified crystallized pure-function map so agents can compose actions[name](state, params) */
   availableActions?: Record<string, string>;
   limits?: RuntimeLimits;
-  /** 選配（測試與診斷用）：模擬外層沙盒封鎖 Worker 建立以驗證衝突診斷與降級路徑 */
+  /** Optional (for tests/diagnostics): simulate outer sandbox blocking worker creation to test conflict diagnostics and fallback */
   simulateOuterBlocksWorker?: boolean;
 }
 
@@ -71,8 +71,8 @@ export const DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const DEFAULT_MAX_JSON_DEPTH = 128;
 
 /**
- * 迭代式 JSON 嵌套深度守衛（無遞迴、O(N)）：
- * 防止 30–72 KB 深層嵌套 JSON 觸發宿主端遞迴函式 RangeError 堆疊溢位。
+ * Iterative JSON nesting depth guard (non-recursive, O(N)):
+ * prevents deeply nested 30-72 KB JSON payloads from causing host-side RangeError stack overflows.
  */
 export function assertMaxJsonDepth(
   root: unknown,
@@ -86,7 +86,7 @@ export function assertMaxJsonDepth(
     if (cur.depth > maxDepth) {
       throw new RuntimeSecurityError(
         'RUNTIME_INPUT_TOO_DEEP',
-        `${label} 巢狀深度超過安全上限 (${maxDepth})`,
+        `${label} nesting depth exceeds safe limit (${maxDepth})`,
       );
     }
     const v = cur.val;
@@ -110,31 +110,31 @@ export function assertMaxJsonDepth(
   }
 }
 
-/** 將 maxMemoryMb 量化至固定 16 MiB 級距桶位，杜絕傳入任意浮點數造成無界 Worker Isolate 洩漏 */
+/** Quantize maxMemoryMb into fixed 16 MiB buckets to prevent arbitrary floats from leaking unbounded Worker Isolates */
 export function quantizeMemoryBucket(maxMemoryMb: number): number {
   const clamped = Math.min(1024, Math.max(16, maxMemoryMb));
   return Math.ceil(clamped / 16) * 16;
 }
 
 // ============================================================================
-// 狀態大小上限：輸入與輸出用同一套量法，寫得出的狀態下一次一定讀得到
-//   - 位元組：JSON 的 UTF-8 長度，與 maxOutputBytes 同單位
-//   - 記憶體：依結構估算 Worker 解析後需要的 heap，Worker 的 resourceLimits 依此放大
-// Worker 的 heap 不足時 V8 可能直接中止整個行程（resourceLimits 只是盡力攔截），
-// 所以寧可高估 heap，超過估算上限就在送進 Worker 前拒絕。
+// State size limits: same measurement for input and output so any written state can be read back
+//   - Bytes: UTF-8 JSON length, same unit as maxOutputBytes
+//   - Memory: estimated V8 heap needed to parse in the Worker; Worker resourceLimits scale accordingly
+// Because V8 may abort the entire process when a Worker hits OOM (resourceLimits are best-effort),
+// we overestimate heap and reject oversized inputs before sending them to the Worker.
 // ============================================================================
 
-/** 舊版本留下的超限狀態仍可讀入（最多為輸出上限的倍數），讓能縮小它的轉換得以執行 */
+/** Oversized legacy states can still be read (up to this multiple of output limit) so shrinking transforms can run */
 const STATE_SHRINK_FACTOR = 4;
-/** 單一狀態的估算 heap 上限；10 MiB JSON 的最壞情形（全是空物件）約 800 MB */
+/** Estimated heap cap for a single state; worst-case 10 MiB JSON (all empty objects) is ~800 MB */
 const MAX_STATE_HEAP_MB = 1536;
 const MAX_INPUT_HEAP_MB = 2560;
 const MB_BYTES = 1024 * 1024;
 
 const SHRINK_HINT =
-  '請提交能縮小狀態的轉換或 mergePatch，或用 sl_undo（kernel.undo）回到較早的版本；函式庫呼叫端也可調高 maxOutputBytes';
+  'submit a transform or mergePatch that shrinks the state, or use sl_undo (kernel.undo) to roll back; library callers can also increase maxOutputBytes';
 
-/** 依結構估算 JSON 值在 Worker 內（含一次複製與序列化）占用的 heap bytes */
+/** Estimate heap bytes occupied by a JSON value inside the Worker (including one copy and serialization) */
 function estimateJsonHeapBytes(root: unknown): number {
   let total = 0;
   const keys = new Set<string>();
@@ -151,7 +151,7 @@ function estimateJsonHeapBytes(root: unknown): number {
     total += 200;
     for (const k of Object.keys(v)) {
       total += 32;
-      // 沒見過的鍵名會另外占用字串與 hidden class
+      // Unseen keys also allocate string storage and hidden classes
       if (!keys.has(k)) {
         keys.add(k);
         total += 400 + k.length * 4;
@@ -163,8 +163,8 @@ function estimateJsonHeapBytes(root: unknown): number {
 }
 
 /**
- * 檢查一份狀態寫入後能否再被讀取；轉換輸出與初始狀態共用。
- * @param code 超過大小上限時的錯誤碼
+ * Verify a state can be read back after writing; shared by transform outputs and initial states.
+ * @param code Error code used when a size limit is exceeded
  */
 export function assertStateWithinLimits(
   state: unknown,
@@ -177,17 +177,17 @@ export function assertStateWithinLimits(
   assertMaxJsonDepth(state, DEFAULT_MAX_JSON_DEPTH, label);
   const bytes = options.jsonBytes ?? Buffer.byteLength(JSON.stringify(state) ?? '', 'utf8');
   if (bytes > maxBytes) {
-    throw new RuntimeSecurityError(code, `${label} 大小 (${bytes} bytes) 超過上限 (${maxBytes} bytes)；${hint}`);
+    throw new RuntimeSecurityError(code, `${label} size (${bytes} bytes) exceeds limit (${maxBytes} bytes); ${hint}`);
   }
   if (estimateJsonHeapBytes(state) > MAX_STATE_HEAP_MB * MB_BYTES) {
     throw new RuntimeSecurityError(
       code,
-      `${label} 的物件與欄位數量過多（解析約需超過 ${MAX_STATE_HEAP_MB} MB 記憶體）；${hint}`,
+      `${label} has too many objects/fields (estimated parse heap exceeds ${MAX_STATE_HEAP_MB} MB); ${hint}`,
     );
   }
 }
 
-/** 序列化並檢查送進 Worker 的輸入，回傳 Worker 需要的 heap 上限 */
+/** Serialize and validate Worker input, returning the required Worker heap limit */
 export function prepareWorkerInput(input: {
   state: unknown;
   params: unknown;
@@ -208,8 +208,8 @@ export function prepareWorkerInput(input: {
     if (bytes > limit) {
       throw new RuntimeSecurityError(
         'RUNTIME_INPUT_LIMIT_EXCEEDED',
-        `${label} 大小 (${bytes} bytes) 超過上限 (${limit} bytes)；` +
-          (label === 'state' ? SHRINK_HINT : '請分批提交'),
+        `${label} size (${bytes} bytes) exceeds limit (${limit} bytes); ` +
+          (label === 'state' ? SHRINK_HINT : 'split into smaller batches'),
       );
     }
   }
@@ -220,28 +220,28 @@ export function prepareWorkerInput(input: {
   if (inputHeapMb > MAX_INPUT_HEAP_MB) {
     throw new RuntimeSecurityError(
       'RUNTIME_INPUT_LIMIT_EXCEEDED',
-      `state 加 params 的物件與欄位數量過多（解析約需 ${inputHeapMb} MB，上限 ${MAX_INPUT_HEAP_MB} MB）；` +
-        '請分批提交，或用 sl_undo（kernel.undo）回到較早的版本',
+      `Combined state and params have too many objects/fields (estimated ${inputHeapMb} MB, limit ${MAX_INPUT_HEAP_MB} MB); ` +
+        'split into smaller batches or use sl_undo (kernel.undo) to roll back',
     );
   }
-  // maxMemoryMb 是轉換本身的額度；另加輸入（含餘裕）與輸出序列化所需
+  // maxMemoryMb is the transform's own allowance; add headroom for input parsing and output serialization
   const outputHeadroomMb = Math.ceil((input.maxOutputBytes * 6) / MB_BYTES);
   const heapMb = Math.ceil(Math.min(1024, Math.max(16, input.maxMemoryMb)) + inputHeapMb * 2 + outputHeadroomMb);
   return { stateJson, paramsJson, heapMb, inputHeapMb };
 }
 
-/** Worker 的 heap 上限同樣量化到 16 MiB 級距，但不受 maxMemoryMb 的 1024 上限限制 */
+/** Quantize Worker heap cap to 16 MiB buckets without the 1024 MiB cap applied to maxMemoryMb */
 export function workerHeapBucket(heapMb: number): number {
   return Math.ceil(Math.max(16, heapMb) / 16) * 16;
 }
 
-/** 解析沙盒回傳的 JSON，並確認它能再當作下一次的輸入 */
+/** Parse JSON returned by the sandbox and verify it can serve as the next input */
 export function parseSandboxResult(resultJson: string, maxOutputBytes: number): { value: unknown; outputBytes: number } {
   const outputBytes = Buffer.byteLength(resultJson, 'utf8');
   if (outputBytes > maxOutputBytes) {
     throw new RuntimeSecurityError(
       'RUNTIME_OUTPUT_LIMIT_EXCEEDED',
-      `轉換結果大小 (${outputBytes} bytes) 超過上限 (${maxOutputBytes} bytes)；${SHRINK_HINT}`,
+      `Transform result size (${outputBytes} bytes) exceeds limit (${maxOutputBytes} bytes); ${SHRINK_HINT}`,
     );
   }
   const value: unknown = JSON.parse(resultJson);
@@ -262,8 +262,9 @@ export function parseSandboxResult(resultJson: string, maxOutputBytes: number): 
 }
 
 /**
- * 沙盒內的序列化器原始碼（在 guest 程式執行前求值）。超大字串若讓 JSON.stringify 攤平會是單次配置，
- * 因此邊走邊扣預算；扣的量一定不高於真正輸出的長度（被省略的屬性不算）。
+ * In-sandbox serializer source (evaluated before guest code runs). Letting JSON.stringify flatten
+ * huge strings causes a single large allocation, so we deduct from a byte budget while walking;
+ * deductions never exceed the actual output length (omitted properties are not charged).
  */
 export const BOUNDED_STRINGIFY_SOURCE =
   '(function() {' +
@@ -283,8 +284,8 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '  const _tag = _bind(Object.prototype.toString);' +
   '  const _stringData = _bind(String.prototype.valueOf);' +
   '  const _isRaw = JSON.isRawJSON || function() { return false; };' +
-  // 只有真正的字串物件才有內部字串；instanceof 會被原型騙過。
-  // 一般物件也可能有 length 欄位：先看屬性描述排除，逐一拋例外會慢到超時
+  // Only true boxed String objects have internal string data; instanceof can be spoofed via prototypes.
+  // Plain objects may also have a length property: check the descriptor first to avoid slow throw-per-object checks.
   '  const isBoxedString = function(v) {' +
   '    if (v === null || _isArray(v)) return false;' +
   '    try {' +
@@ -295,8 +296,8 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '    } catch { return false; }' +
   '  };' +
   '  const NOT_PLAIN = _create(null);' +
-  // 大陣列逐項呼叫 replacer 很慢（會擠掉轉換的時限）：先抄成純資料並扣預算，再走原生快速路徑。
-  // 抄寫時每個值只讀一次，getter 或 Proxy 第二次才回傳的巨大內容進不了序列化。
+  // Per-element replacer calls on large arrays are slow (can eat the transform timeout): copy plain data while
+  // deducting budget, then use the native fast path. Each value is read once so getters/Proxies cannot return huge data on a second read.
   '  return function(value, limit) {' +
   '    let left = limit;' +
   '    let objects = 0;' +
@@ -310,7 +311,7 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '      if (_isArray(v)) {' +
   '        const n = v.length;' +
   '        if ((left -= n) < 0) return NOT_PLAIN;' +
-  // 沒有原型：被動過手腳的 Array.prototype（索引存取子、toJSON）影響不到這份抄本
+  // Null prototype ensures tampered Array.prototype accessors or toJSON cannot affect this copy
   '        const out = _setProto(new _Array(n), null);' +
   '        for (let i = 0; i < n; i++) {' +
   '          const item = v[i];' +
@@ -322,7 +323,7 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '        return left < 0 ? NOT_PLAIN : out;' +
   '      }' +
   '      const proto = _protoOf(v);' +
-  // 原型被換掉的 Number、String 物件仍有內部值
+  // Boxed Number/String objects with swapped prototypes still have internal slots
   '      if ((proto !== _objectProto && proto !== null) || v[_tagKey] !== undefined || _tag(v) !== "[object Object]") return NOT_PLAIN;' +
   '      const keys = _keys(v);' +
   '      if ((props += keys.length) > 500000) return NOT_PLAIN;' +
@@ -337,7 +338,7 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '      }' +
   '      return out;' +
   '    };' +
-  // 抄寫多讀的欄位（原型、toStringTag）可能拋錯，JSON.stringify 不會讀：交給它決定
+  // Extra metadata reads (proto, toStringTag) may throw where JSON.stringify would not: fall back to JSON.stringify
   '    let plain = NOT_PLAIN;' +
   '    try { plain = copyPlain(value, 0); } catch {}' +
   '    if (plain !== NOT_PLAIN) return _stringify(plain);' +
@@ -353,7 +354,7 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '      else budget -= key.length + 4;' +
   '      budget -= t === "string" ? v.length + 2 : t === "object" && _isRaw(v) ? v.rawJSON.length : 1;' +
   '      if (budget < 0) {' +
-  '        const e = new _Error("轉換結果超過上限 (" + limit + " bytes)");' +
+  '        const e = new _Error("Transform result exceeds limit (" + limit + " bytes)");' +
   '        e.code = "RUNTIME_OUTPUT_LIMIT_EXCEEDED";' +
   '        throw e;' +
   '      }' +
@@ -362,7 +363,7 @@ export const BOUNDED_STRINGIFY_SOURCE =
   '  };' +
   '})()';
 
-/** 依 Node 版本回傳對應權限模型旗標（Node >= 23.5 / 24 用 --permission；Node 22.13+ LTS 用 --experimental-permission） */
+/** Return the Node permission model CLI flag for the current Node version (--permission on >= 23.5/24, --experimental-permission on 22.13+ LTS) */
 export function getNodePermissionExecArgv(): string[] {
   const parts = process.versions.node.split('.');
   const major = Number.parseInt(parts[0] ?? '24', 10);
@@ -377,7 +378,7 @@ export interface IsolatedTransformResult<TState = unknown> {
   nextState: TState;
   durationMs: number;
   outputBytes: number;
-  /** 本次實際採用的隔離執行層級（預設為 worker_permission） */
+  /** Effective isolation tier used for this run (defaults to worker_permission) */
   executionMode?: SandboxExecutionMode;
 }
 
@@ -390,7 +391,7 @@ export interface RuntimePermissionProbe {
 }
 
 // ============================================================================
-// Tier-0 預熱 W3C WebAssembly 結晶反射引擎（零宿主 I/O、微秒級純標量 ABI）
+// Tier-0 Prewarmed W3C WebAssembly Crystallized Reflex Engine (zero host I/O, microsecond scalar ABI)
 // ============================================================================
 
 export type WasmFieldAbi =
@@ -413,12 +414,12 @@ export interface WasmOutputBindingSpec {
   type: WasmFieldAbi;
 }
 
-/** 零浮點誤差：將數值或十進位字串精確轉換為定點 BigInt（scale 位小數） */
+/** Zero floating-point error: convert a number or decimal string into a scaled fixed-point BigInt */
 export function decimalToScaledBigInt(value: number | string, scale: number): bigint {
   const raw = typeof value === 'number' ? value.toFixed(scale) : value.trim();
   const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(raw);
   if (!match) {
-    throw new RuntimeSecurityError('E_WASM_INVALID_DECIMAL', `無效的定點數值："${raw}"`);
+    throw new RuntimeSecurityError('E_WASM_INVALID_DECIMAL', `Invalid fixed-point decimal value: "${raw}"`);
   }
   const sign = match[1] === '-' ? -1n : 1n;
   const intPart = match[2];
@@ -428,7 +429,7 @@ export function decimalToScaledBigInt(value: number | string, scale: number): bi
     if (!/^0*$/.test(extra)) {
       throw new RuntimeSecurityError(
         'E_WASM_DECIMAL_PRECISION',
-        `定點數值 "${raw}" 小數位數超過允許精度 scale=${scale}`,
+        `Fixed-point value "${raw}" has more decimal places than allowed scale=${scale}`,
       );
     }
   }
@@ -436,7 +437,7 @@ export function decimalToScaledBigInt(value: number | string, scale: number): bi
   return sign * BigInt(intPart + paddedFrac);
 }
 
-/** 將定點 BigInt 精確還原為十進位數字（保留精確小數位） */
+/** Convert a scaled fixed-point BigInt back to a decimal number preserving exact scale */
 export function scaledBigIntToNumber(scaled: bigint, scale: number): number {
   if (scale <= 0) return Number(scaled);
   const negative = scaled < 0n;
@@ -457,10 +458,10 @@ function dateToEpochDaysBigInt(value: unknown): bigint {
       return BigInt(Math.floor(utcMs / 86_400_000));
     }
   }
-  throw new RuntimeSecurityError('E_WASM_INVALID_DATE', `無效的日期值：${String(value)}`);
+  throw new RuntimeSecurityError('E_WASM_INVALID_DATE', `Invalid date value: ${String(value)}`);
 }
 
-/** 依據 A-Lang Ω WASM ABI 規則，將輸入值遞迴攤平為 i64 (BigInt) 參數陣列 */
+/** Recursively flatten an input value into i64 (BigInt) arguments per A-Lang Omega WASM ABI rules */
 export function flattenWasmValue(value: unknown, abi: WasmFieldAbi, out: bigint[]): void {
   if (abi === 'int') {
     if (typeof value === 'bigint') {
@@ -468,14 +469,14 @@ export function flattenWasmValue(value: unknown, abi: WasmFieldAbi, out: bigint[
       return;
     }
     if (typeof value !== 'number' || !Number.isInteger(value)) {
-      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', `預期整數輸入，實得：${String(value)}`);
+      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', `Expected integer input, got: ${String(value)}`);
     }
     out.push(BigInt(value));
     return;
   }
   if (abi === 'bool') {
     if (typeof value !== 'boolean') {
-      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', `預期布林輸入，實得：${String(value)}`);
+      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', `Expected boolean input, got: ${String(value)}`);
     }
     out.push(value ? 1n : 0n);
     return;
@@ -486,7 +487,7 @@ export function flattenWasmValue(value: unknown, abi: WasmFieldAbi, out: bigint[
   }
   if (abi.kind === 'decimal') {
     if (typeof value !== 'number' && typeof value !== 'string') {
-      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', `預期定點數輸入，實得：${String(value)}`);
+      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', `Expected decimal input, got: ${String(value)}`);
     }
     out.push(decimalToScaledBigInt(value, abi.scale));
     return;
@@ -494,7 +495,7 @@ export function flattenWasmValue(value: unknown, abi: WasmFieldAbi, out: bigint[
   if (abi.kind === 'opinion') {
     const op = value as Record<string, unknown> | null;
     if (!op || typeof op !== 'object') {
-      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', '預期 opinion 物件輸入');
+      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', 'Expected opinion object input');
     }
     out.push(
       BigInt(Number(op.b)),
@@ -507,7 +508,7 @@ export function flattenWasmValue(value: unknown, abi: WasmFieldAbi, out: bigint[
   if (abi.kind === 'record') {
     const rec = value as Record<string, unknown> | null;
     if (!rec || typeof rec !== 'object') {
-      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', '預期 record 物件輸入');
+      throw new RuntimeSecurityError('E_WASM_TYPE_MISMATCH', 'Expected record object input');
     }
     for (const f of abi.fields) {
       flattenWasmValue(rec[f.name], f.type, out);
@@ -529,10 +530,10 @@ function decodeWasmLeaf(raw: bigint, abi: WasmFieldAbi): unknown {
 }
 
 /**
- * Tier-0 零能力 WebAssembly 結晶反射執行池（WasmReflexPool）：
- *   - 實例化時傳入空 imports 物件 `{}`，物理上 0 宿主 I/O 能力
- *   - 每次載入強制驗證 SHA-256，任何 1-bit 二進位翻轉即拋出 E_WASM_INTEGRITY_MISMATCH
- *   - 預編譯 WebAssembly.Instance 常駐記憶體快取，單次轉換延遲達微秒級
+ * Tier-0 Zero-Capability WebAssembly Crystallized Reflex Pool (WasmReflexPool):
+ *   - Instantiated with empty imports `{}` for physically zero host I/O capability
+ *   - Verifies SHA-256 on every load; any 1-bit binary flip throws E_WASM_INTEGRITY_MISMATCH
+ *   - Caches compiled WebAssembly.Instance objects in memory for microsecond latency
  */
 export class WasmReflexPool {
   private readonly instances = new Map<string, WebAssembly.Instance>();
@@ -542,7 +543,7 @@ export class WasmReflexPool {
     if (actualSha256 !== expectedSha256) {
       throw new RuntimeSecurityError(
         'E_WASM_INTEGRITY_MISMATCH',
-        `WASM 二進位完整性校驗失敗（預期 ${expectedSha256.slice(0, 12)}...，實得 ${actualSha256.slice(0, 12)}...），疑似遭位元翻轉竄改`,
+        `WASM binary integrity check failed (expected ${expectedSha256.slice(0, 12)}..., got ${actualSha256.slice(0, 12)}...); possible tampering`,
       );
     }
     const cached = this.instances.get(actualSha256);
@@ -554,7 +555,7 @@ export class WasmReflexPool {
     return instance;
   }
 
-  /** 執行 WASM 匯出之 `check_<unitName>` 規則或記憶驗證 */
+  /** Execute exported WASM `check_<unitName>` rule or memory check */
   runCheck(params: {
     wasmBytes: Uint8Array;
     expectedSha256: string;
@@ -570,7 +571,7 @@ export class WasmReflexPool {
     if (typeof fn !== 'function') {
       throw new RuntimeSecurityError(
         'E_WASM_EXPORT_MISSING',
-        `WASM 模組缺少匯出函式 "check_${params.unitName}"`,
+        `WASM module is missing exported function "check_${params.unitName}"`,
       );
     }
     const flatArgs: bigint[] = [];
@@ -581,7 +582,7 @@ export class WasmReflexPool {
     return { ok, durationMs: performance.now() - started };
   }
 
-  /** 執行 WASM 匯出之 `transform_<transformName>__ok` 與各輸出葉欄位 */
+  /** Execute exported WASM `transform_<transformName>__ok` and read all output leaf fields */
   runTransform(params: {
     wasmBytes: Uint8Array;
     expectedSha256: string;
@@ -598,7 +599,7 @@ export class WasmReflexPool {
     if (typeof okFn !== 'function') {
       throw new RuntimeSecurityError(
         'E_WASM_EXPORT_MISSING',
-        `WASM 模組缺少匯出函式 "transform_${params.transformName}__ok"`,
+        `WASM module is missing exported function "transform_${params.transformName}__ok"`,
       );
     }
 
@@ -629,7 +630,7 @@ export class WasmReflexPool {
           if (typeof fn !== 'function') {
             throw new RuntimeSecurityError(
               'E_WASM_EXPORT_MISSING',
-              `WASM 模組缺少 opinion 輸出函式 "transform_${params.transformName}__${prefix}__${c}"`,
+              `WASM module is missing opinion output function "transform_${params.transformName}__${prefix}__${c}"`,
             );
           }
           return Number(fn(...flatArgs));
@@ -642,7 +643,7 @@ export class WasmReflexPool {
       if (typeof fn !== 'function') {
         throw new RuntimeSecurityError(
           'E_WASM_EXPORT_MISSING',
-          `WASM 模組缺少輸出函式 "transform_${params.transformName}__${prefix}"`,
+          `WASM module is missing output function "transform_${params.transformName}__${prefix}"`,
         );
       }
       return decodeWasmLeaf(fn(...flatArgs), abi);
@@ -661,13 +662,13 @@ export class WasmReflexPool {
 }
 
 // ============================================================================
-// Tier-1 常駐預熱 ZeroCapabilityWorkerPool（--permission + 確定性封鎖 + 安全 structuredClone）
+// Tier-1 Prewarmed ZeroCapabilityWorkerPool (--permission + determinism lock + safe structuredClone)
 // ============================================================================
 
 /**
- * ArrayBuffer / TypedArray 的配置不算進 V8 heap，resourceLimits 擋不住；在沙盒 realm 內
- * 以「單次執行累計位元組預算」把關。原始建構子換成 Proxy 後 guest 取不到原物；
- * 不經全域建構子的原生配置（slice / toSorted / transfer…）另行包裝。
+ * ArrayBuffer / TypedArray allocations live outside V8 heap and bypass resourceLimits; enforce
+ * a per-execution cumulative byte budget inside the sandbox realm. Replacing constructors with
+ * Proxies hides originals from guest code; native allocating methods (slice/toSorted/transfer...) are also wrapped.
  */
 const LOCKED_VM_MEMORY_GUARD_SCRIPT = String.raw`
 (function (limitBytes) {
@@ -687,7 +688,7 @@ const LOCKED_VM_MEMORY_GUARD_SCRIPT = String.raw`
   function charge(bytes) {
     if (!(bytes > 0)) return;
     if (bytes > remaining) {
-      const e = new _Error('二進位緩衝區配置超過記憶體上限（累計 ' + limitBytes + ' bytes）');
+      const e = new _Error('Binary buffer allocation exceeds memory limit (cumulative ' + limitBytes + ' bytes)');
       e.name = 'MemoryLimitError';
       e.code = 'RUNTIME_MEMORY_LIMIT_EXCEEDED';
       throw e;
@@ -753,12 +754,12 @@ const LOCKED_VM_MEMORY_GUARD_SCRIPT = String.raw`
       charge(_apply(taLength, source, []) * bpe);
       return _construct(target, [source], newTarget);
     }
-    // 類陣列與可迭代物件可能謊報長度或永不結束：自行走訪、先計量再配置
+    // Array-likes and iterables may lie about length or never terminate: iterate and charge before allocating
     const method = source[_iterator];
     let items = source;
     let n = 0;
     if (method !== undefined && method !== null) {
-      if (typeof method !== 'function') throw new _TypeError('Symbol.iterator 不是函式');
+      if (typeof method !== 'function') throw new _TypeError('Symbol.iterator is not a function');
       items = [];
       for (const value of { [_iterator]: () => _apply(method, source, []) }) {
         charge(bpe);
@@ -784,7 +785,7 @@ const LOCKED_VM_MEMORY_GUARD_SCRIPT = String.raw`
     }
     guard(name, (target, args, newTarget) => constructTyped(bpe, target, args, newTarget));
   }
-  // species 可被 guest 改掉而退回內建建構子，所以複製型方法自己也要計量
+  // Guest code can override Symbol.species to fall back to built-in constructors, so copying methods must also charge
   const copyCost = (self) => {
     const tag = _apply(taTag, self, []);
     return tag === undefined ? 0 : _apply(taLength, self, []) * bytesPerElement[tag];
@@ -798,7 +799,7 @@ const LOCKED_VM_MEMORY_GUARD_SCRIPT = String.raw`
     const proto = globalThis[name].prototype;
     const byteLength = getter(proto, 'byteLength');
     const size = (self) => _apply(byteLength, self, []);
-    // 長度引數只轉型一次，避免 valueOf 兩次回傳不同值
+    // Coerce length argument once so valueOf cannot return two different values
     const resized = (self, args) => {
       if (args[0] === undefined) return size(self);
       args[0] = +args[0];
@@ -819,17 +820,17 @@ const LOCKED_VM_MEMORY_GUARD_SCRIPT = String.raw`
   guardBuffer('ArrayBuffer');
   guardBuffer('SharedArrayBuffer');
 
-  // 沙盒禁止 wasm 編譯，WebAssembly 只剩配置線性記憶體的用途
+  // WASM compilation is disabled in the sandbox; only WebAssembly.Memory could still allocate linear memory
   replace(globalThis, 'WebAssembly', Object.freeze({ Memory: function () { charge(Infinity); } }));
 })
 `;
 
 /**
- * 執行期第 5 道防線常駐 Worker 程式碼：
- *   1. Worker 啟動時強制帶 `--permission` 且檢查零 fs/child/worker 權限
- *   2. 每次請求皆建立全新鎖死 `vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } })`
- *   3. 封鎖非確定性 API（Math.random / Date）並注入鎖死 Realm 內支援循環參照之 safeStructuredClone
- *   4. 強制檢核 UTF-8 輸出上限 maxOutputBytes，所有進出資料純 JSON 跨越 Realm
+ * Defense layer 5 persistent Worker script:
+ *   1. Starts with `--permission` and asserts zero fs/child/worker privileges
+ *   2. Creates a fresh locked `vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } })` per request
+ *   3. Blocks non-deterministic APIs (Math.random / Date) and injects a cycle-safe structuredClone inside the locked realm
+ *   4. Enforces UTF-8 maxOutputBytes; all data crosses realms strictly as JSON
  */
 const POOLED_ISOLATED_WORKER_SCRIPT = `
 'use strict';
@@ -838,15 +839,15 @@ const { types: utilTypes } = require('node:util');
 const vm = require('node:vm');
 
 function rejectDynamicImport() {
-  const e = new Error('禁止在零能力沙盒中使用動態 import()');
+  const e = new Error('Dynamic import() is forbidden in the zero-capability sandbox');
   e.name = 'DeterministicViolationError';
   e.code = 'RUNTIME_NONDETERMINISTIC_API';
   throw e;
 }
 
-// 捕獲任何沙盒內企圖逃逸的非同步未處理拒絕（例如動態 import()），禁止將錯誤洩漏並拖垮主行程
+// Catch any unhandled async rejection (e.g. dynamic import()) so guest escapes cannot crash the host process
 process.on('unhandledRejection', () => {
-  // 標記並吞下閒置期間的孤立微任務拒絕；由同步入口與 importModuleDynamically 把關
+  // Swallow stray idle microtask rejections; synchronous entry and importModuleDynamically enforce the boundary
 });
 process.on('uncaughtException', () => {
   process.exit(1);
@@ -887,7 +888,7 @@ parentPort.on('message', (req) => {
       process.permission.has('child') ||
       process.permission.has('worker')
     ) {
-      const err = new Error('Worker permission model 未正確啟用或具備非法權限');
+      const err = new Error('Worker permission model is not enforced or retains forbidden privileges');
       err.code = 'RUNTIME_PERMISSION_NOT_ENFORCED';
       throw err;
     }
@@ -898,11 +899,11 @@ parentPort.on('message', (req) => {
       microtaskMode: 'afterEvaluate',
     });
 
-    // 封鎖非確定性與非同步逃逸 API（Math.random / Date / FinalizationRegistry）
+    // Block non-deterministic and async escape APIs (Math.random / Date / FinalizationRegistry)
     vm.runInContext(
       '(function() {' +
       '  function deny(api) {' +
-      '    const e = new Error("禁止在確定性純轉換中使用 " + api + "，請改以確定性規則或透過 params 傳入");' +
+      '    const e = new Error("Using " + api + " in a deterministic pure transform is forbidden; use deterministic rules or pass values via params");' +
       '    e.name = "DeterministicViolationError";' +
       '    e.code = "RUNTIME_NONDETERMINISTIC_API";' +
       '    throw e;' +
@@ -945,7 +946,7 @@ parentPort.on('message', (req) => {
       { timeout: timeoutMs },
     );
 
-    // 在鎖死 realm 內注入安全且支援循環參照的 structuredClone，確保 constructor 留在沙盒內
+    // Inject cycle-safe structuredClone inside the locked realm so constructors stay inside the sandbox
     vm.runInContext(
       '(function() {' +
       '  function cloneValue(val, seen) {' +
@@ -1022,7 +1023,7 @@ parentPort.on('message', (req) => {
       maxMemoryMb * 1048576,
     );
 
-    // 預先在可信閉包內捕獲核心 intrinsics 與一次性執行器，避免 guest 竄改全域或拋出惡意 getter 逃出 timeout
+    // Capture core intrinsics and a one-shot trampoline inside a trusted closure so guest code cannot tamper with globals or escape timeout via getters
     const harness = vm.runInContext(
       '(function() {' +
       '  const _JSONParse = JSON.parse;' +
@@ -1067,11 +1068,11 @@ parentPort.on('message', (req) => {
       '      try {' +
       '        const out = job();' +
       '        if (out === undefined || out === null || typeof out !== "object") {' +
-      '          throw new _TypeError("轉換函式必須回傳新狀態物件");' +
+      '          throw new _TypeError("Transform function must return a next-state object");' +
       '        }' +
       '        const resultJson = _boundedStringify(out, outputBudget);' +
       '        if (typeof resultJson !== "string") {' +
-      '          const e = new Error("轉換函式未能序列化為有效 JSON 字串");' +
+      '          const e = new Error("Transform output could not be serialized to valid JSON");' +
       '          e.code = "RUNTIME_INVALID_OUTPUT";' +
       '          throw e;' +
       '        }' +
@@ -1096,7 +1097,7 @@ parentPort.on('message', (req) => {
       '      const frozenActions = _ObjectFreeze(actionsObj);' +
       '      armedJob = function() {' +
       '        if (typeof fn !== "function") {' +
-      '          throw new _TypeError("轉換程式必須是一個函式 (state, params, actions) => nextState");' +
+      '          throw new _TypeError("Transform code must evaluate to a function (state, params, actions) => nextState");' +
       '        }' +
       '        return fn(st, prm, frozenActions);' +
       '      };' +
@@ -1159,14 +1160,14 @@ parentPort.on('message', (req) => {
 
     const resultJson = envelope.resultJson;
     if (typeof resultJson !== 'string') {
-      const err = new Error('轉換函式未能序列化為有效 JSON 字串');
+      const err = new Error('Transform output could not be serialized to valid JSON');
       err.code = 'RUNTIME_INVALID_OUTPUT';
       throw err;
     }
     const outputBytes = Buffer.byteLength(resultJson, 'utf8');
     if (outputBytes > maxOutputBytes) {
       const err = new Error(
-        '轉換結果大小 (' + outputBytes + ' bytes) 超過上限 (' + maxOutputBytes + ' bytes)',
+        'Transform result size (' + outputBytes + ' bytes) exceeds limit (' + maxOutputBytes + ' bytes)',
       );
       err.code = 'RUNTIME_OUTPUT_LIMIT_EXCEEDED';
       throw err;
@@ -1205,7 +1206,7 @@ parentPort.once('message', () => parentPort.postMessage({
 }));
 `;
 
-/** 解析生效之雙 Sandbox 降級策略（預設嚴格 fail_closed，僅顯式設定或環境變數明示時啟用降級） */
+/** Resolve active dual-sandbox fallback mode (defaults strictly to fail_closed unless explicitly configured) */
 export function resolveSandboxFallbackMode(explicit?: SandboxFallbackMode): SandboxFallbackMode {
   if (explicit === 'vm_isolated_fallback' || explicit === 'fail_closed') {
     return explicit;
@@ -1237,7 +1238,7 @@ export function isOuterSandboxWorkerBlockError(err: unknown): boolean {
 export const LOCKED_VM_DETERMINISM_BLOCK_SCRIPT =
   '(function() {' +
   '  function deny(api) {' +
-  '    const e = new Error("禁止在確定性純轉換中使用 " + api + "，請改以確定性規則或透過 params 傳入");' +
+  '    const e = new Error("Using " + api + " in a deterministic pure transform is forbidden; use deterministic rules or pass values via params");' +
   '    e.name = "DeterministicViolationError";' +
   '    e.code = "RUNTIME_NONDETERMINISTIC_API";' +
   '    throw e;' +
@@ -1347,8 +1348,9 @@ export const LOCKED_VM_SAFE_CLONE_SCRIPT =
   '})();';
 
 /**
- * 外層沙盒明確阻擋 Node Worker 建立且呼叫端明示開啟 `vm_isolated_fallback` 時之同行程鎖死 VM 執行路徑：
- * 維持與 Worker 內部完全一致的無原型上下文、禁止字串動態編譯、禁止非確定性 API、逾時中斷與輸出大小上限。
+ * In-process locked VM fallback used when an outer sandbox blocks Node Worker creation and the caller
+ * explicitly enables `vm_isolated_fallback`. Preserves null-prototype context, disabled string/wasm
+ * codegen, determinism locks, timeouts, and output size limits.
  */
 function executeInLockedVmFallback<TState = unknown>(input: {
   sourceCode: string;
@@ -1420,11 +1422,11 @@ function executeInLockedVmFallback<TState = unknown>(input: {
         '      try {' +
         '        const out = job();' +
         '        if (out === undefined || out === null || typeof out !== "object") {' +
-        '          throw new _TypeError("轉換函式必須回傳新狀態物件");' +
+        '          throw new _TypeError("Transform function must return a next-state object");' +
         '        }' +
         '        const resultJson = _boundedStringify(out, outputBudget);' +
         '        if (typeof resultJson !== "string") {' +
-        '          const e = new Error("轉換函式未能序列化為有效 JSON 字串");' +
+        '          const e = new Error("Transform output could not be serialized to valid JSON");' +
         '          e.code = "RUNTIME_INVALID_OUTPUT";' +
         '          throw e;' +
         '        }' +
@@ -1449,7 +1451,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
         '      const frozenActions = _ObjectFreeze(actionsObj);' +
         '      armedJob = function() {' +
         '        if (typeof fn !== "function") {' +
-        '          throw new _TypeError("轉換程式必須是一個函式 (state, params, actions) => nextState");' +
+        '          throw new _TypeError("Transform code must evaluate to a function (state, params, actions) => nextState");' +
         '        }' +
         '        return fn(st, prm, frozenActions);' +
         '      };' +
@@ -1470,7 +1472,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
     const rejectFallbackDynamicImport = () => {
       throw new RuntimeSecurityError(
         'RUNTIME_NONDETERMINISTIC_API',
-        '禁止在確定性同步沙盒中使用動態 import()',
+        'Dynamic import() is forbidden in the deterministic synchronous sandbox',
       );
     };
     const actionsObj = vm.runInContext('Object.create(null)', ctx, {
@@ -1530,7 +1532,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
 
     const resultJson = envelope.resultJson;
     if (typeof resultJson !== 'string') {
-      throw new RuntimeSecurityError('RUNTIME_INVALID_OUTPUT', '轉換函式未能序列化為有效 JSON 字串');
+      throw new RuntimeSecurityError('RUNTIME_INVALID_OUTPUT', 'Transform output could not be serialized to valid JSON');
     }
     const { value, outputBytes } = parseSandboxResult(resultJson, input.maxOutputBytes);
 
@@ -1563,7 +1565,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
       if (code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || msg.includes('timed out')) {
         throw new RuntimeSecurityError(
           'RUNTIME_TIMEOUT',
-          `轉換程式超過執行上限 ${input.timeoutMs}ms，已由隔離沙盒強制中斷`,
+          `Transform exceeded timeout limit of ${input.timeoutMs}ms and was aborted by the sandbox`,
         );
       }
       throw new RuntimeSecurityError(code || 'RUNTIME_EXECUTION_ERROR', `${name}: ${msg}`);
@@ -1573,7 +1575,7 @@ function executeInLockedVmFallback<TState = unknown>(input: {
 }
 
 /**
- * 探測隔離 Worker 是否確實啟用 Node Permission Model（--permission）且零權限。
+ * Probe whether isolated Workers enforce the Node Permission Model (--permission) with zero privileges.
  */
 export async function probeRuntimePermissionModel(): Promise<RuntimePermissionProbe> {
   return (await probeSandboxWorker()).permission;
@@ -1587,7 +1589,7 @@ async function probeSandboxWorker(): Promise<{ permission: RuntimePermissionProb
       worker.once('error', (err: Error) => rejectPromise(err));
       worker.once('exit', (code: number) => {
         if (code !== 0) {
-          rejectPromise(new Error(`權限探測執行緒異常結束（exitCode=${code}）`));
+          rejectPromise(new Error(`Permission probe worker exited unexpectedly (exitCode=${code})`));
         }
       });
       worker.postMessage({});
@@ -1599,9 +1601,9 @@ async function probeSandboxWorker(): Promise<{ permission: RuntimePermissionProb
 }
 
 /**
- * 雙 Sandbox 共存環境探測（供外層 Docker / 桌面多 CLI 沙盒 / MCP 掛載前即時自檢）：
- * 驗證外層宿主環境與 State-Loop 內建 Node `--permission` Worker 沙盒是否無衝突共存，
- * 若外層封鎖 Worker 建立，回傳明確的診斷原因與建議設定（--allow-worker 或 SL_SANDBOX_FALLBACK）。
+ * Dual-sandbox coexistence probe (for Docker / desktop CLI sandboxes / pre-MCP mount checks):
+ * verifies that the outer host environment and State-Loop's inner Node `--permission` Worker sandbox
+ * coexist without conflict, returning clear diagnostics and guidance if the outer sandbox blocks Workers.
  */
 export async function probeSandboxCoexistence(
   options: ProbeSandboxOptions = {},
@@ -1635,17 +1637,17 @@ export async function probeSandboxCoexistence(
       outerContainerHints.push('fs:/.dockerenv');
     }
   } catch {
-    // 外層若封鎖 fs.read，略過 /.dockerenv 檔案偵測即可
+    // If outer sandbox blocks fs.read, skip /.dockerenv detection
   }
 
   const diagnostics: string[] = [];
   if (outerPermissionModelActive) {
     diagnostics.push(
-      `外層 Node 程序已啟用 --permission（worker 權限：${outerAllowsWorker ? '允許' : '封鎖'}）。`,
+      `Outer Node process has --permission enabled (worker permission: ${outerAllowsWorker ? 'allowed' : 'blocked'}).`,
     );
   }
   if (outerContainerHints.length > 0) {
-    diagnostics.push(`偵測到外層隔離／容器環境提示：${outerContainerHints.join(', ')}。`);
+    diagnostics.push(`Detected outer isolation/container hints: ${outerContainerHints.join(', ')}.`);
   }
 
   let timer: NodeJS.Timeout | undefined;
@@ -1662,14 +1664,14 @@ export async function probeSandboxCoexistence(
       probeSandboxWorker(),
       new Promise<never>((_, rejectPromise) => {
         timer = setTimeout(() => {
-          rejectPromise(new Error(`雙 Sandbox 探測逾時（超過 ${timeoutMs}ms）`));
+          rejectPromise(new Error(`Dual-sandbox probe timed out (exceeded ${timeoutMs}ms)`));
         }, timeoutMs);
       }),
     ]);
 
     if (!ownProcess) {
       diagnostics.push(
-        '目前環境無法為沙盒開子行程（外層 --permission 未給 --allow-child-process、系統禁止，或執行檔不是 node），沙盒 Worker 與宿主同行程：能力隔離不變，但轉換用光記憶體時可能中止宿主行程。',
+        'Cannot spawn a child process for the sandbox (outer --permission lacks --allow-child-process, OS disallowed, or executable is not node). Sandbox Worker shares the host process: capability isolation still holds, but OOM inside a transform may abort the host process.',
       );
     }
 
@@ -1679,7 +1681,7 @@ export async function probeSandboxCoexistence(
 
     if (zeroPriv) {
       diagnostics.push(
-        'State-Loop 內層 Worker --permission 沙盒驗證通過（零 fs/child/worker 權限），可與外層容器／CLI 沙盒無衝突共存。',
+        'State-Loop inner Worker --permission sandbox verified (zero fs/child/worker privileges); coexists cleanly with outer container/CLI sandboxes.',
       );
       return {
         nodeVersion: process.version,
@@ -1697,7 +1699,7 @@ export async function probeSandboxCoexistence(
     }
 
     diagnostics.push(
-      '內層 Worker 啟動成功，但未能確認零權限旗標完全生效，建議檢查 Node 版本（需 >= 24）與外層啟動參數。',
+      'Inner Worker started, but zero-privilege flags could not be fully verified; check Node version (>= 24 required) and outer launch flags.',
     );
     return {
       nodeVersion: process.version,
@@ -1717,8 +1719,8 @@ export async function probeSandboxCoexistence(
     const blocked = isOuterSandboxWorkerBlockError(err);
     diagnostics.push(
       blocked
-        ? '外層沙盒目前封鎖 Node Worker 建立（或限制 --permission 參數）。解法：(1) 外層改為允許 worker_threads；或 (2) 確認外層已有容器／OS 沙盒時，顯式設定 SL_SANDBOX_FALLBACK=vm_isolated_fallback。'
-        : `內層隔離 Worker 探測失敗：${e?.message ?? String(err)}`,
+        ? 'Outer sandbox currently blocks Node Worker creation (or restricts --permission). Fixes: (1) allow worker_threads in the outer sandbox; or (2) if an outer container/OS sandbox is present, explicitly set SL_SANDBOX_FALLBACK=vm_isolated_fallback.'
+        : `Inner isolated Worker probe failed: ${e?.message ?? String(err)}`,
     );
     return {
       nodeVersion: process.version,
@@ -1759,9 +1761,9 @@ interface PooledWorkerEntry {
 }
 
 /**
- * 預熱常駐零能力執行緒池（ZeroCapabilityWorkerPool），每個 Worker 各在自己的子行程（見 sandbox-process.ts）：
- *   - 依 maxMemoryMb 分桶隔離，閒置 Worker 一律 `unref()` 確保測試與 CLI 結束時進程自然乾淨退出
- *   - 超時（DoS 無窮迴圈）或觸發 V8 OOM 時立刻終止該 Worker 並剔除，不影響主程序與其他任務
+ * Prewarmed zero-capability worker pool (ZeroCapabilityWorkerPool), each Worker in its own child process (see sandbox-process.ts):
+ *   - Bucketed by maxMemoryMb; idle Workers are `unref()`ed so tests and CLI processes exit cleanly
+ *   - Immediately terminates and evicts any Worker that times out (infinite loop) or hits V8 OOM
  */
 export class ZeroCapabilityWorkerPool {
   private readonly maxIdlePerBucket: number;
@@ -1797,7 +1799,7 @@ export class ZeroCapabilityWorkerPool {
       },
     });
     const entry: PooledWorkerEntry = { worker, maxMemoryMb: bucketMb, busy: true, dead: false };
-    // 常駐底層防線：任何閒置 Worker 出現遲到錯誤或異常退出皆由池端靜默回收銷毀，絕不拖垮主行程
+    // Baseline guard: silently evict and terminate idle Workers on late errors or unexpected exit so the host never crashes
     worker.on('error', () => {
       this.evictEntry(entry);
       if (!entry.busy) {
@@ -1860,13 +1862,13 @@ export class ZeroCapabilityWorkerPool {
     const maxOutputBytes = request.limits?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
 
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'timeoutMs 必須為正數');
+      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'timeoutMs must be a positive number');
     }
     if (!Number.isFinite(maxMemoryMb) || maxMemoryMb <= 0) {
-      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxMemoryMb 必須為正數');
+      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxMemoryMb must be a positive number');
     }
     if (!Number.isFinite(maxOutputBytes) || maxOutputBytes <= 0) {
-      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes 必須為正數');
+      throw new RuntimeSecurityError('RUNTIME_INVALID_LIMIT', 'maxOutputBytes must be a positive number');
     }
 
     const { stateJson, paramsJson, heapMb, inputHeapMb } = prepareWorkerInput({
@@ -1906,8 +1908,8 @@ export class ZeroCapabilityWorkerPool {
         const detail = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
         throw new RuntimeSecurityError(
           'RUNTIME_OUTER_SANDBOX_CONFLICT',
-          `外層沙盒封鎖了 State-Loop 隔離 Worker 建立（${detail}）。` +
-            `請在外層沙盒允許 Node worker_threads，或於確認外層已有隔離保護時顯式設定 fallbackMode="vm_isolated_fallback"（或環境變數 SL_SANDBOX_FALLBACK=vm_isolated_fallback）。`,
+          `Outer sandbox blocked State-Loop isolated Worker creation (${detail}). ` +
+            `Allow Node worker_threads in the outer sandbox, or explicitly set fallbackMode="vm_isolated_fallback" (or SL_SANDBOX_FALLBACK=vm_isolated_fallback) when an outer sandbox already provides isolation.`,
         );
       }
       throw spawnErr;
@@ -1947,8 +1949,8 @@ export class ZeroCapabilityWorkerPool {
             rejectPromise(
               new RuntimeSecurityError(
                 'RUNTIME_OUTER_SANDBOX_CONFLICT',
-                `外層沙盒封鎖了 State-Loop 隔離 Worker 啟動（${err.message}）。` +
-                  `請在外層沙盒允許 Node worker_threads，或於確認外層已有隔離保護時顯式設定 fallbackMode="vm_isolated_fallback"（或環境變數 SL_SANDBOX_FALLBACK=vm_isolated_fallback）。`,
+                `Outer sandbox blocked State-Loop isolated Worker startup (${err.message}). ` +
+                  `Allow Node worker_threads in the outer sandbox, or explicitly set fallbackMode="vm_isolated_fallback" (or SL_SANDBOX_FALLBACK=vm_isolated_fallback) when an outer sandbox already provides isolation.`,
               ),
             );
             return;
@@ -1957,8 +1959,8 @@ export class ZeroCapabilityWorkerPool {
             new RuntimeSecurityError(
               isOom ? 'RUNTIME_MEMORY_LIMIT_EXCEEDED' : 'RUNTIME_WORKER_ERROR',
               isOom
-                ? `隔離執行超出記憶體上限（${maxMemoryMb}MB）：${err.message}`
-                : `隔離執行緒錯誤：${err.message}`,
+                ? `Isolated execution exceeded memory limit (${maxMemoryMb}MB): ${err.message}`
+                : `Isolated worker error: ${err.message}`,
             ),
           );
         };
@@ -1971,7 +1973,7 @@ export class ZeroCapabilityWorkerPool {
           rejectPromise(
             new RuntimeSecurityError(
               'RUNTIME_EXITED_UNEXPECTEDLY',
-              `隔離執行環境異常結束（exitCode=${code}）`,
+              `Isolated execution environment exited unexpectedly (exitCode=${code})`,
             ),
           );
         };
@@ -1985,10 +1987,10 @@ export class ZeroCapabilityWorkerPool {
           rejectPromise(
             new RuntimeSecurityError(
               'RUNTIME_TIMEOUT',
-              `隔離執行超時（超過 ${timeoutMs}ms），已強制終止隔離執行緒`,
+              `Isolated execution timed out (exceeded ${timeoutMs}ms); worker terminated`,
             ),
           );
-          // 大輸入的解析時間不算轉換逾時；轉換本身仍由沙盒內的 timeoutMs 中斷
+          // Do not charge large-input parse time against transform timeout; the transform itself is still bounded by timeoutMs inside the sandbox
         }, timeoutMs + 150 + inputHeapMb * 4);
 
         worker.on('message', onMessage);
@@ -2008,18 +2010,18 @@ export class ZeroCapabilityWorkerPool {
       });
 
       if (!payload.ok) {
-        const msg = payload.errorMessage ?? '隔離執行失敗';
+        const msg = payload.errorMessage ?? 'Isolated execution failed';
         if (payload.errorCode === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || msg.includes('timed out')) {
           poison = true;
           throw new RuntimeSecurityError(
             'RUNTIME_TIMEOUT',
-            `轉換程式超過執行上限 ${timeoutMs}ms，已由隔離沙盒強制中斷`,
+            `Transform exceeded timeout limit of ${timeoutMs}ms and was aborted by the sandbox`,
           );
         }
         throw new RuntimeSecurityError(
           payload.errorCode ?? 'RUNTIME_EXECUTION_ERROR',
           `${payload.errorName ?? 'Error'}: ${msg}` +
-            (payload.errorCode === 'RUNTIME_OUTPUT_LIMIT_EXCEEDED' ? `；${SHRINK_HINT}` : ''),
+            (payload.errorCode === 'RUNTIME_OUTPUT_LIMIT_EXCEEDED' ? `; ${SHRINK_HINT}` : ''),
         );
       }
 
@@ -2033,7 +2035,7 @@ export class ZeroCapabilityWorkerPool {
       };
     } finally {
       if (timer) clearTimeout(timer);
-      // 放大過 heap 的 Worker 用完即丟，避免閒置時扣住記憶體
+      // Discard Workers with expanded heaps immediately after use so idle Workers do not retain large memory
       if (poison || inputHeapMb > 64) {
         entry.dead = true;
         await worker.terminate();
@@ -2056,26 +2058,26 @@ export class ZeroCapabilityWorkerPool {
   }
 }
 
-// 每個閒置 Worker 占一個行程，總數也壓在 4
+// Each idle Worker owns a process, so cap total idle count at 4
 const DEFAULT_WORKER_POOL = new ZeroCapabilityWorkerPool(4, 4);
 
-/** 主動關閉全域預熱零能力 Worker 池（一般情況閒置 Worker 已 unref，無須手動呼叫） */
+/** Shut down the global prewarmed zero-capability Worker pool (idle Workers are already unref'd) */
 export async function shutdownZeroCapabilityPool(): Promise<void> {
   await DEFAULT_WORKER_POOL.shutdown();
 }
 
 /**
- * 確定性 JS 詞法狀態機掃描器（取代脆弱的正則替換）：
- * 正確追蹤單引號、雙引號、註解、正規表示式與巢狀模板插值 `${ ... }`，
- * 徹底杜絕 `"/*"` 註解錯位、正則內含引號與模板插值 `${async () => import(...)}` 繞過靜態防線。
+ * Deterministic JS lexical state-machine scanner (replaces fragile regex stripping):
+ * tracks single/double quotes, comments, regex literals, and nested template interpolations `${ ... }`,
+ * preventing comment-inside-string misalignment, quotes inside regexes, and `${async () => import(...)}` bypasses.
  */
 export function stripJsLiteralsAndComments(code: string): string {
   const out: string[] = [];
   const n = code.length;
   let i = 0;
-  // 記錄每層 `${ ... }` 內部的花括號巢狀深度，遇到配對 `}` 時回到模板字面量模式
+  // Track brace nesting depth for each active `${ ... }` interpolation so matching `}` resumes template mode
   const templateBraceDepths: number[] = [];
-  // 追蹤前一個有效非空白 token，輔助判斷 `/` 是正則字面量開頭還是除法運算子
+  // Track previous significant token to disambiguate regex literal `/` vs division operator
   let prevSignificant = '';
   let prevWord = '';
   const REGEX_PRECEDING_KEYWORDS = new Set([
@@ -2092,7 +2094,7 @@ export function stripJsLiteralsAndComments(code: string): string {
     const ch = code[i]!;
     const next = i + 1 < n ? code[i + 1] : '';
 
-    // 1. 單行註解 // ...（含 V8 Script 支援的 HTML 式註解 <!-- 與行首 -->）
+    // 1. Single-line comments // ... (including V8 HTML-style <!-- and line-start -->)
     if (
       (ch === '/' && next === '/') ||
       code.startsWith('<!--', i) ||
@@ -2104,7 +2106,7 @@ export function stripJsLiteralsAndComments(code: string): string {
       continue;
     }
 
-    // 2. 區塊註解 /* ... */
+    // 2. Block comments /* ... */
     if (ch === '/' && next === '*') {
       out.push(' ');
       i += 2;
@@ -2113,7 +2115,7 @@ export function stripJsLiteralsAndComments(code: string): string {
       continue;
     }
 
-    // 3. 單／雙引號字串常值
+    // 3. Single/double-quoted string literals
     if (ch === '\'' || ch === '"') {
       const quote = ch;
       out.push('""');
@@ -2132,7 +2134,7 @@ export function stripJsLiteralsAndComments(code: string): string {
       continue;
     }
 
-    // 4. 模板字面量 `...`（保留 `${ ... }` 內部真實表達式程式碼！）
+    // 4. Template literals `...` (preserve real expression code inside `${ ... }`)
     if (ch === '`') {
       out.push('""');
       prevSignificant = '`';
@@ -2158,7 +2160,7 @@ export function stripJsLiteralsAndComments(code: string): string {
       continue;
     }
 
-    // 5. 在 `${ ... }` 內追蹤 `{` / `}` 配對，關閉時續讀模板字串尾部
+    // 5. Track `{` / `}` inside `${ ... }` and resume scanning template tail on close
     if (templateBraceDepths.length > 0) {
       if (ch === '{') {
         templateBraceDepths[templateBraceDepths.length - 1] += 1;
@@ -2176,7 +2178,7 @@ export function stripJsLiteralsAndComments(code: string): string {
           prevSignificant = '`';
           prevWord = '';
           i += 1;
-          // 繼續消耗後續模板文字直到下一個 `${` 或結尾反引號
+          // Continue consuming trailing template text until the next `${` or closing backtick
           while (i < n) {
             const c = code[i]!;
             if (c === '\\') {
@@ -2205,7 +2207,7 @@ export function stripJsLiteralsAndComments(code: string): string {
       }
     }
 
-    // 6. 正規表示式字面量 /pattern/flags（正確處理字元集 [...] 內之斜線與引號）
+    // 6. Regular expression literals /pattern/flags (handles `/` and quotes inside [...] character classes)
     if (ch === '/' && canStartRegex()) {
       out.push(' /_/ ');
       prevSignificant = '/';
@@ -2238,7 +2240,7 @@ export function stripJsLiteralsAndComments(code: string): string {
       continue;
     }
 
-    // 7. 一般程式碼字元與識別字追蹤
+    // 7. Regular code characters and identifier tracking
     if (/[A-Za-z_$]/.test(ch)) {
       const start = i;
       i += 1;
@@ -2265,7 +2267,7 @@ const IMPORT_WORD = /(?<![$\p{ID_Continue}\u200c\u200d])import(?![$\p{ID_Continu
 
 function parsesAsScript(sourceCode: string): boolean {
   try {
-    // 只編譯、不執行
+    // Compile only, do not execute
     new vm.Script(`"use strict"; (\n${sourceCode}\n)`);
     return true;
   } catch {
@@ -2274,14 +2276,14 @@ function parsesAsScript(sourceCode: string): boolean {
 }
 
 /**
- * 由 V8 解析器判斷是否有 import() / import.meta，不靠自製詞法器（註解、正則會騙過它）：
- * 把每個 `import` 換成 `class`。`class` 可當方法與屬性名稱，但不能被呼叫或取 `.meta`，
- * 換完仍能解析，代表所有 `import` 都只是名稱、字串或註解。
+ * Use V8's parser to detect import() / import.meta rather than relying solely on a custom lexer:
+ * replace each `import` with `class` (valid as method/property name, invalid to call or access `.meta`).
+ * If the replacement still parses, every `import` appeared only as an identifier, string, or comment.
  */
 function usesImportExpression(sourceCode: string, skeleton: string): boolean {
   if (sourceCode.search(IMPORT_WORD) < 0) return false;
   if (parsesAsScript(sourceCode.replace(IMPORT_WORD, 'class'))) return false;
-  // 原始碼本身就有語法錯誤時交給沙盒回報，僅沿用詞法比對
+  // If original code already has a syntax error, let the sandbox report it; fall back to lexical check
   return parsesAsScript(sourceCode) || /(?:^|[^\w$.])import\s*(?:\(|\.)/.test(skeleton);
 }
 
@@ -2290,22 +2292,22 @@ export function assertSyncPureSourceCode(sourceCode: string): void {
   if (/(?:^|[^\w$.])async\s*(?:\*|\bfunction\b|\(|[A-Za-z_$][\w$]*\s*(?:=>|\())/.test(skeleton)) {
     throw new RuntimeSecurityError(
       'RUNTIME_NONDETERMINISTIC_API',
-      '禁止在確定性同步沙盒中使用 async 非同步函式或微任務排程',
+      'Async functions and microtask scheduling are forbidden in the deterministic synchronous sandbox',
     );
   }
   if (usesImportExpression(sourceCode, skeleton)) {
     throw new RuntimeSecurityError(
       'RUNTIME_NONDETERMINISTIC_API',
-      '禁止在確定性同步沙盒中使用動態 import() 或 import.meta',
+      'Dynamic import() and import.meta are forbidden in the deterministic synchronous sandbox',
     );
   }
 }
 
 /**
- * 零能力隔離執行引擎（ZeroCapabilityRuntime）：
- * 透過常駐預熱的 `--permission` Worker 池與每次全新鎖死的 `vm.createContext` Realm，
- * 封鎖非確定性 API、提供安全循環參照 structuredClone、嚴格限制記憶體與輸出大小，
- * 讓 Agent 轉換函式以低延遲活在軟體內部執行。
+ * Zero-Capability Isolated Execution Engine (ZeroCapabilityRuntime):
+ * runs agent transform functions at low latency inside a prewarmed `--permission` Worker pool
+ * with a fresh locked `vm.createContext` realm per call, determinism locks, cycle-safe structuredClone,
+ * and strict memory/output limits.
  */
 export async function executeIsolatedTransform<TState = unknown>(
   request: IsolatedTransformRequest<TState>,

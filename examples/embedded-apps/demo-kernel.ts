@@ -19,13 +19,13 @@ async function main(): Promise<void> {
     rlsScope: {},
   };
 
-  console.log('=== [軟體 A] 內嵌非線性時間軸剪輯器（direct_tx + auto 自動結晶）===');
+  console.log('=== [App A] Embedded Non-Linear Timeline Editor (direct_tx + auto crystallization) ===');
   const timelineApp = await createTimelineEditorKernel();
   try {
     const ctx = await timelineApp.kernel.getAgentContext(editor);
-    console.log(`  Agent 讀取到的 .al 規則數量：${ctx.rulesSource.length}（${ctx.rulesSource[0]?.name}）`);
+    console.log(`  .al rules loaded by Agent: ${ctx.rulesSource.length} (${ctx.rulesSource[0]?.name})`);
 
-    // 湧現能力：Agent 在完全沒有預設 Action 下，自由寫出「消弭單軌空隙並依序接縫」轉換
+    // Emergent capability: without a preset Action, the Agent writes a transform to close gaps on a single track
     const compactTrackCode = `(state, params) => {
       const targetId = params.trackId;
       return {
@@ -45,78 +45,78 @@ async function main(): Promise<void> {
       };
     }`;
 
-    // 第 1 次修整 track-v1（原本有空隙）
+    // 1st pass: compact track-v1 (initially has gaps)
     const tx1 = await timelineApp.kernel.evolveState({
       actor: editor,
-      goal: '第 1 次修整軌道空隙',
+      goal: '1st pass: close track gaps',
       transformCode: compactTrackCode,
       params: { trackId: 'track-v1' },
       tokensUsed: 320,
     });
-    console.log(`  第 1 次 evolveState：status=${tx1.status}, version=v${tx1.nextVersion}`);
+    console.log(`  1st evolveState: status=${tx1.status}, version=v${tx1.nextVersion}`);
 
-    // 在 track-a1 插入新片段留出空隙，第 2 次修整 track-a1
+    // Insert a voiceover clip on track-a1 leaving a gap, then run 2nd pass on track-a1
     await timelineApp.kernel.evolveState({
       actor: editor,
-      goal: '插入旁白片段於 55 秒',
+      goal: 'Insert voiceover clip at 55s',
       transformCode: `(state) => ({
         ...state,
         tracks: state.tracks.map((t) =>
           t.trackId === 'track-a1'
-            ? { ...t, clips: [...t.clips, { clipId: 'vo-1', label: '旁白', startSec: 55, durationSec: 5, volumePct: 100 }] }
+            ? { ...t, clips: [...t.clips, { clipId: 'vo-1', label: 'Voiceover', startSec: 55, durationSec: 5, volumePct: 100 }] }
             : t
         ),
       })`,
     });
     const tx2 = await timelineApp.kernel.evolveState({
       actor: editor,
-      goal: '第 2 次修整軌道空隙',
+      goal: '2nd pass: close track gaps',
       transformCode: compactTrackCode,
       params: { trackId: 'track-a1' },
       tokensUsed: 320,
     });
-    console.log(`  第 2 次 evolveState：status=${tx2.status}, version=v${tx2.nextVersion}`);
+    console.log(`  2nd evolveState: status=${tx2.status}, version=v${tx2.nextVersion}`);
 
-    // 在 track-v1 插入片尾片段留出空隙，第 3 次修整 track-v1
+    // Insert an outro clip on track-v1 leaving a gap, then run 3rd pass on track-v1
     await timelineApp.kernel.evolveState({
       actor: editor,
-      goal: '插入片尾片段於 60 秒',
+      goal: 'Insert outro clip at 60s',
       transformCode: `(state) => ({
         ...state,
         tracks: state.tracks.map((t) =>
           t.trackId === 'track-v1'
-            ? { ...t, clips: [...t.clips, { clipId: 'clip-4', label: '片尾', startSec: 60, durationSec: 6, volumePct: 100 }] }
+            ? { ...t, clips: [...t.clips, { clipId: 'clip-4', label: 'Outro', startSec: 60, durationSec: 6, volumePct: 100 }] }
             : t
         ),
       })`,
     });
     const tx3 = await timelineApp.kernel.evolveState({
       actor: editor,
-      goal: '第 3 次修整軌道空隙',
+      goal: '3rd pass: close track gaps',
       transformCode: compactTrackCode,
       params: { trackId: 'track-v1' },
       tokensUsed: 320,
     });
-    console.log(`  第 3 次 evolveState：status=${tx3.status}, version=v${tx3.nextVersion}`);
+    console.log(`  3rd evolveState: status=${tx3.status}, version=v${tx3.nextVersion}`);
 
     const autoActions = timelineApp.kernel.listActions('tenant-alpha');
-    console.log(`  觀察器自動結晶出的 0-Token Action：${autoActions.map((a) => `${a.name} (回歸 ${a.regressionCount} 次)`).join(', ')}`);
+    console.log(`  Auto-crystallized 0-Token Actions: ${autoActions.map((a) => `${a.name} (${a.regressionCount} regressions)`).join(', ')}`);
 
-    // 之後可以直接 0-Token 呼叫，或讓新程式組合既有 Action
+    // Subsequent calls can invoke the 0-Token Action directly or compose it into new transforms
     const actionTx = await timelineApp.kernel.invokeAction({
       name: autoActions[0].name,
       actor: editor,
       params: { trackId: 'track-v1' },
     });
-    console.log(`  0-Token invokeAction 完成：tokensUsed=${actionTx.tokensUsed}, status=${actionTx.status}`);
+    console.log(`  0-Token invokeAction done: tokensUsed=${actionTx.tokensUsed}, status=${actionTx.status}`);
 
-    await timelineApp.kernel.undo(editor, '撤銷最後一次接縫調整');
-    console.log(`  已一鍵 Undo，當前版本：v${timelineApp.driver.getCurrentVersion()}`);
+    await timelineApp.kernel.undo(editor, 'Revert last seam adjustment');
+    console.log(`  One-click Undo complete, current version: v${timelineApp.driver.getCurrentVersion()}`);
   } finally {
     await timelineApp.dispose();
   }
 
-  console.log('\n=== [軟體 B] 內嵌工程估驗請款核銷（approval_gate + suggest 審核固化）===');
+  console.log('\n=== [App B] Embedded Engineering Progress Claim Approval (approval_gate + suggest) ===');
   const ledgerApp = await createLedgerApprovalKernel();
   try {
     const addClaimCode = `(state, params) => {
@@ -126,7 +126,7 @@ async function main(): Promise<void> {
         ...state.claims,
         {
           itemId: String(params.itemId),
-          description: String(params.description || '新增估驗項目'),
+          description: String(params.description || 'New progress claim item'),
           claimedAmount: amt,
           approvedAmount: amt,
           retentionAmount: retention,
@@ -138,16 +138,16 @@ async function main(): Promise<void> {
 
     const stagedTx = await ledgerApp.kernel.evolveState({
       actor: editor,
-      goal: '新增第三期防水工程估驗請款',
+      goal: 'Add Phase 3 waterproofing progress claim',
       transformCode: addClaimCode,
-      params: { itemId: 'EST-03', description: '屋頂防水工程', claimedAmount: 500000 },
+      params: { itemId: 'EST-03', description: 'Roof waterproofing works', claimedAmount: 500000 },
       tokensUsed: 410,
     });
-    console.log(`  evolveState 狀態：${stagedTx.status}（approval_gate 攔截，尚不可直接入帳）`);
+    console.log(`  evolveState status: ${stagedTx.status} (intercepted by approval_gate, cannot post directly)`);
 
-    await ledgerApp.kernel.approveTransaction(stagedTx.txId, approver, '查驗無誤，准予計價');
+    await ledgerApp.kernel.approveTransaction(stagedTx.txId, approver, 'Verified and approved for payment');
     const committed = await ledgerApp.kernel.commitTransaction(stagedTx.txId, approver);
-    console.log(`  主管核准並 Commit：v${committed.nextVersion}, 實付總項數=${committed.afterState?.claims.length}`);
+    console.log(`  Approved and committed by controller: v${committed.nextVersion}, total payable items=${committed.afterState?.claims.length}`);
   } finally {
     await ledgerApp.dispose();
   }

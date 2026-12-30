@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runLanguageEvolutionWindTunnel } from '../src/sandbox/alang-relay-sandbox.ts';
 
-test('State-Loop × A-Lang 多棒接力寫書、跨班次工程交接與語言演化風洞沙盒', async () => {
+test('State-Loop x A-Lang multi-relay writing, cross-shift handoff, and language evolution wind-tunnel sandbox', async () => {
   const rep = await runLanguageEvolutionWindTunnel();
 
-  // 1. 5 棒寫書接力：純 MD 漏放 3 次漂移，StateKernel + .alang world 100% 攔截並自我修復，0 漂移且更省 bytes
+  // 1. 5-relay book writing: plain MD missed 3 drifts; StateKernel + .alang world intercepted 100% and self-healed with 0 drift and fewer bytes
   assert.equal(rep.novelRelay.hops, 5);
   assert.equal(rep.novelRelay.mdOnlyDriftsEscaped, 3);
   assert.equal(rep.novelRelay.alangDriftsEscaped, 0);
@@ -21,12 +21,12 @@ test('State-Loop × A-Lang 多棒接力寫書、跨班次工程交接與語言�
   );
   assert.equal(rep.novelRelay.rollbackVerified, true);
 
-  // 2. 5 班次工程交接：混合 world + memory 100% 保留口述政策與數值紅線
+  // 2. 5-shift engineering handoff: hybrid world + memory preserved 100% of spoken policies and numeric guardrails
   assert.equal(rep.engineeringShift.shifts, 5);
   assert.equal(rep.engineeringShift.oralPoliciesRetained, rep.engineeringShift.oralPoliciesTotal);
   assert.equal(rep.engineeringShift.numericRedlinesVerified, true);
 
-  // 3. 外迴圈語法摩擦探測：5 種 Claude 報告直覺寫法 100% 一次通過
+  // 3. Outer-loop syntax friction probe: 5 intuitive syntax patterns passed 100% on first attempt
   assert.equal(rep.naturalIdioms.passedFirstTry, rep.naturalIdioms.total);
   assert.equal(rep.naturalIdioms.passRatePct, 100);
 });

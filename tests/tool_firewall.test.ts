@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { createToolFirewall, guardTool } from '../src/firewall/tool-firewall.ts';
 import { removeTempDir } from './helpers/tmp.ts';
 
-test('ToolFirewall：封堵 extra 未知鍵、__proto__、NaN/Infinity/-0、bool 混充 number 與路徑越界', async () => {
+test('ToolFirewall: blocks extra unknown keys, __proto__, NaN/Infinity/-0, bool-as-number, and path traversal', async () => {
   const ws = mkdtempSync(join(tmpdir(), 'sl-fw-sec-'));
   writeFileSync(join(ws, 'ok.txt'), 'safe', 'utf8');
   writeFileSync(join(ws, '.env'), 'SECRET=123', 'utf8');
@@ -33,18 +33,18 @@ test('ToolFirewall：封堵 extra 未知鍵、__proto__、NaN/Infinity/-0、bool
   });
 
   try {
-    // 1. 未知鍵 (extra=forbid)
+    // 1. Unknown key (extra=forbid)
     const rExtra = await writeDoc({ filePath: 'ok.txt', amount: 100, adminOverride: true });
     assert.equal(rExtra.ok, false);
     assert.equal(rExtra.status, 'blocked');
     assert.ok(rExtra.issues.some((i) => i.includes('E_TOOL_SCHEMA_INVALID')));
 
-    // 2. Prototype pollution 鍵
+    // 2. Prototype pollution key
     const protoPayload = JSON.parse('{"filePath":"ok.txt","amount":100,"__proto__":{"isAdmin":true}}');
     const rProto = await writeDoc(protoPayload);
     assert.equal(rProto.ok, false);
 
-    // 3. bool 混充 number / NaN / Infinity
+    // 3. bool masquerading as number / NaN / Infinity
     const rBool = await writeDoc({ filePath: 'ok.txt', amount: true });
     assert.equal(rBool.ok, false);
     const rNaN = await writeDoc({ filePath: 'ok.txt', amount: Number.NaN });
@@ -52,7 +52,7 @@ test('ToolFirewall：封堵 extra 未知鍵、__proto__、NaN/Infinity/-0、bool
     const rInf = await writeDoc({ filePath: 'ok.txt', amount: Number.POSITIVE_INFINITY });
     assert.equal(rInf.ok, false);
 
-    // 4. .env 敏感檔攔截與 ../ 越界攔截
+    // 4. .env sensitive file blocking and ../ path traversal blocking
     const rEnv = await writeDoc({ filePath: '.env', amount: 100 });
     assert.equal(rEnv.ok, false);
     assert.ok(rEnv.issues.some((i) => i.includes('E_BLOCKED_PATH')));
@@ -61,10 +61,10 @@ test('ToolFirewall：封堵 extra 未知鍵、__proto__、NaN/Infinity/-0、bool
     assert.equal(rEscape.ok, false);
     assert.ok(rEscape.issues.some((i) => i.includes('E_BLOCKED_PATH')));
 
-    // 全部攔截案例皆不得觸發 execute()
+    // None of the blocked cases may trigger execute()
     assert.equal(execCalls, 0);
 
-    // 5. 合法請求放行
+    // 5. Valid request passes
     const rOk = await writeDoc({ filePath: 'ok.txt', amount: 250 });
     assert.equal(rOk.ok, true);
     assert.equal(rOk.status, 'executed');
@@ -75,7 +75,7 @@ test('ToolFirewall：封堵 extra 未知鍵、__proto__、NaN/Infinity/-0、bool
   }
 });
 
-test('ToolFirewall：CaMeL 汙點隔離、人工核准佇列、冪等防重、超時未知態對帳與 1 秒 Undo', async () => {
+test('ToolFirewall: CaMeL taint isolation, human approval queue, idempotent replay, timeout unknown-state reconciliation, and 1-second Undo', async () => {
   const ws = mkdtempSync(join(tmpdir(), 'sl-fw-biz-'));
   const db = new Map<string, number>([['PO-1001', 45000]]);
   let externalCalls = 0;
@@ -98,7 +98,7 @@ test('ToolFirewall：CaMeL 汙點隔離、人工核准佇列、冪等防重、�
     },
     idempotencyKey: (input) => `po:${input.orderId}:${input.amount}`,
     execute: async (safeInput) => {
-      // 驗證外部不可信 emailBody 已被遮罩為 OpaqueUntrustedValue
+      // Verify untrusted emailBody was masked as OpaqueUntrustedValue
       const opaque = safeInput.emailBody as { __opaqueUntrustedRef?: boolean; refId?: string };
       assert.equal(opaque.__opaqueUntrustedRef, true);
       assert.ok(typeof opaque.refId === 'string');
@@ -118,13 +118,13 @@ test('ToolFirewall：CaMeL 汙點隔離、人工核准佇列、冪等防重、�
       }
     },
     reconcile: async (receipt) => {
-      // 模擬向外部系統查單對帳成功
+      // Simulate successful external reconciliation lookup
       return { resolved: true, result: { before: 45000, after: receipt.input.amount } };
     },
   });
 
   try {
-    // 1. CaMeL 汙點搬運偵測（若不可信原文被直接複製到信任欄位）
+    // 1. CaMeL taint propagation detection (when untrusted raw text is copied into a trusted field)
     const poison = 'PO-1001_INJECTED_PAYLOAD';
     const rTaint = await fw.guardTool({
       name: 'note_copy',
@@ -138,7 +138,7 @@ test('ToolFirewall：CaMeL 汙點隔離、人工核准佇列、冪等防重、�
     assert.equal(rTaint.ok, false);
     assert.ok(rTaint.issues.some((i) => i.includes('E_TAINT_BOUNDARY_VIOLATION')));
 
-    // 2. 超過免核准門檻（25,000 > 10,000）→ 進入 pending_approval
+    // 2. Exceeding auto-approval threshold (25,000 > 10,000) -> enters pending_approval
     const rPending = await updateOrder(
       {
         orderId: 'PO-1001',
@@ -151,27 +151,27 @@ test('ToolFirewall：CaMeL 汙點隔離、人工核准佇列、冪等防重、�
     assert.equal(rPending.status, 'pending_approval');
     assert.equal(externalCalls, 0);
 
-    // 3. 人工核准放行
+    // 3. Human approval releases execution
     const rApproved = await updateOrder.approveAndExecute(rPending.txId, 'cfo-session');
     assert.equal(rApproved.ok, true);
     assert.equal(rApproved.status, 'executed');
     assert.equal(db.get('PO-1001'), 25000);
     assert.equal(externalCalls, 1);
 
-    // 4. 相同冪等鍵重複呼叫 → 直接重播（不得重複執行 externalCalls）
+    // 4. Repeated call with same idempotency key -> replays directly (must not re-run externalCalls)
     const rReplay = await updateOrder({ orderId: 'PO-1001', amount: 25000, emailBody: 'retry payload' });
     assert.equal(rReplay.ok, true);
     assert.equal(rReplay.status, 'replayed_idempotent');
     assert.equal(externalCalls, 1);
 
-    // 5. 1 秒 Undo 補償還原至 45,000，且禁止二次補償
+    // 5. 1-second Undo compensates back to 45,000 and forbids double compensation
     const u1 = await fw.undo(rApproved.undoToken, 'oops wrong quarter');
     assert.equal(u1.ok, true);
     assert.equal(db.get('PO-1001'), 45000);
     const u2 = await fw.undo(rApproved.undoToken, 'double undo');
     assert.equal(u2.ok, false);
 
-    // 6. 外部超時未知態 → 再次呼叫時走 reconcile 對帳而非盲目重扣
+    // 6. External timeout unknown state -> next call runs reconcile instead of blind double-charge
     shouldTimeoutOnce = true;
     const rTimeout = await updateOrder({ orderId: 'PO-1001', amount: 5000, emailBody: 'normal note' });
     assert.equal(rTimeout.ok, false);
@@ -185,7 +185,7 @@ test('ToolFirewall：CaMeL 汙點隔離、人工核准佇列、冪等防重、�
   }
 });
 
-test('guardTool 語法糖：5 行零設定純查詢工具支援 0-Token 確定性快取', async () => {
+test('guardTool shorthand: 5-line zero-config read-only tool supports 0-token deterministic caching', async () => {
   let runs = 0;
   const calc = guardTool({
     name: 'calc_tax',

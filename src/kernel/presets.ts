@@ -17,18 +17,18 @@ import type {
 } from './types.ts';
 
 // ============================================================================
-// Zero-Config 預設策略、自動汙點欄位推導與宣告式規則轉譯（純領域無關）
-// 目標：讓開發者在 10 行內完成安全交易閘道、防間接注入與 0-Token 程式快取配置，
-// 不必手寫繁複的 DualSecurityLabel、自訂 Validator 或 .alang 語法。
+// Zero-Config presets, automatic taint field inference, and declarative rule compilation (domain-agnostic)
+// Goal: let developers configure a safe transaction gateway, indirect prompt-injection isolation,
+// and 0-token code caching in ~10 lines without hand-writing DualSecurityLabels, validators, or .alang.
 // ============================================================================
 
-/** 開箱預設策略原型（完全領域無關） */
+/** Out-of-the-box preset policy profiles (domain-agnostic) */
 export type GuardPresetName =
   | 'strict_write_guard'
   | 'fast_cache_workflow'
   | 'mcp_readonly_inspector';
 
-/** 預設自動識別為「可能含外部不可信文字輸入」的鍵名模式（不分大小寫） */
+/** Default key-name patterns heuristically treated as potentially untrusted external text (case-insensitive) */
 export const DEFAULT_UNTRUSTED_KEY_PATTERNS: readonly RegExp[] = [
   /(^|[_-])(note|notes|comment|comments|memo|remark|remarks)($|[_-]|s$)/i,
   /(^|[_-])(message|body|content|text|snippet|prompt|feedback|description)($|[_-])/i,
@@ -37,19 +37,19 @@ export const DEFAULT_UNTRUSTED_KEY_PATTERNS: readonly RegExp[] = [
 ];
 
 export interface InferFieldLabelsOptions {
-  /** 租戶 ID（預設 "default-tenant"） */
+  /** Tenant ID (default "default-tenant") */
   tenantId?: string;
-  /** 讀取受保護欄位所需權限清單（預設 ['snapshot:read']） */
+  /** Permissions required to read protected fields (default ['snapshot:read']) */
   requiredPermissions?: string[];
-  /** 顯式指定必須標記為 untrusted 的路徑清單（支援 [*] 陣列萬用字元） */
+  /** Explicit paths to mark as untrusted (supports [*] array wildcards) */
   untrustedPaths?: string[];
-  /** 顯式排除自動偵測的路徑清單 */
+  /** Explicit paths to exclude from automatic detection */
   excludePaths?: string[];
-  /** 是否啟用鍵名啟發式自動偵測（預設 true） */
+  /** Enable heuristic key-name auto-detection (default true) */
   autoDetect?: boolean;
-  /** 選配：額外追加的自訂鍵名偵測規則 */
+  /** Optional additional custom key-name detection patterns */
   extraUntrustedPatterns?: RegExp[];
-  /** 來源圖根標籤（預設 "auto-inferred-external-input"） */
+  /** Provenance DAG root label (default "auto-inferred-external-input") */
   provenanceDagRoot?: string;
 }
 
@@ -88,10 +88,10 @@ function makeUntrustedLabel(
 }
 
 /**
- * 自範例 JSON 狀態自動掃描並推導雙域安全標籤（FieldLabelMap）：
- * - 自動將陣列索引收斂為 `[*]` 萬用字元路徑（例如 `records[*].externalNote`）
- * - 自動偵測常見外部自由文字欄位並套用 `integrityLevel: 'untrusted'`
- * - 支援顯式 `untrustedPaths` 疊加與 `excludePaths` 排除
+ * Scans a sample JSON state and infers a dual-domain security label map (FieldLabelMap):
+ * - Collapses array indices into `[*]` wildcard paths (e.g. `records[*].externalNote`)
+ * - Detects common external free-text fields and labels them `integrityLevel: 'untrusted'`
+ * - Supports explicit `untrustedPaths` additions and `excludePaths` exclusions
  */
 export function inferFieldLabelsFromSampleState(
   sampleState: unknown,
@@ -177,7 +177,7 @@ export function inferFieldLabelsFromSampleState(
 }
 
 // ============================================================================
-// 宣告式 JSON 規則引擎（純 Node 24 微秒級執行 ＋ 選配自動轉譯 .alang 交給 Z3 驗矛盾）
+// Declarative JSON rule engine (pure Node 24 microsecond checks + optional .alang Z3 consistency check)
 // ============================================================================
 
 export interface NumericBoundRule {
@@ -190,13 +190,13 @@ export interface NumericBoundRule {
 }
 
 export interface ConditionalFlagRule {
-  /** 要檢查的數值欄位 */
+  /** Numeric field to inspect */
   numericField: string;
-  /** 超過此固定門檻即要求 flagField === true（與 thresholdStatePath 二擇一） */
+  /** Fixed threshold above which flagField === true is required (mutually exclusive with thresholdStatePath) */
   threshold?: number;
-  /** 自狀態頂層路徑讀取動態門檻（例如 "approvalLimit"） */
+  /** Top-level state path for a dynamic threshold (e.g. "approvalLimit") */
   thresholdStatePath?: string;
-  /** 超門檻時必須為 true 的布林欄位（例如 "approved"） */
+  /** Boolean field that must be true when above threshold (e.g. "approved") */
   flagField: string;
   code?: string;
   message?: string;
@@ -204,9 +204,9 @@ export interface ConditionalFlagRule {
 
 export interface SumCapRule {
   field: string;
-  /** 固定總和上限（與 maxTotalStatePath 二擇一） */
+  /** Fixed cumulative sum cap (mutually exclusive with maxTotalStatePath) */
   maxTotal?: number;
-  /** 自狀態頂層路徑讀取動態總和上限（例如 "totalLimit"） */
+  /** Top-level state path for a dynamic cumulative sum cap (e.g. "totalLimit") */
   maxTotalStatePath?: string;
   code?: string;
   message?: string;
@@ -219,23 +219,23 @@ export interface AllowedValuesRule {
   message?: string;
 }
 
-/** 領域無關的宣告式陣列集合規則規格（純 JSON 可序列化，免寫手刻 Validator 或 .alang） */
+/** Domain-agnostic declarative array collection rule spec (pure JSON, no custom validator or .alang required) */
 export interface DeclarativeRuleSpec {
-  /** 目標陣列欄位路徑（支援點號巢狀，例如 "items"、"records"、"queue.entries"） */
+  /** Target array field path (supports dot notation, e.g. "items", "records", "queue.entries") */
   collectionPath: string;
-  /** 錯誤定位用的識別欄位（預設 "id"） */
+  /** Identifier field used in error paths (default "id") */
   idField?: string;
-  /** 禁止重複鍵值：設 true 使用 idField，或傳入自訂鍵名 */
+  /** Disallow duplicate keys: true uses idField, or pass a custom key name */
   uniqueKey?: boolean | string;
-  /** 必填非空欄位清單 */
+  /** Required non-empty fields */
   requiredFields?: string[];
-  /** 數值範圍約束清單 */
+  /** Numeric range constraints */
   numericBounds?: NumericBoundRule[];
-  /** 超過數值門檻時要求對應布林旗標為 true */
+  /** Require a boolean flag to be true when a numeric field exceeds a threshold */
   requireFlagAbove?: ConditionalFlagRule[];
-  /** 陣列數值欄位的累計總和上限 */
+  /** Cumulative sum cap across array items */
   sumCap?: SumCapRule;
-  /** 欄位封閉枚舉白名單 */
+  /** Closed enum allowlist for fields */
   allowedValues?: AllowedValuesRule[];
 }
 
@@ -255,10 +255,11 @@ function readDotPath(root: unknown, dotPath: string): unknown {
 }
 
 /**
- * 將宣告式 JSON 規則清單編譯為純 TypeScript `StateValidator<TState>`：
- * - 線性 O(N) 確定性檢查，完全零外部依賴、不需安裝 alang 即可直接運作
- * - 動態門檻（thresholdStatePath / maxTotalStatePath）強制從不可竄改的 before 狀態讀取，
- *   並禁止轉換函式在同一筆提交內竄改、刪除或拉高該上限欄位（fail-closed）
+ * Compiles a list of declarative JSON rules into a pure TypeScript `StateValidator<TState>`:
+ * - Linear O(N) deterministic checks with zero external dependencies (works without alang installed)
+ * - Dynamic thresholds (thresholdStatePath / maxTotalStatePath) are strictly read from the immutable
+ *   `before` state, and transforms are forbidden from modifying, deleting, or raising those limit fields
+ *   in the same commit (fail-closed)
  */
 export function createDeclarativeRuleValidator<TState = Record<string, unknown>>(
   specs: DeclarativeRuleSpec[],
@@ -284,14 +285,14 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
           if (beforeNum === undefined) {
             issues.push({
               code: 'E_RULE_THRESHOLD_MISSING',
-              message: `規則參考之動態上限欄位 "${statePath}" 在變更前狀態缺失或非有限數值（fail-closed）`,
+              message: `Dynamic limit field "${statePath}" referenced by rule is missing or non-finite in before state (fail-closed)`,
               severity: 'error',
               path: statePath,
             });
           } else if (afterNum === undefined || afterNum !== beforeNum) {
             issues.push({
               code: 'E_POLICY_LIMIT_TAMPERED',
-              message: `禁止於狀態轉換中竄改、刪除或調整受規則引用之政策上限欄位 "${statePath}"（原值 ${beforeNum}，試圖改為 ${String(afterRaw)}）`,
+              message: `Mutating, deleting, or raising policy limit field "${statePath}" during a state transition is forbidden (was ${beforeNum}, attempted ${String(afterRaw)})`,
               severity: 'error',
               path: statePath,
             });
@@ -304,7 +305,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
       if (!Array.isArray(rawCollection)) {
         issues.push({
           code: 'E_COLLECTION_NOT_ARRAY',
-          message: `路徑 "${spec.collectionPath}" 預期為陣列`,
+          message: `Path "${spec.collectionPath}" must be an array`,
           severity: 'error',
           path: spec.collectionPath,
         });
@@ -326,7 +327,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
           issues.push({
             code: 'E_ITEM_NOT_OBJECT',
-            message: `${spec.collectionPath}[${i}] 必須為物件`,
+            message: `${spec.collectionPath}[${i}] must be an object`,
             severity: 'error',
             path: `${spec.collectionPath}[${i}]`,
           });
@@ -347,14 +348,14 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
           if (!keyStr) {
             issues.push({
               code: 'E_MISSING_UNIQUE_KEY',
-              message: `${basePath} 缺少唯一鍵欄位 "${uniqueField}"`,
+              message: `${basePath} is missing unique key field "${uniqueField}"`,
               severity: 'error',
               path: `${basePath}.${uniqueField}`,
             });
           } else if (seenKeys.has(keyStr)) {
             issues.push({
               code: 'E_DUPLICATE_KEY',
-              message: `${spec.collectionPath} 出現重複鍵值 "${uniqueField}=${keyStr}"`,
+              message: `Duplicate key "${uniqueField}=${keyStr}" in ${spec.collectionPath}`,
               severity: 'error',
               path: `${basePath}.${uniqueField}`,
             });
@@ -372,7 +373,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
           if (isEmpty) {
             issues.push({
               code: 'E_REQUIRED_FIELD',
-              message: `${basePath} 缺少必填欄位 "${reqField}"`,
+              message: `${basePath} is missing required field "${reqField}"`,
               severity: 'error',
               path: `${basePath}.${reqField}`,
             });
@@ -384,7 +385,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
           if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) {
             issues.push({
               code: bound.code ?? 'E_NUMERIC_INVALID',
-              message: bound.message ?? `${basePath}.${bound.field} 必須為有效數值`,
+              message: bound.message ?? `${basePath}.${bound.field} must be a finite number`,
               severity: 'error',
               path: `${basePath}.${bound.field}`,
             });
@@ -393,7 +394,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
           if (bound.integerOnly && !Number.isInteger(rawVal)) {
             issues.push({
               code: bound.code ?? 'E_NUMERIC_INTEGER',
-              message: bound.message ?? `${basePath}.${bound.field} 必須為整數（實得 ${rawVal}）`,
+              message: bound.message ?? `${basePath}.${bound.field} must be an integer (got ${rawVal})`,
               severity: 'error',
               path: `${basePath}.${bound.field}`,
             });
@@ -403,7 +404,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
               code: bound.code ?? 'E_NUMERIC_MIN',
               message:
                 bound.message ??
-                `${basePath}.${bound.field} 數值 ${rawVal} 低於下限 ${bound.min}`,
+                `${basePath}.${bound.field} value ${rawVal} is below minimum ${bound.min}`,
               severity: 'error',
               path: `${basePath}.${bound.field}`,
             });
@@ -413,7 +414,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
               code: bound.code ?? 'E_NUMERIC_MAX',
               message:
                 bound.message ??
-                `${basePath}.${bound.field} 數值 ${rawVal} 超過上限 ${bound.max}`,
+                `${basePath}.${bound.field} value ${rawVal} exceeds maximum ${bound.max}`,
               severity: 'error',
               path: `${basePath}.${bound.field}`,
             });
@@ -443,7 +444,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
               code: cond.code ?? 'E_FLAG_REQUIRED_ABOVE_THRESHOLD',
               message:
                 cond.message ??
-                `${basePath}.${cond.numericField} (${rawNum}) 超過門檻 ${threshold}，必須滿足 ${cond.flagField}=true`,
+                `${basePath}.${cond.numericField} (${rawNum}) exceeds threshold ${threshold}; ${cond.flagField}=true is required`,
               severity: 'error',
               path: `${basePath}.${cond.flagField}`,
             });
@@ -457,7 +458,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
               code: allow.code ?? 'E_VALUE_NOT_ALLOWED',
               message:
                 allow.message ??
-                `${basePath}.${allow.field} 值 "${String(rawVal)}" 不在允許清單 [${allow.values.join(', ')}]`,
+                `${basePath}.${allow.field} value "${String(rawVal)}" is not in allowed values [${allow.values.join(', ')}]`,
               severity: 'error',
               path: `${basePath}.${allow.field}`,
             });
@@ -469,7 +470,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
           if (typeof sumVal !== 'number' || !Number.isFinite(sumVal) || sumVal < 0) {
             issues.push({
               code: spec.sumCap.code ?? 'E_SUM_CAP_INVALID_VALUE',
-              message: `${basePath}.${spec.sumCap.field} 必須為非負有限數值，禁止以負值或非數值抵銷累計上限（實得 ${String(sumVal)}）`,
+              message: `${basePath}.${spec.sumCap.field} must be a non-negative finite number; negative or non-numeric values cannot offset the cumulative cap (got ${String(sumVal)})`,
               severity: 'error',
               path: `${basePath}.${spec.sumCap.field}`,
             });
@@ -494,7 +495,7 @@ export function createDeclarativeRuleValidator<TState = Record<string, unknown>>
             code: spec.sumCap.code ?? 'E_SUM_CAP_EXCEEDED',
             message:
               spec.sumCap.message ??
-              `${spec.collectionPath}.${spec.sumCap.field} 累計總和 ${runningSum} 超過上限 ${cap}`,
+              `Cumulative sum of ${spec.collectionPath}.${spec.sumCap.field} (${runningSum}) exceeds cap ${cap}`,
             severity: 'error',
             path: spec.sumCap.maxTotalStatePath ?? spec.collectionPath,
           });
@@ -516,14 +517,15 @@ export interface EmitAlangSpecOptions {
   moduleName: string;
   ruleName: string;
   spec: DeclarativeRuleSpec;
-  /** 選配：用於解析 thresholdStatePath / maxTotalStatePath 的範例狀態 */
+  /** Optional sample state used to resolve thresholdStatePath / maxTotalStatePath */
   sampleState?: unknown;
 }
 
 /**
- * 將宣告式 JSON 規則自動轉譯為標準 A-Lang Ω 規格原始碼（供編譯期 Z3 檢驗規則矛盾與死條件）：
- * 讓開發者完全不必學習或手寫 `.alang` 括號語法，依然能在規則上線前享受 Z3 邏輯一致性證明。
- * 若該規則未含任何數值或布林門檻約束，回傳 `null`。
+ * Automatically compiles a declarative JSON rule spec into standard A-Lang Ω source
+ * (for compile-time Z3 checks for contradictions and dead conditions):
+ * developers get Z3 logical consistency proofs before deployment without hand-writing `.alang`.
+ * Returns `null` if the spec contains no numeric or boolean threshold constraints.
  */
 export function emitAlangSpecFromDeclarativeRule(options: EmitAlangSpecOptions): string | null {
   const modName = toAlangIdent(options.moduleName, 'auto_policy');
@@ -628,7 +630,7 @@ export function emitAlangSpecFromDeclarativeRule(options: EmitAlangSpecOptions):
 }
 
 // ============================================================================
-// 10 行開箱即用工廠：createGuardedKernel()
+// 10-line out-of-the-box factory: createGuardedKernel()
 // ============================================================================
 
 export type AlangAutoVerifyStatus =
@@ -638,55 +640,56 @@ export type AlangAutoVerifyStatus =
   | 'skipped_binary_unavailable';
 
 export interface CreateGuardedKernelOptions<TState> {
-  /** 開箱預設策略原型（預設 `'strict_write_guard'`） */
+  /** Out-of-the-box policy preset (default `'strict_write_guard'`) */
   preset?: GuardPresetName;
-  /** 初始狀態（與自訂 `driver` 二擇一） */
+  /** Initial state (mutually exclusive with a custom `driver`) */
   initialState?: TState;
-  /** 選配：自訂 StateDriver（省略時：有 dbPath 用 SqliteStateDriver，否則 InMemoryStateDriver） */
+  /** Optional custom StateDriver (when omitted: uses SqliteStateDriver if dbPath is set, otherwise InMemoryStateDriver) */
   driver?: StateDriver<TState>;
-  /** 領域識別名稱（預設 `'app-state'`） */
+  /** Domain identifier (default `'app-state'`) */
   domain?: string;
-  /** 預設租戶 ID（預設 `'local'`；資料庫只有舊版 `'default-tenant'` 紀錄時沿用舊值） */
+  /** Default tenant ID (default `'local'`; preserves legacy `'default-tenant'` if the database only has legacy records) */
   tenantId?: string;
-  /** 選配：SQLite 持久化檔案路徑（省略時採記憶體儲存） */
+  /** Optional SQLite persistence file path (uses in-memory storage when omitted) */
   dbPath?: string;
-  /** 選配：覆寫預設治理模式 */
+  /** Optional override for governance mode */
   governanceMode?: KernelGovernanceMode;
-  /** 選配：覆寫結晶模式 */
+  /** Optional override for crystallization mode */
   crystallizationMode?: CrystallizationMode;
-  /** 選配：覆寫自動結晶門檻次數 */
+  /** Optional override for automatic crystallization threshold */
   crystallizationThreshold?: number;
-  /** 是否從 `initialState` 自動推導外部不可信欄位並開啟雙域隔離（依 preset 決定預設值） */
+  /** Auto-infer untrusted external fields from `initialState` and enable dual-domain isolation (default depends on preset) */
   autoDetectUntrusted?: boolean;
-  /** 顯式指定額外的不可信欄位路徑清單（支援 `[*]` 萬用字元） */
+  /** Additional explicit untrusted field paths (supports `[*]` wildcards) */
   untrustedPaths?: string[];
-  /** 排除自動偵測的路徑清單 */
+  /** Paths excluded from automatic untrusted detection */
   excludeUntrustedPaths?: string[];
-  /** 選配：宣告式 JSON 規則清單（免手寫 Validator 與 .alang） */
+  /** Optional declarative JSON rule specs (no custom validator or .alang required) */
   declarativeRules?: DeclarativeRuleSpec[];
-  /** 選配別名：等同於 `declarativeRules`（相容舊型別宣告） */
+  /** Optional alias for `declarativeRules` (for backward compatibility) */
   rules?: DeclarativeRuleSpec[];
-  /** 選配：自訂額外 StateValidator 驗證器 */
+  /** Optional additional custom StateValidators */
   validators?: StateValidator<TState>[];
-  /** 選配：額外掛載的手寫 A-Lang RulePack */
+  /** Optional hand-written A-Lang RulePacks */
   rulePacks?: AlangRulePack[];
   /**
-   * 選配：是否將 `declarativeRules` 自動轉譯為 `.alang` 並於啟動期以 Z3 檢驗邏輯矛盾與死規則（預設 false）。
-   * 若 Z3 發現真實邏輯矛盾（如 min > max），一律拋出 `AlangVerificationError` 阻斷啟動；
-   * 若本機未安裝 `alang` 二進位且 `requireAlang !== true`，會優雅降級為純 TypeScript 驗證。
+   * Optional: compile `declarativeRules` to `.alang` and verify with Z3 at startup for contradictions
+   * and dead rules (default false). If Z3 finds a real contradiction (e.g. min > max), throws
+   * `AlangVerificationError` to block startup; if the `alang` binary is absent and `requireAlang !== true`,
+   * gracefully degrades to pure TypeScript validation.
    */
   verifyRulesWithAlang?: boolean;
-  /** 搭配 `verifyRulesWithAlang` 使用：若本機缺 `alang` 二進位時是否強制拋錯（預設 false） */
+  /** Used with `verifyRulesWithAlang`: throw if the local `alang` binary is missing (default false) */
   requireAlang?: boolean;
-  /** 選配：指定沙盒資源上限與雙 Sandbox 降級模式 */
+  /** Optional sandbox resource limits and dual-sandbox fallback mode */
   runtimeLimits?: RuntimeLimits;
-  /** 選配：直接指定雙 Sandbox 降級模式（會合併進 runtimeLimits） */
+  /** Optional dual-sandbox fallback mode (merged into runtimeLimits) */
   sandboxFallbackMode?: SandboxFallbackMode;
-  /** 選配：不可透過重寫程式碼自癒的純輸入紅線錯誤碼（命中時 0-Token / 毫秒級 Fast-Fail 秒拒） */
+  /** Non-retryable input violation error codes (triggers 0-token / millisecond fast-fail rejection) */
   nonRetryableErrorCodes?: string[];
-  /** 選配：長尾自癒後若通過全部舊樣本回歸驗證，是否自動原地熱升級既有結晶 Action（預設 false） */
+  /** Auto-supersede an existing crystallized Action in place after fallback self-healing passes full regression (default false) */
   autoSupersedeOnFallback?: boolean;
-  /** 選配：透傳其餘進階 StateKernelOptions */
+  /** Optional passthrough for advanced StateKernelOptions */
   kernelOverrides?: Partial<StateKernelOptions<TState>>;
 }
 
@@ -736,7 +739,7 @@ const PRESET_DEFAULTS: Record<GuardPresetName, PresetDefaults> = {
   },
 };
 
-/** 0.9.4 起預設租戶改為 'local'；舊資料庫只有 'default-tenant' 紀錄時沿用，避免經驗與待審事務消失 */
+/** Since 0.9.4 the default tenant is 'local'; preserve 'default-tenant' for legacy databases so lessons and staged transactions stay visible */
 function detectLegacyTenant(store: KernelStore, domain: string): string | undefined {
   const tenants = new Set(
     [
@@ -755,9 +758,9 @@ function detectLegacyTenant(store: KernelStore, domain: string): string | undefi
 }
 
 /**
- * 10 行內開箱即用的 Zero-Config 保護內核工廠：
- * 一次完成 Driver 建立、外部不可信欄位自動推導、宣告式 JSON 規則掛載、
- * 選配編譯期 Z3 邏輯一致性證明與 0-Token 自動結晶配置。
+ * Zero-Config guarded kernel factory usable in ~10 lines:
+ * sets up the Driver, auto-infers untrusted fields, attaches declarative JSON rules,
+ * optionally runs compile-time Z3 consistency checks, and enables 0-token auto-crystallization.
  */
 export async function createGuardedKernel<TState = Record<string, unknown>>(
   options: CreateGuardedKernelOptions<TState>,
@@ -767,7 +770,7 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
   const domain = options.domain?.trim() || 'app-state';
 
   if (!options.driver && options.initialState === undefined) {
-    throw new Error('createGuardedKernel 需要提供 initialState 或自訂 driver');
+    throw new Error('createGuardedKernel requires either initialState or a custom driver');
   }
 
   const resolvedDbPath = options.dbPath ?? options.kernelOverrides?.dbPath;
@@ -849,7 +852,7 @@ export async function createGuardedKernel<TState = Record<string, unknown>>(
         }
         compiledAutoPacks.length = 0;
         if (err instanceof AlangVerificationError) {
-          // 規則本身存在邏輯矛盾或死條件，必須明確阻斷而非吞掉錯誤
+          // Real logical contradiction or dead rule: block startup explicitly instead of swallowing
           throw err;
         }
         const errCode = (err as NodeJS.ErrnoException | undefined)?.code;

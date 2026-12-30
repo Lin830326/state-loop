@@ -1,30 +1,30 @@
 import type { RunLifecycleContext } from '../../generated/run_lifecycle.ts';
 
 /**
- * 執行任務的操作者身份與權限脈絡（RBAC / RLS）。
- * 資料永遠在當下使用者權限範圍內流動，不跨租戶或越權外流。
+ * Actor identity and permission context (RBAC / RLS).
+ * Data always flows strictly within the current user's authorized scope, never leaking across tenants.
  */
 export interface ActorContext {
   userId: string;
   tenantId: string;
   roles: string[];
   permissions: string[];
-  /** 列級安全（RLS）過濾條件，由宿主 Adapter 強制套用 */
+  /** Row-level security (RLS) filter predicates enforced by the host adapter. */
   rlsScope: Record<string, string>;
   /**
-   * 主體類別，由宿主依已驗證的身分填入（不可取自 agent 或請求內容）。
-   * 未填視為 'agent'，無法通過 .alang flow 的 human / verifier 閘門。
+   * Principal category populated by the host from verified identity (never taken from agent or request body).
+   * Omitted defaults to 'agent', which cannot pass .alang flow human / verifier gates.
    */
   principalKind?: 'human' | 'agent' | 'service' | 'verifier';
 }
 
-/** 快照附屬檔案 */
+/** Auxiliary file attached to a snapshot. */
 export interface SnapshotFile {
   path: string;
   content: string;
 }
 
-/** 宿主系統匯出的唯讀狀態快照 */
+/** Read-only state snapshot exported by the host system. */
 export interface SnapshotBundle<TSnapshot = unknown> {
   domain: string;
   snapshotId: string;
@@ -35,25 +35,25 @@ export interface SnapshotBundle<TSnapshot = unknown> {
   data: TSnapshot;
   extraFiles?: SnapshotFile[];
   hostNotes?: string;
-  /** 若為 true，代表此領域或此快照在 Commit 前必須經過人工核准閘門 */
+  /** If true, this domain or snapshot requires human approval before commit. */
   requiresHumanApproval: boolean;
 }
 
-/** Agent 或 0-Token Recipe 在 /output 交出的候選產物 */
+/** Candidate artifact produced in /output by an Agent or 0-Token Recipe. */
 export interface CandidateArtifact {
-  /** 以相對路徑為 key 的 /output 檔案內容映射 */
+  /** Map of relative paths to file contents inside /output. */
   files: Record<string, string>;
-  /** 宿主定義的主產物檔名 */
+  /** Primary output filename defined by the host. */
   primaryFile: string;
-  /** 可重跑腳本的來源路徑（若有） */
+  /** Source path of the replayable script, if any. */
   scriptPath?: string;
-  /** 可重跑腳本內容（供 RecipeRegistry 記錄與升格） */
+  /** Replayable script content (for RecipeRegistry recording and promotion). */
   scriptContent?: string;
-  /** 所有輸出檔計算出的 SHA-256 雜湊值 */
+  /** SHA-256 digest computed over all output files. */
   contentHash: string;
 }
 
-/** 確定性驗證回報的單一問題 */
+/** Single issue reported by deterministic validation. */
 export interface ValidationIssue {
   code: string;
   message: string;
@@ -62,25 +62,25 @@ export interface ValidationIssue {
   hint?: string;
 }
 
-/** 宿主系統確定性驗證報告 */
+/** Deterministic validation report from the host system. */
 export interface ValidationReport {
   ok: boolean;
   issues: ValidationIssue[];
   summary?: Record<string, unknown>;
-  /** 宿主可在驗證階段依風險動態要求人工核准 */
+  /** Host may dynamically require human approval during validation based on risk. */
   requiresHumanApproval?: boolean;
 }
 
-/** 人工核准決定紀錄 */
+/** Human approval decision record. */
 export interface ApprovalDecision {
   approvedBy: string;
-  /** 核准當下宿主宣告的主體類別 */
+  /** Principal kind declared by the host at approval time. */
   approverKind?: ActorContext['principalKind'];
   approvedAt: string;
   note?: string;
 }
 
-/** 進入 Draft 階段的暫存紀錄 */
+/** Staged record entering the Draft phase. */
 export interface DraftRecord<TDraftMeta = Record<string, unknown>> {
   draftId: string;
   runId: string;
@@ -98,7 +98,7 @@ export interface DraftRecord<TDraftMeta = Record<string, unknown>> {
   stagedAt: string;
 }
 
-/** 正式 Commit 後保留的版本紀錄 */
+/** Version record persisted after a formal commit. */
 export interface CommitRecord<TCommitMeta = Record<string, unknown>> {
   commitId: string;
   runId: string;
@@ -113,7 +113,7 @@ export interface CommitRecord<TCommitMeta = Record<string, unknown>> {
   metadata?: TCommitMeta;
 }
 
-/** 一鍵 Rollback 紀錄 */
+/** One-click rollback record. */
 export interface RollbackRecord {
   rollbackId: string;
   runId?: string;
@@ -126,7 +126,7 @@ export interface RollbackRecord {
   reason: string;
 }
 
-/** 活範本（Live Sample）紀錄：由真實滿意成品沉澱而來 */
+/** Live Sample record distilled from a real approved output. */
 export interface SampleRecord {
   sampleId: string;
   domain: string;
@@ -142,7 +142,7 @@ export interface SampleRecord {
   promotedAt: string;
 }
 
-/** 成功任務留存的可重跑腳本紀錄 */
+/** Replayable script record captured from a successful run. */
 export interface ExecutionScriptRecord {
   runId: string;
   domain: string;
@@ -153,7 +153,7 @@ export interface ExecutionScriptRecord {
   recordedAt: string;
 }
 
-/** 升格後的 0-Token 重跑配方（Recipe） */
+/** Promoted 0-Token replay recipe. */
 export interface RecipeRecord {
   recipeId: string;
   domain: string;
@@ -172,14 +172,14 @@ export interface RecipeRecord {
   lastReplayedAt?: string;
 }
 
-/** 子行程執行結果 */
+/** Child process execution result. */
 export interface CommandResult {
   exitCode: number;
   stdout: string;
   stderr: string;
 }
 
-/** 沙盒對 Agent / Executor 暴露的操作介面 */
+/** Sandbox interface exposed to Agents / Executors. */
 export interface SandboxHandle {
   readonly runId: string;
   readonly rootDir: string;
@@ -188,36 +188,36 @@ export interface SandboxHandle {
   readonly workDir: string;
   readonly outputDir: string;
   readonly binDir: string;
-  /** 觸發宿主確定性驗證（與執行 `verify-output` 指令等價） */
+  /** Trigger host deterministic validation (equivalent to running `verify-output`). */
   verifyOutput(): Promise<ValidationReport>;
-  /** 在 /work 下執行指令（PATH 已自動注入 verify-output） */
+  /** Execute a command under /work (PATH automatically includes verify-output). */
   runCommand(
     command: string,
     args?: string[],
     options?: { timeoutMs?: number; cwd?: string },
   ): Promise<CommandResult>;
-  /** 直接在 /work 下執行 Node.js 腳本（供 Agent 或 0-Token Replay 使用） */
+  /** Execute a Node.js script directly under /work (for Agents or 0-Token Replay). */
   runNodeScript(
     scriptContent: string,
     filename?: string,
     timeoutMs?: number,
   ): Promise<CommandResult>;
-  /** 驗證 /input 與 /context 唯讀區未遭竄改 */
+  /** Verify that read-only /input and /context directories have not been tampered with. */
   assertReadOnlyIntegrity(): Promise<void>;
 }
 
-/** 傳遞給 AgentExecutor 的任務執行脈絡 */
+/** Task execution context passed to AgentExecutor. */
 export interface AgentExecutionContext {
   runId: string;
   goal: string;
   actor: ActorContext;
   snapshot: SnapshotBundle;
   sandbox: SandboxHandle;
-  /** 回報本次執行期間消耗的 LLM Token 數量 */
+  /** Report LLM tokens consumed during this execution. */
   reportTokens(delta: number): void;
 }
 
-/** 對外開放接力寫作之沙盒資訊（供外部 Coding Agent 或人工使用） */
+/** Sandbox metadata exposed for external relay writing (by external coding agents or humans). */
 export interface OpenSandboxInfo {
   runId: string;
   domain: string;
@@ -230,7 +230,7 @@ export interface OpenSandboxInfo {
   verifyCommand: string;
 }
 
-/** 領域無關的治理稽核事件 */
+/** Domain-agnostic governance audit event. */
 export interface AuditEvent {
   eventId: string;
   runId: string;
@@ -244,27 +244,27 @@ export interface AuditEvent {
   occurredAt: string;
 }
 
-/** 查詢 Run 紀錄的通用過濾條件 */
+/** Generic filter for querying Run records. */
 export interface RunFilter {
   tenantId?: string;
   domain?: string;
   state?: string;
 }
 
-/** 查詢稽核事件的通用過濾條件 */
+/** Generic filter for querying audit events. */
 export interface AuditFilter {
   runId?: string;
   tenantId?: string;
   domain?: string;
 }
 
-/** 外部注入的 Coding Agent（或模擬執行器）函式簽名 */
+/** Function signature for an externally injected Coding Agent (or mock executor). */
 export type AgentExecutor = (ctx: AgentExecutionContext) => Promise<void>;
 
-/** 任務執行模式 */
+/** Run execution mode. */
 export type RunMode = 'agent' | 'recipe_replay';
 
-/** 單次任務的完整生命週期紀錄 */
+/** Full lifecycle record for a single run. */
 export interface RunRecord<TSnapshot = unknown, TCommitMeta = Record<string, unknown>> {
   runId: string;
   domain: string;
@@ -272,7 +272,7 @@ export interface RunRecord<TSnapshot = unknown, TCommitMeta = Record<string, unk
   actor: ActorContext;
   mode: RunMode;
   recipeId?: string;
-  /** 本次消耗的 LLM Token 數（0-Token Recipe Replay 必為 0） */
+  /** LLM tokens consumed in this run (always 0 for 0-Token Recipe Replay). */
   tokensUsed: number;
   lifecycle: RunLifecycleContext;
   snapshot: SnapshotBundle<TSnapshot>;

@@ -105,7 +105,7 @@ export class MarketPulseApp {
       initialState: createInitialMarketPulseState(),
     }, options.dbPath);
 
-    // CaMeL 雙域防護：所有外部爬蟲抓回來的市場備註皆標為 untrusted
+    // CaMeL dual-domain protection: mark all externally scraped market feed notes as untrusted
     const fieldLabels: FieldLabelMap = {
       'products[*].scrapedFeedNote': {
         integrityLevel: 'untrusted',
@@ -164,12 +164,12 @@ export class MarketPulseApp {
     return new MarketPulseApp({ driver, kernel, pack, outDir: options.outDir, tenantId });
   }
 
-  /** 執行「複刻 → 理解 → 學習 → 應用」四階段臨摹師承循環，將設計網站經驗經 CaMeL 去汙點沉澱至老員工記憶庫與候選技能包 */
+  /** Run the 4-stage apprenticeship cycle (Replicate -> Deconstruct -> Distill -> Apply), distilling reference-site craft via CaMeL into veteran lessons and a candidate skill pack. */
   async learnFromReferenceSites(actor: ActorContext): Promise<ApprenticeshipRunReport> {
     return runApprenticeshipCycle(this.kernel, actor);
   }
 
-  /** 更新單一通路單品報價（第 1 次若輸入異常離群價自動撞牆自癒，重複 3 次自動結晶成 0-Token Action） */
+  /** Update a single channel price for one product (auto self-heals on outlier values; crystallizes into a 0-Token Action after 3 repetitions). */
   async updatePrice(input: {
     actor: ActorContext;
     productId: string;
@@ -182,7 +182,7 @@ export class MarketPulseApp {
   }> {
     const result = await this.kernel.fulfill({
       actor: input.actor,
-      goal: input.goal ?? `更新 ${input.productId} 於 ${input.channel} 通路最新報價`,
+      goal: input.goal ?? `Update latest ${input.channel} price for ${input.productId}`,
       params: {
         productId: input.productId,
         channel: input.channel,

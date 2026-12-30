@@ -66,9 +66,9 @@ async function main(): Promise<void> {
   });
 
   await consoleServer.start();
-  console.log(`State-Loop 選配開發控制台已啟動：${consoleServer.url}`);
-  console.log(`SQLite 持久化位置：${resolve(dataDir, 'state-loop.sqlite')}`);
-  console.log('按 Ctrl+C 結束伺服器。');
+  console.log(`State-Loop optional dev console started: ${consoleServer.url}`);
+  console.log(`SQLite persistence path: ${resolve(dataDir, 'state-loop.sqlite')}`);
+  console.log('Press Ctrl+C to stop the server.');
 
   const shutdown = async (): Promise<void> => {
     await consoleServer.stop();

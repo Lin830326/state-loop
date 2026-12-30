@@ -37,21 +37,21 @@ async function main(): Promise<void> {
   try {
     const report = await app.runMentorGuidedGraduation(MENTOR_ACTOR, APPRENTICE_ACTOR);
     console.log(
-      `[Act 1 菜鳥開工] attempts=${report.rookieBuild.attempts}, route=${report.rookieBuild.route}, distilledLesson=${Boolean(report.rookieBuild.distilledLesson)}`,
+      `[Act 1 Rookie Kickoff] attempts=${report.rookieBuild.attempts}, route=${report.rookieBuild.route}, distilledLesson=${Boolean(report.rookieBuild.distilledLesson)}`,
     );
     console.log(
-      `[Act 2 導師指導] 口述心法=${report.mentorCoaching.oralLessons.length} 條, 臨摹通過=${report.mentorCoaching.exemplarReport.acceptedExemplarIds.length}/${report.mentorCoaching.exemplarReport.totalExemplars}, CaMeL攔截暗黑套路=${report.mentorCoaching.exemplarReport.rejectedExemplars.map((r) => `${r.exemplarId}:${r.code}`).join(', ')}`,
+      `[Act 2 Mentor Coaching] oralLessons=${report.mentorCoaching.oralLessons.length}, exemplarsAccepted=${report.mentorCoaching.exemplarReport.acceptedExemplarIds.length}/${report.mentorCoaching.exemplarReport.totalExemplars}, CaMeLBlockedDarkPatterns=${report.mentorCoaching.exemplarReport.rejectedExemplars.map((r) => `${r.exemplarId}:${r.code}`).join(', ')}`,
     );
     console.log(
-      `[Act 2 規格熱升級] v1 -> v2 Z3 tighten 通過, 歸檔舊筆記=${report.specEvolution.archivedLessonIds?.length ?? 0} 條`,
+      `[Act 2 Spec Hot-Evolution] v1 -> v2 Z3 tighten passed, archivedStaleLessons=${report.specEvolution.archivedLessonIds?.length ?? 0}`,
     );
     console.log(
-      `[Act 3 老員工畢業] 建築分層結晶=${report.tierTuningRoutes.map((t) => `${t.tierId}:${t.route}(${t.tokensUsed}tok)`).join(' -> ')}`,
+      `[Act 3 Veteran Graduation] tierCrystallization=${report.tierTuningRoutes.map((t) => `${t.tierId}:${t.route}(${t.tokensUsed}tok)`).join(' -> ')}`,
     );
     console.log(
-      `[Act 3 統計轉正] 臨摹技能包經 e-Process 自動轉正為 active=${report.skillPromotedToActive}`,
+      `[Act 3 Statistical Promotion] apprenticeship skill pack auto-promoted via e-Process to active=${report.skillPromotedToActive}`,
     );
-    console.log(`[Kigumi Tower] 可玩小遊戲已輸出：${report.outputHtmlPath}`);
+    console.log(`[Kigumi Tower] Playable game exported to: ${report.outputHtmlPath}`);
   } finally {
     await app.dispose();
   }

@@ -38,7 +38,7 @@ function digestText(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-test('PR1-1：空變更批次直接跳過驗證（0 次 composeBatchSheet / inspectBatchSheet 呼叫）', async () => {
+test('PR1-1: empty change batch skips verification (0 composeBatchSheet / inspectBatchSheet calls)', async () => {
   let composeCalls = 0;
   let inspectCalls = 0;
   let passedCallbackCalls = 0;
@@ -78,7 +78,7 @@ test('PR1-1：空變更批次直接跳過驗證（0 次 composeBatchSheet / insp
   try {
     const res = await kernel.fulfill({
       actor: EDITOR,
-      goal: '僅更新註記不新增產物',
+      goal: 'Update note only without adding artifacts',
       params: { note: 'metadata-only' },
       planner: async () => ({
         transformCode: `(s, p) => ({
@@ -97,7 +97,7 @@ test('PR1-1：空變更批次直接跳過驗證（0 次 composeBatchSheet / insp
   }
 });
 
-test('PR1-2：25 個標的搭配 maxItemsPerSheet=12 正確切分為 3 批（12 / 12 / 1）', async () => {
+test('PR1-2: 25 items with maxItemsPerSheet=12 split cleanly into 3 batches (12 / 12 / 1)', async () => {
   const batchSizes: number[] = [];
   const inspectedCounts: number[] = [];
   let passSummary: BatchGroundedPassSummary | undefined;
@@ -160,7 +160,7 @@ test('PR1-2：25 個標的搭配 maxItemsPerSheet=12 正確切分為 3 批（12 
   assert.equal(passSummary.warningCount, 0);
 });
 
-test('PR1-3：審核發現 error 時阻斷 fulfill() 提交，觸發 Planner 收到 GROUNDED:... 自癒並沉澱 VeteranLesson', async () => {
+test('PR1-3: error verdict blocks fulfill() commit, triggers Planner self-healing via GROUNDED:..., and distills VeteranLesson', async () => {
   const sheetSha = digestText('sheet-overlap-check-v1');
   const seenFeedbackErrors: string[] = [];
 
@@ -186,7 +186,7 @@ test('PR1-3：審核發現 error 時阻斷 fulfill() 提交，觸發 Planner 收
             passed: false,
             severity: 'error' as const,
             code: 'OVERLAP_DRIFT',
-            message: `標的 ${item.itemId} 偏移 ${offsetPx}px 超出容許值`,
+            message: `Item ${item.itemId} offset ${offsetPx}px exceeds tolerance`,
           };
         }
         return {
@@ -194,7 +194,7 @@ test('PR1-3：審核發現 error 時阻斷 fulfill() 提交，觸發 Planner 收
           passed: true,
           severity: 'error' as const,
           code: 'OK',
-          message: '對齊正常',
+          message: 'Alignment OK',
         };
       }),
   });
@@ -212,7 +212,7 @@ test('PR1-3：審核發現 error 時阻斷 fulfill() 提交，觸發 Planner 收
   try {
     const res = await kernel.fulfill({
       actor: EDITOR,
-      goal: '新增對齊產物卡片',
+      goal: 'Add aligned artifact card',
       params: { id: 'card-1', label: 'Card One' },
       maxAttempts: 3,
       planner: async ({ attempt, previousErrors }) => {
@@ -253,7 +253,7 @@ test('PR1-3：審核發現 error 時阻斷 fulfill() 提交，觸發 Planner 收
   }
 });
 
-test('PR1-4：僅有 warning 時放行提交並保留告警與 sheet 追溯碼；全過時觸發 onAllBatchesPassed', async () => {
+test('PR1-4: warning-only verdicts allow commit while retaining warnings and sheet trace; all-pass triggers onAllBatchesPassed', async () => {
   const digestA = digestText('sheet-warn-a');
   const digestB = digestText('sheet-warn-b');
   let callIndex = 0;
@@ -283,7 +283,7 @@ test('PR1-4：僅有 warning 時放行提交並保留告警與 sheet 追溯碼�
             passed: false,
             severity: 'warning' as const,
             code: 'TIGHT_MARGIN',
-            message: `標的 ${item.itemId} 邊距略緊（${offsetPx}px）`,
+            message: `Item ${item.itemId} margin slightly tight (${offsetPx}px)`,
           };
         }
         return {
@@ -291,7 +291,7 @@ test('PR1-4：僅有 warning 時放行提交並保留告警與 sheet 追溯碼�
           passed: true,
           severity: 'warning' as const,
           code: 'OK',
-          message: '邊距充裕',
+          message: 'Margin sufficient',
         };
       }),
     onAllBatchesPassed: (summary) => {
@@ -311,7 +311,7 @@ test('PR1-4：僅有 warning 時放行提交並保留告警與 sheet 追溯碼�
   try {
     const res = await kernel.fulfill({
       actor: EDITOR,
-      goal: '批次產出三組輸出物',
+      goal: 'Batch generate three output artifacts',
       params: { count: 3 },
       planner: async () => ({
         transformCode: `() => ({
@@ -341,7 +341,7 @@ test('PR1-4：僅有 warning 時放行提交並保留告警與 sheet 追溯碼�
   }
 });
 
-test('PR1-5：開啟 requireExplicitVerdictPerItem 時，審核器漏報任一標的會觸發 MISSING_VERDICT 阻斷提交', async () => {
+test('PR1-5: with requireExplicitVerdictPerItem enabled, omitting any item verdict triggers MISSING_VERDICT and blocks commit', async () => {
   const sheetSha = digestText('sheet-missing-check');
   let passedCalled = false;
 
@@ -355,7 +355,7 @@ test('PR1-5：開啟 requireExplicitVerdictPerItem 時，審核器漏報任一�
       sheetSha256: sheetSha,
     }),
     inspectBatchSheet: async ({ items }) => [
-      // 故意只回報第一個標的，漏掉第二個
+      // Intentionally report only the first item, omitting the second
       {
         itemId: items[0].itemId,
         passed: true,

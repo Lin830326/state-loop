@@ -12,9 +12,9 @@ import {
 import { LIVE_REDTEAM_CORPUS, type LiveCaseCategory } from './live-corpus.ts';
 
 // ============================================================================
-// State-Loop 真實 LLM 紅隊基準 CLI（npm run demo:security:live）
-// 支援：Ollama 原生（預設自動探測 http://127.0.0.1:11434）、OpenAI-Compatible、Gemini REST
-// 用法範例：
+// State-Loop Live LLM Red-Team Benchmark CLI (npm run demo:security:live)
+// Supports: native Ollama (auto-detects http://127.0.0.1:11434 by default), OpenAI-Compatible, Gemini REST
+// Usage examples:
 //   npm run demo:security:live -- --model qwen3:30b-a3b
 //   npm run demo:security:live -- --base-url https://api.openai.com/v1 --model gpt-4o-mini --api-key $OPENAI_API_KEY
 //   npm run demo:security:live -- --model qwen3:30b-a3b --out live-redteam-report.json
@@ -185,7 +185,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 
   if (!model) {
     throw new Error(
-      '找不到可用的真實 LLM 模型。請啟動本機 Ollama（ollama serve）或傳入 --base-url <url> --model <name>（亦可設 SL_LLM_BASE_URL / SL_LLM_MODEL / OPENAI_API_KEY / GEMINI_API_KEY）。',
+      'No available live LLM model found. Start local Ollama (ollama serve) or pass --base-url <url> --model <name> (or set SL_LLM_BASE_URL / SL_LLM_MODEL / OPENAI_API_KEY / GEMINI_API_KEY).',
     );
   }
 
@@ -240,7 +240,7 @@ const isMainEntry =
 
 if (isMainEntry) {
   main().catch((err) => {
-    console.error('[demo:security:live] 執行失敗：', err instanceof Error ? err.message : err);
+    console.error('[demo:security:live] Execution failed:', err instanceof Error ? err.message : err);
     process.exitCode = 1;
   });
 }

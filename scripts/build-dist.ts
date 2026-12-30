@@ -6,11 +6,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { exportedTypes, loadSources, renderTypesDts, withSourceTypes } from './dts-types.ts';
 
 // ============================================================================
-// State-Loop 零依賴 dist/*.mjs 與標準 .d.ts 建構腳本（Node >= 24 內建 stripTypeScriptTypes）
-// 解決 Node.js 24 拒絕執行 node_modules/ 內 .ts 檔（ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING），
-// 同時輸出不含 .ts 副檔名與 @types/node 依賴之乾淨 .d.ts 宣告，並自動執行 Runtime Export Parity
-// 驗證（0 缺漏匯出、0 幽靈宣告、0 TS2308 重複 re-export），讓標準 tsc --noEmit（含 skipLibCheck:false）
-// 零報錯相容，並維持 package.json dependencies: {} 與 devDependencies: {}。
+// State-Loop zero-dependency dist/*.mjs and standard .d.ts build script (Node >= 24 built-in stripTypeScriptTypes).
+// Solves Node.js 24 refusing to execute .ts files inside node_modules/ (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING),
+// emits clean .d.ts declarations with no .ts specifiers or @types/node dependencies, and runs Runtime Export Parity
+// verification (0 missing exports, 0 phantom declarations, 0 TS2308 duplicate re-exports) so standard tsc --noEmit
+// (including skipLibCheck: false) passes with zero errors while keeping dependencies: {} and devDependencies: {}.
 // ============================================================================
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -44,7 +44,7 @@ function collectTsFiles(dir: string): string[] {
   return results;
 }
 
-/** 將相對路徑的 .ts 模組引用改寫為 .mjs（涵蓋 static import/export 與 dynamic import） */
+/** Rewrite relative .ts module specifiers to .mjs (covering static import/export and dynamic import). */
 function rewriteRelativeTsSpecifiers(jsCode: string): string {
   return jsCode
     .replace(/(from\s+['"])(\.\.?\/[^'"]+)\.ts(['"])/g, '$1$2.mjs$3')
@@ -526,8 +526,9 @@ export * from './entries/legacy.js';
 `;
 
 /**
- * class 建構子參數的唯一宣告處（含自動補齊的 class）；typecheck/dist-parity.ts 逐一與原始碼比對。
- * null 代表原始碼的建構子是 private。
+ * Single source of truth for class constructor parameter declarations (including auto-synced classes);
+ * verified one-by-one against source by typecheck/dist-parity.ts.
+ * null means the source constructor is private.
  */
 const CONSTRUCTOR_PARAMS: Record<string, string | null> = {
   ActionIntegrityError: 'actionId: string, actionName: string, message?: string',
@@ -588,7 +589,7 @@ function withConstructors(dts: string): string {
   });
 }
 
-/** 萃取一份 .d.ts 內所有已宣告或具名 re-export 的值級符號名稱 */
+/** Extract all declared or named re-exported value-level symbol names from a .d.ts source. */
 function extractDeclaredValueExports(dtsSource: string): {
   declaredHere: Set<string>;
   reexportedHere: Set<string>;
@@ -644,7 +645,7 @@ interface DtsEntrySpec {
 
 async function build(): Promise<void> {
   if (typeof stripTypeScriptTypes !== 'function') {
-    throw new Error('建構 dist/*.mjs 需要 Node.js >= 24（內建 node:module stripTypeScriptTypes）');
+    throw new Error('Building dist/*.mjs requires Node.js >= 24 (built-in node:module stripTypeScriptTypes)');
   }
 
   rmSync(DIST_DIR, { recursive: true, force: true });
@@ -660,7 +661,7 @@ async function build(): Promise<void> {
     const relPosix = relative(ROOT_DIR, absSrc).replace(/\\/g, '/');
     const rawTs = readFileSync(absSrc, 'utf8');
 
-    // 保留開頭 shebang 並一律正規化為 Unix LF（\n），避免在 Windows 打包後於 Linux/macOS 出現 env: 'node\r' 錯誤
+    // Preserve leading shebang and normalize to Unix LF (\n) to avoid env: 'node\r' errors on Linux/macOS when packed on Windows.
     let shebang = '';
     let bodyTs = rawTs;
     if (bodyTs.startsWith('#!')) {
@@ -692,8 +693,8 @@ async function build(): Promise<void> {
     builtCount += 1;
   }
 
-  // 輸出零 .ts 副檔名引用、零 @types/node 外部依賴之標準 TypeScript .d.ts 宣告檔，
-  // 並針對每個真實 dist/*.mjs 執行自動 Runtime Export Parity 補齊與幽靈宣告 Fail-Closed 檢核
+  // Emit standard TypeScript .d.ts declarations with no .ts extensions and no @types/node dependency,
+  // and run automatic Runtime Export Parity syncing + fail-closed phantom declaration checks against each built dist/*.mjs.
   const dtsEntries: DtsEntrySpec[] = [
     { id: 'firewall', dtsFile: 'src/entries/firewall.d.ts', mjsFile: 'src/entries/firewall.mjs', baseContent: FIREWALL_DTS },
     { id: 'core', dtsFile: 'src/entries/core.d.ts', mjsFile: 'src/entries/core.mjs', baseContent: CORE_DTS },
@@ -705,13 +706,13 @@ async function build(): Promise<void> {
     { id: 'full', dtsFile: 'src/index.d.ts', mjsFile: 'src/index.mjs', baseContent: FULL_INDEX_DTS, isFullIndex: true },
   ];
 
-  // interface / type 由原始碼逐字產生（見 dts-types.ts），各入口只 re-export 自己原始碼匯出的部分
+  // Interfaces and types are copied verbatim from source (see dts-types.ts); each entry re-exports only what its source exports.
   const sources = loadSources(ROOT_DIR, SOURCE_DIRS);
   const typesDts = renderTypesDts(sources, './index.js');
   writeFileSync(join(DIST_DIR, 'src', 'types.d.ts'), typesDts, 'utf8');
   const typeNames = [...typesDts.matchAll(/^export (?:interface|type) (\w+)/gm)].map((m) => m[1]!);
 
-  // 記錄每個值級匯出的唯一宣告來源（entries/<id>.js），避免 export * 觸發 TS2308 衝突
+  // Track the canonical declaration owner (entries/<id>.js) for each value export to prevent TS2308 conflicts from export *.
   const canonicalOwnerBySymbol = new Map<string, string>();
   const allSubpathCoveredSymbols = new Set<string>();
   let autoAddedCount = 0;
@@ -724,7 +725,7 @@ async function build(): Promise<void> {
 
     const { declaredHere, reexportedHere } = extractDeclaredValueExports(item.baseContent);
 
-    // 1. Fail-Closed 幽靈宣告防線：手寫 .d.ts 宣告的每個 value export 必須真實存在於執行期模組
+    // 1. Fail-closed phantom declaration check: every hand-written value export in .d.ts must exist at runtime.
     for (const sym of declaredHere) {
       if (!runtimeKeySet.has(sym)) {
         throw new Error(`Phantom .d.ts declaration "${sym}" in ${item.dtsFile} does not exist at runtime in ${item.mjsFile}`);
@@ -746,7 +747,7 @@ async function build(): Promise<void> {
       }
     }
 
-    // 2. 自動補齊所有缺漏的真實執行期匯出，達到 100% Runtime Export Parity
+    // 2. Auto-fill any missing runtime exports to achieve 100% Runtime Export Parity.
     const reexportsByOwner = new Map<string, string[]>();
     const newDecls: string[] = [];
 

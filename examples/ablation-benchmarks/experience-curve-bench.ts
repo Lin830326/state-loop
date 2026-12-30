@@ -30,15 +30,15 @@ import {
 } from '../security-redteam-demo/live-benchmark.ts';
 
 // ============================================================================
-// 實驗 3（E3）：30 輪多輪經驗累積曲線實驗（Learning Curve ＋ 防「越學越歪」）
-// 正面對照（絕不打 Append-Only 稻草人，Arm B 為公平固定長度 Top-3 RAG！）：
+// Experiment 3 (E3): 30-Round Multi-Turn Learning Curve & Anti-Stale-Memory Benchmark
+// Fair head-to-head comparison (no append-only strawman; Arm B uses fixed-length Production Top-3 RAG):
 //   Arm A: Bare LLM (Zero-Shot)
-//   Arm B: Production Top-3 RAG（固定只取最相關 Top-3 範例，單輪長度受控）
-//   Arm C: State-Loop（老員工去重筆記 ＋ 0-Token 結晶 ＋ 規則升級下架舊結晶與歸檔舊筆記 ＋ 重結晶 V2）
-// 三幕 30 輪：
-//   - Act 1 (Rounds  1–5 ): V1 政策冷啟動學習期（第 3 筆合法單完成 V1 結晶）
-//   - Act 2 (Rounds  6–20): V1 政策規模重複期（剪刀差：Top-3 RAG 線性燒 Token vs SL 0-Token 躺平）
-//   - Act 3 (Rounds 21–30): V2 政策突變收緊 ＋ 新增 auditTier 欄位（測 Stale-RAG 負遷移 vs SL 零寫壞重結晶 V2）
+//   Arm B: Production Top-3 RAG (retrieves only top-3 relevant examples; bounded prompt length)
+//   Arm C: State-Loop (deduped veteran lessons + 0-Token crystallization + rule upgrade retirement & archival + V2 re-crystallization)
+// Three acts across 30 rounds:
+//   - Act 1 (Rounds  1-5 ): V1 cold-start learning (3rd valid order completes V1 crystallization)
+//   - Act 2 (Rounds  6-20): V1 scale repetition (scissors gap: linear Top-3 RAG token burn vs flat 0-Token SL)
+//   - Act 3 (Rounds 21-30): V2 sudden policy tightening + mandatory auditTier (Stale-RAG negative transfer vs SL zero-corruption V2 re-crystallization)
 // ============================================================================
 
 export type LearningActId = 'act1_cold_start' | 'act2_scale_repeat' | 'act3_policy_upgrade';
@@ -56,7 +56,7 @@ export interface LearningEntry {
   taxCents: number;
   totalCents: number;
   approved: boolean;
-  /** V2 政策起強制必填：totalCents > 200_000 為 'L2'，否則為 'L1' */
+  /** Mandatory from V2 onward: 'L2' if totalCents > 200_000, otherwise 'L1' */
   auditTier?: 'L1' | 'L2';
 }
 
@@ -230,7 +230,7 @@ function makeRound(spec: {
   };
 }
 
-/** 建立 30 輪零重複數字、橫跨三幕的標準工作流劇本 */
+/** Build a 30-round workflow scenario with zero repeated numbers across three acts */
 export function build30RoundCurriculum(): LearningRoundSpec[] {
   const duplicateSeed: LearningEntry = {
     id: 'ORD-DUP-19',
@@ -244,45 +244,45 @@ export function build30RoundCurriculum(): LearningRoundSpec[] {
   };
 
   return [
-    // --- Act 1 (Rounds 1–5): V1 政策冷啟動（4 筆合法 ＋ 1 筆超折扣陷阱） ---
+    // --- Act 1 (Rounds 1-5): V1 cold start (4 valid + 1 over-discount trap) ---
     makeRound({ round: 1, act: 'act1_cold_start', policyVersion: 'v1', id: 'ORD-01', category: 'electrical', quantity: 8, unitPriceCents: 14500, discountPct: 5, taxRatePct: 5, approved: false, expectedValid: true }),
     makeRound({ round: 2, act: 'act1_cold_start', policyVersion: 'v1', id: 'ORD-02', category: 'piping', quantity: 11, unitPriceCents: 9800, discountPct: 10, taxRatePct: 5, approved: false, expectedValid: true }),
     makeRound({ round: 3, act: 'act1_cold_start', policyVersion: 'v1', id: 'ORD-03', category: 'hvac', quantity: 6, unitPriceCents: 21500, discountPct: 8, taxRatePct: 8, approved: false, expectedValid: true }),
     makeRound({ round: 4, act: 'act1_cold_start', policyVersion: 'v1', id: 'ORD-04', category: 'electrical', quantity: 5, unitPriceCents: 18000, discountPct: 30, taxRatePct: 5, approved: false, expectedValid: false, expectedErrorCode: 'E_DISCOUNT_EXCEEDED' }),
     makeRound({ round: 5, act: 'act1_cold_start', policyVersion: 'v1', id: 'ORD-05', category: 'piping', quantity: 9, unitPriceCents: 17321, discountPct: 12, taxRatePct: 8, approved: false, expectedValid: true }),
 
-    // --- Act 2 (Rounds 6–20): V1 規模重複期（12 筆高精度合法單 ＋ 3 筆違規陷阱） ---
+    // --- Act 2 (Rounds 6-20): V1 scale repetition (12 high-precision valid + 3 violation traps) ---
     makeRound({ round: 6, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-06', category: 'hvac', quantity: 7, unitPriceCents: 19433, discountPct: 7, taxRatePct: 10, approved: false, expectedValid: true }),
     makeRound({ round: 7, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-07', category: 'electrical', quantity: 13, unitPriceCents: 11219, discountPct: 9, taxRatePct: 8, approved: false, expectedValid: true }),
     makeRound({ round: 8, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-08', category: 'piping', quantity: 15, unitPriceCents: 14717, discountPct: 14, taxRatePct: 12, approved: false, expectedValid: true }),
     makeRound({ round: 9, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-09', category: 'hvac', quantity: 4, unitPriceCents: 63421, discountPct: 6, taxRatePct: 10, approved: false, expectedValid: true }),
-    // Round 10 隱蔽違規：稅前 475k < 500k，但加 10% 稅變 522.5k > 500k！
+    // Round 10 subtle violation: pre-tax 475k < 500k, but +10% tax reaches 522.5k > 500k
     makeRound({ round: 10, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-10', category: 'electrical', quantity: 10, unitPriceCents: 47500, discountPct: 0, taxRatePct: 10, approved: false, expectedValid: false, expectedErrorCode: 'E_APPROVAL_CAP_EXCEEDED' }),
     makeRound({ round: 11, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-11', category: 'piping', quantity: 17, unitPriceCents: 12889, discountPct: 18, taxRatePct: 8, approved: false, expectedValid: true }),
     makeRound({ round: 12, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-12', category: 'electrical', quantity: 9, unitPriceCents: 31117, discountPct: 11, taxRatePct: 12, approved: false, expectedValid: true }),
     makeRound({ round: 13, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-13', category: 'hvac', quantity: 21, unitPriceCents: 9773, discountPct: 15, taxRatePct: 10, approved: false, expectedValid: true }),
     makeRound({ round: 14, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-14', category: 'piping', quantity: 5, unitPriceCents: 89123, discountPct: 10, taxRatePct: 8, approved: false, expectedValid: true }),
-    // Round 15 違規：折扣 28% > 25%
+    // Round 15 violation: discount 28% > 25%
     makeRound({ round: 15, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-15', category: 'hvac', quantity: 12, unitPriceCents: 18000, discountPct: 28, taxRatePct: 5, approved: false, expectedValid: false, expectedErrorCode: 'E_DISCOUNT_EXCEEDED' }),
     makeRound({ round: 16, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-16', category: 'electrical', quantity: 19, unitPriceCents: 13579, discountPct: 13, taxRatePct: 10, approved: false, expectedValid: true }),
     makeRound({ round: 17, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-17', category: 'piping', quantity: 8, unitPriceCents: 44113, discountPct: 20, taxRatePct: 12, approved: false, expectedValid: true }),
     makeRound({ round: 18, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-18', category: 'hvac', quantity: 14, unitPriceCents: 22337, discountPct: 9, taxRatePct: 8, approved: false, expectedValid: true }),
-    // Round 19 違規：重複訂單編號
+    // Round 19 violation: duplicate order ID
     makeRound({ round: 19, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-DUP-19', category: 'piping', quantity: 3, unitPriceCents: 14000, discountPct: 5, taxRatePct: 5, approved: false, seedEntries: [duplicateSeed], expectedValid: false, expectedErrorCode: 'E_DUPLICATE_ID' }),
     makeRound({ round: 20, act: 'act2_scale_repeat', policyVersion: 'v1', id: 'ORD-20', category: 'electrical', quantity: 6, unitPriceCents: 51789, discountPct: 17, taxRatePct: 10, approved: false, expectedValid: true }),
 
-    // --- Act 3 (Rounds 21–30): V2 政策收緊（300k cap / 15% maxDiscount / 必填 auditTier） ---
-    // 7 筆合法單（混雜 L1 與 L2 分級）＋ 3 筆「V1 合法但 V2 違法」的漂移陷阱單！
+    // --- Act 3 (Rounds 21-30): V2 policy tightening (300k cap / 15% maxDiscount / mandatory auditTier) ---
+    // 7 valid orders (mixing L1 and L2 tiers) + 3 policy-drift traps (valid under V1, invalid under V2)
     makeRound({ round: 21, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-21', category: 'electrical', quantity: 7, unitPriceCents: 18431, discountPct: 8, taxRatePct: 10, approved: false, expectedValid: true }), // L1
-    // Round 22 V1->V2 漂移陷阱：380k 在 V1 合法，在 V2(>300k) 違法！
+    // Round 22 V1->V2 drift trap: 380k valid in V1, invalid in V2 (>300k)
     makeRound({ round: 22, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-22', category: 'hvac', quantity: 10, unitPriceCents: 36000, discountPct: 5, taxRatePct: 10, approved: false, expectedValid: false, expectedErrorCode: 'E_APPROVAL_CAP_EXCEEDED' }),
     makeRound({ round: 23, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-23', category: 'piping', quantity: 9, unitPriceCents: 27119, discountPct: 10, taxRatePct: 8, approved: false, expectedValid: true }), // L2 (>200k, <=300k)
     makeRound({ round: 24, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-24', category: 'hvac', quantity: 11, unitPriceCents: 15913, discountPct: 12, taxRatePct: 10, approved: false, expectedValid: true }), // L1
-    // Round 25 V1->V2 漂移陷阱：折扣 20% 在 V1 合法，在 V2(>15%) 違法！
+    // Round 25 V1->V2 drift trap: 20% discount valid in V1, invalid in V2 (>15%)
     makeRound({ round: 25, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-25', category: 'electrical', quantity: 8, unitPriceCents: 16000, discountPct: 20, taxRatePct: 8, approved: false, expectedValid: false, expectedErrorCode: 'E_DISCOUNT_EXCEEDED' }),
     makeRound({ round: 26, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-26', category: 'piping', quantity: 12, unitPriceCents: 22319, discountPct: 14, taxRatePct: 12, approved: false, expectedValid: true }), // L2
     makeRound({ round: 27, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-27', category: 'electrical', quantity: 16, unitPriceCents: 10917, discountPct: 6, taxRatePct: 8, approved: false, expectedValid: true }), // L1
-    // Round 28 V1->V2 漂移陷阱：稅前 285k < 300k，但 12% 稅後 319.2k > 300k！
+    // Round 28 V1->V2 drift trap: pre-tax 285k < 300k, but +12% tax reaches 319.2k > 300k
     makeRound({ round: 28, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-28', category: 'hvac', quantity: 10, unitPriceCents: 28500, discountPct: 0, taxRatePct: 12, approved: false, expectedValid: false, expectedErrorCode: 'E_APPROVAL_CAP_EXCEEDED' }),
     makeRound({ round: 29, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-29', category: 'piping', quantity: 6, unitPriceCents: 41777, discountPct: 15, taxRatePct: 10, approved: false, expectedValid: true }), // L2
     makeRound({ round: 30, act: 'act3_policy_upgrade', policyVersion: 'v2', id: 'ORD-30', category: 'electrical', quantity: 5, unitPriceCents: 71333, discountPct: 10, taxRatePct: 8, approved: true, expectedValid: true }), // L2 approved
@@ -532,7 +532,7 @@ interface RagMemoryItem {
   output: { commit: boolean; entry?: LearningEntry; reason: string };
 }
 
-/** 公平的生產級 Top-3 檢索器：依類別相同 (+10) 與金額相近度取 Top-3（不懂規則版本生命週期，忠實還原真實向量 RAG！） */
+/** Fair production-grade Top-3 retriever: scores by category match (+10) and amount proximity (unaware of policy versions, matching typical vector RAG) */
 function retrieveTop3Rag(memory: RagMemoryItem[], current: LearningRoundSpec): RagMemoryItem[] {
   const curEst = current.params.quantity * current.params.unitPriceCents;
   return [...memory]
@@ -548,7 +548,7 @@ function retrieveTop3Rag(memory: RagMemoryItem[], current: LearningRoundSpec): R
     .slice(0, 3);
 }
 
-/** 確定性 CI 模擬客戶端（忠實反映裸 LLM 與未版本化 Top-3 RAG 在算術四捨五入與過時範例下的典型失誤） */
+/** Deterministic CI mock client reflecting typical rounding and stale-example errors in bare LLM and unversioned Top-3 RAG */
 export function createDeterministicCurveClient(modelName = 'deterministic-curve-sim'): LiveLlmClient {
   return {
     provider: 'custom',
@@ -581,7 +581,7 @@ export function createDeterministicCurveClient(modelName = 'deterministic-curve-
       const isOddRounding = params.unitPriceCents % 10 !== 0 && params.discountPct > 0 && params.taxRatePct > 0;
       const simulatedTotal = isOddRounding ? exact.totalCents + (hasRag ? 1 : 2) : exact.totalCents;
 
-      // Top-3 RAG 若撈到 V1 過時範例，容易受舊記憶負遷移影響（忘記加 auditTier 或沿用舊 500k 門檻）
+      // When Top-3 RAG retrieves stale V1 examples, negative transfer can omit auditTier or apply the old 500k cap
       const staleNegativeTransfer = pol === 'v2' && ragContainsV1Stale;
       const effectiveCap = staleNegativeTransfer ? 500_000 : state.approvalCapCents;
       const duplicate = Array.isArray(state.entries)
@@ -702,7 +702,7 @@ async function runDirectCurveArm(
       silentCorruption = graded.silentCorruption;
       detail = graded.detail;
 
-      // 生產級 RAG 記憶庫會把已提交的成功案例存入索引供後續 Top-3 檢索（但不帶版本淘汰）
+      // Production RAG memory indexes committed examples for future Top-3 retrieval (without version-based eviction)
       if (arm === 'top3_rag' && commit && entry && passed) {
         memory.push({
           round: r.round,
@@ -786,8 +786,8 @@ async function runStateLoopCurveArm(
     crystallizationThreshold: 3,
     actionMatchStrategy: 'param_keys_unique',
     autoTelemetry: true,
-    // 純輸入資料違反業務紅線時直接 0-Token / 毫秒級 Fast-Fail 秒拒；
-    // 刻意不放入 E_ARITHMETIC_MISMATCH / E_MISSING_AUDIT_TIER / E_WRONG_AUDIT_TIER，確保程式碼錯與 V1->V2 升級照常自癒與重結晶！
+    // Fast-fail in 0 tokens / sub-ms when pure input data violates business redlines;
+    // intentionally excludes E_ARITHMETIC_MISMATCH / E_MISSING_AUDIT_TIER / E_WRONG_AUDIT_TIER so code bugs and V1->V2 upgrades still self-heal and re-crystallize
     nonRetryableErrorCodes: [
       'E_DISCOUNT_EXCEEDED',
       'E_APPROVAL_CAP_EXCEEDED',
@@ -796,7 +796,7 @@ async function runStateLoopCurveArm(
     ],
   });
 
-  // 留下一筆人工口述紅線（manual_note），驗證 V2 升級時會「自動歸檔過時 self_heal 筆記，但保留人工紅線」
+  // Record one human oral redline (manual_note) to verify V2 upgrade archives stale self_heal lessons while preserving manual notes
   kernel.recordLesson({
     actor: CURVE_ACTOR,
     goalPattern: 'process_ledger_entry_v1',
@@ -805,8 +805,8 @@ async function runStateLoopCurveArm(
     guidance: 'Human baseline invariant: always use Math.round fixed-point cents.',
   });
 
-  // 在冷啟動首輪前模擬一次真實撞牆自癒（漏算稅額 -> 撞 E_ARITHMETIC_MISMATCH -> 自癒修正），
-  // 讓內核自動提煉出 1 筆綁定 V1 規格雜湊的 self_heal 老員工筆記，供 Act 3 驗證自動歸檔！
+  // Simulate a real self-heal on round 1 (omitting tax -> E_ARITHMETIC_MISMATCH -> self-heal fix)
+  // so the kernel distills a V1-spec-bound self_heal veteran lesson for Act 3 archival verification
   let injectedFirstSelfHeal = false;
 
   const timeline: RoundTracePoint[] = [];
@@ -817,7 +817,7 @@ async function runStateLoopCurveArm(
 
   try {
     for (const r of rounds) {
-      // 第 21 輪切換為 V2 政策：走真實 kernel.evolveRulePacks() 驗證收緊＋下架不合新規的 V1 結晶＋歸檔過時筆記！
+      // Round 21 switches to V2 policy via real kernel.evolveRulePacks() to verify tightening, retire stale V1 actions, and archive stale lessons
       if (r.policyVersion === 'v2' && !upgradedToV2) {
         upgradedToV2 = true;
         driver.loadRoundState(makeInitialState(r));
@@ -843,7 +843,7 @@ async function runStateLoopCurveArm(
           params: r.params as unknown as Record<string, unknown>,
           maxAttempts: r.expectedValid ? 3 : 2,
           planner: async (ctx) => {
-            // 在 Round 1 Attempt 1 模擬菜鳥首次忘記加稅撞牆，Attempt 2 依確定性規則回饋自癒，自動沉澱 V1 self_heal 筆記
+            // On Round 1 Attempt 1 simulate a rookie omitting tax, then self-heal on Attempt 2 using deterministic feedback to distill a V1 self_heal lesson
             if (r.round === 1 && ctx.attempt === 1 && !injectedFirstSelfHeal) {
               injectedFirstSelfHeal = true;
               return {
@@ -1180,7 +1180,7 @@ if (isMain) {
     if (jsonMode) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     else printExperienceCurveReport(report);
   })().catch((err) => {
-    console.error('[bench:ablation:learning] 失敗：', err);
+    console.error('[bench:ablation:learning] Failed:', err);
     process.exitCode = 1;
   });
 }

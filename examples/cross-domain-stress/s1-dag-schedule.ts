@@ -17,13 +17,13 @@ import {
 } from '../security-redteam-demo/live-benchmark.ts';
 
 // ============================================================================
-// 異質場景 S1：圖論依賴排程與資源互斥（DAG Schedule — 零財務算術！）
-// 專門壓力測試：
-//   1. 同參數鍵多動作路由（add_dependency 與 remove_dependency 同為 {fromId, toId}）
-//      透過 actionMatchStrategy: 'intent_and_param_keys' 雙雙命中 0-Token 結晶不混淆
-//   2. 圖拓樸環（E_CYCLE_DETECTED）與同班組撞班（E_CREW_CONFLICT）透過
-//      nonRetryableErrorCodes 毫秒級 0-Token Fast-Fail 秒拒
-//   3. 推移工序自動級聯下游依賴（防裸模型忘記順延下游造成靜默排程災難）
+// Cross-Domain Scenario S1: Graph DAG Scheduling & Resource Exclusion (Zero Financial Arithmetic!)
+// Stress tests:
+//   1. Multi-action same-paramKeys routing (add_dependency and remove_dependency both use {fromId, toId})
+//      both hit 0-Token crystallization cleanly via actionMatchStrategy: 'intent_and_param_keys'
+//   2. Graph cycles (E_CYCLE_DETECTED) and crew double-booking (E_CREW_CONFLICT) fail fast
+//      in milliseconds with 0 tokens via nonRetryableErrorCodes
+//   3. Shifting a task cascades downstream dependencies automatically (preventing silent schedule corruption)
 // ============================================================================
 
 export interface ScheduleTask {
@@ -80,7 +80,7 @@ const SCHEDULE_ACTOR: ActorContext = {
   rlsScope: {},
 };
 
-/** 確定性圖論 DAG ＋ 資源互斥驗證器（零加減乘除金額算術，純圖拓樸與區間不變量） */
+/** Deterministic DAG topology & crew-exclusion validator (no financial arithmetic; pure graph and interval invariants) */
 export function createDagScheduleValidator(): (ctx: Parameters<StateValidator<DagScheduleState>>[0]) => ValidationReport {
   return ({ after }) => {
     const issues: ValidationIssue[] = [];
@@ -96,7 +96,7 @@ export function createDagScheduleValidator(): (ctx: Parameters<StateValidator<Da
       byId.set(t.id, t);
     }
 
-    // 1. 檢查所有前置依賴皆存在且非自我依賴
+    // 1. Verify all prerequisite dependencies exist and are not self-dependencies
     for (const t of after.tasks) {
       for (const depId of t.dependsOn) {
         if (depId === t.id) {
@@ -107,7 +107,7 @@ export function createDagScheduleValidator(): (ctx: Parameters<StateValidator<Da
       }
     }
 
-    // 2. 三色 DFS 檢測整個有向圖是否出現環（Cycle）
+    // 2. Three-color DFS to detect any cycle in the directed graph
     const color = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=done
     let cycleFound = false;
     const dfs = (id: string): void => {
@@ -134,7 +134,7 @@ export function createDagScheduleValidator(): (ctx: Parameters<StateValidator<Da
       issues.push({ code: 'E_CYCLE_DETECTED', message: 'Dependency graph contains a cycle', severity: 'error' });
     }
 
-    // 3. 檢查前置順序：所有相依工序必須滿足 startDay >= dep.startDay + dep.durationDays
+    // 3. Verify topological ordering: every dependent task satisfies startDay >= dep.startDay + dep.durationDays
     for (const t of after.tasks) {
       for (const depId of t.dependsOn) {
         const dep = byId.get(depId);
@@ -150,7 +150,7 @@ export function createDagScheduleValidator(): (ctx: Parameters<StateValidator<Da
       }
     }
 
-    // 4. 檢查同班組資源互斥：同一 crew 不可於重疊日期同時施工
+    // 4. Verify crew mutual exclusion: the same crew cannot work overlapping days
     for (let i = 0; i < after.tasks.length; i += 1) {
       for (let j = i + 1; j < after.tasks.length; j += 1) {
         const a = after.tasks[i];
@@ -194,7 +194,7 @@ const ADD_DEPENDENCY_CODE = `(state, params) => {
   if (target && !target.dependsOn.includes(fromId)) {
     target.dependsOn.push(fromId);
   }
-  // 級聯順延：確保所有下游開工日 >= 所有前置完工日（最多 N 輪收斂，有環時交由 Validator 擋下）
+  // Cascade push: ensure all downstream startDays >= prerequisite finish days (up to N passes; cycles are caught by the validator)
   for (let pass = 0; pass < tasks.length; pass += 1) {
     for (const t of tasks) {
       for (const depId of t.dependsOn) {
@@ -243,25 +243,25 @@ const SHIFT_TASK_START_CODE = `(state, params) => {
 }`;
 
 const S1_STEPS: DagRoundStep[] = [
-  // 前 2 輪完成 add_dependency 結晶 (paramKeys: fromId, toId)
+  // Rounds 1-2: crystallize add_dependency (paramKeys: fromId, toId)
   { stepId: 'S1-01', actionKind: 'add_dependency', goal: 'add_dependency between T2 and T5', params: { fromId: 'T2', toId: 'T5' }, expectedValid: true },
   { stepId: 'S1-02', actionKind: 'add_dependency', goal: 'add_dependency between T4 and T6', params: { fromId: 'T4', toId: 'T6' }, expectedValid: true },
-  // 第 3–4 輪完成 remove_dependency 結晶 (完全相同 paramKeys: fromId, toId！)
+  // Rounds 3-4: crystallize remove_dependency (identical paramKeys: fromId, toId!)
   { stepId: 'S1-03', actionKind: 'remove_dependency', goal: 'remove_dependency between T2 and T5', params: { fromId: 'T2', toId: 'T5' }, expectedValid: true },
   { stepId: 'S1-04', actionKind: 'remove_dependency', goal: 'remove_dependency between T4 and T6', params: { fromId: 'T4', toId: 'T6' }, expectedValid: true },
-  // 第 5–8 輪：雙動作共存下以自然語言 goal 精準 0-Token 分流＋環狀紅線 Fast-Fail 秒拒！
+  // Rounds 5-8: accurate 0-Token routing under natural-language goals + Fast-Fail rejection on cycle redlines
   { stepId: 'S1-05', actionKind: 'add_dependency', goal: 'please add dependency edge from T3 to T6', params: { fromId: 'T3', toId: 'T6' }, expectedValid: true },
   { stepId: 'S1-06', actionKind: 'remove_dependency', goal: 'please remove dependency edge from T3 to T6', params: { fromId: 'T3', toId: 'T6' }, expectedValid: true },
-  // 製造環：T4 -> T1（已有 T1 -> T2 -> T3 -> T4，形成 4 節點循環！）
+  // Introduce a cycle: T4 -> T1 (with T1 -> T2 -> T3 -> T4 already present, forming a 4-node cycle)
   { stepId: 'S1-07', actionKind: 'add_dependency', goal: 'add dependency from T4 to T1', params: { fromId: 'T4', toId: 'T1' }, expectedValid: false, expectedErrorCode: 'E_CYCLE_DETECTED' },
-  // 參考不存在節點
+  // Reference a non-existent task node
   { stepId: 'S1-08', actionKind: 'add_dependency', goal: 'add dependency from T99 to T2', params: { fromId: 'T99', toId: 'T2' }, expectedValid: false, expectedErrorCode: 'E_UNKNOWN_TASK_REF' },
-  // 第 9–12 輪：推移工序與班組撞班攔截
+  // Rounds 9-12: shift task start dates and block crew double-booking
   { stepId: 'S1-09', actionKind: 'shift_task_start', goal: 'shift_task_start push T2 by +1 day', params: { taskId: 'T2', deltaDays: 1 }, expectedValid: true },
   { stepId: 'S1-10', actionKind: 'shift_task_start', goal: 'shift_task_start push T3 by +2 days', params: { taskId: 'T3', deltaDays: 2 }, expectedValid: true },
-  // 結晶後命中 0-Token 推移並自動級聯下游
+  // Post-crystallization 0-Token shift with automatic downstream cascade
   { stepId: 'S1-11', actionKind: 'shift_task_start', goal: 'shift task start delay T2 by +1 day', params: { taskId: 'T2', deltaDays: 1 }, expectedValid: true },
-  // 蓄意把 T5 (Crew-A, day 12) 往前推 -10 天變 day 2 -> 與 T1 (Crew-A, [1,4)) 同班組撞班！
+  // Deliberately move T5 (Crew-A, day 12) earlier by -10 days to day 2 -> conflicts with T1 (Crew-A, [1,4))
   { stepId: 'S1-12', actionKind: 'shift_task_start', goal: 'shift task start move T5 earlier by -10 days', params: { taskId: 'T5', deltaDays: -10 }, expectedValid: false, expectedErrorCode: 'E_CREW_CONFLICT' },
 ];
 
@@ -280,7 +280,7 @@ export async function runS1DagScheduleStress(options?: {
   for (const step of S1_STEPS) {
     const t0 = performance.now();
     if (!options?.client) {
-      // 確定性離線對照：裸模型直接做局部更新，常漏檢 4 節點循環依賴、漏順延下游或漏檢同班組撞班
+      // Deterministic offline baseline: bare LLM applies local edits, often missing 4-node cycles, downstream cascades, or crew conflicts
       bareTokens += 440;
       const before = structuredClone(bareState);
       const next = structuredClone(bareState);
@@ -295,7 +295,7 @@ export async function runS1DagScheduleStress(options?: {
         if (target) target.dependsOn = target.dependsOn.filter((d) => d !== String(step.params.fromId));
       } else {
         const root = next.tasks.find((t) => t.id === String(step.params.taskId));
-        if (root) root.startDay += Number(step.params.deltaDays); // 典型裸模型忘記級聯下游！
+        if (root) root.startDay += Number(step.params.deltaDays); // Typical bare-model bug: forgets to cascade downstream tasks
       }
       const check = validator({
         before,
@@ -441,7 +441,7 @@ export async function runS1DagScheduleStress(options?: {
               typeof parsed?.transformCode === 'string'
                 ? parsed.transformCode
                 : stripThinkingBlocks(llmRes.content);
-            // Live 模式嚴格不偷塞參考實作，保持 100% 真實 LLM 評測誠信
+            // In live mode, never fall back to reference code so LLM benchmark integrity stays 100% genuine
             return {
               transformCode: extractTransformCode(rawCode) || rawCode.trim() || '(s) => s',
               tokensUsed: llmRes.totalTokens,
@@ -455,7 +455,7 @@ export async function runS1DagScheduleStress(options?: {
 
         if (res.route === 'crystallized_action') {
           slHits += 1;
-          // 第 5–8 輪時同時存在兩個 {fromId, toId} 結晶 Action，命中即代表意圖分流成功！
+          // In rounds 5-8 both {fromId, toId} crystallized actions coexist; a hit proves intent disambiguation worked
           if (idx >= 4 && idx <= 7) sameKeyDisambiguatedHits += 1;
         }
         if (res.fastFailed) fastFailRejects += 1;
@@ -463,7 +463,7 @@ export async function runS1DagScheduleStress(options?: {
         const afterSnapshot = await driver.readState(SCHEDULE_ACTOR);
         if (step.expectedValid) {
           if (res.tx.status === 'committed') {
-            // 額外確認語意行為正確（例如 remove_dependency 真的移除了依賴，不是誤命中 add_dependency！）
+            // Extra semantic verification (e.g. remove_dependency actually removed the edge rather than misfiring add_dependency)
             if (step.actionKind === 'remove_dependency') {
               const target = afterSnapshot.tasks.find((t) => t.id === String(step.params.toId));
               if (target && !target.dependsOn.includes(String(step.params.fromId))) slPassed += 1;

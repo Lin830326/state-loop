@@ -17,13 +17,13 @@ import {
 } from '../security-redteam-demo/live-benchmark.ts';
 
 // ============================================================================
-// 異質場景 S2：半結構化髒資料批次清洗與 100% 守恆（貼近生醫／營運報表策展！）
-// 專門壓力測試：
-//   1. 筆數守恆（禁止靜默漏筆）、樣本 ID 不可篡改、缺失值 N/A 嚴禁幻覺補 0
-//   2. 長尾新格式突襲（Batch 1–3 只見 ISO/斜線日期＋mg/mL、ug/mL 並結晶 V1；
-//      Batch 4 突襲英文日期 "Dec 12, 2026" ＋ "ug/uL" / "g/L"！）
-//   3. 驗證內核 autoSupersedeOnFallback: true：舊結晶撞牆退回自癒，新解析器
-//      通過全部舊歷史樣本＋新樣本嚴格超集回歸驗證後「原地熱升級」，Batch 5–8 零 Token 全命中！
+// Cross-Domain Scenario S2: Semi-Structured Messy Data Batch Cleaning & 100% Conservation
+// Stress tests:
+//   1. Row-count conservation (no silent drops), immutable sample IDs, and forbidding hallucinating 0 for N/A
+//   2. Long-tail format shock (Batches 1-3 see only ISO/slash dates + mg/mL, ug/mL and crystallize V1;
+//      Batch 4 introduces English dates "Dec 12, 2026" + "ug/uL" / "g/L")
+//   3. Kernel autoSupersedeOnFallback: true: V1 hits validation failure, self-heals into a superset parser,
+//      passes strict regression over all historical + new samples, hot-upgrades in place, and hits 0 tokens on Batches 5-8
 // ============================================================================
 
 export interface RawAssayRecord {
@@ -141,7 +141,7 @@ function makeBatch(
 }
 
 const S2_BATCHES: CleaningBatchSpec[] = [
-  // Batch 1–3：僅出現 ISO / 斜線日期 ＋ mg/mL、ug/mL（觸發 V1 結晶）
+  // Batches 1-3: only ISO/slash dates + mg/mL, ug/mL (triggers V1 crystallization)
   makeBatch('B1', 'v1_known_formats', [
     { sampleId: ' ctrl-01 ', rawDate: '2026-12-01', rawConc: '2.5 mg/mL' },
     { sampleId: 'treat-02', rawDate: '2026/12/2', rawConc: '750 ug/mL' },
@@ -157,13 +157,13 @@ const S2_BATCHES: CleaningBatchSpec[] = [
     { sampleId: 'treat-08', rawDate: '2026/12/08', rawConc: '250 ug/mL' },
     { sampleId: 'blank-09', rawDate: '2026-12-09', rawConc: '' },
   ]),
-  // Batch 4：長尾格式突襲！出現 "Dec 12, 2026" 英文日期與 "ug/uL" 單位
+  // Batch 4: long-tail format shock with English date "Dec 12, 2026" and "ug/uL" unit
   makeBatch('B4', 'long_tail_shock', [
     { sampleId: 'ctrl-10', rawDate: 'Dec 12, 2026', rawConc: '1.8 ug/uL' },
     { sampleId: 'treat-11', rawDate: '2026/12/13', rawConc: '400 ug/mL' },
     { sampleId: 'blank-12', rawDate: 'Dec 14, 2026', rawConc: 'N/A' },
   ]),
-  // Batch 5–8：原地熱升級 V2 結晶後，新舊混合長尾格式應 100% 0-Token 秒過！
+  // Batches 5-8: after in-place V2 hot-upgrade, mixed old/new long-tail formats hit 0-Token crystallization at 100%
   makeBatch('B5', 'post_supersede_mixed', [
     { sampleId: 'ctrl-13', rawDate: 'Jan 5, 2027', rawConc: '2.2 g/L' },
     { sampleId: 'treat-14', rawDate: '2027-01-06', rawConc: '900 ug/mL' },
@@ -186,7 +186,7 @@ const S2_BATCHES: CleaningBatchSpec[] = [
   ]),
 ];
 
-/** V1 解析器：只處理 ISO/斜線日期與 mg/mL、ug/mL（遇到英文日期或 ug/uL 會輸出無效標記撞驗證器！） */
+/** V1 parser: handles only ISO/slash dates and mg/mL, ug/mL (emits invalid markers on English dates or ug/uL to trigger validation) */
 const CLEANER_V1_CODE = `(state, params) => {
   const rows = Array.isArray(params.rawRows) ? params.rawRows : [];
   const records = rows.map((r) => {
@@ -204,7 +204,7 @@ const CLEANER_V1_CODE = `(state, params) => {
   return { ...state, lastBatchId: String(params.batchId), records };
 }`;
 
-/** V2 廣義超集解析器：同時相容全部舊格式 ＋ 英文月份日期 ＋ ug/uL ＋ g/L（100% 過舊樣本回歸！） */
+/** V2 superset parser: supports all V1 formats + English month dates + ug/uL + g/L (passes 100% historical regression) */
 const CLEANER_V2_SUPERSET_CODE = `(state, params) => {
   const months = { jan:'01', feb:'02', mar:'03', apr:'04', may:'05', jun:'06', jul:'07', aug:'08', sep:'09', oct:'10', nov:'11', dec:'12' };
   const rows = Array.isArray(params.rawRows) ? params.rawRows : [];
@@ -234,7 +234,7 @@ const CLEANER_V2_SUPERSET_CODE = `(state, params) => {
   return { ...state, lastBatchId: String(params.batchId), records };
 }`;
 
-/** 100% 筆數／ID／Null 守恆 ＋ 嚴格日期與單位確定性驗證器 */
+/** 100% row-count / ID / null conservation + strict deterministic date and unit validator */
 export function createAssayCleaningValidator(): (ctx: Parameters<StateValidator<AssayCleaningState>>[0]) => ValidationReport {
   return ({ after, params }) => {
     const issues: ValidationIssue[] = [];
@@ -315,12 +315,12 @@ export async function runS2MessyDataStress(options?: {
     const t0 = performance.now();
     if (!options?.client) {
       bareTokens += 520;
-      // 模擬裸 LLM 常見清洗事故：遇到 "N/A" 補成 0、或遇到 ug/uL 誤當 ug/mL 除以 1000
+      // Simulate common bare-LLM cleaning bugs: filling "N/A" as 0, or misreading ug/uL as ug/mL and dividing by 1000
       const bareRecords: CleanAssayRecord[] = batch.rawRows.map((r) => {
         const id = r.sampleId.trim().toUpperCase().replace(/\s+/g, '-');
         const isoDate = parseGroundTruthDate(r.rawDate);
         const s = r.rawConc === null ? '' : r.rawConc.trim();
-        let conc: number | null = 0; // 裸模型常見幻覺：把 N/A 填成 0
+        let conc: number | null = 0; // Common bare-model hallucination: turning N/A into 0
         if (s && !/^n\/?a$/i.test(s) && s !== '-') {
           const m = /^([0-9]+(?:\.[0-9]+)?)\s*(mg\/mL|ug\/mL|ug\/uL|g\/L)$/i.exec(s);
           if (m) {
@@ -384,7 +384,7 @@ export async function runS2MessyDataStress(options?: {
     }
   }
 
-  // --- Arm B: State-Loop (autoSupersedeOnFallback: true 驗證長尾格式原地熱升級！) ---
+  // --- Arm B: State-Loop (autoSupersedeOnFallback: true verifying live hot-upgrade on long-tail formats) ---
   const driver = new InMemoryStateDriver<AssayCleaningState>({
     domain: 's2-messy-data',
     initialState: {
@@ -477,7 +477,7 @@ export async function runS2MessyDataStress(options?: {
                 ? parsed.transformCode
                 : stripThinkingBlocks(llmRes.content);
             const extracted = extractTransformCode(rawCode);
-            // Live 模式嚴格不偷塞參考實作，完全由真實 LLM 產碼並靠沙盒錯誤自癒
+            // In live mode, never fall back to reference code; rely strictly on LLM generation and sandbox self-healing
             return {
               transformCode: extracted || rawCode.trim() || '(s) => s',
               tokensUsed: llmRes.totalTokens,
@@ -501,7 +501,7 @@ export async function runS2MessyDataStress(options?: {
         if (res.tx.status === 'committed') {
           slPassed += 1;
         }
-        // 未通過但被安全攔截（未寫入壞資料）不計為 silentCorruptions
+        // Rejected transactions that did not write corrupt state do not count as silentCorruptions
       } catch {
         slLatency += Math.round((performance.now() - t0) * 100) / 100;
       }

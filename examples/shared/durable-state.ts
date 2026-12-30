@@ -6,8 +6,9 @@ import type { InMemoryStateDriverOptions } from '../../src/kernel/types.ts';
 export type DurableStateDriver<TState> = InMemoryStateDriver<TState> | SqliteStateDriver<TState>;
 
 /**
- * 依 dbPath 配對狀態驅動器與儲存：要落盤時以 SqliteStateDriver 共享同一個 store（多行程安全），
- * 否則全部留在記憶體。回傳值直接展開進 StateKernel 選項。
+ * Pair a state driver and store according to dbPath: when persisting to disk,
+ * share a single store with SqliteStateDriver (multi-process safe); otherwise
+ * keep everything in memory. The return value spreads directly into StateKernel options.
  */
 export function durableState<TState>(
   options: InMemoryStateDriverOptions<TState>,

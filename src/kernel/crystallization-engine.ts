@@ -1,9 +1,10 @@
 import type { CrystallizedAction } from './types.ts';
 
 // ============================================================================
-// StateKernel 內部結晶動作路由引擎（自 kernel.ts 拆出之高內聚模組）
-// 職責：中英目標意圖分詞、反義動詞硬否決（防 add/remove、grant/revoke 誤路由）
-//       與 0-Token 結晶動作唯一最高分挑選。
+// StateKernel internal crystallized action routing engine (extracted from kernel.ts)
+// Responsibilities: multilingual intent tokenization, antonym-verb hard veto
+//                   (preventing add/remove or grant/revoke misrouting), and
+//                   unique-top-score selection of 0-Token crystallized actions.
 // ============================================================================
 
 const INTENT_STOPWORDS = new Set([
@@ -48,13 +49,13 @@ const ANTONYM_VERB_PAIRS: ReadonlyArray<[string, string]> = [
   ['start', 'stop'],
   ['push', 'pull'],
   ['increase', 'decrease'],
-  ['新增', '移除'],
-  ['新增', '刪除'],
-  ['建立', '刪除'],
-  ['授權', '撤銷'],
-  ['開啟', '關閉'],
-  ['啟用', '停用'],
-  ['允許', '拒絕'],
+  ['\u65b0\u589e', '\u79fb\u9664'],
+  ['\u65b0\u589e', '\u522a\u9664'],
+  ['\u5efa\u7acb', '\u522a\u9664'],
+  ['\u6388\u6b0a', '\u64a4\u92b7'],
+  ['\u958b\u555f', '\u95dc\u9589'],
+  ['\u555f\u7528', '\u505c\u7528'],
+  ['\u5141\u8a31', '\u62d2\u7d55'],
 ];
 
 export function extractGoalKeywords(goal: string): string[] {
@@ -64,7 +65,7 @@ export function extractGoalKeywords(goal: string): string[] {
     .filter(Boolean);
 }
 
-/** 確定性中英意圖分詞（支援 snake_case / camelCase / 英文詞與中文 2-gram，供多動作同參數鍵安全路由） */
+/** Deterministic intent tokenizer (supports snake_case, camelCase, Latin words, and CJK 2-grams for safe multi-action routing). */
 export function tokenizeIntentText(text: string): Set<string> {
   const tokens = new Set<string>();
   const spaced = text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
@@ -95,23 +96,28 @@ export function hasAntonymVerbConflict(goalTokens: Set<string>, candTokens: Set<
   return false;
 }
 
-/** 萃取 Action 的真實意圖文字（排除自動結晶樣板詞，保留名稱與目標記錄） */
+/** Extract the true intent text of an action (stripping auto-crystallization boilerplate while keeping name and goal). */
 export function extractActionIntentText(cand: CrystallizedAction): string {
-  const goalMatch = /（目標：([^）]+)）/.exec(cand.description);
-  if (goalMatch) {
-    return `${cand.name} ${goalMatch[1]}`;
-  }
-  const cleanedDesc = cand.description.replace(
-    /自動觀察重複\s*\d+\s*次並通過回歸驗證固化之\s*0-Token\s*Action/g,
-    '',
+  const goalMatch = /(?:\(Goal:\s*([^)]+)\)|\uff08\u76ee\u6a19\uff1a([^\uff09]+)\uff09)/.exec(
+    cand.description,
   );
+  if (goalMatch) {
+    return `${cand.name} ${goalMatch[1] ?? goalMatch[2]}`;
+  }
+  const cleanedDesc = cand.description
+    .replace(/Auto-crystallized 0-Token Action[^.]*\.?/gi, '')
+    .replace(
+      /\u81ea\u52d5\u89c0\u5bdf\u91cd\u8907\s*\d+\s*\u6b21\u4e26\u901a\u904e\u56de\u6b78\u9a57\u8b49\u56fa\u5316\u4e4b\s*0-Token\s*Action/g,
+      '',
+    );
   return `${cand.name} ${cleanedDesc}`;
 }
 
 /**
- * 當啟用 `intent_and_param_keys` 策略時，以確定性詞元重疊＋反義動詞硬否決選出「唯一嚴格最高分」的候選；
- * - 若 goal 與候選存在相反動詞（如 remove vs add、revoke vs grant），直接硬否決（絕不誤觸反動作！）
- * - 若平手或無重疊（0 分），回傳 undefined 安全退回慢路徑，絕不張冠李戴。
+ * Under the `intent_and_param_keys` strategy, selects the unique strictly highest-scoring candidate
+ * using deterministic token overlap plus antonym-verb hard veto:
+ * - If goal and candidate contain conflicting antonym verbs (e.g. remove vs add, revoke vs grant), hard-veto.
+ * - On ties or zero overlap, return undefined to safely fall back to the slow path.
  */
 export function selectActionByIntent(
   goal: string,

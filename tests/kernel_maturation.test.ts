@@ -44,7 +44,7 @@ const APPROVER: ActorContext = {
   rlsScope: {},
 };
 
-test('Kernel 持久記憶：SQLite 跨重啟恢復版本鏈、觀察紀錄與 0-Token Action（含 undo 不回彈）', async () => {
+test('Kernel persistent memory: SQLite restores version chain, observations, and 0-token Actions across restart (with non-rebounding undo)', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-kmem-'));
   const dbPath = join(tmpRoot, 'timeline.sqlite');
 
@@ -68,48 +68,48 @@ test('Kernel 持久記憶：SQLite 跨重啟恢復版本鏈、觀察紀錄與 0-
   }`;
 
   try {
-    // 階段 1：跑 3 次有效轉換觸發自動結晶，寫入 SQLite 後關閉
+    // Phase 1: run 3 valid transforms to trigger auto-crystallization, persist to SQLite, and close
     const app1 = await createTimelineEditorKernel(DEFAULT_TIMELINE_STATE, { dbPath });
     try {
       await app1.kernel.evolveState({
         actor: EDITOR,
-        goal: '壓縮 #1',
+        goal: 'Compact #1',
         transformCode: compactTrackCode,
         params: { trackId: 'track-v1' },
       });
       await app1.kernel.evolveState({
         actor: EDITOR,
-        goal: '插入旁白',
+        goal: 'Insert voiceover',
         transformCode: `(state) => ({
           ...state,
           tracks: state.tracks.map((t) =>
             t.trackId === 'track-a1'
-              ? { ...t, clips: [...t.clips, { clipId: 'vo-1', label: '旁白', startSec: 55, durationSec: 5, volumePct: 100 }] }
+              ? { ...t, clips: [...t.clips, { clipId: 'vo-1', label: 'Voiceover', startSec: 55, durationSec: 5, volumePct: 100 }] }
               : t
           ),
         })`,
       });
       await app1.kernel.evolveState({
         actor: EDITOR,
-        goal: '壓縮 #2',
+        goal: 'Compact #2',
         transformCode: compactTrackCode,
         params: { trackId: 'track-a1' },
       });
       await app1.kernel.evolveState({
         actor: EDITOR,
-        goal: '插入片尾',
+        goal: 'Insert outro',
         transformCode: `(state) => ({
           ...state,
           tracks: state.tracks.map((t) =>
             t.trackId === 'track-v1'
-              ? { ...t, clips: [...t.clips, { clipId: 'clip-4', label: '片尾', startSec: 60, durationSec: 6, volumePct: 100 }] }
+              ? { ...t, clips: [...t.clips, { clipId: 'clip-4', label: 'Outro', startSec: 60, durationSec: 6, volumePct: 100 }] }
               : t
           ),
         })`,
       });
       await app1.kernel.evolveState({
         actor: EDITOR,
-        goal: '壓縮 #3',
+        goal: 'Compact #3',
         transformCode: compactTrackCode,
         params: { trackId: 'track-v1' },
       });
@@ -119,7 +119,7 @@ test('Kernel 持久記憶：SQLite 跨重啟恢復版本鏈、觀察紀錄與 0-
       await app1.dispose();
     }
 
-    // 階段 2：模擬軟體重新啟動，驗證記憶完整恢復且 0-Token Action 直接可用，接著 undo
+    // Phase 2: simulate restart, verify full memory recovery and 0-token Action usability, then undo
     const app2 = await createTimelineEditorKernel(DEFAULT_TIMELINE_STATE, { dbPath });
     let restoredActionName = '';
     try {
@@ -128,15 +128,15 @@ test('Kernel 持久記憶：SQLite 跨重啟恢復版本鏈、觀察紀錄與 0-
       assert.equal(actions.length, 1);
       restoredActionName = actions[0].name;
 
-      // 在重啟後新增一個有空隙的片段，然後直接 0-Token 呼叫恢復出來的 Action
+      // After restart, add a clip with a gap, then invoke the recovered Action with 0 tokens
       await app2.kernel.evolveState({
         actor: EDITOR,
-        goal: '重啟後新增片段',
+        goal: 'Add clip after restart',
         transformCode: `(state) => ({
           ...state,
           tracks: state.tracks.map((t) =>
             t.trackId === 'track-v1'
-              ? { ...t, clips: [...t.clips, { clipId: 'clip-5', label: '花絮', startSec: 70, durationSec: 4, volumePct: 100 }] }
+              ? { ...t, clips: [...t.clips, { clipId: 'clip-5', label: 'Bloopers', startSec: 70, durationSec: 4, volumePct: 100 }] }
               : t
           ),
         })`,
@@ -149,13 +149,13 @@ test('Kernel 持久記憶：SQLite 跨重啟恢復版本鏈、觀察紀錄與 0-
       assert.equal(tx.tokensUsed, 0);
       assert.equal(tx.nextVersion, 7);
 
-      await app2.kernel.undo(EDITOR, '撤銷 v7 還原 v6 狀態為單調遞增 v8');
+      await app2.kernel.undo(EDITOR, 'Undo v7 restoring v6 state as monotonic v8');
       assert.equal(app2.driver.getCurrentVersion(), 8);
     } finally {
       await app2.dispose();
     }
 
-    // 階段 3：再次重啟確認 undo 後的單調版本 v8 完整持久化不回彈，且 usageCount 也被記住
+    // Phase 3: restart again to confirm monotonic post-undo v8 persists without rebound and usageCount is retained
     const app3 = await createTimelineEditorKernel(DEFAULT_TIMELINE_STATE, { dbPath });
     try {
       assert.equal(app3.driver.getCurrentVersion(), 8);
@@ -170,7 +170,7 @@ test('Kernel 持久記憶：SQLite 跨重啟恢復版本鏈、觀察紀錄與 0-
   }
 });
 
-test('Kernel 防竄改驗簽：外部偷改 SQLite kernel_actions 程式碼必須在載入時拋出 ActionIntegrityError', async () => {
+test('Kernel tamper verification: external tampering with SQLite kernel_actions sourceCode throws ActionIntegrityError on load', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-tamper-'));
   const dbPath = join(tmpRoot, 'tamper.sqlite');
 
@@ -182,7 +182,7 @@ test('Kernel 防竄改驗簽：外部偷改 SQLite kernel_actions 程式碼必�
     try {
       await app1.kernel.evolveState({
         actor: EDITOR,
-        goal: '單次即結晶',
+        goal: 'Crystallize on single run',
         transformCode: `(state) => ({
           ...state,
           tracks: state.tracks.map((t) => ({
@@ -196,7 +196,7 @@ test('Kernel 防竄改驗簽：外部偷改 SQLite kernel_actions 程式碼必�
       await app1.dispose();
     }
 
-    // 模擬攻擊者直接開啟 SQLite 檔偷改 Action 的 sourceCode
+    // Simulate attacker opening SQLite directly to tamper with Action sourceCode
     const rawDb = new DatabaseSync(dbPath);
     try {
       const row = rawDb.prepare('SELECT action_id, payload_json FROM kernel_actions LIMIT 1').get() as {
@@ -221,7 +221,7 @@ test('Kernel 防竄改驗簽：外部偷改 SQLite kernel_actions 程式碼必�
   }
 });
 
-test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + OpenAI-Compatible Planner', async () => {
+test('fulfill() self-healing loop + Action-First routing + boundary fallback emergence + OpenAI-Compatible Planner', async () => {
   const app = await createTimelineEditorKernel(DEFAULT_TIMELINE_STATE, {
     crystallizationThreshold: 1,
   });
@@ -231,7 +231,7 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
     const mockFetch: typeof fetch = async () => {
       fetchCalls += 1;
       if (fetchCalls === 1) {
-        // 第 1 次故意寫出音量 260% 違反 timeline_rules.alang
+        // Attempt 1 intentionally writes volume 260% violating timeline_rules.alang
         return new Response(
           JSON.stringify({
             usage: { total_tokens: 180 },
@@ -247,7 +247,7 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
           { status: 200 },
         );
       }
-      // 第 2 次看到錯誤回饋後修正成合規音量（此處刻意依 params.targetVolume 讓後續可測退回）
+      // Attempt 2 sees error feedback and fixes volume (uses params.targetVolume so boundary fallback can be tested later)
       return new Response(
         JSON.stringify({
           usage: { total_tokens: 140 },
@@ -272,10 +272,10 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
 
     assert.equal(extractTransformCode('```js\n(s) => s;\n```'), '(s) => s');
 
-    // 1. 首次意圖未命中任何 Action -> 喚醒 Planner -> 撞到 volume_over_limit -> 第 2 次自癒成功並結晶
+    // 1. First intent misses Actions -> invokes Planner -> hits volume_over_limit -> self-heals on Attempt 2 and crystallizes
     const res1 = await app.kernel.fulfill({
       actor: EDITOR,
-      goal: '調整整體音量',
+      goal: 'Adjust overall volume',
       params: { targetVolume: 95 },
       planner: ollamaPlanner,
       maxAttempts: 3,
@@ -289,11 +289,11 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
     const action = app.kernel.listActions('tenant-alpha')[0];
     assert.ok(action);
 
-    // 2. 第二次命中同類意圖 -> 優先走 0-Token Action（不會呼叫 Planner / fetchCalls 不增加）
+    // 2. Second matching intent -> routes to 0-token Action first (does not call Planner / fetchCalls unchanged)
     const prevFetchCalls = fetchCalls;
     const res2 = await app.kernel.fulfill({
       actor: EDITOR,
-      goal: '再次調整音量',
+      goal: 'Adjust volume again',
       preferredAction: action.name,
       params: { targetVolume: 80 },
       planner: ollamaPlanner,
@@ -302,7 +302,7 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
     assert.equal(res2.totalTokensUsed, 0);
     assert.equal(fetchCalls, prevFetchCalls);
 
-    // 3. 當舊 Action 在特殊邊界輸入 (targetVolume: 300) 撞到 .alang 規則時，自動退回 Planner 補位
+    // 3. When old Action hits .alang rule on boundary input (targetVolume: 300), automatically falls back to Planner
     const fallbackPlanner: KernelPlanner<TimelineState> = async ({ previousErrors }) => {
       assert.equal(previousErrors.length, 0);
       return {
@@ -319,9 +319,9 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
 
     const res3 = await app.kernel.fulfill({
       actor: EDITOR,
-      goal: '把音量調到最大安全上限',
+      goal: 'Set volume to maximum safe limit',
       preferredAction: action.name,
-      params: { targetVolume: 300 }, // 讓舊 Action 撞牆
+      params: { targetVolume: 300 }, // Causes old Action to hit guardrail
       planner: fallbackPlanner,
     });
     assert.equal(res3.route, 'agent_fallback');
@@ -333,12 +333,12 @@ test('fulfill() 自癒閉環 + Action-First 優先路由 + 邊界退回湧現 + 
   }
 });
 
-test('規則升級自動健檢：.alang 收緊限制後 revalidateActions 自動淘汰過期 Action 並改由新湧現接手', async () => {
+test('Rule-upgrade health check: tightening .alang causes revalidateActions to retire stale Actions and fall back to fresh emergence', async () => {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'state-loop-reval-'));
   const dbPath = join(tmpRoot, 'ledger.sqlite');
   const initialState = {
     ...DEFAULT_LEDGER_STATE,
-    retentionPct: 18, // 在舊規則 <= 20% 下合法，但在新規則 <= 15% 下會過期
+    retentionPct: 18, // Valid under old <= 20% rule, but stale under new <= 15% rule
   };
 
   let newPack: AlangRulePack | undefined;
@@ -357,7 +357,7 @@ test('規則升級自動健檢：.alang 收緊限制後 revalidateActions 自動
           ...state.claims,
           {
             itemId: String(params.itemId),
-            description: '期中估驗',
+            description: 'Interim valuation',
             claimedAmount: amt,
             approvedAmount: amt,
             retentionAmount: retention,
@@ -371,11 +371,11 @@ test('規則升級自動健檢：.alang 收緊限制後 revalidateActions 自動
       for (let i = 1; i <= 2; i += 1) {
         const tx = await app1.kernel.evolveState({
           actor: EDITOR,
-          goal: `第 ${i} 次追加請款`,
+          goal: `Supplemental billing #${i}`,
           transformCode: addClaimCode,
           params: { itemId: `EST-R-${i}`, claimedAmount: 100000 * i },
         });
-        await app1.kernel.approveTransaction(tx.txId, APPROVER, '核准');
+        await app1.kernel.approveTransaction(tx.txId, APPROVER, 'Approved');
         await app1.kernel.commitTransaction(tx.txId, APPROVER);
       }
 
@@ -383,14 +383,14 @@ test('規則升級自動健檢：.alang 收緊限制後 revalidateActions 自動
       assert.equal(candidates.length, 1);
       await app1.kernel.approveCrystallization(candidates[0].candidateId, APPROVER, {
         name: 'append_claim_v1',
-        description: '依專案保留款比例追加估驗款',
+        description: 'Append progress billing per project retention rate',
       });
       assert.equal(app1.kernel.listActions('tenant-alpha').length, 1);
     } finally {
       await app1.dispose();
     }
 
-    // 2. 老闆把規範從 retention_pct <= 20 收緊到 <= 15，以相同 dbPath 重開並執行 revalidateActions
+    // 2. Policy tightens retention_pct from <= 20 to <= 15; reopen same dbPath and run revalidateActions
     const strictSpecPath = join(tmpRoot, 'ledger_rules_v2.alang');
     await writeFile(
       strictSpecPath,
@@ -423,7 +423,7 @@ test('規則升級自動健檢：.alang 收緊限制後 revalidateActions 自動
     });
 
     try {
-      // 也可測試熱更新 updateRules + revalidateActions
+      // Also test hot update via updateRules + revalidateActions
       newPack = await AlangRulePack.compileFromFile(strictSpecPath);
       app2.kernel.updateRules([newPack], buildLedgerValidators(newPack));
 
@@ -434,7 +434,7 @@ test('規則升級自動健檢：.alang 收緊限制後 revalidateActions 自動
       assert.equal(report.invalidatedActions[0].name, 'append_claim_v1');
       assert.ok(report.invalidatedActions[0].reason.includes('retention_pct_too_high'));
 
-      // 現役清單與 AgentContext 都不會再出現過期 Action，且直接呼叫會被拒
+      // Active list and AgentContext no longer expose stale Action, and direct invocation is rejected
       assert.equal(app2.kernel.listActions('tenant-alpha').length, 0);
       assert.equal(app2.kernel.listActions('tenant-alpha', true)[0].status, 'invalidated');
       const ctx = await app2.kernel.getAgentContext(EDITOR);
@@ -448,10 +448,10 @@ test('規則升級自動健檢：.alang 收緊限制後 revalidateActions 自動
         /ACTION_INVALIDATED/,
       );
 
-      // 透過 fulfill() 即使指明舊名稱，也會安全退回 Planner 依新版 <= 15% 規則產出合規方案
+      // Even when specifying the old name, fulfill() safely falls back to Planner to produce a <= 15% compliant solution
       const res = await app2.kernel.fulfill({
         actor: EDITOR,
-        goal: '依新版規定追加估驗請款',
+        goal: 'Append progress billing under new policy',
         preferredAction: 'append_claim_v1',
         params: { itemId: 'EST-V2', claimedAmount: 100000 },
         planner: async () => ({
@@ -467,7 +467,7 @@ test('規則升級自動健檢：.alang 收緊限制後 revalidateActions 自動
                 ...state.claims,
                 {
                   itemId: String(params.itemId),
-                  description: '符合新版 15% 保留款估驗',
+                  description: 'Valuation compliant with new 15% retention rule',
                   claimedAmount: amt,
                   approvedAmount: amt,
                   retentionAmount: retention,

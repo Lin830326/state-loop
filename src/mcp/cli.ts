@@ -2,8 +2,8 @@
 import { createStateLoopMcpServer, type McpJsonRpcRequest } from './server.ts';
 
 // ============================================================================
-// State-Loop MCP stdio CLI 入口（支援換行分隔 JSON-RPC 與 Content-Length 幀）
-// 注意：stdout 專供 MCP JSON-RPC 協議使用，禁止輸出任何雜訊日誌。
+// State-Loop MCP stdio CLI entry point (supports newline-delimited JSON-RPC and Content-Length framing)
+// Note: stdout is reserved for the MCP JSON-RPC protocol; do not write noise logs to stdout.
 // ============================================================================
 
 const allowedExecsEnv = process.env.SL_MCP_ALLOWED_EXECUTABLES?.trim();
@@ -78,7 +78,7 @@ function enqueueMessage(rawJson: string): void {
 
 function drainBuffer(flushEof = false): void {
   while (buffer.length > 0) {
-    // 跳過前導空白與空行
+    // Skip leading whitespace and blank lines
     let start = 0;
     while (
       start < buffer.length &&
@@ -91,8 +91,8 @@ function drainBuffer(flushEof = false): void {
     }
     if (buffer.length === 0) return;
 
-    // 支援 LSP/MCP 標頭框架：只有 Content-Length / Content-Type 行能開啟標頭區塊；
-    // 區塊中途出現其他行（或其他 "word:" 雜訊行）一律走下方換行路徑回 parse error
+    // Support LSP/MCP header framing: only Content-Length / Content-Type lines can open a header block;
+    // any other line (or other "word:" noise) mid-block falls through to the newline path and returns a parse error
     const peek = buffer.subarray(0, Math.min(64, buffer.length)).toString('ascii');
     if (/^content-(length|type)[ \t]*:/i.test(peek)) {
       let pos = 0;
@@ -127,7 +127,7 @@ function drainBuffer(flushEof = false): void {
       if (!stray && !flushEof) return;
     }
 
-    // 標準 MCP stdio 換行分隔 JSON-RPC（EOF 時也 flush 無尾隨換行之完整訊息）
+    // Standard MCP stdio newline-delimited JSON-RPC (also flush a complete message without trailing newline on EOF)
     const nl = buffer.indexOf(0x0a);
     if (nl === -1) {
       if (!flushEof) return;

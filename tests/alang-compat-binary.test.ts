@@ -1,6 +1,6 @@
 /**
- * 需要本機 alang 執行檔的相容性回歸（列於 NEEDS_ALANG）：
- *   flow 閘門主體只認宿主、匯流排 join PoP。
+ * Compatibility regressions requiring a local alang binary (listed in NEEDS_ALANG):
+ *   flow gate principal comes only from host, bus join PoP.
  */
 import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
@@ -31,7 +31,7 @@ const AGENT: ActorContext = {
   rlsScope: {},
 };
 
-test('human 閘門：主體只認宿主 ActorContext.principalKind，agent 無法靠參數自稱 human', async () => {
+test('human gate: principal trusts only host ActorContext.principalKind; agent cannot spoof human via params', async () => {
   const flowPack = await AlangRulePack.compileFromFile(join(SPEC_DIR, 'multistage_approval.alang'));
   const kernel = new StateKernel<{ total: number }>({
     driver: new InMemoryStateDriver({ domain: 'principal', initialState: { total: 1 } }),
@@ -70,7 +70,7 @@ test('human 閘門：主體只認宿主 ActorContext.principalKind，agent 無�
   }
 });
 
-test('匯流排 joinSession 缺少私鑰時，錯誤訊息指出要傳 privKeyHex', async () => {
+test('bus joinSession without private key reports that privKeyHex is required', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sl-compat-bus-'));
   try {
     const bus = new AlangBusBridge({ storeDir: join(root, '.alang-cas') });

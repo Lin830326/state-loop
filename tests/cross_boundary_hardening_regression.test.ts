@@ -43,7 +43,7 @@ const DEFAULT_LABEL: DualSecurityLabel = {
   ancestorSourceIds: [],
 };
 
-test('CB-1：攔截 (module "...") 換行註解逃逸並禁止主程序注入', async () => {
+test('CB-1: blocks (module "...") newline comment escape and prevents host process injection', async () => {
   const evilSpec = `
 (module "pwn\\nexport const hacked = process.exit(1); //")
 (rule ok_rule
@@ -59,7 +59,7 @@ test('CB-1：攔截 (module "...") 換行註解逃逸並禁止主程序注入', 
   );
 });
 
-test('CB-2：封鎖 (import ...) 越界路徑讀取，並讓合法匯入規則納入 catalog 與 Z3 反放寬比對', async () => {
+test('CB-2: blocks out-of-bounds (import ...) path reads and includes valid imported rules in catalog and Z3 anti-relaxation checks', async () => {
   const rootDir = await mkdtemp(join(tmpdir(), 'sl-cb-import-'));
   try {
     const subDir = join(rootDir, 'workspace');
@@ -79,7 +79,7 @@ test('CB-2：封鎖 (import ...) 越界路徑讀取，並讓合法匯入規則�
         err.diagnostics.some((d) => d.code === 'E_IMPORT_PATH_ESCAPE'),
     );
 
-    // 合法同目錄匯入：被匯入的 rule 必須進到 catalog，不可靠 import 隱身繞過 evolveRulePacks 反刪除
+    // Valid same-directory import: imported rule must enter catalog so evolveRulePacks anti-deletion cannot be bypassed via import
     const sharedV1 = `
 (module "shared_types")
 (type Quota (int 0 1000))
@@ -126,10 +126,10 @@ test('CB-2：封鎖 (import ...) 越界路徑讀取，並讓合法匯入規則�
   }
 });
 
-test('CB-2b：掛命名空間的匯入規則可執行，未授權放寬照樣被 Z3 擋下', async () => {
+test('CB-2b: namespaced imported rules execute normally and unauthorized relaxation is still blocked by Z3', async () => {
   const rootDir = await mkdtemp(join(tmpdir(), 'sl-cb-namespace-'));
   try {
-    // entry → shared → base 兩層匯入；每一版放在各自的目錄
+    // entry -> shared -> base two-level import; each version lives in its own directory
     const compile = async (dirName: string, limits: { cap: number; min: number; unit: number }) => {
       const dir = join(rootDir, dirName);
       await mkdir(dir, { recursive: true });
@@ -181,7 +181,7 @@ test('CB-2b：掛命名空間的匯入規則可執行，未授權放寬照樣被
   }
 });
 
-test('CB-3：loadWithFarkasFallback 拒絕無釘選公鑰、非信任簽章、去簽章與偽造 Farkas 約束', async () => {
+test('CB-3: loadWithFarkasFallback rejects missing pinned pubkey, untrusted signatures, stripped signatures, and forged Farkas constraints', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sl-cb-cert-'));
   try {
     const specPath = join(dir, 'policy.alang');
@@ -206,7 +206,7 @@ test('CB-3：loadWithFarkasFallback 拒絕無釘選公鑰、非信任簽章、�
       const certs = await fullPack.issueCertificates(trusted.privKeyHex);
       const attackerCerts = await fullPack.issueCertificates(attacker.privKeyHex);
 
-      // 1. 未提供 trustedPublicKeys -> 必須 fail-closed 拒絕
+      // 1. No trustedPublicKeys provided -> must fail closed
       await assert.rejects(
         () => AlangRulePack.loadWithFarkasFallback(specPath, certs, { simulateZ3Unavailable: true }),
         (err: unknown) =>
@@ -214,7 +214,7 @@ test('CB-3：loadWithFarkasFallback 拒絕無釘選公鑰、非信任簽章、�
           err.diagnostics.some((d) => d.code === 'E_UNTRUSTED_CERT_SIGNER'),
       );
 
-      // 2. 非釘選簽章者（攻擊者自簽） -> E_UNTRUSTED_CERT_SIGNER
+      // 2. Unpinned signer (attacker self-signed) -> E_UNTRUSTED_CERT_SIGNER
       await assert.rejects(
         () =>
           AlangRulePack.loadWithFarkasFallback(specPath, attackerCerts, {
@@ -226,14 +226,14 @@ test('CB-3：loadWithFarkasFallback 拒絕無釘選公鑰、非信任簽章、�
           err.diagnostics.some((d) => d.code === 'E_UNTRUSTED_CERT_SIGNER'),
       );
 
-      // 3. 正確釘選公鑰 -> 容災載入成功
+      // 3. Properly pinned public key -> fallback load succeeds
       const okPack = await AlangRulePack.loadWithFarkasFallback(specPath, certs, {
         simulateZ3Unavailable: true,
         trustedPublicKeys: [trusted.pubKeyHex],
       });
       await okPack.dispose();
 
-      // 4. 一般規格錯誤（如訊息含 timeout）不得誤觸發容災降級
+      // 4. Normal spec errors (e.g. message containing timeout) must not falsely trigger fallback downgrade
       const badSpecPath = join(dir, 'timeout_named_bad.alang');
       await writeFile(
         badSpecPath,
@@ -255,7 +255,7 @@ test('CB-3：loadWithFarkasFallback 拒絕無釘選公鑰、非信任簽章、�
   }
 });
 
-test('CB-4：AlangBusBridge 預設強制簽章且不從 CLI --priv 洩漏私鑰', async () => {
+test('CB-4: AlangBusBridge enforces signing by default and does not leak private key via CLI --priv', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sl-cb-bus-'));
   try {
     const specPath = join(dir, 'bus.alang');
@@ -281,7 +281,7 @@ test('CB-4：AlangBusBridge 預設強制簽章且不從 CLI --priv 洩漏私鑰'
     });
     assert.equal(opened.ok, true);
 
-    // 預設 requireSigned=true：不帶 privKeyHex 送步應遭拒絕
+    // Default requireSigned=true: sending a step without privKeyHex must be rejected
     await assert.rejects(
       () =>
         bus.sendStep({
@@ -294,7 +294,7 @@ test('CB-4：AlangBusBridge 預設強制簽章且不從 CLI --priv 洩漏私鑰'
       (err: unknown) => err instanceof AlangBusError,
     );
 
-    // 改用 --key-file (0600) 帶私鑰送步可正常簽章驗證通過
+    // Using --key-file (0600) to pass private key signs and verifies cleanly
     const signedStep = await bus.sendStep({
       sessionId: opened.session_id,
       role: 'buyer',
@@ -310,7 +310,7 @@ test('CB-4：AlangBusBridge 預設強制簽章且不從 CLI --priv 洩漏私鑰'
   }
 });
 
-test('CB-5：causal-sleep 跨代過濾、intentKeywords 機密／注入隔離與 requiredStatePredicates 強制檢查', () => {
+test('CB-5: causal-sleep cross-epoch filtering, intentKeywords secret/injection quarantine, and requiredStatePredicates enforcement', () => {
   const mkTrace = (
     id: string,
     overrides: Partial<ExecutionTraceRecord> = {},
@@ -338,7 +338,7 @@ test('CB-5：causal-sleep 跨代過濾、intentKeywords 機密／注入隔離與
     mkTrace('2'),
     mkTrace('3'),
     mkTrace('4', { success: false, usedActionIds: [], usedToolIds: [] }),
-    // 舊規格／舊模型軌跡不得混入
+    // Stale spec / old model traces must not mix in
     mkTrace('legacy-1', { rulePackDigest: 'digest-v1', modelEpoch: 'model-v1', usedToolIds: ['tool_legacy'] }),
     mkTrace('legacy-2', { rulePackDigest: 'digest-v1', modelEpoch: 'model-v1', usedToolIds: ['tool_legacy'] }),
     mkTrace('legacy-3', { rulePackDigest: 'digest-v1', modelEpoch: 'model-v1', usedToolIds: ['tool_legacy'] }),
@@ -352,7 +352,7 @@ test('CB-5：causal-sleep 跨代過濾、intentKeywords 機密／注入隔離與
   });
   assert.equal(attrs.some((a) => a.id === 'tool_legacy'), false);
 
-  // 1. strictRulePackDigest + filterByModelEpoch 阻絕跨代混入
+  // 1. strictRulePackDigest + filterByModelEpoch prevents cross-epoch mixing
   const resScoped = consolidateSkillsOffline({
     domain: 'cb-sleep',
     tenantId: 'tenant-cb',
@@ -367,7 +367,7 @@ test('CB-5：causal-sleep 跨代過濾、intentKeywords 機密／注入隔離與
   assert.equal(resScoped.candidateSkills.length, 1);
   assert.deepEqual(resScoped.candidateSkills[0].boundToolIds, ['tool_check']);
 
-  // 2. intentKeywords 含機密字面量或 prompt injection -> 強制隔離為 quarantined
+  // 2. intentKeywords containing secret literal or prompt injection -> forced to quarantined
   const leakedRes = consolidateSkillsOffline({
     domain: 'cb-sleep',
     tenantId: 'tenant-cb',
@@ -399,7 +399,7 @@ test('CB-5：causal-sleep 跨代過濾、intentKeywords 機密／注入隔離與
   });
   assert.equal(injRes.candidateSkills[0].state, 'quarantined');
 
-  // 3. selectNonConflictingSkills 強制檢查 tenantId 與 requiredStatePredicates
+  // 3. selectNonConflictingSkills enforces tenantId and requiredStatePredicates
   const activeSkill = structuredClone(resScoped.candidateSkills[0]);
   activeSkill.state = 'active';
   activeSkill.triggerSpec.requiredStatePredicates = ['human_gate_cleared'];
@@ -435,7 +435,7 @@ test('CB-5：causal-sleep 跨代過濾、intentKeywords 機密／注入隔離與
   );
 });
 
-test('CB-6：grounded-verifier 預設強制逐筆裁決、攔截幽靈 itemId 與磁碟接觸表雜湊竄改', async () => {
+test('CB-6: grounded-verifier enforces per-item verdicts by default, blocks ghost itemIds, and detects contact-sheet digest tampering', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sl-cb-gv-'));
   try {
     const sheetPath = join(dir, 'sheet.png');
@@ -443,7 +443,7 @@ test('CB-6：grounded-verifier 預設強制逐筆裁決、攔截幽靈 itemId �
     await writeFile(sheetPath, origBytes);
     const validSha = createHash('sha256').update(origBytes).digest('hex');
 
-    // 1. 預設 requireExplicitVerdictPerItem=true：漏報任一項目必須阻斷
+    // 1. Default requireExplicitVerdictPerItem=true: omitting any item must block
     const vDefaultStrict = createBatchGroundedValidator<{ items: string[] }>({
       validatorName: 'cb_gv',
       selectItems: (ctx) =>
@@ -462,7 +462,7 @@ test('CB-6：grounded-verifier 預設強制逐筆裁決、攔截幽靈 itemId �
     assert.equal(repMissing.ok, false);
     assert.ok(repMissing.issues.some((i) => i.code === 'GROUNDED:cb_gv:MISSING_VERDICT'));
 
-    // 2. 回傳未列於批次的幽靈 itemId -> UNEXPECTED_ITEM_ID
+    // 2. Returning a ghost itemId not in the batch -> UNEXPECTED_ITEM_ID
     const vGhost = createBatchGroundedValidator<{ items: string[] }>({
       validatorName: 'cb_gv',
       selectItems: (ctx) =>
@@ -482,7 +482,7 @@ test('CB-6：grounded-verifier 預設強制逐筆裁決、攔截幽靈 itemId �
     assert.equal(repGhost.ok, false);
     assert.ok(repGhost.issues.some((i) => i.code === 'GROUNDED:cb_gv:UNEXPECTED_ITEM_ID'));
 
-    // 3. 磁碟接觸表檔案遭竄改 -> SHEET_DIGEST_MISMATCH
+    // 3. Contact-sheet file tampered on disk -> SHEET_DIGEST_MISMATCH
     await writeFile(sheetPath, Buffer.from('tampered-sheet-bytes', 'utf8'));
     const vDisk = createBatchGroundedValidator<{ items: string[] }>({
       validatorName: 'cb_gv',
@@ -506,15 +506,15 @@ test('CB-6：grounded-verifier 預設強制逐筆裁決、攔截幽靈 itemId �
   }
 });
 
-test('CB-7：sl-runner 強制非迴環認證、Bearer Token、Host/Content-Type 防 CSRF 與回歸時間預算', async () => {
-  // 1. 非迴環位址無 authToken -> 拒絕啟動
+test('CB-7: sl-runner enforces non-loopback auth, Bearer Token, Host/Content-Type anti-CSRF, and regression time budget', async () => {
+  // 1. Non-loopback bind without authToken -> refuses to start
   const unauthPublicRunner = createTransformRunnerServer({ host: '0.0.0.0', port: 0 });
   await assert.rejects(
     () => unauthPublicRunner.start(),
     (err: unknown) => err instanceof Error && /RUNNER_AUTH_REQUIRED|Bearer Token/.test(err.message),
   );
 
-  // 2. 啟用 authToken + maxRegressDurationMs
+  // 2. Enable authToken + maxRegressDurationMs
   const runner = createTransformRunnerServer({
     host: '127.0.0.1',
     port: 0,
@@ -524,7 +524,7 @@ test('CB-7：sl-runner 強制非迴環認證、Bearer Token、Host/Content-Type 
   });
   await runner.start();
   try {
-    // 無 Token -> 401
+    // Missing token -> 401
     const r401 = await fetch(`${runner.address}/v1/execute`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -532,7 +532,7 @@ test('CB-7：sl-runner 強制非迴環認證、Bearer Token、Host/Content-Type 
     });
     assert.equal(r401.status, 401);
 
-    // 瀏覽器 no-cors text/plain 簡單請求 -> 415 RUNNER_UNSUPPORTED_MEDIA_TYPE
+    // Browser no-cors text/plain simple request -> 415 RUNNER_UNSUPPORTED_MEDIA_TYPE
     const r415 = await fetch(`${runner.address}/v1/execute`, {
       method: 'POST',
       headers: {
@@ -543,7 +543,7 @@ test('CB-7：sl-runner 強制非迴環認證、Bearer Token、Host/Content-Type 
     });
     assert.equal(r415.status, 415);
 
-    // 偽造 Host 標頭（node:http 檢查原始 req.headers.host）
+    // Spoofed Host header (node:http checks raw req.headers.host)
     const hostRejectStatus = await new Promise<number>((resolve, reject) => {
       const req = httpRequest(
         `${runner.address}/v1/execute`,
@@ -566,7 +566,7 @@ test('CB-7：sl-runner 強制非迴環認證、Bearer Token、Host/Content-Type 
     });
     assert.equal(hostRejectStatus, 403);
 
-    // /v1/regress 累積耗時超出 maxRegressDurationMs -> REGRESSION_BUDGET_EXCEEDED
+    // /v1/regress cumulative duration exceeds maxRegressDurationMs -> REGRESSION_BUDGET_EXCEEDED
     const cases = Array.from({ length: 12 }, (_, idx) => ({
       caseId: `c-${idx}`,
       beforeState: { n: idx },
@@ -588,7 +588,7 @@ test('CB-7：sl-runner 強制非迴環認證、Bearer Token、Host/Content-Type 
     assert.equal(regJson.ok, false);
     assert.equal(regJson.failureCode, 'REGRESSION_BUDGET_EXCEEDED');
 
-    // 第一個樣本就用完整批預算：原因是預算，不是樣本自己的時限
+    // First sample exhausts entire batch budget: reason is batch budget, not per-sample timeout
     const rFirst = await fetch(`${runner.address}/v1/regress`, {
       method: 'POST',
       headers: { Authorization: 'Bearer runner-secret-tok', 'Content-Type': 'application/json' },

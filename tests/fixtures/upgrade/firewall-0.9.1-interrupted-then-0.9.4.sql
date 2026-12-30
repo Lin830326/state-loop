@@ -1,4 +1,4 @@
--- 0.9.1 執行到一半中斷、鍵被另一個租戶蓋掉後，再由 0.9.4 執行（與撤銷）；皆由當時的版本實際寫入（只含有資料的表）。用於升級測試，請勿手動修改
+-- Interrupted mid-execution in 0.9.1, key overwritten by another tenant, then executed (and undone) in 0.9.4; written by those actual versions (non-empty tables only). Used for upgrade tests; do not edit manually.
 CREATE TABLE kernel_outbox (
         effect_id TEXT PRIMARY KEY,
         idempotency_key TEXT NOT NULL UNIQUE,

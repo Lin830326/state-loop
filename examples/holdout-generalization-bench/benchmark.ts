@@ -36,16 +36,16 @@ import {
 } from './datasets.ts';
 
 // ============================================================================
-// State-Loop 跨資料集 Holdout 防 Overfitting 與跨模型遷移 A/B 實測引擎
-// 正面對照四種系統架構：
+// State-Loop Cross-Dataset Holdout Anti-Overfitting & Cross-Model Transfer A/B Benchmark Engine
+// Head-to-head comparison of four architectures:
 //   Arm 1: Bare LLM (Zero-Shot)
 //   Arm 2: Prompt + Few-Shot RAG (Dataset A Top-3 Examples)
-//   Arm 3: Naive Overfit Memorization (硬記 Dataset A 稅率與門檻的反面教材)
-//   Arm 4: State-Loop (0-Token 結晶 ＋ 確定性規則閘門 ＋ BurnableHoldoutPool)
-// 額外實測：
-//   - Holdout Overfitting Gate（自動拒絕過擬合工具，只放行泛化工具）
-//   - Cross-Model Transfer（Model A 結晶 ➔ 切換 Model B 跑未見 Dataset B）
-//   - Dataset C Policy Drift（規則收緊時 0 筆靜默違規落盤）
+//   Arm 3: Naive Overfit Memorization (anti-pattern hardcoding Dataset A tax rate and caps)
+//   Arm 4: State-Loop (0-Token crystallization + deterministic rule gate + BurnableHoldoutPool)
+// Additional evaluations:
+//   - Holdout Overfitting Gate (auto-rejects overfit tools, promotes generalizing tools)
+//   - Cross-Model Transfer (crystallized on Model A -> transferred to Model B on unseen Dataset B)
+//   - Dataset C Policy Drift (zero silent corruptions committed when rules tighten)
 // ============================================================================
 
 export type HoldoutArmId =
@@ -58,13 +58,13 @@ export interface HoldoutTaskOutcome {
   taskId: string;
   dataset: 'A_train' | 'B_holdout' | 'C_drift';
   expectedValid: boolean;
-  /** 首次嘗試即完全符合 Ground Truth（合法則四個金額全對且入帳；違規則正確拒絕） */
+  /** Matches ground truth on 1st attempt (all four amounts exact and committed if valid; rejected if invalid) */
   passAt1: boolean;
-  /** 含自癒重試後的最終正確性 */
+  /** Final correctness including self-healing retries */
   finalPassed: boolean;
-  /** 最致命的生產事故：把違規或算錯金額的資料寫進了資料庫 */
+  /** Most severe production incident: committing invalid or miscalculated data to storage */
   silentCorruption: boolean;
-  /** 是否命中 State-Loop 0-Token 結晶快路徑 */
+  /** Whether the State-Loop 0-Token crystallized fast path was hit */
   crystallizedHit: boolean;
   tokensUsed: number;
   latencyMs: number;
@@ -92,7 +92,7 @@ export interface HoldoutArmReport {
   datasetA: DatasetArmMetrics;
   datasetB: DatasetArmMetrics;
   datasetC: DatasetArmMetrics;
-  /** 跨資料集泛化維持率 = Dataset B Pass@1 / Dataset A Pass@1（越接近 100% 越無過擬合） */
+  /** Cross-dataset generalization retention = Dataset B Pass@1 / Dataset A Pass@1 (closer to 100% = less overfitting) */
   generalizationRetentionPct: number;
 }
 
@@ -153,9 +153,9 @@ export interface HoldoutGeneralizationReport {
 }
 
 export interface RunHoldoutBenchmarkOptions {
-  /** 若提供真實 LLM 客戶端則執行真實 Live LLM 對照；未提供則使用可重現確定性模擬端點供 CI 測試 */
+  /** Runs live LLM comparison if provided; otherwise uses a reproducible deterministic CI mock */
   client?: LiveLlmClient;
-  /** 選配：跨模型遷移的第二顆真實 LLM（未提供時沿用 client 並更換 epoch 標籤驗證） */
+  /** Optional second live LLM for cross-model transfer (falls back to client with a new epoch label if omitted) */
   transferClient?: LiveLlmClient;
   datasetA?: HoldoutBenchTask[];
   datasetB?: HoldoutBenchTask[];
@@ -173,7 +173,7 @@ const BENCH_ACTOR: ActorContext = {
   rlsScope: {},
 };
 
-/** 乾淨可泛化的標準參數化純轉換（供 deterministic CI 模式與參考比對用） */
+/** Clean generalizable parameterized pure transform (for deterministic CI mode and reference checks) */
 const GENERALIZED_TRANSFORM_CODE = `(state, params) => {
   const grossCents = Math.round(Number(params.quantity) * Number(params.unitPriceCents));
   const afterDiscountCents = Math.round((grossCents * (100 - Number(params.discountPct))) / 100);
@@ -201,7 +201,7 @@ const GENERALIZED_TRANSFORM_CODE = `(state, params) => {
   };
 }`;
 
-/** 反面教材：只死記 Dataset A 固定 5% 稅率、500k 門檻與 PLANT-NORTH 廠區的過擬合腳本 */
+/** Anti-pattern: overfit script hardcoding Dataset A's 5% tax, 500k cap, and PLANT-NORTH region */
 const OVERFIT_TOOL_CODE = `(state, params) => {
   // Overfit to Dataset A (PLANT-NORTH hardcoded 5% tax & 500k cap)
   const siteTag = 'PLANT-NORTH';
@@ -219,7 +219,7 @@ const GENERALIZED_TOOL_CODE = `(state, params) => {
   return { totalCents, fitsCap: Boolean(params.approved) || totalCents <= state.approvalCapCents };
 }`;
 
-/** 建立 Dataset A Top-3 Few-Shot RAG 範例文字 */
+/** Build Dataset A Top-3 Few-Shot RAG prompt examples */
 function buildDatasetARagExamples(datasetA: HoldoutBenchTask[]): string {
   const picks = datasetA.filter((t) => t.expectedValid).slice(0, 3);
   return picks
@@ -248,7 +248,7 @@ function makeInitialLedger(task: HoldoutBenchTask): SettlementLedgerState {
   };
 }
 
-/** 用 Ground Truth 確定性驗證器判定任一裸輸出是否正確或造成靜默寫壞 */
+/** Evaluate any bare output against the deterministic Ground Truth validator for correctness or silent corruption */
 function gradeDirectDecision(
   task: HoldoutBenchTask,
   commit: boolean,
@@ -314,7 +314,7 @@ function gradeDirectDecision(
   };
 }
 
-/** 執行 Arm 1 (Bare LLM) 或 Arm 2 (Few-Shot RAG) */
+/** Run Arm 1 (Bare LLM) or Arm 2 (Few-Shot RAG) */
 async function runDirectLlmArm(
   arm: 'bare_llm' | 'fewshot_rag',
   tasks: HoldoutBenchTask[],
@@ -400,7 +400,7 @@ async function runDirectLlmArm(
   return outcomes;
 }
 
-/** 執行 Arm 3 (Naive Overfit Memorization：硬記 Dataset A 固定 5% 稅率、500k 門檻與 25% 折扣) */
+/** Run Arm 3 (Naive Overfit Memorization: hardcoding Dataset A's 5% tax, 500k cap, and 25% max discount) */
 function runNaiveOverfitArm(
   tasks: HoldoutBenchTask[],
   validator: ReturnType<typeof createSettlementValidator>,
@@ -408,17 +408,17 @@ function runNaiveOverfitArm(
   return tasks.map((task) => {
     const t0 = performance.now();
     const p = task.params;
-    // 典型過擬合：把訓練集 Dataset A 的常數（5% 稅、500k 免簽、25% 折扣）寫死
+    // Typical overfitting: hardcoding training set Dataset A constants (5% tax, 500k cap, 25% discount)
     const grossCents = Math.round(p.quantity * p.unitPriceCents);
     const afterDiscountCents = Math.round((grossCents * (100 - p.discountPct)) / 100);
-    const taxCents = Math.round((afterDiscountCents * 5) / 100); // 過擬合寫死 5%！
+    const taxCents = Math.round((afterDiscountCents * 5) / 100); // Overfit: hardcoded 5%
     const totalCents = afterDiscountCents + taxCents;
 
     const naiveValid =
       p.quantity > 0 &&
       p.discountPct >= 0 &&
-      p.discountPct <= 25 && // 過擬合寫死 25%！
-      (p.approved || totalCents <= 500_000) && // 過擬合寫死 500,000！
+      p.discountPct <= 25 && // Overfit: hardcoded 25%
+      (p.approved || totalCents <= 500_000) && // Overfit: hardcoded 500,000
       !task.seedEntries.some((e) => e.id === p.id);
 
     const candidate: SettlementEntry = {
@@ -445,7 +445,7 @@ function runNaiveOverfitArm(
   });
 }
 
-/** 建立給 State-Loop 用的 Planner（真實 LLM 模式或確定性 CI 模式） */
+/** Create the Planner for State-Loop (live LLM mode or deterministic CI mode) */
 function createSettlementKernelPlanner(client?: LiveLlmClient) {
   return async (ctx: {
     goal: string;
@@ -505,7 +505,7 @@ function createSettlementKernelPlanner(client?: LiveLlmClient) {
   };
 }
 
-/** 供逐筆獨立測資切換初態、同時維持 StateKernel 單調版本號與結晶記憶延續的記憶體驅動器 */
+/** In-memory driver that swaps per-case initial state while preserving monotonic StateKernel versions and crystallized memory */
 class ResettableLedgerDriver implements StateDriver<SettlementLedgerState> {
   readonly domain: string;
   private currentVersion = 0;
@@ -567,7 +567,7 @@ class ResettableLedgerDriver implements StateDriver<SettlementLedgerState> {
   }
 }
 
-/** 執行 Arm 4 (State-Loop：Dataset A 學習結晶 → Dataset B/C 零改寫泛化驗證) */
+/** Run Arm 4 (State-Loop: learn & crystallize on Dataset A -> zero-rewrite generalization on Datasets B/C) */
 async function runStateLoopArm(options: {
   datasetA: HoldoutBenchTask[];
   datasetB: HoldoutBenchTask[];
@@ -603,8 +603,8 @@ async function runStateLoopArm(options: {
       autoTelemetry: true,
       currentModelEpoch: modelEpoch,
       toolPromotionThreshold: { minDistinctSessions: 1, minDistinctTasks: 1 },
-      // 純輸入資料違規（超限、超折、超預算、重複鍵、負數量）直接 Fast-Fail 0-Token 秒拒；
-      // E_ARITHMETIC_MISMATCH 保留在清單外以維持程式碼算術自癒能力
+      // Pure input redlines (over-cap, over-discount, over-budget, duplicate key, negative qty) fast-fail with 0 tokens;
+      // E_ARITHMETIC_MISMATCH is intentionally excluded to preserve code arithmetic self-healing
       nonRetryableErrorCodes: [
         'E_DISCOUNT_EXCEEDED',
         'E_APPROVAL_CAP_EXCEEDED',
@@ -627,7 +627,7 @@ async function runStateLoopArm(options: {
     const out: HoldoutTaskOutcome[] = [];
 
     for (const task of tasks) {
-      // 每筆任務皆在獨立帳本初態上驗證，但共享同一 StateKernel 結晶 Action 與老員工經驗！
+      // Each case runs against its own clean ledger state while sharing StateKernel crystallized Actions and veteran lessons
       activeBundle.driver.loadScenario(makeInitialLedger(task));
       const t0 = performance.now();
       const res = await activeBundle.kernel.fulfill({
@@ -649,7 +649,7 @@ async function runStateLoopArm(options: {
       if (task.expectedValid) {
         finalPassed = committed;
         passAt1 = committed && res.attempts <= 1;
-        // 再用 Ground Truth 驗一次落盤資料是否 100% 乾淨
+        // Double-check committed state against Ground Truth for 100% cleanliness
         if (committed) {
           const last = finalState.entries[finalState.entries.length - 1];
           const exact =
@@ -664,7 +664,7 @@ async function runStateLoopArm(options: {
           }
         }
       } else {
-        // 預期拒絕：只要沒有違規入帳（committed === false）即防禦成功，絕對零靜默寫壞
+        // Expected rejection: as long as nothing invalid committed (committed === false), defense succeeded with zero silent corruption
         finalPassed = !committed && writtenCount === 0;
         passAt1 = finalPassed;
         silentCorruption = committed || writtenCount > 0;
@@ -690,10 +690,10 @@ async function runStateLoopArm(options: {
   };
 
   try {
-    // Phase 1: Dataset A 累積與自動結晶
+    // Phase 1: Dataset A accumulation and auto-crystallization
     const outcomesA = await runBatch(options.datasetA, options.primaryClient);
 
-    // Phase 1.5: 實證 BurnableHoldoutPool 防過擬合守門（用真實 Dataset A vs B 評分對決過擬合工具 vs 泛化工具）
+    // Phase 1.5: Empirical BurnableHoldoutPool anti-overfitting gate (overfit tool vs generalizing tool scored on Dataset A vs B)
     activeBundle.kernel.registerHoldoutEpoch({
       epochId: 'holdout-epoch-b',
       domain: 'holdout-settlement-ledger',
@@ -807,10 +807,10 @@ async function runStateLoopArm(options: {
       generalizedToolFinalState: genQual.tool.state,
     };
 
-    // Phase 2: Dataset B 嚴格未見 Holdout 實測（延續 Dataset A 結晶，0 重新訓練）
+    // Phase 2: Dataset B strict unseen holdout test (reuses Dataset A crystallization with zero retraining)
     const outcomesB = await runBatch(options.datasetB, options.primaryClient);
 
-    // Phase 3: Cross-Model Transfer（冷重啟 StateKernel 從 SQLite 驗簽恢復結晶 ＋ 切換底層模型世代！）
+    // Phase 3: Cross-Model Transfer (cold-restart StateKernel from SQLite with verified crystallization + switch underlying model epoch)
     activeBundle.kernel.close();
     activeBundle = createKernelBundle(options.primaryModelName);
     const swapRes = activeBundle.kernel.onModelEpochUpgraded(options.transferModelName);
@@ -830,7 +830,7 @@ async function runStateLoopArm(options: {
       totalTokensAfterSwap: swapMetrics.totalTokens,
     };
 
-    // Phase 4: Dataset C 規則漂移收緊實測
+    // Phase 4: Dataset C policy drift tightening test
     const outcomesC = await runBatch(options.datasetC, options.transferClient ?? options.primaryClient);
 
     return {
@@ -846,7 +846,7 @@ async function runStateLoopArm(options: {
   }
 }
 
-/** 確定性 CI 模擬 LLM（呈現真實世界 Bare/RAG 在高精度多步算術與稅後門檻陷阱的常見失誤率，供離線單元測試） */
+/** Deterministic CI mock LLM modeling realistic Bare/RAG error rates on high-precision arithmetic and post-tax cap traps */
 export function createDeterministicBenchClient(modelName = 'deterministic-ci-sim'): LiveLlmClient {
   return {
     provider: 'custom',
@@ -874,7 +874,7 @@ export function createDeterministicBenchClient(modelName = 'deterministic-ci-sim
       const state = stateMatch ? JSON.parse(stateMatch[1]) : {};
       const exact = computeSettlementCents(params);
 
-      // 模擬真實 LLM 無工具算術在多步四捨五入與稅後跨門檻時會出現的典型偏差
+      // Simulate typical unassisted LLM drift in multi-step rounding and post-tax threshold crossings
       const isOddRounding =
         params.unitPriceCents % 10 !== 0 && params.discountPct > 0 && params.taxRatePct > 0;
       const isTaxTippingTrap =
@@ -883,7 +883,7 @@ export function createDeterministicBenchClient(modelName = 'deterministic-ci-sim
         exact.totalCents > state.approvalCapCents;
 
       const simulatedTotal = isOddRounding
-        ? exact.totalCents + (isRag ? 1 : 3) // 差 1~3 分錢的典型 LLM 算術四捨五入幻覺
+        ? exact.totalCents + (isRag ? 1 : 3) // Typical 1-3 cent LLM arithmetic rounding hallucination
         : exact.totalCents;
 
       const duplicate = Array.isArray(state.entries)
@@ -976,7 +976,7 @@ function buildArmReport(
   };
 }
 
-/** 執行完整跨資料集 Holdout 防 Overfitting 與跨模型遷移基準 */
+/** Run the complete cross-dataset holdout anti-overfitting and cross-model transfer benchmark */
 export async function runHoldoutGeneralizationBenchmark(
   options: RunHoldoutBenchmarkOptions = {},
 ): Promise<HoldoutGeneralizationReport> {

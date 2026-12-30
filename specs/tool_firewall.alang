@@ -1,8 +1,8 @@
-; State-Loop Tool Firewall & Coding Agent PreToolUse Hook 確定性閘門規格
-; 由 A-Lang Ω Z3 編譯期證明無矛盾、無條件繞過後，編譯為零依賴 TypeScript 執行。
+; State-Loop Tool Firewall & Coding Agent PreToolUse Hook deterministic gate specification
+; Formally verified at compile time by A-Lang Omega Z3 for consistency and non-bypassability, then compiled to zero-dependency TypeScript.
 (module "state_loop_tool_firewall")
 
-; 1. 應用端工具呼叫防火牆閘門（guardTool / createToolFirewall）
+; 1. Application-side tool call firewall gate (guardTool / createToolFirewall)
 (rule tool_call_firewall_gate
   (inputs
     (schema_valid bool)
@@ -19,7 +19,7 @@
   (require (implies requires_approval human_approved) "E_HUMAN_APPROVAL_REQUIRED")
   (require (= is_blocked_path false) "E_BLOCKED_PATH"))
 
-; 2. Coding Agent PreToolUse Hook 確定性攔截閘門（Claude Code / Cursor / Antigravity / Codex）
+; 2. Coding Agent PreToolUse Hook deterministic interception gate (Claude Code / Cursor / Antigravity / Codex)
 (rule agent_hook_exec_gate
   (inputs
     (path_inside_workspace bool)
@@ -32,8 +32,8 @@
   (require (= contains_dangerous_shell false) "E_DANGEROUS_SHELL_BLOCKED")
   (require (implies requires_script_hash script_sha256_verified) "E_SCRIPT_HASH_UNVERIFIED"))
 
-; 3. 副作用認領閘門：同一把冪等鍵只准執行一次；同鍵不同內容必須拒絕，不可當成重送
-;    前次確認沒有執行時，單號尚未用掉，可以更正內容後再送
+; 3. Side-effect claim gate: an idempotency key may execute at most once; reusing a key with different input must be rejected rather than treated as a retry.
+;    If the prior attempt was confirmed not executed, the key has not been consumed and may be resubmitted with corrected input.
 (rule effect_claim_gate
   (inputs
     (has_previous_effect bool)
@@ -42,9 +42,9 @@
   (require (implies (and has_previous_effect (not previous_confirmed_not_executed)) same_input_as_previous) "E_IDEMPOTENCY_KEY_REUSED")
   (require (implies (and has_previous_effect same_input_as_previous) previous_confirmed_not_executed) "E_EFFECT_ALREADY_CLAIMED"))
 
-; 4. 副作用狀態轉移閘門：帳本上每一次狀態變更都要先過這一關
-;    is_same_attempt：回報完成的是最近一次執行（或補償）嘗試，不是已被取代的舊嘗試
-;    執行或補償的完成回報即使晚於租約也要採信：外部動作已經發生，忽略它就會再做一次
+; 4. Side-effect state transition gate: every ledger state change must pass this gate.
+;    is_same_attempt: the completion report comes from the latest execution (or compensation) attempt, not a superseded one.
+;    Completion reports from execution or compensation are honored even after lease expiry: the external action already happened, so ignoring it would cause a duplicate run.
 (rule effect_transition_gate
   (inputs
     (from (enum "pending" "reconciling" "failed_retryable" "delivered" "compensating" "compensated"))
@@ -65,7 +65,7 @@
   (require (implies executor_reports_done (and is_same_attempt (= to "delivered") (not (= from "compensating")))) "E_STALE_EXECUTOR")
   (require (implies compensator_reports_done (and is_same_attempt (= to "compensated") (or (= from "compensating") (= from "delivered")))) "E_STALE_COMPENSATOR"))
 
-; 5. 草稿核可閘門：核可人必須由登入身分驗證而來，且不得是申請人本人
+; 5. Draft approval gate: the approver must be authenticated and must not be the requester.
 (rule effect_approval_gate
   (inputs
     (same_tenant_and_domain bool)
@@ -79,7 +79,7 @@
   (require approver_authenticated "E_APPROVER_NOT_AUTHENTICATED")
   (require (not approver_is_requester) "E_SELF_APPROVAL_FORBIDDEN"))
 
-; 6. 人工解鎖閘門：只處理結果不明、且已沒有人在執行的副作用
+; 6. Manual resolution gate: only handles unresolved side effects with no active lease holder.
 (rule effect_resolution_gate
   (inputs
     (status (enum "pending" "reconciling" "failed_retryable" "delivered" "compensating" "compensated"))
@@ -94,8 +94,8 @@
   (require (implies (= status "compensating") (or (= outcome "compensated") (= outcome "not_compensated"))) "E_OUTCOME_MUST_DESCRIBE_COMPENSATION")
   (require (implies (or (= status "pending") (= status "reconciling")) (or (= outcome "executed") (= outcome "not_executed"))) "E_OUTCOME_MUST_DESCRIBE_EXECUTION"))
 
-; 7. 舊紀錄確認閘門：0.9.x 的紀錄沒有單號，由人工回答新請求與它的關係
-;    assign_key：是同一筆；separate_request：這個單號是新單；retire_legacy：該工具舊版時期的請求都不會再重送
+; 7. Legacy record confirmation gate: 0.9.x records have no idempotency key, so a human specifies how the new request relates to the legacy record.
+;    assign_key: same request; separate_request: this key is a new request; retire_legacy: no legacy-era requests for this tool will be retried.
 (rule legacy_answer_gate
   (inputs
     (answer (enum "assign_key" "separate_request" "retire_legacy"))

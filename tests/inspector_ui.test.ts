@@ -53,7 +53,7 @@ function rawHttpRequest(opts: {
   });
 }
 
-test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview Diff 與 1 秒 Undo', async () => {
+test('StateKernel Inspector UI: Host DNS rebinding defense, CSRF protection, Overview Diff, and 1-second Undo', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-inspector-'));
   const dbPath = join(dir, 'kernel.sqlite');
   const store = new SqliteKernelStore(dbPath);
@@ -86,7 +86,7 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
   try {
     const cookie = await login(inspector);
 
-    // 1. 偽造 Host 標頭防 DNS Rebinding 必回 403
+    // 1. Spoofed Host header for DNS rebinding must return 403
     const rebind = await rawHttpRequest({
       port: inspector.port,
       path: '/api/overview',
@@ -94,14 +94,14 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
     });
     assert.equal(rebind.statusCode, 403);
 
-    // 2. HTML 主頁可正常載入
+    // 2. HTML homepage loads cleanly
     const htmlRes = await fetch(`${inspector.url}/`, { headers: { cookie } });
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.ok(html.includes('State-Loop Inspector'));
     assert.ok(html.includes('1-Second Undo'));
 
-    // 3. /api/overview 回傳正確版本、Diff、交易與 VeteranLessons
+    // 3. /api/overview returns accurate version, Diff, transactions, and VeteranLessons
     const ovRes = await fetch(`${inspector.url}/api/overview`, { headers: { cookie } });
     assert.equal(ovRes.status, 200);
     const ov = (await ovRes.json()) as {
@@ -119,7 +119,7 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
     assert.equal(ov.lessons.length, 1);
     assert.ok(ov.latestDiff.some((d) => d.key === 'budget' && d.status === 'changed'));
 
-    // 4. 缺少或錯誤 CSRF Token 呼叫 /api/undo 必回 403
+    // 4. Calling /api/undo with missing or invalid CSRF token must return 403
     const noCsrf = await fetch(`${inspector.url}/api/undo`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', cookie },
@@ -127,7 +127,7 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
     });
     assert.equal(noCsrf.status, 403);
 
-    // 5. 合法 CSRF Token 執行 1 秒 Undo 成功還原至 v0
+    // 5. Valid CSRF token executes 1-second Undo restoring v0 state
     const undoOk = await fetch(`${inspector.url}/api/undo`, {
       method: 'POST',
       headers: {
@@ -144,7 +144,7 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
       restoredState: { budget: number };
     };
     assert.equal(undoData.ok, true);
-    // 單調遞增回滾：v1 還原 v0 狀態後推進為 v2（絕不重用舊版本號）
+    // Monotonic rollback: restoring v0 from v1 advances to v2 (never reuses old version numbers)
     assert.equal(undoData.currentVersion, 2);
     assert.equal(undoData.restoredState.budget, 1000);
   } finally {
@@ -154,12 +154,12 @@ test('StateKernel Inspector UI：Host 防 DNS Rebinding、CSRF 保護、Overview
 });
 
 // ---------------------------------------------------------------------------
-// 0.10.0：啟動密鑰、簽核身分、decision 白名單、Undo 版本鎖、請求本文錯誤
+// 0.10.0: launch secret, approver identity, decision allowlist, Undo version lock, request body errors
 // ---------------------------------------------------------------------------
 
 type Handle = Awaited<ReturnType<typeof startStateKernelInspector>>;
 
-/** 以啟動網址換取 cookie（與瀏覽器首次開頁相同） */
+/** Exchange launchUrl for session cookie (same as browser first load) */
 async function login(inspector: Handle): Promise<string> {
   const res = await fetch(inspector.launchUrl ?? inspector.url, { redirect: 'manual' });
   await res.arrayBuffer();
@@ -206,7 +206,7 @@ async function withInspector(
       cookie,
       staged: () => store.loadTransactionById(txId) as ReturnType<Parameters<typeof run>[0]['staged']>,
       post,
-      // 與頁面相同：先讀目前顯示的版本再簽核
+      // Same as page: read currently displayed version before approving
       async decide(body) {
         const overview = await (await fetch(`${inspector.url}/api/overview`, { headers: { cookie } })).json() as {
           transactions: Array<{ txId: string; revision?: string }>;
@@ -223,7 +223,7 @@ async function withInspector(
   }
 }
 
-test('Inspector：沒有啟動密鑰的本機行程拿不到任何資料與 CSRF Token', async () => {
+test('Inspector: local process without launch secret cannot read any data or CSRF token', async () => {
   await withInspector({ approverId: 'boss' }, async ({ inspector, cookie, txId }) => {
     const token = new URL(inspector.launchUrl ?? inspector.url).searchParams.get('token') ?? '';
     const wrong = `${cookie.split('=')[0]}=${'0'.repeat(48)}`;
@@ -257,7 +257,7 @@ test('Inspector：沒有啟動密鑰的本機行程拿不到任何資料與 CSRF
   });
 });
 
-test('Inspector /api/approve：decision 只接受 approve / reject，簽核人只來自伺服器設定', async () => {
+test('Inspector /api/approve: decision accepts only approve/reject, and approver comes strictly from server config', async () => {
   await withInspector({ approverId: 'boss' }, async ({ decide, staged }) => {
     for (const decision of [undefined, 'rejekt', 'Approve', ' approve', 'deny', '', true, ['approve'], null]) {
       const res = await decide({ decision });
@@ -275,7 +275,7 @@ test('Inspector /api/approve：decision 只接受 approve / reject，簽核人�
   });
 });
 
-test('Inspector /api/approve：未設定簽核人、或簽核人即發起人時拒絕', async () => {
+test('Inspector /api/approve: rejects when approver is unconfigured or matches initiator', async () => {
   for (const [options, code] of [[{}, 'E_APPROVER_NOT_CONFIGURED'], [{ approverId: 'tester' }, 'E_SELF_APPROVAL']] as const) {
     await withInspector(options, async ({ decide, staged }) => {
       for (const decision of ['approve', 'reject']) {
@@ -289,7 +289,7 @@ test('Inspector /api/approve：未設定簽核人、或簽核人即發起人時�
   }
 });
 
-test('Inspector /api/approve：必須帶頁面顯示的版本，事務被重算後以舊畫面核准會被拒絕', async () => {
+test('Inspector /api/approve: requires displayed version; approving stale screen after rebase is rejected', async () => {
   await withInspector({ approverId: 'boss' }, async ({ inspector, cookie, post, txId, rebase, staged }) => {
     for (const expectedRevision of [undefined, '', 1, null]) {
       const res = await post('/api/approve', { txId, decision: 'approve', expectedRevision });
@@ -301,11 +301,11 @@ test('Inspector /api/approve：必須帶頁面顯示的版本，事務被重算�
     assert.equal(staged().approval, undefined);
     assert.match(page.rows(), /changed after you opened it/);
     await page.buttons('Approve')[0]!.listeners.get('click')!();
-    assert.equal(staged().approval?.approvedBy, 'boss', '重新整理後的內容可以核准');
+    assert.equal(staged().approval?.approvedBy, 'boss', 'refreshed content can be approved');
   });
 });
 
-test('Inspector /api/undo：必須帶頁面顯示的版本，版本不符回 409', async () => {
+test('Inspector /api/undo: requires displayed version and returns 409 on version mismatch', async () => {
   await withInspector({}, async ({ post, inspector, cookie }) => {
     for (const bad of [{}, { expectedVersion: '1' }, { expectedVersion: 1.5 }, { expectedVersion: -1 }]) {
       const res = await post('/api/undo', { domain: 'gate', ...bad });
@@ -317,7 +317,7 @@ test('Inspector /api/undo：必須帶頁面顯示的版本，版本不符回 409
     assert.equal(stale.data.error, 'E_STALE_WORKSPACE_VERSION');
     assert.equal(stale.data.currentVersion, 1);
 
-    // 在假 DOM 中執行頁面腳本，確認按下 Undo 送出的是畫面上的版本
+    // Run page script in fake DOM to verify Undo button submits the displayed version
     const html = await (await fetch(`${inspector.url}/`, { headers: { cookie } })).text();
     const script = /<script>([\s\S]*)<\/script>/.exec(html)![1]!;
     const elements = new Map<string, Record<string, unknown>>();
@@ -359,7 +359,7 @@ test('Inspector /api/undo：必須帶頁面顯示的版本，版本不符回 409
   });
 });
 
-test('Inspector：JSON 格式錯誤回 400、本文過大回 413，且不回聲本文', async () => {
+test('Inspector: returns 400 on malformed JSON and 413 on oversized body without echoing body', async () => {
   await withInspector({ approverId: 'boss' }, async ({ post }) => {
     for (const path of ['/api/approve', '/api/undo']) {
       for (const body of ['{"secret-marker', 'secret-marker', '["secret-marker"]']) {
@@ -374,7 +374,7 @@ test('Inspector：JSON 格式錯誤回 400、本文過大回 413，且不回聲�
   });
 });
 
-test('state-loop ui：印出含啟動密鑰的網址並支援 --approver', async () => {
+test('state-loop ui: prints launchUrl containing secret and supports --approver', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sl-insp-cli-'));
   const cli = join(import.meta.dirname, '..', 'src', 'cli.ts');
   const child = spawn(
@@ -400,7 +400,7 @@ test('state-loop ui：印出含啟動密鑰的網址並支援 --approver', async
 });
 
 // ---------------------------------------------------------------------------
-// 頁面上的 Approve / Reject
+// In-page Approve / Reject
 // ---------------------------------------------------------------------------
 
 interface FakeElement {
@@ -444,12 +444,12 @@ const walk = (el: FakeElement): FakeElement[] => [el, ...el.children.flatMap(wal
 async function until(check: () => boolean): Promise<void> {
   const end = Date.now() + 5000;
   while (!check()) {
-    assert.ok(Date.now() < end, '頁面沒有到達預期狀態');
+    assert.ok(Date.now() < end, 'page did not reach expected state');
     await new Promise((r) => setTimeout(r, 10));
   }
 }
 
-/** 以假 DOM 執行 Inspector 頁面腳本；approveGate 用來讓請求停在途中 */
+/** Run Inspector page script in fake DOM; approveGate pauses the request mid-flight */
 async function openPage(inspector: Handle, cookie: string) {
   const html = await (await fetch(`${inspector.url}/`, { headers: { cookie } })).text();
   const script = /<script>([\s\S]*)<\/script>/.exec(html)![1]!;
@@ -487,7 +487,7 @@ async function openPage(inspector: Handle, cookie: string) {
   return page;
 }
 
-test('Inspector 頁面：核准前看得到目標與變更，確認後送出 txId、decision 與所見版本', async () => {
+test('Inspector page: shows goal and diff before approval, then submits txId, decision, and displayed version', async () => {
   await withInspector({ approverId: 'boss' }, async ({ inspector, cookie, txId, staged }) => {
     const page = await openPage(inspector, cookie);
     assert.match(page.rows(), /two/);
@@ -528,7 +528,7 @@ test('Inspector 頁面：核准前看得到目標與變更，確認後送出 txI
   });
 });
 
-test('Inspector 頁面：未設定簽核人不顯示按鈕；伺服器拒絕時顯示錯誤訊息', async () => {
+test('Inspector page: hides buttons when approver is unset; displays server rejection error', async () => {
   await withInspector({}, async ({ inspector, cookie }) => {
     const page = await openPage(inspector, cookie);
     assert.equal(page.buttons().length, 0);

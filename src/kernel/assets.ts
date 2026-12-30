@@ -20,7 +20,7 @@ import {
 } from './ssi-runtime.ts';
 
 // ============================================================================
-// 1. Alpha-等價 AST 規範化與行為探針等價類（突破單純字面雜湊限制）
+// 1. Alpha-Equivalent AST Canonicalization & Behavioral Probe Equivalence
 // ============================================================================
 
 const JS_PRESERVED_IDENTIFIERS = new Set([
@@ -66,9 +66,9 @@ const JS_PRESERVED_IDENTIFIERS = new Set([
 ]);
 
 /**
- * 計算 Alpha-等價規範化程式碼雜湊：
- * 移除註解與多餘空白，保留 JS 保留字與屬性存取名（`.` 後方），
- * 將局部識別符依首次出現順序重新命名為 `v0, v1, ...`，使變數改名後的同構程式碼收斂至相同雜湊。
+ * Compute alpha-equivalent canonical source code hash:
+ * strips comments and extra whitespace, preserves JS keywords and property accesses (after `.`),
+ * and renames local identifiers sequentially to `v0, v1, ...` so renamed isomorphic code maps to the same hash.
  */
 export function computeAlphaCanonicalHash(sourceCode: string): string {
   const withoutComments = sourceCode
@@ -139,9 +139,9 @@ export interface BehavioralProbeCase {
 }
 
 /**
- * 執行規範探針行為指紋計算：
- * 透過零能力唯讀沙盒在固定確定性環境下對探針狀態集求值，
- * 讓語法完全不同但語意等價的唯讀工具（如 `filter().length` vs `for` 迴圈）收斂至同一個 `behavioralSignatureHash`。
+ * Compute behavioral fingerprint over a canonical probe corpus:
+ * evaluates the read-only tool in a deterministic zero-capability sandbox so syntactically distinct
+ * but semantically equivalent tools (e.g. `filter().length` vs `for` loop) converge to the same `behavioralSignatureHash`.
  */
 export async function computeBehavioralSignature(
   sourceCode: string,
@@ -149,7 +149,7 @@ export async function computeBehavioralSignature(
   limits?: RuntimeLimits,
 ): Promise<{ behavioralSignatureHash: string; ioShapeSignature: string }> {
   if (probeCorpus.length === 0) {
-    throw new Error('probeCorpus 不可為空，必須提供至少一組規範探針狀態');
+    throw new Error('probeCorpus must not be empty; provide at least one canonical probe state');
   }
 
   const outputs: unknown[] = [];
@@ -181,7 +181,7 @@ export async function computeBehavioralSignature(
 }
 
 // ============================================================================
-// 2. 線上隨時有效序貫檢定（e-Process）與歸零式漂移偵測（Resetting CUSUM）
+// 2. Online Anytime-Valid Sequential Test (e-Process) & Resetting CUSUM Drift Detector
 // ============================================================================
 
 export function createInitialEProcess(options?: {
@@ -199,15 +199,15 @@ export function createInitialEProcess(options?: {
 }
 
 /**
- * 更新隨時有效序貫檢定（Anytime-Valid e-Process）財富值：
- * `wealth >= promotionThreshold` 達標轉正；`wealth <= alpha` 判定無效退場。
+ * Update anytime-valid e-Process wealth:
+ * `wealth >= promotionThreshold` promotes to active; `wealth <= alpha` rejects and retires.
  */
 export function updateEProcess(
   state: EProcessState,
   likelihoodRatio: number,
 ): { next: EProcessState; promoted: boolean; rejected: boolean } {
   if (!Number.isFinite(likelihoodRatio) || likelihoodRatio <= 0) {
-    throw new Error(`無效的 likelihoodRatio：${likelihoodRatio}`);
+    throw new Error(`Invalid likelihoodRatio: ${likelihoodRatio}`);
   }
   const nextWealth = state.wealth * likelihoodRatio;
   const next: EProcessState = {
@@ -239,8 +239,8 @@ export function createInitialCusum(options?: {
 }
 
 /**
- * 歸零式對數似然比累積和偵測器（Resetting CUSUM）：
- * 正常表現下 `statistic` 釘在 0（無歷史動量堆積），一旦發生突發退化即可在極少樣本內觸發警報。
+ * Resetting CUSUM log-likelihood-ratio detector:
+ * pins `statistic` at 0 during normal operation (no historical momentum) so sudden degradation alarms rapidly.
  */
 export function updateCusum(state: CusumDriftState, success: boolean): CusumDriftState {
   const p0 = Math.min(0.9999, Math.max(0.0001, state.baselineRate));
@@ -259,7 +259,7 @@ export function updateCusum(state: CusumDriftState, success: boolean): CusumDrif
 }
 
 // ============================================================================
-// 3. 可銷毀差分隱私保留集（Burnable Holdout Pool with zCDP Accounting）
+// 3. Burnable Differentially Private Holdout Pool (zCDP Privacy Accounting)
 // ============================================================================
 
 function mulberry32(seed: number): () => number {
@@ -284,15 +284,16 @@ function sampleLaplace(scale: number, rng?: () => number): number {
 }
 
 /**
- * 具 zCDP 隱私預算記帳之可銷毀保留集池：
- * 每次 Thresholdout 查詢精確扣除隱私預算；預算歸零即永久銷毀並強制輪換至因果後繼新流量世代。
+ * Burnable holdout pool with zCDP privacy-budget accounting:
+ * each Thresholdout query deducts privacy budget; once exhausted, the epoch is permanently burned
+ * and must rotate to a causally subsequent traffic epoch.
  */
 export class BurnableHoldoutPool {
   private readonly epochs = new Map<string, BurnableHoldoutEpoch>();
 
   registerEpoch(epoch: BurnableHoldoutEpoch): void {
     if (epoch.rhoBudgetTotal <= 0 || epoch.rhoBudgetRemaining < 0) {
-      throw new Error(`無效的 Holdout 隱私預算設定：${epoch.epochId}`);
+      throw new Error(`Invalid holdout privacy budget configuration: ${epoch.epochId}`);
     }
     this.epochs.set(epoch.epochId, structuredClone(epoch));
   }
@@ -327,11 +328,11 @@ export class BurnableHoldoutPool {
     const epoch = this.epochs.get(input.epochId);
     if (!epoch || epoch.status === 'burned' || epoch.rhoBudgetRemaining <= 0) {
       throw new Error(
-        `HOLDOUT_EPOCH_BURNED: 保留集世代 "${input.epochId}" 不存在或隱私預算已耗盡銷毀，禁止再次查詢`,
+        `HOLDOUT_EPOCH_BURNED: Holdout epoch "${input.epochId}" does not exist or its privacy budget is exhausted and burned`,
       );
     }
     if (!Number.isFinite(input.sigma) || input.sigma <= 0) {
-      throw new Error(`Thresholdout 雜訊尺度 sigma 必須為正數：${input.sigma}`);
+      throw new Error(`Thresholdout noise scale sigma must be positive: ${input.sigma}`);
     }
 
     const rng = input.noiseSeed !== undefined ? mulberry32(input.noiseSeed) : undefined;
@@ -353,10 +354,10 @@ export class BurnableHoldoutPool {
     const passed = meetsThreshold && withinGeneralizationGap;
 
     const reason = passed
-      ? '通過 Thresholdout 差分隱私保留集泛化閘門'
+      ? 'Passed Thresholdout differentially private holdout generalization gate'
       : !meetsThreshold
-        ? '保留集加噪評分未達晉升門檻'
-        : '訓練集與保留集落差超過加噪泛化上限（疑似過擬合）';
+        ? 'Noised holdout score did not meet promotion threshold'
+        : 'Train-holdout gap exceeded noised generalization bound (suspected overfitting)';
 
     return {
       epochId: epoch.epochId,
@@ -368,19 +369,19 @@ export class BurnableHoldoutPool {
   }
 
   /**
-   * 將已銷毀的舊保留集輪換至全新世代，強制驗證時間因果分離（`minSampleTimestamp > burnedAt`）。
+   * Rotate a burned holdout epoch to a new epoch, enforcing temporal causal separation (`minSampleTimestamp > burnedAt`).
    */
   rotateEpoch(previousEpochId: string, nextEpoch: BurnableHoldoutEpoch): void {
     const previous = this.epochs.get(previousEpochId);
     if (!previous) {
-      throw new Error(`找不到前一代保留集："${previousEpochId}"`);
+      throw new Error(`Previous holdout epoch not found: "${previousEpochId}"`);
     }
     if (previous.status !== 'burned' || !previous.burnedAt) {
-      throw new Error(`前一代保留集 "${previousEpochId}" 尚未銷毀，不可執行輪換`);
+      throw new Error(`Previous holdout epoch "${previousEpochId}" is not burned yet and cannot rotate`);
     }
     if (nextEpoch.minSampleTimestamp <= previous.burnedAt) {
       throw new Error(
-        `HOLDOUT_CAUSAL_LEAK: 新世代 "${nextEpoch.epochId}" 樣本起點 (${nextEpoch.minSampleTimestamp}) 必須嚴格晚於舊世代銷毀時間 (${previous.burnedAt})`,
+        `HOLDOUT_CAUSAL_LEAK: New epoch "${nextEpoch.epochId}" minSampleTimestamp (${nextEpoch.minSampleTimestamp}) must be strictly later than previous burnedAt (${previous.burnedAt})`,
       );
     }
     this.registerEpoch(nextEpoch);
@@ -388,7 +389,7 @@ export class BurnableHoldoutPool {
 }
 
 // ============================================================================
-// 4. 唯讀工具註冊表（8 態生命週期、語意等價歸併與跨任務獨立計數閘門）
+// 4. Read-Only Tool Registry (8-State Lifecycle, Semantic Merging & Distinct-Task Gate)
 // ============================================================================
 
 export interface ToolRegistryOptions {
@@ -469,7 +470,7 @@ export class ToolRegistry {
       return { tool: structuredClone(quarantinedTool), merged: false, transitionedTo: 'quarantined' };
     }
 
-    // 語意等價歸併：依 Alpha-等價 AST 雜湊或行為探針指紋尋找現有活躍／候選等價類
+    // Semantic equivalence merge: look up existing active/candidate class by alpha-AST hash or behavioral signature.
     const existing = Array.from(this.tools.values()).find(
       (t) =>
         t.tenantId === input.tenantId &&
@@ -557,9 +558,9 @@ export class ToolRegistry {
 
   promoteToCanary(toolId: string, verdict: ThresholdoutVerdict): CanonicalReadOnlyTool {
     const tool = this.tools.get(toolId);
-    if (!tool) throw new Error(`找不到工具：${toolId}`);
+    if (!tool) throw new Error(`Tool not found: ${toolId}`);
     if (tool.state !== 'qualifying') {
-      throw new Error(`工具 "${toolId}" 目前狀態為 ${tool.state}，必須處於 qualifying 始可晉升金絲雀`);
+      throw new Error(`Tool "${toolId}" is in state ${tool.state}; must be qualifying to promote to canary`);
     }
     tool.updatedAt = new Date().toISOString();
     tool.state = verdict.passed ? 'canary_active' : 'candidate';
@@ -568,7 +569,7 @@ export class ToolRegistry {
 
   quarantine(toolId: string, reason: string): CanonicalReadOnlyTool {
     const tool = this.tools.get(toolId);
-    if (!tool) throw new Error(`找不到工具：${toolId}`);
+    if (!tool) throw new Error(`Tool not found: ${toolId}`);
     tool.state = 'quarantined';
     tool.description = `${tool.description} [QUARANTINED: ${reason}]`;
     tool.updatedAt = new Date().toISOString();
@@ -580,7 +581,7 @@ export class ToolRegistry {
     input: { success: boolean; likelihoodRatio?: number },
   ): { tool: CanonicalReadOnlyTool; transitionedTo?: AssetLifecycleState } {
     const tool = this.tools.get(toolId);
-    if (!tool) throw new Error(`找不到工具：${toolId}`);
+    if (!tool) throw new Error(`Tool not found: ${toolId}`);
     const now = new Date().toISOString();
     let transitionedTo: AssetLifecycleState | undefined;
 
@@ -652,9 +653,9 @@ export class ToolRegistry {
     },
   ): CanonicalReadOnlyTool {
     const tool = this.tools.get(toolId);
-    if (!tool) throw new Error(`找不到工具：${toolId}`);
+    if (!tool) throw new Error(`Tool not found: ${toolId}`);
     if (tool.state !== 'probation') {
-      throw new Error(`工具 "${toolId}" 目前狀態為 ${tool.state}，非 probation 狀態`);
+      throw new Error(`Tool "${toolId}" is in state ${tool.state}, not probation`);
     }
     const now = new Date().toISOString();
     if (!input.passedRuleCheck) {
@@ -693,7 +694,7 @@ export class ToolRegistry {
 }
 
 // ============================================================================
-// 5. 職業技能包註冊表（SkillRegistry）
+// 5. Skill Pack Registry (SkillRegistry)
 // ============================================================================
 
 export class SkillRegistry {
@@ -713,9 +714,9 @@ export class SkillRegistry {
 
   promoteToCanary(skillId: string, verdict: ThresholdoutVerdict): ConsolidatedSkillPack {
     const skill = this.skills.get(skillId);
-    if (!skill) throw new Error(`找不到技能包：${skillId}`);
+    if (!skill) throw new Error(`Skill pack not found: ${skillId}`);
     if (skill.state !== 'qualifying' && skill.state !== 'candidate') {
-      throw new Error(`技能包 "${skillId}" 目前狀態為 ${skill.state}，無法晉升金絲雀`);
+      throw new Error(`Skill pack "${skillId}" is in state ${skill.state} and cannot promote to canary`);
     }
     skill.state = verdict.passed ? 'canary_active' : 'candidate';
     skill.updatedAt = new Date().toISOString();
@@ -727,7 +728,7 @@ export class SkillRegistry {
     input: { success: boolean; likelihoodRatio?: number },
   ): { skill: ConsolidatedSkillPack; transitionedTo?: AssetLifecycleState } {
     const skill = this.skills.get(skillId);
-    if (!skill) throw new Error(`找不到技能包：${skillId}`);
+    if (!skill) throw new Error(`Skill pack not found: ${skillId}`);
     const now = new Date().toISOString();
     let transitionedTo: AssetLifecycleState | undefined;
 
@@ -800,9 +801,9 @@ export class SkillRegistry {
     },
   ): ConsolidatedSkillPack {
     const skill = this.skills.get(skillId);
-    if (!skill) throw new Error(`找不到技能包：${skillId}`);
+    if (!skill) throw new Error(`Skill pack not found: ${skillId}`);
     if (skill.state !== 'probation') {
-      throw new Error(`技能包 "${skillId}" 目前狀態為 ${skill.state}，非 probation 狀態`);
+      throw new Error(`Skill pack "${skillId}" is in state ${skill.state}, not probation`);
     }
     const now = new Date().toISOString();
     if (!input.passedRuleCheck) {

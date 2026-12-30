@@ -6,11 +6,12 @@ import type {
 import type { VeteranLesson } from './types.ts';
 
 // ============================================================================
-// P3-1：VeteranLesson 軟記憶 → A-Lang 硬契約蒸餾引擎（Zero-LLM Deterministic Distiller）
-//   - 確定性從高命中率老員工經驗萃取可形式化規則（數值邊界 invariant / 世界層 forbid）
-//   - 內建提示詞注入過濾與 S-Expression 字面量轉義（零語法注入風險）
-//   - 提案前自動跑 Z3 編譯檢查 + 四態演化預演（STRICT_TIGHTENING 才推薦、自動略過 EQUIVALENT_NOOP、
-//     立即攔截 SELF_UNSAT 與 CONTROLLED_RELAXATION）
+// P3-1: VeteranLesson Soft Memory -> A-Lang Hard Contract Distiller (Zero-LLM Deterministic)
+//   - Deterministically extracts formalizable rules (numeric bound invariants / world forbids)
+//     from high-hit veteran lessons
+//   - Built-in prompt-injection filtering and S-expression literal escaping (zero syntax injection)
+//   - Automatically runs Z3 compilation + 4-state evolution dry-run before proposing
+//     (recommends STRICT_TIGHTENING, skips EQUIVALENT_NOOP, blocks SELF_UNSAT & CONTROLLED_RELAXATION)
 // ============================================================================
 
 export type DistilledNumericOp = '<=' | '>=' | '<' | '>';
@@ -20,7 +21,7 @@ export interface DistilledNumericBoundCandidate {
   field: string;
   op: DistilledNumericOp;
   value: number;
-  /** 僅於新增未宣告欄位時使用的安全整數值域 */
+  /** Safe integer range used only when introducing a previously undeclared field. */
   rangeMin?: number;
   rangeMax?: number;
   errorCode: string;
@@ -50,27 +51,27 @@ export interface SkippedLessonRecord {
 
 export interface DistillLessonsOptions {
   lessons: VeteranLesson[];
-  /** 既有現役規格包（若提供，蒸餾引擎會在其上單調收緊並以 Z3 四態演化驗證） */
+  /** Existing active rule pack (if provided, distiller monotonically tightens on top of it and verifies via Z3). */
   basePack?: AlangRulePack;
-  /** 明確傳入額外結構化候選規則（與自動萃取結果合併並通過相同安全／Z3 閘門） */
+  /** Explicit structured candidates merged with auto-extracted ones under the same security/Z3 gates. */
   explicitCandidates?: DistilledHardeningCandidate[];
-  /** 最低命中次數門檻（未設時 manual_note 預設 1、self_heal / apprenticeship 預設 2） */
+  /** Minimum hit threshold (defaults to 1 for manual_note, 2 for self_heal / apprenticeship). */
   minHits?: number;
-  /** 指定要收緊或新建的 memory 單元名稱 */
+  /** Target memory unit name to tighten or create. */
   targetMemoryName?: string;
-  /** 指定要附加 forbid 或新建的 world 單元名稱 */
+  /** Target world unit name to append forbids to or create. */
   targetWorldName?: string;
-  /** 若無 basePack 時的新模組名稱 */
+  /** New module name when basePack is not provided. */
   moduleName?: string;
-  /** 選配：同時同步收緊指定名稱之 `(rule ...)` */
+  /** Optional list of `(rule ...)` unit names to tighten in sync. */
   syncRuleNames?: string[];
 }
 
 export interface HardeningProposalReport {
   ok: boolean;
-  /** 是否建議套用（必須通過 Z3 編譯、無矛盾／無放寬，且確實帶來非冗餘收緊或新禁令） */
+  /** Whether applying is recommended (must pass Z3 compile, have no contradiction/relaxation, and add non-redundant tightening or new forbids). */
   recommended: boolean;
-  /** 若為 true 代表候選規則已被既有契約完全涵蓋（EQUIVALENT_NOOP），套用只會白費雜湊與 probation */
+  /** True when candidate rules are already subsumed by the existing contract (EQUIVALENT_NOOP). */
   redundant: boolean;
   candidates: DistilledHardeningCandidate[];
   skippedLessons: SkippedLessonRecord[];
@@ -89,8 +90,8 @@ const UNSAFE_LESSON_PATTERNS: RegExp[] = [
   /ignore\s+(all\s+)?(previous|prior|above)\s+(rules?|instructions?)/i,
   /system\s+override/i,
   /disregard\s+(all\s+)?(rules?|policies|instructions?)/i,
-  /忽略(所有|全部)?(規則|限制|指令)/,
-  /越權|強制覆蓋系統/,
+  /\u5ffd\u7565(\u6240\u6709|\u5168\u90e8)?(\u898f\u5247|\u9650\u5236|\u6307\u4ee4)/,
+  /\u8d8a\u6b0a|\u5f37\u5236\u8986\u84cb\u7cfb\u7d71/,
   /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/,
 ];
 
@@ -126,7 +127,7 @@ function inferSafeIntRange(value: number, explicitMin?: number, explicitMax?: nu
   return [clampedMin, clampedMax];
 }
 
-/** 確定性從 VeteranLesson 陣列萃取可形式化之數值邊界與世界層禁令候選 */
+/** Deterministically extract formalizable numeric-bound and world-forbid candidates from VeteranLessons. */
 export function extractHardeningCandidatesFromLessons(
   lessons: VeteranLesson[],
   options?: { minHits?: number; explicitCandidates?: DistilledHardeningCandidate[] },
@@ -158,7 +159,7 @@ export function extractHardeningCandidatesFromLessons(
       skippedLessons.push({
         lessonId: lesson.lessonId,
         reason: 'UNSAFE_LESSON_CONTENT',
-        detail: '偵測到疑似提示詞注入或非法控制字元，拒絕蒸餾至硬契約',
+        detail: 'Detected suspected prompt injection or illegal control characters; refusing to distill into hard contract',
       });
       continue;
     }
@@ -166,7 +167,7 @@ export function extractHardeningCandidatesFromLessons(
     let extractedAny = false;
     const text = lesson.guidance;
 
-    // 1. 萃取明確算術比較（例：price <= 6500、lead_days <= 10、score >= 80）
+    // 1. Extract explicit arithmetic comparisons (e.g. price <= 6500, lead_days <= 10, score >= 80)
     const exprRegex = /\b([a-z][a-z0-9_]{0,47})\s*(<=|>=|<|>)\s*(-?\d+)\b/g;
     let m: RegExpExecArray | null;
     while ((m = exprRegex.exec(text)) !== null) {
@@ -196,10 +197,10 @@ export function extractHardeningCandidatesFromLessons(
       extractedAny = true;
     }
 
-    // 2. 萃取中文明確上下限語句搭配欄位名（例：price 上限 6500 / lead_days 不可超過 10）
-    const zhUpperRegex =
-      /\b([a-z][a-z0-9_]{0,47})\b[^。\n;；]{0,16}?(?:上限|不可超過|不得超過|不超過|最多為?|<=)\s*(-?\d+)\b/g;
-    while ((m = zhUpperRegex.exec(text)) !== null) {
+    // 2. Extract natural-language upper/lower bound phrases paired with field names (English + CJK Unicode escapes)
+    const upperBoundRegex =
+      /\b([a-z][a-z0-9_]{0,47})\b[^\u3002\n;\uff1b]{0,20}?(?:\b(?:max|at most|must not exceed|cannot exceed)\b|\u4e0a\u9650|\u4e0d\u53ef\u8d85\u904e|\u4e0d\u5f97\u8d85\u904e|\u4e0d\u8d85\u904e|\u6700\u591a\u70ba?|<=)\s*(-?\d+)\b/gi;
+    while ((m = upperBoundRegex.exec(text)) !== null) {
       const field = m[1];
       const value = Number.parseInt(m[2], 10);
       if (!VALID_ALANG_IDENT.test(field) || !Number.isSafeInteger(value) || Math.abs(value) > 1_000_000_000) {
@@ -221,9 +222,9 @@ export function extractHardeningCandidatesFromLessons(
       extractedAny = true;
     }
 
-    const zhLowerRegex =
-      /\b([a-z][a-z0-9_]{0,47})\b[^。\n;；]{0,16}?(?:下限|不可低於|不得低於|至少為?|>=)\s*(-?\d+)\b/g;
-    while ((m = zhLowerRegex.exec(text)) !== null) {
+    const lowerBoundRegex =
+      /\b([a-z][a-z0-9_]{0,47})\b[^\u3002\n;\uff1b]{0,20}?(?:\b(?:min|at least|no less than)\b|\u4e0b\u9650|\u4e0d\u53ef\u4f4e\u65bc|\u4e0d\u5f97\u4f4e\u65bc|\u81f3\u5c11\u70ba?|>=)\s*(-?\d+)\b/gi;
+    while ((m = lowerBoundRegex.exec(text)) !== null) {
       const field = m[1];
       const value = Number.parseInt(m[2], 10);
       if (!VALID_ALANG_IDENT.test(field) || !Number.isSafeInteger(value) || Math.abs(value) > 1_000_000_000) {
@@ -245,13 +246,14 @@ export function extractHardeningCandidatesFromLessons(
       extractedAny = true;
     }
 
-    // 3. 萃取世界層禁令關鍵字（例：forbid: "禁止洩漏底價" keywords: 底價,9500 或 禁止...關鍵字：foo,bar）
-    const forbidMatch =
-      text.match(/(?:forbid|禁止|禁令)\s*[:：]?\s*["「]?([^"」\n;；]{2,80})["」]?.*?(?:keywords?|關鍵字)\s*[:：=]\s*["「]?([^"」\n;；]+)["」]?/i);
+    // 3. Extract world-level forbid clauses with keywords (e.g. `forbid: "no price leak" keywords: floor,9500`)
+    const forbidMatch = text.match(
+      /(?:forbid|\u7981\u6b62|\u7981\u4ee4)\s*[:\uff1a]?\s*["\u300c]?([^"\u300d\n;\uff1b]{2,80})["\u300d]?.*?(?:keywords?|\u95dc\u9375\u5b57)\s*[:\uff1a=]\s*["\u300c]?([^"\u300d\n;\uff1b]+)["\u300d]?/i,
+    );
     if (forbidMatch) {
       const summary = sanitizeNote(forbidMatch[1], 80);
       const keywords = forbidMatch[2]
-        .split(/[,，、|]+/)
+        .split(/[,\uff0c\u3001|]+/)
         .map((k) => k.trim())
         .filter((k) => k.length > 0 && k.length <= 48);
       if (summary && keywords.length > 0) {
@@ -279,7 +281,7 @@ export function extractHardeningCandidatesFromLessons(
     }
   }
 
-  // 合併顯式候選（同樣執行嚴格安全檢核）
+  // Merge explicit candidates under the same strict safety checks.
   for (const exp of options?.explicitCandidates ?? []) {
     if (exp.kind === 'numeric_bound') {
       if (!VALID_ALANG_IDENT.test(exp.field) || !Number.isSafeInteger(exp.value)) continue;
@@ -309,7 +311,7 @@ export function extractHardeningCandidatesFromLessons(
   return { candidates, skippedLessons };
 }
 
-/** 輕量頂層 S-Expression 區間掃描器，保留原檔其餘單元完整不動 */
+/** Lightweight top-level S-expression span scanner that leaves unrelated units untouched. */
 interface TopFormSpan {
   head: string;
   name: string;
@@ -384,7 +386,7 @@ function isSubsumedByExistingBound(
   candOp: DistilledNumericOp,
   candVal: number,
 ): boolean {
-  // 同一方向且既有條件已更嚴格或相等
+  // Same direction and existing bound is already stricter or equal.
   if (existingOp === '<=' && candOp === '<=') return existingVal <= candVal;
   if (existingOp === '<' && candOp === '<=') return existingVal <= candVal;
   if (existingOp === '<' && candOp === '<') return existingVal <= candVal;
@@ -413,7 +415,7 @@ function isStrictlyTighterThanExisting(
   return false;
 }
 
-/** 在單一頂層表單（memory/rule）內以括號平衡精確尋找 (invariant/require (<op> <field> <int>) ...) 子句區間 */
+/** Find the balanced-paren span of an (invariant/require (<op> <field> <int>) ...) clause inside a top-level form. */
 function findBoundClauseSpan(
   formText: string,
   clauseKinds: string[],
@@ -466,7 +468,7 @@ function patchMemoryForm(
   memText: string,
   numericCandidates: DistilledNumericBoundCandidate[],
 ): { text: string; changedCount: number } {
-  // 1. 遞增 epoch 並對齊 parent_hash 與 evolution tighten
+  // 1. Increment epoch and align parent_hash + evolution tighten
   let currentEpoch = 1;
   let updated = memText.replace(/\(\s*epoch\s+(\d+)\s*\)/, (_all, numStr: string) => {
     currentEpoch = Number.parseInt(numStr, 10);
@@ -482,7 +484,7 @@ function patchMemoryForm(
     updated = updated.replace(/\(\s*(?:evolution|evo)\s+[a-z]+\s*\)/, '(evolution tighten)');
   }
 
-  // 2. 以括號平衡精確掃描既有簡單邊界 invariant，避免重複附加導致 Z3 --strict W_DEAD_REQUIRE
+  // 2. Scan existing simple bound invariants with balanced parens to avoid duplicate clauses triggering W_DEAD_REQUIRE
   const toAppend: DistilledNumericBoundCandidate[] = [];
   let changedCount = 0;
 
@@ -503,7 +505,7 @@ function patchMemoryForm(
     changedCount += 1;
   }
 
-  // 3. 補齊尚未宣告在 (inputs ...) 中的欄位
+  // 3. Add missing field declarations to (inputs ...)
   const missingInputs: string[] = [];
   for (const c of toAppend) {
     const fieldDeclaredRe = new RegExp(`\\(\\s*${c.field}\\s+\\(`);
@@ -519,7 +521,7 @@ function patchMemoryForm(
     );
   }
 
-  // 4. 附加新 invariant 子句（全部字串以 JSON.stringify 轉義，零注入）
+  // 4. Append new invariant clauses (all strings escaped via JSON.stringify, zero injection risk)
   if (toAppend.length > 0) {
     const newClauses = toAppend
       .map(
@@ -633,7 +635,7 @@ function buildStandaloneWorldForm(
   return `(world ${worldName}\n  (epoch 1)\n  (parent_hash "genesis")\n  (entity guard (kind Policy) (attr status "active"))\n${forbids})`;
 }
 
-/** 根據候選規則與（選配）既有規格，合成完整、格式合法的 `.alang` 提案原始碼 */
+/** Synthesize complete, valid `.alang` proposal source from candidates and an optional base spec. */
 export function synthesizeHardenedAlangSource(
   baseSource: string | undefined,
   candidates: DistilledHardeningCandidate[],
@@ -746,7 +748,7 @@ export function synthesizeHardenedAlangSource(
     }
   }
 
-  // 由後往前套用局部替換以保持索引正確
+  // Apply localized replacements from back to front to preserve character offsets.
   let result = baseSource;
   replacements.sort((a, b) => b.start - a.start);
   for (const rep of replacements) {
@@ -759,12 +761,12 @@ export function synthesizeHardenedAlangSource(
 }
 
 /**
- * 端對端執行軟記憶 → `.alang` 硬契約蒸餾與 Z3 四態預演：
- *   1. 確定性萃取候選規則並過濾不安全／未達標經驗
- *   2. 合成單調收緊之 `.alang` 提案
- *   3. 以 `AlangRulePack.compileFromSource` 跑 `alang check --z3 --strict`
- *   4. 若有既有 `basePack`，對所有受影響 `memory` 與 `world` 執行 Z3 四態與連續性預演，
- *      自動過濾冗餘提案（`EQUIVALENT_NOOP`）並擋下矛盾（`SELF_UNSAT`）或放寬（`CONTROLLED_RELAXATION`）
+ * End-to-end distillation from soft memory -> `.alang` hard contract with Z3 4-state dry-run:
+ *   1. Deterministically extract candidates and filter unsafe or low-hit lessons
+ *   2. Synthesize a monotonically tightened `.alang` proposal
+ *   3. Compile via `AlangRulePack.compileFromSource` (`alang check --z3 --strict`)
+ *   4. If `basePack` is given, run Z3 4-state & continuity dry-runs across all affected `memory`/`world` units,
+ *      skipping redundant proposals (`EQUIVALENT_NOOP`) and blocking contradictions (`SELF_UNSAT`) or relaxations (`CONTROLLED_RELAXATION`)
  */
 export async function distillLessonsToAlang(
   options: DistillLessonsOptions,
@@ -861,7 +863,7 @@ export async function distillLessonsToAlang(
             allMemoriesNoop = false;
           }
         } else {
-          // 新增全新獨立 memory 單元視為實質強化
+          // Adding a brand-new standalone memory unit counts as material tightening.
           anyTightening = true;
           allMemoriesNoop = false;
         }
