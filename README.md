@@ -16,7 +16,7 @@
 
 State-Loop is a single-binary Rust engine backed by one SQLite ledger file. An AI agent never writes to your data directly — it proposes **what the record should look like afterwards**, and the engine enforces every step:
 
-- **Policy-checked before write.** Proposals are validated against declarative rules, custom checks, or A-Lang/Z3-verified rules. Failures tell the agent exactly what to fix.
+- **Policy-checked before write.** Proposals are validated against declarative rules, custom checks, or [A-Lang](https://github.com/Lin830326/alang) / Z3-verified rules. Failures tell the agent exactly what to fix.
 - **Human-in-the-loop approval.** High-impact changes wait for a human via terminal CLI or the built-in [Approval Web UI](engine/web/README.md). By default, nobody can approve a change they wrote or edited.
 - **Exactly-once & crash-safe.** Every request carries an idempotency key; writes execute once even if the agent, network, or engine crashes halfway.
 - **Append-only audit trail & undo.** Records who proposed, checked, approved, and executed every change, and supports clean rollback.
