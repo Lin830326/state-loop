@@ -1,0 +1,61 @@
+name: Bug report
+description: Report a bug in the State-Loop engine, SDKs, MCP server, HTTP entry, or Approval Web UI
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include a minimal reproduction so we can fix it fast.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Rust Engine (engine/src)
+        - Node.js SDK / CLI (engine/sdk/node)
+        - Python SDK (engine/sdk/python)
+        - .NET SDK (engine/sdk/dotnet)
+        - MCP Integration
+        - HTTP Entry & Auth (engine/http, engine/auth)
+        - Approval Web UI (engine/web)
+        - Add-ons (engine/addons)
+        - Build / Packaging / Docs
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, Rust/Node/Python/.NET version, and commit or release version
+      placeholder: "e.g. Linux x64 (Ubuntu 24.04), Node 22.14, Rust 1.101.0, main@f9ba835"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal config, command, or code snippet that triggers the bug
+      placeholder: |
+        1. Create config.json ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      description: Paste relevant CLI/engine JSON error output (redact any secrets or private data)
+      render: text

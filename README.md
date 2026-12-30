@@ -73,6 +73,8 @@ npm install state-loop-client      # Node.js 22+
 pip install state-loop-client      # Python 3.9+
 ```
 
+Btw, if State-Loop looks useful, mind dropping a star? [![Star on GitHub](https://img.shields.io/github/stars/Lin830326/state-loop?style=social)](https://github.com/Lin830326/state-loop)
+
 ### Supported Platforms
 
 | Platform | Build Prerequisites |

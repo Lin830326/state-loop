@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a new capability, SDK, agent integration, or policy improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What problem are you trying to solve, and why can't existing operations cover it?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, CLI command, request/response shape, or UX you envision
+    validations:
+      required: true
+
+  - type: input
+    id: module
+    attributes:
+      label: Related work-order module (optional)
+      placeholder: "e.g. Module 1 (Approval Web UI), Module 3 (SDKs), Module 6 (Engine Core)"
