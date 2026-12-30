@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Version>0.1.0</Version>
+    <Authors>State-Loop</Authors>
+    <Description>.NET client for the State-Loop engine: propose changes, approve, and integrate external systems</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <DebugType>embedded</DebugType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tests" />
+    <None Include="../README.md" Pack="true" PackagePath="/" />
+    <None Include="../demo/Program.cs" Pack="true" PackagePath="demo/" />
+    <None Include="StateLoop.Client.targets" Pack="true" PackagePath="buildTransitive/" />
+    <!-- Engine binaries and license files, staged by pack.py -->
+    <None Include="$(PackFolder)/**" Pack="true" PackagePath="/" Condition="'$(PackFolder)' != ''" />
+  </ItemGroup>
+</Project>

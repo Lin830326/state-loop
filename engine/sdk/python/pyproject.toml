@@ -1,0 +1,33 @@
+[project]
+name = "state-loop-client"
+version = "0.1.0"
+description = "Let AI agents change data safely: rules, human approval, audit trail, and undo."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+authors = [{ name = "State-Loop Contributors" }]
+keywords = ["ai-agent", "mcp", "approval", "human-in-the-loop", "audit-log", "undo"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Natural Language :: English",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Homepage = "https://github.com/Lin830326/state-loop/tree/main/engine"
+Documentation = "https://github.com/Lin830326/state-loop/tree/main/engine/sdk"
+Changelog = "https://github.com/Lin830326/state-loop/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Lin830326/state-loop/issues"
+
+[project.scripts]
+state-loop-client = "state_loop_client.__main__:main"
+
+# Local PEP 517 backend so offline installs need no external build dependencies.
+[build-system]
+requires = []
+build-backend = "build_backend"
+backend-path = ["."]

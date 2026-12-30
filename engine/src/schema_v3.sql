@@ -1,0 +1,2 @@
+-- Ledger schema v3: rules are stored in states under an empty tenant with entity state-loop/rules.
+-- No table changes, just a version bump so older engines cannot open the ledger and bypass approved rules.

@@ -1,0 +1,171 @@
+name: Engine
+
+# Manual trigger only: Actions -> Engine -> Run workflow. Locally, run engine/check.py.
+# Private repo runners are billed per minute (macOS is 10x Linux), so a single runner can be selected.
+# Selecting "all" builds release packages for all five targets, then installs and runs demos on each. Nothing is published.
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Target runner to test
+        type: choice
+        options: [all, windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.runner }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Build and test (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.runner == 'all' && '["windows-latest", "ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "macos-15-intel"]' || format('["{0}"]', inputs.runner)) }}
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.runner == 'windows-latest' && '1.101.0-x86_64-pc-windows-gnu' || '1.101.0' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      # A-Lang tests are skipped if alang/z3 are absent, so at least one runner must install them.
+      - name: Checkout A-Lang v2.6.0
+        if: runner.os == 'Linux'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Lin830326/alang
+          ref: 4ade19bb60dde69d11bdf408d5654b2dcb057722 # v2.6.0
+          path: alang-src
+          persist-credentials: false
+
+      - name: Setup Go
+        if: runner.os == 'Linux'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: alang-src/go/go.mod
+          cache: false
+
+      - name: Install musl, Z3 and alang
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get update -q
+          sudo apt-get install -yq musl-tools z3
+          (cd alang-src/go && go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/bin/alang" ./cmd/alang)
+          rm -rf alang-src
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Build and run every test
+        run: python3 engine/release.py python3 engine/check.py
+
+      - name: Keep the engine
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-${{ matrix.runner }}
+          path: |
+            engine/target/*/release/state-loop-engine
+            engine/target/*/release/state-loop-engine.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  pack:
+    name: Build packages
+    if: inputs.runner == 'all'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Get the engines
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: engine-*
+          path: engines
+
+      - name: Pack
+        run: |
+          found=$(find engines -type f)
+          python3 engine/sdk/pack.py --engine $found --out dist
+          python3 engine/sdk/dotnet/pack.py --engine $found --out dist
+          cd dist
+          sha256sum -- * | tee ../SHA256SUMS
+          mv ../SHA256SUMS .
+
+      # Format verification only; nothing is published
+      - name: Check what PyPI and npm would say
+        run: |
+          pipx run --spec twine==7.0.0 twine check --strict dist/*.whl
+          for file in dist/*.tgz; do npm publish --dry-run "./$file"; done
+
+      - name: Keep the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  install:
+    name: Install and smoke test (${{ matrix.runner }})
+    needs: pack
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Get the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+
+      - name: Install the packages and use them
+        run: |
+          tar -xzf dist/state-loop-client-*.tgz
+          python3 engine/conformance/accept_sdk.py --only package --engine package/bin/"$(node -p 'process.platform + "-" + process.arch')"/state-loop-engine*
+        env:
+          STATE_LOOP_PACKAGES: dist

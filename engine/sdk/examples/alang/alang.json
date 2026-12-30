@@ -1,0 +1,22 @@
+{
+  "checks": {
+    "discount": {
+      "file": "order.alang",
+      "rule": "discount_limit",
+      "input": { "discount_pct": "discount", "vip": "customer.vip" },
+      "default": { "vip": false }
+    },
+    "lines": {
+      "file": "order.alang",
+      "rule": "line_price",
+      "input": { "qty": "lines.*.qty", "price": "lines.*.price" }
+    },
+    "due": {
+      "file": "order.alang",
+      "rule": "due_not_earlier",
+      "input": { "due": "due" },
+      "before": { "old_due": "due" },
+      "default": { "old_due": "2000-01-01" }
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "state-loop-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Let AI agents change data safely: rules, human approval, audit trail, and undo.",
+  "keywords": ["ai-agent", "mcp", "approval", "human-in-the-loop", "audit-log", "undo"],
+  "license": "Apache-2.0",
+  "author": "State-Loop Contributors",
+  "homepage": "https://github.com/Lin830326/state-loop/tree/main/engine",
+  "repository": { "type": "git", "url": "git+https://github.com/Lin830326/state-loop.git", "directory": "engine/sdk/node" },
+  "bugs": "https://github.com/Lin830326/state-loop/issues",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "exports": {
+    ".": { "types": "./index.d.mts", "default": "./index.mjs" },
+    "./alang": { "types": "./alang.d.mts", "default": "./alang.mjs" },
+    "./alang-ledger": { "types": "./alang-ledger.d.mts", "default": "./alang-ledger.mjs" }
+  },
+  "bin": { "state-loop-client": "cli.mjs" },
+  "files": ["*.mjs", "*.d.mts", "bin/", "web/", "http/", "auth/", "NOTICE", "THIRD-PARTY-LICENSES.txt"],
+  "scripts": { "test": "node --test" }
+}

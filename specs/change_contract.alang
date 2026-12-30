@@ -1,0 +1,299 @@
+; State-Loop Core v1: lifecycle rules for a change from proposal through undo
+; Specification: engine/SPEC.md
+; Governs only who may act and when a change may advance; domain rules are attached separately by each organization.
+(module "state_loop_change_contract")
+
+(type VersionNo (int 0 1000000000))
+(type FenceNo (int 0 1000000000))
+(type Count (int 0 1000))
+
+; 1. Actor gate: identity comes from host login or API key, never self-asserted by an agent.
+;    Agents may only read, propose, revise, cancel, undo, or record lessons; checks, approvals, execution reports, imports, and lesson decisions are never agent-owned.
+;    Services only propose and report; they cannot revise, cancel, or undo another actor's change or record lessons.
+(rule actor_gate
+  (inputs
+    (kind (enum "agent" "human" "service"))
+    (op (enum "read" "propose" "revise" "cancel" "undo" "report_check" "decide" "execute" "reconcile" "close" "import" "lesson_record" "lesson_decide"))
+    (identity_from_host bool)
+    (same_tenant bool)
+    (is_requester bool))
+  (require identity_from_host "E_ACTOR_NOT_TRUSTED")
+  (require same_tenant "E_NOT_FOUND")
+  (require (and
+    (implies (= kind "agent") (or (= op "read") (= op "propose") (= op "revise") (= op "cancel") (= op "undo") (= op "lesson_record")))
+    (implies (or (= op "decide") (= op "close") (= op "lesson_decide")) (= kind "human"))
+    (implies (or (= op "report_check") (= op "execute")) (= kind "service"))
+    (implies (= kind "service") (not (or (= op "revise") (= op "cancel") (= op "undo") (= op "lesson_record"))))) "E_ACTOR_KIND")
+  (require (implies (and (= kind "agent") (or (= op "revise") (= op "cancel"))) is_requester) "E_NOT_REQUESTER"))
+
+; 2. Checks gate: all required checks must pass against the current content version.
+(rule checks_gate
+  (inputs
+    (required_checks Count)
+    (passed_checks Count)
+    (error_issues Count)
+    (reports_match_content bool))
+  (require (= passed_checks required_checks) "E_CHECKS_PENDING")
+  (require (= error_issues 0) "E_CHECKS_FAILED")
+  (require reports_match_content "E_CONTENT_CHANGED"))
+
+; 3. Approval gate: only humans may approve; reviewed content must match current content; self-approval requires policy allowance.
+(rule approval_gate_rule
+  (inputs
+    (approver_is_human bool)
+    (approver_is_requester bool)
+    (policy_allows_self bool)
+    (already_approved_by_same_person bool)
+    (digest_matches bool)
+    (policy_unchanged bool)
+    (expired bool))
+  (require approver_is_human "E_ACTOR_KIND")
+  (require (implies approver_is_requester policy_allows_self) "E_SELF_APPROVAL")
+  (require (not already_approved_by_same_person) "E_ALREADY_DECIDED")
+  (require digest_matches "E_CONTENT_CHANGED")
+  (require policy_unchanged "E_STATE")
+  (require (not expired) "E_EXPIRED"))
+
+; 4. Dispatch gate: final check before writing to external or engine-managed state.
+;    Checks and approvals are bound to the policy active at proposal time; policy changes invalidate them.
+(rule dispatch_gate
+  (inputs
+    (checks_passed bool)
+    (approvals_required Count)
+    (approvals_given Count)
+    (digest_matches bool)
+    (policy_unchanged bool)
+    (expired bool)
+    (base_version VersionNo)
+    (current_version VersionNo)
+    (entity_busy bool)
+    (last_fence FenceNo)
+    (new_fence FenceNo))
+  (require checks_passed "E_CHECKS_PENDING")
+  (require (>= approvals_given approvals_required) "E_APPROVAL_REQUIRED")
+  (require digest_matches "E_CONTENT_CHANGED")
+  (require policy_unchanged "E_STATE")
+  (require (not expired) "E_EXPIRED")
+  (require (= base_version current_version) "E_STALE")
+  (require (not entity_busy) "E_ENTITY_BUSY")
+  (require (> new_fence last_fence) "E_FENCE"))
+
+; 5. Finish gate: an external execution that already succeeded must always be recorded, even if late.
+;    not_done, refused, and unknown may only be reported by the current fence holder.
+;    refused means resubmitting identical content will fail, so a reason is required for revision.
+;    If content changed after dispatch, the report applies to stale content and cannot be accepted.
+(rule finish_gate
+  (inputs
+    (outcome (enum "done" "not_done" "refused" "unknown"))
+    (was_dispatched bool)
+    (fence_was_issued bool)
+    (is_current_fence bool)
+    (same_content_as_dispatched bool)
+    (receipt_present bool)
+    (reason_present bool))
+  (require was_dispatched "E_STATE")
+  (require (and fence_was_issued (implies (not (= outcome "done")) is_current_fence)) "E_FENCE")
+  (require (implies (= outcome "done") receipt_present) "E_RECEIPT_REQUIRED")
+  (require (implies (= outcome "refused") reason_present) "E_REASON_REQUIRED")
+  (require same_content_as_dispatched "E_CONTENT_CHANGED"))
+
+; 6. Reconcile gate: claiming not_done (triggers re-execution) or refused (triggers revision) requires evidence.
+;    Closing without proof is restricted to humans and requires a reason.
+(rule reconcile_gate
+  (inputs
+    (outcome (enum "done" "not_done" "refused" "unknown"))
+    (evidence_present bool)
+    (closes_without_proof bool)
+    (closer_is_human bool)
+    (reason_present bool)
+    (lease_alive bool))
+  (require (not lease_alive) "E_IN_PROGRESS")
+  (require (implies (and (or (= outcome "not_done") (= outcome "refused")) (not closes_without_proof)) evidence_present) "E_EVIDENCE_REQUIRED")
+  (require (implies closes_without_proof (and closer_is_human reason_present)) "E_REASON_REQUIRED"))
+
+; 7. Undo gate: an undo is itself a change; it must target a completed change on the same entity with no concurrent undo.
+;    Restoring prior content requires the target to be the latest version; if another human approved the original, another human must approve the undo regardless of policy.
+(rule undo_gate
+  (inputs
+    (original_done bool)
+    (same_entity bool)
+    (undo_in_progress bool)
+    (undo_supported bool)
+    (restores_content bool)
+    (is_latest_version bool)
+    (original_approved_by_other bool)
+    (undo_needs_other_approver bool))
+  (require original_done "E_STATE")
+  (require same_entity "E_ENTITY_MISMATCH")
+  (require (not undo_in_progress) "E_UNDO_IN_PROGRESS")
+  (require undo_supported "E_UNDO_NOT_SUPPORTED")
+  (require (implies restores_content is_latest_version) "E_STALE")
+  (require (implies original_approved_by_other undo_needs_other_approver) "E_APPROVAL_REQUIRED"))
+
+; 8. Import gate: importing existing data bypasses rules and approval, so the host must enable it and the target must be empty (version 0).
+(rule import_gate
+  (inputs
+    (import_enabled bool)
+    (engine_keeps_data bool)
+    (current_version VersionNo))
+  (require (and import_enabled engine_keeps_data) "E_UNSUPPORTED")
+  (require (= current_version 0) "E_STALE"))
+
+; 9. Supersede gate: completing a newer ordinary change may only void older revision-waiting drafts by the same requester on the same entity and policy.
+(rule supersede_gate
+  (inputs
+    (newer_done bool)
+    (newer_is_ordinary bool)
+    (same_entity bool)
+    (same_policy bool)
+    (same_requester bool)
+    (older_first bool)
+    (older_waits_for_revision bool))
+  (require (and same_entity same_policy) "E_ENTITY_MISMATCH")
+  (require same_requester "E_NOT_REQUESTER")
+  (require (and newer_done newer_is_ordinary older_first older_waits_for_revision) "E_STATE"))
+
+; 10. Chat approval gate: in-chat approval prompts. Agents cannot choose the approver or prompt for another actor's change.
+;     Policy must allow chat approval, the full diff must be shown, and the answer must match an open engine-issued question (one answer per question).
+;     Still subject to approval_gate_rule (#3).
+(rule chat_approval_gate
+  (inputs
+    (approver_from_host bool)
+    (own_change bool)
+    (policy_allows_chat bool)
+    (shown_in_full bool)
+    (answers_open_question bool))
+  (require approver_from_host "E_ACTOR_NOT_TRUSTED")
+  (require own_change "E_NOT_REQUESTER")
+  (require policy_allows_chat "E_APPROVAL_REQUIRED")
+  (require shown_in_full "E_LIMIT")
+  (require answers_open_question "E_EXPIRED"))
+
+; 11. Before-content gate: for external systems, a checker supplies the prior content for approver diffing.
+;     Its version must match the change's base version; dispatch_gate (#4) re-checks the same version before execution,
+;     ensuring the diff reviewed by the approver matches what is actually applied. Engine-managed data is read directly by the engine.
+(rule before_gate
+  (inputs
+    (engine_keeps_data bool)
+    (has_content_to_compare bool)
+    (version_is_base bool))
+  (require (and (not engine_keeps_data) has_content_to_compare) "E_INPUT")
+  (require version_is_base "E_STALE"))
+
+; 12. Stage gate: policies may split approval into ordered stages, each with its own designated approvers.
+;     Approvals apply only to the current active stage and require membership in that stage (host-supplied groups).
+;     Rejections and returns do not advance content and may be performed by any stage's approver or the requester.
+;     Still subject to approval_gate_rule (#3), so one person cannot approve two different stages.
+(rule stage_gate
+  (inputs
+    (approving bool)
+    (approvals_given Count)
+    (approvals_before_stage Count)
+    (approvals_through_stage Count)
+    (approver_in_stage bool)
+    (approver_in_any_stage bool)
+    (approver_is_requester bool))
+  (require (implies approving (and (>= approvals_given approvals_before_stage) (< approvals_given approvals_through_stage))) "E_STATE")
+  (require (and
+    (implies approving approver_in_stage)
+    (implies (not approving) (or approver_in_any_stage approver_is_requester))) "E_NOT_APPROVER"))
+
+; 13. Restore-to-version gate: restores engine-managed data to an earlier version, rolling back all later completed changes.
+;     Caller must supply the current version so concurrent writes are not silently overwritten.
+;     If any rolled-back change was approved by another human, this restore also requires another human's approval regardless of policy.
+(rule restore_gate
+  (inputs
+    (undo_supported bool)
+    (content_was_kept bool)
+    (base_is_current bool)
+    (target_version VersionNo)
+    (current_version VersionNo)
+    (undo_in_progress bool)
+    (any_approved_by_other bool)
+    (undo_needs_other_approver bool))
+  (require base_is_current "E_STALE")
+  (require (< target_version current_version) "E_INPUT")
+  (require (and undo_supported content_was_kept) "E_UNDO_NOT_SUPPORTED")
+  (require (not undo_in_progress) "E_UNDO_IN_PROGRESS")
+  (require (implies any_approved_by_other undo_needs_other_approver) "E_APPROVAL_REQUIRED"))
+
+; 14. Rules change gate: tightening takes effect immediately; loosening requires human approval. The active mode comes from the approved ledger version, not the edited file.
+;     Any edit to the ruleChanges section requires approval (whether wider or tighter) to prevent locking out all approvers.
+;     Recovery when no approvers remain is restricted to a human at the ledger's local terminal and cannot modify other rules.
+(rule rules_gate
+  (inputs
+    (mode (enum "direct" "loosening" "all"))
+    (first_start bool)
+    (wider bool)
+    (touches_rule_changes bool)
+    (touches_other_rules bool)
+    (approvals_required Count)
+    (approvals_given Count)
+    (content_is_what_was_approved bool)
+    (base_is_current bool)
+    (is_recovery bool)
+    (by_human_at_terminal bool)
+    (reason_present bool))
+  (require base_is_current "E_STALE")
+  (require (implies (and (not first_start) (not is_recovery) (or (= mode "all") (and (= mode "loosening") (or wider touches_rule_changes))))
+    (and (>= approvals_required 1) (>= approvals_given approvals_required))) "E_APPROVAL_REQUIRED")
+  (require (implies is_recovery (and by_human_at_terminal (not touches_other_rules))) "E_ACTOR_KIND")
+  (require (implies is_recovery reason_present) "E_REASON_REQUIRED")
+  (require (implies (>= approvals_given 1) content_is_what_was_approved) "E_CONTENT_CHANGED"))
+
+
+; Revision limits are enforced by the engine via policy maxRevisions; re-execution is unbounded; max_loops only bounds the Z3 proof.
+(flow change_lifecycle
+  (states draft pending approved executing uncertain done undone rejected voided stale failed)
+  (start draft)
+  (ends done undone rejected voided failed)
+  (effects dispatch)
+  (gates
+    (checks_passed verifier))
+
+  (require_gate dispatch checks_passed)
+  (require_rule dispatch checks_gate)
+  (require_rule dispatch dispatch_gate)
+
+  (edge draft     pending   (action "checks_pass_needs_approval") (passes checks_passed) (requires_rule checks_gate))
+  (edge draft     approved  (action "checks_pass_no_approval")    (passes checks_passed) (requires_rule checks_gate))
+  (edge draft     done      (action "import") (requires_rule import_gate))
+  (edge draft     draft     (action "revise") (max_loops 1000))
+  (edge draft     failed    (action "attempts_used_up"))
+  (edge draft     voided    (action "cancel"))
+  (edge draft     voided    (action "superseded") (requires_rule supersede_gate))
+  (edge pending   approved  (action "approve") (requires_rule approval_gate_rule) (requires_rule stage_gate))
+  (edge pending   pending   (action "approve_not_last") (requires_rule approval_gate_rule) (requires_rule stage_gate) (max_loops 1000))
+  (edge pending   draft     (action "return_for_changes") (clears_gates checks_passed) (clears_rules checks_gate) (max_loops 1000))
+  (edge pending   rejected  (action "reject"))
+  (edge pending   voided    (action "cancel_or_expire"))
+  (edge approved  executing (action "begin") (requires_rule dispatch_gate) (effects dispatch))
+  (edge approved  done      (action "engine_write") (passes checks_passed) (requires_rule dispatch_gate) (effects dispatch))
+  (edge pending   draft     (action "policy_changed") (clears_gates checks_passed) (clears_rules checks_gate) (max_loops 1000))
+  (edge approved  draft     (action "policy_changed") (clears_gates checks_passed) (clears_rules checks_gate) (max_loops 1000))
+  (edge draft     stale     (action "version_moved"))
+  (edge draft     voided    (action "undo_version_moved"))
+  (edge draft     voided    (action "undo_switched_off"))
+  (edge pending   voided    (action "undo_switched_off"))
+  (edge approved  stale     (action "version_moved"))
+  (edge approved  voided    (action "undo_version_moved"))
+  (edge approved  voided    (action "undo_switched_off"))
+  (edge stale     done      (action "late_receipt") (requires_rule finish_gate))
+  (edge approved  voided    (action "cancel_or_expire"))
+  (edge stale     draft     (action "revise_on_new_version") (clears_gates checks_passed) (clears_rules checks_gate) (max_loops 1000))
+  (edge stale     voided    (action "cancel"))
+  (edge executing done      (action "finish_done") (requires_rule finish_gate))
+  (edge executing approved  (action "finish_not_done") (requires_rule finish_gate) (max_loops 1000))
+  (edge executing voided    (action "finish_not_done_after_cancel") (requires_rule finish_gate))
+  (edge executing draft     (action "finish_refused") (requires_rule finish_gate) (clears_gates checks_passed) (clears_rules checks_gate) (max_loops 1000))
+  (edge executing voided    (action "finish_refused_and_cannot_revise") (requires_rule finish_gate))
+  (edge executing uncertain (action "outcome_unknown_or_lease_expired"))
+  (edge uncertain done      (action "found_done"))
+  (edge uncertain approved  (action "proved_not_done") (requires_rule reconcile_gate) (max_loops 1000))
+  (edge uncertain voided    (action "close_by_human") (requires_rule reconcile_gate))
+  (edge uncertain voided    (action "proved_not_done_after_cancel") (requires_rule reconcile_gate))
+  (edge uncertain draft     (action "found_refused") (requires_rule reconcile_gate) (clears_gates checks_passed) (clears_rules checks_gate) (max_loops 1000))
+  (edge uncertain voided    (action "found_refused_and_cannot_revise") (requires_rule reconcile_gate))
+  (edge voided    done      (action "late_receipt") (requires_rule finish_gate))
+  (edge done      undone    (action "undo_finished") (requires_rule undo_gate))
+  (edge done      undone    (action "restored_to_earlier_version") (requires_rule restore_gate)))

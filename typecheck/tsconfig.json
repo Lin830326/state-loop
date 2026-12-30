@@ -1,5 +1,0 @@
-{
-  "extends": "../tsconfig.json",
-  "compilerOptions": { "noErrorTruncation": true },
-  "include": ["dist-parity.ts"]
-}

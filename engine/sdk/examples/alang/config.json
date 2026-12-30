@@ -1,0 +1,16 @@
+{
+  "policies": [
+    {
+      "entity": "order/*",
+      "execution": "engine",
+      "hostChecks": ["discount", "lines", "due"],
+      "undo": { "mode": "restore" }
+    },
+    {
+      "entity": "alang/rules",
+      "execution": "engine",
+      "hostChecks": ["alang-diff"],
+      "approval": { "people": ["amy"], "unless": { "path": "needsApproval", "op": "eq", "value": false } }
+    }
+  ]
+}

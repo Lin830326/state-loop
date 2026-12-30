@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>State-Loop Approval Desk</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#detail-panel">Skip to change details</a>
+
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">State-Loop Approval Desk</span>
+    </div>
+    <nav class="topnav" aria-label="Primary">
+      <a href="/" aria-current="page">Pending</a>
+      <a href="/lessons">Lessons</a>
+    </nav>
+    <div class="topbar-actions">
+      <span id="user-badge" class="user-badge" aria-label="Signed-in user">Loading</span>
+      <button id="refresh-btn" type="button" class="btn btn-quiet">Refresh</button>
+      <form id="logout-form" method="post" action="/auth/logout" class="inline-form">
+        <button id="logout-btn" type="submit" class="btn btn-quiet">Sign out</button>
+      </form>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="queue-panel" aria-labelledby="queue-heading">
+      <div class="queue-head">
+        <h1 id="queue-heading" class="section-title">Pending my approval</h1>
+        <span id="queue-count" class="count-meta" aria-live="polite">0</span>
+      </div>
+      <div id="queue-error" class="alert alert-error" role="alert" hidden></div>
+      <p id="queue-empty" class="empty-note" data-empty-state hidden>No changes are currently waiting for your approval.</p>
+      <div id="queue-list" class="queue-list" role="list" aria-label="Pending approval queue"></div>
+      <p id="queue-truncated" class="muted-note" hidden>Showing the first 200 items. Refresh after processing to view more.</p>
+    </aside>
+
+    <main id="detail-panel" class="detail-panel" tabindex="-1" aria-labelledby="detail-title">
+      <div id="global-feedback" class="alert" role="status" aria-live="polite" hidden></div>
+
+      <section id="detail-placeholder" class="placeholder-card" data-empty-state>
+        <h2 class="placeholder-title">Select a pending change</h2>
+        <p class="placeholder-desc">Choose any item from the queue to compare before/after values, inspect validation warnings, and review approval progress.</p>
+      </section>
+
+      <article id="detail-content" class="detail-card" hidden>
+        <div class="detail-header">
+          <div class="detail-meta-row">
+            <span id="detail-stage-badge" class="meta-chip" hidden></span>
+            <span id="detail-time-left" class="meta-text"></span>
+            <span id="detail-state-text" class="meta-text"></span>
+          </div>
+          <h2 id="detail-title" class="detail-title"></h2>
+          <dl class="facts-grid">
+            <div class="fact">
+              <dt>Change ID</dt>
+              <dd id="fact-id" class="mono"></dd>
+            </div>
+            <div class="fact">
+              <dt>Entity</dt>
+              <dd id="fact-entity" class="mono"></dd>
+            </div>
+            <div class="fact">
+              <dt>Requester</dt>
+              <dd id="fact-requester" class="mono"></dd>
+            </div>
+            <div class="fact">
+              <dt>Base version</dt>
+              <dd id="fact-version" class="mono"></dd>
+            </div>
+          </dl>
+          <div id="detail-summary-box" class="summary-box" hidden>
+            <span class="summary-label">Requester note</span>
+            <p id="detail-summary" class="summary-text"></p>
+          </div>
+        </div>
+
+        <div id="detail-stale-alert" class="alert alert-warning" role="alert" hidden></div>
+        <div id="detail-issues-box" class="section-block" hidden>
+          <h3 class="block-title">Check warnings</h3>
+          <ul id="detail-issues" class="issues-list"></ul>
+        </div>
+
+        <section class="section-block" aria-labelledby="diff-heading">
+          <h3 id="diff-heading" class="block-title">Changes</h3>
+          <p id="diff-title" class="diff-lead"></p>
+
+          <div id="ref-box" class="ref-box" hidden>
+            <p class="alert alert-warning" role="note">Payload is stored in an external system and cannot be diffed inline. Verify the external reference and SHA-256 digest before deciding.</p>
+            <dl class="ref-grid">
+              <div>
+                <dt>External reference (ref)</dt>
+                <dd id="ref-location" class="mono"></dd>
+              </div>
+              <div>
+                <dt>SHA-256</dt>
+                <dd id="ref-sha256" class="mono"></dd>
+              </div>
+            </dl>
+          </div>
+
+          <div id="diff-list" class="diff-list" role="list"></div>
+
+          <div id="diff-unexpanded" class="alert alert-warning unexpanded-bar" role="alert" hidden>
+            <span id="diff-unexpanded-text"></span>
+            <button id="expand-all-btn" type="button" class="btn btn-quiet">Show all changes</button>
+          </div>
+        </section>
+
+        <section class="section-block" aria-labelledby="progress-heading">
+          <h3 id="progress-heading" class="block-title">Approval progress & impact</h3>
+          <p id="detail-consequence" class="consequence-text"></p>
+          <div id="detail-stages-wrap" class="stages-wrap" hidden>
+            <ul id="detail-stages" class="stages-list"></ul>
+          </div>
+          <div id="detail-approvals-wrap" class="approvals-wrap">
+            <span class="sub-label">Recorded approvals</span>
+            <p id="detail-no-approvals" class="muted-note">No approvals yet.</p>
+            <ul id="detail-approvals" class="approvals-list" hidden></ul>
+          </div>
+        </section>
+
+        <section id="decision-section" class="decision-section" aria-labelledby="decision-heading">
+          <h3 id="decision-heading" class="block-title">Your decision</h3>
+          <div id="decision-alert" class="alert" role="alert" hidden></div>
+
+          <div class="reason-field">
+            <label for="decision-reason" class="field-label">Reason (required for Return or Reject; optional for Approve)</label>
+            <textarea id="decision-reason" class="field-textarea" rows="3" maxlength="4000" placeholder="Explain what needs to change if returning or rejecting"></textarea>
+          </div>
+
+          <div class="decision-actions">
+            <button id="btn-approve" type="button" class="btn btn-primary">Approve</button>
+            <button id="btn-return" type="button" class="btn btn-secondary">Return for revision</button>
+            <button id="btn-reject" type="button" class="btn btn-danger">Reject</button>
+          </div>
+        </section>
+      </article>
+    </main>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

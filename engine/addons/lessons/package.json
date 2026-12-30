@@ -1,0 +1,19 @@
+{
+  "name": "state-loop-lessons",
+  "version": "0.1.0",
+  "private": true,
+  "description": "State-Loop addon: share what your AI agents learned with another team, one human-confirmed lesson at a time.",
+  "keywords": ["ai-agent", "mcp", "approval", "human-in-the-loop", "audit-log", "undo"],
+  "license": "Apache-2.0",
+  "author": "State-Loop Contributors",
+  "homepage": "https://github.com/Lin830326/state-loop/tree/main/engine/addons/lessons",
+  "repository": { "type": "git", "url": "git+https://github.com/Lin830326/state-loop.git", "directory": "engine/addons/lessons" },
+  "bugs": "https://github.com/Lin830326/state-loop/issues",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "exports": {},
+  "bin": { "state-loop-lessons": "cli.mjs" },
+  "files": ["*.mjs", "!gates.build.mjs", "NOTICE"],
+  "peerDependencies": { "state-loop-client": ">=0.1.0 <1" },
+  "scripts": { "test": "node --test" }
+}

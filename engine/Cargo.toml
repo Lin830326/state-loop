@@ -1,0 +1,15 @@
+[package]
+name = "state-loop-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "State-Loop core engine: agents propose the next state; data-bound policies check, approve, and record it"
+publish = false
+
+[dependencies]
+boa_engine = { version = "0.22", default-features = false }
+
+[profile.release]
+panic = "unwind"
+strip = true

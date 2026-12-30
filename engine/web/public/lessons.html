@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lessons | State-Loop Approval Desk</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#detail-panel">Skip to lesson details</a>
+
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">State-Loop Approval Desk</span>
+    </div>
+    <nav class="topnav" aria-label="Primary">
+      <a href="/">Pending</a>
+      <a href="/lessons" aria-current="page">Lessons</a>
+    </nav>
+    <div class="topbar-actions">
+      <span id="user-badge" class="user-badge">Loading</span>
+      <button id="refresh-btn" type="button" class="btn btn-quiet">Refresh</button>
+      <form id="logout-form" method="post" action="/auth/logout" class="inline-form">
+        <button id="logout-btn" type="submit" class="btn btn-quiet">Sign out</button>
+      </form>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="queue-panel" aria-labelledby="lessons-heading">
+      <div class="queue-head">
+        <h1 id="lessons-heading" class="section-title">Lessons</h1>
+      </div>
+      <div id="list-error" class="alert alert-error" role="alert" hidden></div>
+      <p id="list-truncated" class="lesson-group-note" hidden>Too many lessons to load all; agent visibility indicators may be approximate. Archive unused lessons and refresh.</p>
+      <div class="lesson-groups">
+        <section class="lesson-group">
+          <h2 class="lesson-group-title">Awaiting confirmation (<span id="proposed-count">0</span>)</h2>
+          <p id="proposed-empty" class="empty-note" data-empty-state hidden>No lessons awaiting confirmation.</p>
+          <ul id="proposed-list" class="lesson-list" role="list"></ul>
+        </section>
+        <div id="active-groups" class="lesson-group"></div>
+        <p id="active-empty" class="empty-note" data-empty-state hidden>No active lessons yet.</p>
+      </div>
+    </aside>
+
+    <main id="detail-panel" class="detail-panel" tabindex="-1">
+      <div id="feedback" class="alert" role="status" hidden></div>
+
+      <section id="detail-placeholder" class="placeholder-card" data-empty-state>
+        <h2 class="placeholder-title">Select a lesson</h2>
+        <p class="placeholder-desc">Agents receive active lessons when starting work on an entity. Agent-authored notes require human approval before taking effect; unused or incorrect lessons can be archived.</p>
+      </section>
+
+      <article id="detail" class="detail-card" aria-labelledby="detail-title" hidden>
+        <div class="detail-header">
+          <div class="detail-meta-row">
+            <span id="detail-status" class="meta-chip"></span>
+            <span id="detail-seen" class="meta-text"></span>
+          </div>
+          <h2 id="detail-title" class="detail-title"></h2>
+          <div class="summary-box">
+            <span class="summary-label">Text shown to agents</span>
+            <p id="detail-text" class="lesson-text"></p>
+            <ul id="detail-checks" class="lesson-checks" role="list" aria-label="Checks" hidden></ul>
+          </div>
+          <dl class="facts-grid">
+            <div class="fact"><dt>Source</dt><dd id="fact-kind"></dd></div>
+            <div class="fact"><dt>Author</dt><dd id="fact-author" class="mono"></dd></div>
+            <div class="fact"><dt>Paths</dt><dd id="fact-paths" class="mono"></dd></div>
+            <div class="fact"><dt>Hits</dt><dd id="fact-hits" class="mono"></dd></div>
+            <div class="fact"><dt>Lesson ID</dt><dd id="fact-id" class="mono"></dd></div>
+          </dl>
+        </div>
+
+        <section class="decision-section" aria-labelledby="decision-heading">
+          <h3 id="decision-heading" class="block-title">Your decision</h3>
+          <div id="warn-agent" class="alert alert-warning" hidden></div>
+          <div id="warn-full" class="alert alert-warning" hidden></div>
+          <div id="decision-alert" class="alert" role="alert" hidden></div>
+          <div class="decision-actions">
+            <button id="btn-approve" type="button" class="btn btn-primary">Approve</button>
+            <button id="btn-archive" type="button" class="btn btn-secondary">Archive</button>
+          </div>
+        </section>
+      </article>
+    </main>
+  </div>
+
+  <dialog id="archive-dialog" class="confirm-dialog" aria-labelledby="archive-title" aria-describedby="archive-desc">
+    <h1 id="archive-title">Archive this lesson?</h1>
+    <p id="archive-desc"></p>
+    <form method="dialog" class="decision-actions">
+      <button id="archive-cancel" value="" class="btn btn-secondary" autofocus>Cancel</button>
+      <button id="archive-confirm" value="archive" class="btn btn-danger">Archive</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="/lessons.js"></script>
+</body>
+</html>

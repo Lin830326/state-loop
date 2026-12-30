@@ -1,0 +1,27 @@
+(module "order_policy")
+
+; Whole order
+(rule discount_limit
+  (inputs
+    (discount_pct (int 0 100))
+    (vip bool))
+  (require (implies (not vip) (<= discount_pct 25)) "E_NON_VIP_CAP"
+    (note "Standard customer discount cannot exceed 25%"))
+  (require (<= discount_pct 40) "E_HARD_CAP"
+    (note "Discount cannot exceed 40% for any customer")))
+
+; Per line item
+(rule line_price
+  (inputs
+    (qty (int 1 9999))
+    (price (decimal 0 1000000 2)))
+  (require (implies (> qty 1000) (<= price 500.00)) "E_BULK_PRICE"
+    (note "Unit price cannot exceed 500 when quantity exceeds 1000")))
+
+; Compared against previous value
+(rule due_not_earlier
+  (inputs
+    (due date)
+    (old_due date))
+  (require (>= due old_due) "E_DUE_EARLIER"
+    (note "Due date can only be extended, not moved earlier")))

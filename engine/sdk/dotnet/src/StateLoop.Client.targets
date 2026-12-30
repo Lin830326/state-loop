@@ -1,0 +1,9 @@
+<Project>
+  <!-- NuGet extracts files on Linux/macOS with owner-only execute bits; grant 0755 before copying so non-owner container users can run the engine. -->
+  <Target Name="StateLoopEngineMode" BeforeTargets="PrepareForBuild;PrepareForPublish" Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+    <ItemGroup>
+      <StateLoopEngine Include="$(MSBuildThisFileDirectory)../runtimes/*/native/state-loop-engine" />
+    </ItemGroup>
+    <Exec Command="chmod 755 &quot;%(StateLoopEngine.FullPath)&quot;" Condition="'@(StateLoopEngine)' != ''" ContinueOnError="true" />
+  </Target>
+</Project>

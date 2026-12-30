@@ -1,0 +1,48 @@
+; Lesson exchange: what may be written to a share file, adopted into a ledger, or withdrawn
+; Specification: engine/addons/lessons/SPEC.md
+; Engine-level permissions live in change_contract.alang; this module may only tighten them, never loosen.
+(module "state_loop_lesson_exchange")
+
+; 1. Share gate: lesson must be active, contain no untrusted raw text, be well-formed, and be confirmed by a human.
+(rule share_gate
+  (inputs
+    (kind (enum "agent" "human" "service"))
+    (active bool)
+    (quotes_hidden bool)
+    (well_formed bool)
+    (confirmed bool))
+  (require (= kind "human") "E_ACTOR_KIND")
+  (require active "E_NOT_ACTIVE")
+  (require (not quotes_hidden) "E_UNTRUSTED_TEXT")
+  (require well_formed "E_FORMAT")
+  (require confirmed "E_NOT_CONFIRMED"))
+
+; 2. Adopt gate: human only, one lesson at a time; the engine only delivers up to 20 active lessons to agents at startup.
+(rule adopt_gate
+  (inputs
+    (kind (enum "agent" "human" "service"))
+    (well_formed bool)
+    (checks_known bool)
+    (already_there bool)
+    (learned_here bool)
+    (active_count (int 0 1000000))
+    (confirmed bool))
+  (require (= kind "human") "E_ACTOR_KIND")
+  (require well_formed "E_FORMAT")
+  (require checks_known "E_UNKNOWN_CHECK")
+  (require (not already_there) "E_ALREADY_THERE")
+  (require (not learned_here) "E_LEARNED_HERE")
+  (require (< active_count 20) "E_FULL")
+  (require confirmed "E_NOT_CONFIRMED"))
+
+; 3. Withdraw gate: may only withdraw active lessons imported from this share file, never locally learned lessons.
+(rule withdraw_gate
+  (inputs
+    (kind (enum "agent" "human" "service"))
+    (from_this_file bool)
+    (active bool)
+    (confirmed bool))
+  (require (= kind "human") "E_ACTOR_KIND")
+  (require from_this_file "E_NOT_FROM_FILE")
+  (require active "E_NOT_ACTIVE")
+  (require confirmed "E_NOT_CONFIRMED"))

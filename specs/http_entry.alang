@@ -1,0 +1,37 @@
+; HTTP entry: who may enter and which endpoint they may use
+; Documentation: engine/http/README.md, engine/auth/README.md
+; Decides only identity and entry access; allowed operations after entry are governed by change_contract.alang.
+; engine/auth/gates.mjs is generated from this file; regenerate after editing (see engine/auth/README.md).
+(module "state_loop_http_entry")
+
+; 1. Identity source: API keys may only represent agents or services; login may only represent humans.
+;    An agent's API key can never become a human approver regardless of config.
+(rule identity_gate
+  (inputs
+    (source (enum "key" "login"))
+    (kind (enum "agent" "human" "service"))
+    (has_id bool)
+    (has_tenant bool)
+    (expired bool))
+  (require (= (= source "login") (= kind "human")) "E_IDENTITY_KIND")
+  (require (and has_id has_tenant) "E_IDENTITY_MISSING")
+  (require (not expired) "E_EXPIRED"))
+
+; 2. Per-request check: browser requests must come from a listed origin; caller must be authenticated; /mcp is restricted to agents.
+(rule entry_gate
+  (inputs
+    (entry (enum "call" "watch" "mcp"))
+    (kind (enum "agent" "human" "service"))
+    (authenticated bool)
+    (has_origin bool)
+    (origin_listed bool))
+  (require (implies has_origin origin_listed) "E_ORIGIN")
+  (require authenticated "E_UNAUTHENTICATED")
+  (require (implies (= entry "mcp") (= kind "agent")) "E_ACTOR_KIND"))
+
+; 3. Legacy MCP sessions: only the identity that opened a session may continue using it; others see E_NOT_FOUND.
+(rule session_gate
+  (inputs
+    (exists bool)
+    (same_identity bool))
+  (require (and exists same_identity) "E_NOT_FOUND"))

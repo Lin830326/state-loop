@@ -1,0 +1,3 @@
+is_global = true
+# Require ConfigureAwait(false) on every await so synchronous callers using .GetAwaiter().GetResult() never deadlock.
+dotnet_diagnostic.CA2007.severity = error
