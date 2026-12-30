@@ -1,6 +1,8 @@
 <div align="center">
 
-<img src="docs/assets/state-loop.svg" alt="State-Loop" width="320">
+<img src="docs/assets/logo.png" alt="State-Loop Logo" width="180" />
+
+<h1>State-Loop</h1>
 
 **Let AI agents change your data — without letting them change whatever they like.**
 
