@@ -1,0 +1,64 @@
+# State-Loop
+
+> Single-binary Rust state engine backed by one SQLite WAL ledger (`engine-v0.1.0`). AI agents propose the desired next state instead of mutating data directly; the engine validates rules, enforces human approval, guarantees idempotent crash-safe execution, records an append-only audit trail, and supports clean rollback.
+
+> **Version note:** `engine-v0.1.0` is a ground-up Rust rewrite (`state-loop-client` on npm and PyPI). Legacy Node.js `0.10` is preserved on the `archive/v0-node` branch and cannot share ledgers or configs with Engine `v0.1`.
+
+## Quick Start
+
+- Zero-install interactive demo (Node.js 22+):
+  `npx -y state-loop-client demo`
+- Wire into an AI coding agent (`claude`, `agy`, `codex`, `vscode`, `cursor`, `gemini`):
+  `npx -y state-loop-client init --agent claude`
+- Install client SDKs (zero third-party runtime dependencies; bundles 5-platform engine binaries):
+  - Node.js 22+: `npm install state-loop-client`
+  - Python 3.9+: `pip install state-loop-client` (`state-loop-client demo`)
+  - .NET 10+: `StateLoop.Client` `.nupkg` on GitHub Releases (`engine-v0.1.0`)
+- Run local verification suite from source:
+  `python engine/check.py`
+
+## Core Design Invariants
+
+- **State over Action:** Agents read current state (`state_context`) and propose the complete next state (`change_propose` via `after`, `code`, or `reuse`). Declarative policies and optional A-Lang / Z3 rules validate `"before -> after"` before any write commits.
+- **Dual Loop:** Failures record short lessons (`lesson_record`, up to 20 active lessons surfaced in `state_context`) while repeated proven JS transforms crystallize into zero-token reusable actions (`reuse_list`).
+- **Host-Supplied Identity & Clock:** `actor` and `now` come from the host process, CLI, or verified API key (`engine/auth/`), never from an agent payload. By default, requesters and editors cannot approve their own changes (`E_SELF_APPROVAL`).
+- **Untrusted Text Isolation:** External untrusted fields are replaced with `{"$untrusted": "..."}` placeholders (`untrusted_extract` when configured) and fail closed if moved (`E_UNTRUSTED_MOVED`) or misused (`E_UNTRUSTED_REJECTED`).
+- **Exactly-Once & Auditability:** Every mutating proposal carries an idempotency `key`, `change_events` is append-only in SQLite WAL (`PRAGMA synchronous = FULL`), and `state-loop-engine export` streams read-only NDJSON audit logs.
+- **Zero Outbound Network & Zero Runtime Deps:** Single native binary (`boa_engine` only in `Cargo.toml` for sandboxed transforms) + one SQLite file; works offline and air-gapped.
+
+## Agent MCP Interface
+
+Start stdio MCP with `state-loop-engine mcp --db <sqlite> --config <config> --agent <id> --tenant <tenant>` (or Streamable HTTP `POST /mcp` via `npx state-loop-client http`).
+
+- **Protocol versions:** `2026-07-28` (stateless `_meta`, supports `elicitation/create` in-chat approval when `--approver` and `inChat: true` are configured) and `2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`.
+- **Agent-permitted tools:**
+  - Read & discovery: `state_read`, `state_list`, `state_context`, `change_get`, `change_list`, `change_events`, `run_get`, `reuse_list`, `lesson_list` (plus `untrusted_extract` when `extract` rules are configured).
+  - Write & lifecycle: `change_propose`, `change_revise`, `change_cancel`, `change_undo`, `change_restore`, `run_start`, `run_charge`, `run_ask`, `run_cancel`, `run_finish`, `lesson_record` (plus `change_ask_approval` when in-chat approval is enabled).
+- **Rule governance:** Active rules live inside the SQLite ledger (`state-loop/rules`, schema v3+). Agents cannot modify rules via MCP; users submit updates via `state-loop-engine rules apply` or `state-loop-client alang apply` (loosening requires human approval).
+
+## Authoritative Files
+
+- [README.md](README.md): Overview, packages, quickstart, and SDK examples
+- [AGENTS.md](AGENTS.md): Repository map, verification commands, and contributor invariants
+- [engine/SPEC.md](engine/SPEC.md): Authoritative Core Specification v1 (transport, error codes, policies, MCP, rules)
+- [engine/README.md](engine/README.md): Engine CLI, build, and SDK entrypoints
+- [specs/change_contract.alang](specs/change_contract.alang): Z3-verified actor, check, approval, dispatch, undo, and rule-change gates
+- [specs/http_entry.alang](specs/http_entry.alang): Z3-verified HTTP auth & request admission gates
+- [specs/lesson_exchange.alang](specs/lesson_exchange.alang): Z3-verified cross-ledger lesson share/adopt/withdraw gates
+- [docs/work-orders/README.md](docs/work-orders/README.md): Module boundaries and file ownership
+- [SECURITY.md](SECURITY.md): Security policy, threat model boundaries, and reporting
+
+## State-Loop x A-Lang Omega Ecosystem
+
+| Repository | Role | Link |
+|---|---|---|
+| `state-loop` | Transactional state engine, human approval & rollback | https://github.com/Lin830326/state-loop |
+| `alang` | Formal verification DSL (Z3 / Farkas certificates) | https://github.com/Lin830326/alang |
+| `phycord` | Space-navigated operations & hard-gate CLI/MCP | https://github.com/Lin830326/phycord |
+| `a2a-alang-contract` | Verifiable A2A v1.0 contract extension in Go | https://github.com/Lin830326/a2a-alang-contract |
+| `ui-geometry-audit` | Screenshot-free headless Chrome UI geometry & functional audit | https://github.com/Lin830326/ui-geometry-audit |
+| `gemcast` | Sanitized bundling & 0-token Gemini Web CDP projection | https://github.com/Lin830326/gemcast |
+| `agy-doctor` | Zero-dep Go Antigravity customization auditor + MCP App | https://github.com/Lin830326/agy-doctor |
+| `architect-skill` | Z3-gated planning & delivery skill | https://github.com/Lin830326/architect-skill |
+| `eng-toolkit` | Deterministic engineering calculation & validation toolkit | https://github.com/Lin830326/eng-toolkit |
+| `tactile-html-editor` | Tactile visual HTML editor with injection resistance | https://github.com/Lin830326/tactile-html-editor |

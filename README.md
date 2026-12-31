@@ -6,7 +6,7 @@
 
 **Let AI agents change your data — without letting them change whatever they like.**
 
-[Get started](#get-started) · [Connect MCP](#connect-an-ai-agent-mcp) · [Examples](#examples) · [Specification](engine/SPEC.md) · [Issues](https://github.com/Lin830326/state-loop/issues)
+[Get started](#get-started) · [Connect MCP](#connect-an-ai-agent-mcp) · [Examples](#examples) · [Specification](engine/SPEC.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Issues](https://github.com/Lin830326/state-loop/issues)
 
 </div>
 
@@ -203,7 +203,25 @@ Managers can review pending changes with exact line-by-line before/after diffs a
 | [`docs/work-orders/`](docs/work-orders/README.md) | Module roadmap, file ownership, and contributor rules |
 | [`docs/contract/`](docs/contract/v1-draft.md) | Shared interface contract and design rationale |
 
+## Ecosystem (State-Loop × A-Lang Ω)
+
+State-Loop serves as the transactional runtime alongside the [A-Lang Ω](https://github.com/Lin830326/alang) verification ecosystem:
+
+| Project | Role |
+|---|---|
+| [`alang`](https://github.com/Lin830326/alang) | Declarative rule & pricing DSL proved with Z3 and Farkas certificates |
+| [`phycord`](https://github.com/Lin830326/phycord) | Space-navigated operational workflow gates (`release`, `sec_incident`, `infra_change`) |
+| [`a2a-alang-contract`](https://github.com/Lin830326/a2a-alang-contract) | Verifiable A2A v1.0 contract extension in Go with pure-Go rational Farkas verification |
+| [`ui-geometry-audit`](https://github.com/Lin830326/ui-geometry-audit) | Screenshot-free headless Chrome UI geometry & functional invariants |
+| [`gemcast`](https://github.com/Lin830326/gemcast) | Fail-closed repo bundling & 0-token Gemini Web CDP projection |
+| [`agy-doctor`](https://github.com/Lin830326/agy-doctor) | Zero-dependency Go Antigravity customization auditor & MCP App |
+| [`architect-skill`](https://github.com/Lin830326/architect-skill) | Z3-gated planning, subtraction-first review & delivery workflow |
+| [`eng-toolkit`](https://github.com/Lin830326/eng-toolkit) | Deterministic engineering computation & `pint` unit verification |
+| [`tactile-html-editor`](https://github.com/Lin830326/tactile-html-editor) | Tactile visual HTML editor with prompt-injection resistance |
+
 ## Contributing, Security & License
+
+- **Agent & Contributor Guide:** Read [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) (machine-readable summary in [`llms.txt`](llms.txt)).
 
 - **Roadmap & Issues:** See open [Issues](https://github.com/Lin830326/state-loop/issues) and [`docs/work-orders/`](docs/work-orders/README.md).
 - **Security:** Report vulnerabilities privately following [`SECURITY.md`](SECURITY.md).
