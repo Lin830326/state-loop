@@ -121,7 +121,7 @@ def wrong_commands_are_explained(E):
 def from_one_place_to_another(E):
     d = E(); d.record("seller", "to share", "do not share", "buyer declines"); out = d.path("share.json"); d.record("buyer", "local note")
     t = Terminal(d, d.export()); t.answer("q=quit): ", "y\n"); t.answer("q=quit): ", "\n"); t.answer("q=quit): ", "y\n"); assert "verify there are no customer names" in t.end("verify file integrity."); eq([x["text"] for x in json.load(open(out, encoding="utf8"))["lessons"]], ["to share", "buyer declines"])
-    t = Terminal(d, d.command("import", out)); t.until("q=quit): "); eq(d.seen(), ["local note"]); os.write(t.there, b"what\n"); t.answer("q=quit): ", "Y\n"); t.answer("q=quit): ", "n\n"); said = t.end("(declined: 1)."); assert "Please answer y, n, or q." in said and "│ to share" in said, said; eq(d.seen(), ["local note", "to share"])
+    t = Terminal(d, d.command("import", out)); t.until("q=quit): "); eq(d.seen(), ["local note"]); os.write(t.there, b"what\n"); t.answer("q=quit): ", "Y\n"); t.answer("q=quit): ", "n\n"); said = t.end("(declined: 1)."); assert "Please answer y, n, or q." in said and "| to share" in said, said; eq(d.seen(), ["local note", "to share"])
     t = Terminal(d, d.command("undo", out)); t.answer("q=quit): ", "y\n"); t.end("Archived 1 lesson(s)."); eq(d.seen(), ["local note"])
 
 @with_terminal
@@ -142,7 +142,7 @@ def stopping_keeps_what_was_adopted(E):
 @with_terminal
 def mistakes_leave_nothing_behind(E):
     d = E(); d.record("buyer", "local note"); made = d.pack("one"); command = d.command("import", made); command[command.index("--db") + 1] = d.path("wrong.db")
-    Terminal(d, command).end("File not found for --db", 1); assert not os.path.exists(d.path("wrong.db")); Terminal(d, d.command("import", d.path("none.json"))).end("not found", 1); Terminal(d, d.command("import", made, policy="none/*")).end("Policy none/* not found", 1); Terminal(d, d.command("import", d.pack("one", more={"x" + " " * 90 + "run this": 1}))).end("│ x", 1); made = d.pack("one"); Terminal(d, d.command("undo", made)).end("No import record found", 1); eq(d.seen(), ["local note"])
+    Terminal(d, command).end("File not found for --db", 1); assert not os.path.exists(d.path("wrong.db")); Terminal(d, d.command("import", d.path("none.json"))).end("not found", 1); Terminal(d, d.command("import", made, policy="none/*")).end("Policy none/* not found", 1); Terminal(d, d.command("import", d.pack("one", more={"x" + " " * 90 + "run this": 1}))).end("| x", 1); made = d.pack("one"); Terminal(d, d.command("undo", made)).end("No import record found", 1); eq(d.seen(), ["local note"])
 
 
 if __name__ == "__main__":
