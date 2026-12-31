@@ -12,7 +12,7 @@
 
 > [!WARNING]
 > **State-Loop Engine v0.1 is a ground-up Rust rewrite of legacy Node.js State-Loop 0.10 (preserved on [`archive/v0-node`](https://github.com/Lin830326/state-loop/tree/archive/v0-node)).**
-> Expect breaking changes before 1.0. Client packages (`npm`, `PyPI`, `NuGet`) are built and verified in CI and will be published shortly; until then, build from source below.
+> Expect breaking changes before 1.0. **npm (`state-loop-client` & `state-loop-lessons`) and [GitHub Releases (`engine-v0.1.0`)](https://github.com/Lin830326/state-loop/releases/tag/engine-v0.1.0) are live now**; PyPI and NuGet wheels/packages are attached to the release and publishing shortly.
 
 State-Loop is a single-binary Rust engine backed by one SQLite ledger file. An AI agent never writes to your data directly — it proposes **what the record should look like afterwards**, and the engine enforces every step:
 
@@ -29,33 +29,24 @@ State-Loop is a single-binary Rust engine backed by one SQLite ledger file. An A
 |---|---|---|---|
 | **Rust Engine** | `engine/` (`state-loop-engine`) | **Available (build from source)** | Single native binary, JSONL over stdio, zero outbound network |
 | **MCP (AI Agents)** | `state-loop-engine mcp` / `POST /mcp` | **Built-in** | Stdio MCP & Streamable HTTP MCP (Claude Code, Antigravity CLI, Codex, VS Code, Cursor, Gemini CLI) |
-| **Node.js / npm** | `state-loop-client` (`engine/sdk/node/`) | **Ready, publishing soon** | Node.js 22+, zero deps; bundles engine, Approval Web UI, HTTP entry, and API key tool |
-| **Python / PyPI** | `state-loop-client` (`engine/sdk/python/`) | **Ready, publishing soon** | Python 3.9+, zero deps; bundles engine for all 5 platforms |
-| **.NET / NuGet** | `StateLoop.Client` (`engine/sdk/dotnet/`) | **Ready, publishing soon** | .NET 10+, zero deps; bundles engine for all 5 platforms |
+| **Node.js / npm** | [`state-loop-client`](https://www.npmjs.com/package/state-loop-client) (`engine/sdk/node/`) | **Live on npm (`v0.1.0`)** | Node.js 22+, zero deps; bundles 5-platform engine, Approval Web UI, HTTP entry, and API key tool |
+| **Python / PyPI** | `state-loop-client` (`engine/sdk/python/`) | **Wheels on [GitHub Releases](https://github.com/Lin830326/state-loop/releases/tag/engine-v0.1.0)** | Python 3.9+, zero deps; 5 platform wheels (PyPI publishing soon) |
+| **.NET / NuGet** | `StateLoop.Client` (`engine/sdk/dotnet/`) | **`.nupkg` on [GitHub Releases](https://github.com/Lin830326/state-loop/releases/tag/engine-v0.1.0)** | .NET 10+, zero deps; bundles engine for all 5 platforms (NuGet publishing soon) |
 | **HTTP & API Keys** | `engine/http/` & `engine/auth/` | **Built-in** | `POST /v1/call`, `POST /mcp`, `GET /v1/watch` (SSE), scoped Bearer keys |
 | **Approval Web UI** | `engine/web/` | **Built-in** | Browser review queue with line-by-line before/after diff and lessons approval |
 
 ## Get Started
 
-### Build from source and run the 5-line demo
+### Zero-install 5-line demo (Node.js 22+)
 
 ```sh
-git clone https://github.com/Lin830326/state-loop && cd state-loop
-cargo build --release --manifest-path engine/Cargo.toml
-
-# Run the interactive demo (Linux / macOS)
-STATE_LOOP_ENGINE="$PWD/engine/target/release/state-loop-engine" \
-  node engine/sdk/node/cli.mjs demo
+npx -y state-loop-client demo
 ```
 
-On Windows (PowerShell):
+Or install in your project (the 5-platform Rust engine binary is bundled inside, zero extra dependencies):
 
-```powershell
-git clone https://github.com/Lin830326/state-loop; cd state-loop
-cargo build --release --manifest-path engine/Cargo.toml
-
-$env:STATE_LOOP_ENGINE = "$PWD\engine\target\release\state-loop-engine.exe"
-node engine/sdk/node/cli.mjs demo
+```sh
+npm install state-loop-client
 ```
 
 The demo runs an end-to-end loop: an agent raises a price from `120` to `500`, gets blocked by a 10% rule, revises to `130`, attempts to approve its own change and is refused, then a human approves it and undoes it.
@@ -63,17 +54,30 @@ The demo runs an end-to-end loop: an agent raises a price from `120` to `500`, g
 Or paste this prompt into your coding agent:
 
 ```text
-Set up State-Loop from https://github.com/Lin830326/state-loop, build the engine, and run the demo.
-```
-
-Once published to npm and PyPI, installation will be a single command (with the engine bundled inside):
-
-```sh
-npm install state-loop-client      # Node.js 22+
-pip install state-loop-client      # Python 3.9+
+Set up State-Loop from https://github.com/Lin830326/state-loop (`npx -y state-loop-client init --agent claude`) and run `npx -y state-loop-client demo`.
 ```
 
 Btw, if State-Loop looks useful, mind dropping a star? [![Star on GitHub](https://img.shields.io/github/stars/Lin830326/state-loop?style=social)](https://github.com/Lin830326/state-loop)
+
+<details>
+<summary><b>Build from source (Rust)</b></summary>
+
+```sh
+git clone https://github.com/Lin830326/state-loop && cd state-loop
+cargo build --release --manifest-path engine/Cargo.toml
+
+# Linux / macOS
+STATE_LOOP_ENGINE="$PWD/engine/target/release/state-loop-engine" \
+  node engine/sdk/node/cli.mjs demo
+```
+
+```powershell
+# Windows (PowerShell)
+$env:STATE_LOOP_ENGINE = "$PWD\engine\target\release\state-loop-engine.exe"
+node engine/sdk/node/cli.mjs demo
+```
+
+</details>
 
 ### Supported Platforms
 
@@ -94,7 +98,7 @@ python engine/check.py
 Wire State-Loop into your coding agent with one command:
 
 ```sh
-node engine/sdk/node/cli.mjs init --agent claude
+npx -y state-loop-client init --agent claude
 ```
 
 This creates `.state-loop/config.json` with an example policy, adds the engine to the agent's MCP configuration, and prints the terminal approval command (`a` approve, `b` return, `c` reject).
